@@ -10,6 +10,7 @@ venv/
 # macOS & build artifacts
 .DS_Store
 macos-menubar/AgyKeep.app/
+macos-menubar/ShellKeep.app/
 
 # Editor / IDE
 .vscode/
