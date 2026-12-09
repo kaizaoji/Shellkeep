@@ -60,6 +60,7 @@ LOCAL_ONLY_PATHS = frozenset(
         "/api/terminal/focus",
         "/api/unmanaged/adopt",
         "/api/shell-init/enable",
+        "/api/app/download-update",
         "/api/upgrade",
         "/api/accounts/add",
         "/api/accounts/standalone/begin-login",
@@ -803,6 +804,7 @@ class AgyKeepStateService:
             "config": {
                 "theme": cfg.get("theme", "light"),
                 "provider_mode": cfg.get("provider_mode", "auto"),
+                "update_channel": cfg.get("update_channel", "stable"),
                 "default_preset_id": cfg["default_preset_id"],
                 "switch_policy": cfg["switch_policy"],
             },
@@ -836,6 +838,10 @@ class AgyKeepStateService:
                 self.preferred_provider = None if body["provider_mode"] == "auto" else body["provider_mode"]
                 invalidate_accounts = True
                 changes.append(f"切换引擎 → {body['provider_mode']}")
+
+            if isinstance(body.get("update_channel"), str) and body["update_channel"] in ("stable", "beta"):
+                cfg["update_channel"] = body["update_channel"]
+                changes.append(f"更新通道 → {'Beta 预发布' if body['update_channel'] == 'beta' else '正式版'}")
 
             if isinstance(body.get("default_preset_id"), str):
                 cfg["default_preset_id"] = body["default_preset_id"]
@@ -1489,6 +1495,144 @@ class AgyKeepStateService:
             "failed": failed,
             "message": summary,
         }
+
+    def check_app_update(self, include_beta: bool | None = None) -> tuple[int, dict[str, Any]]:
+        """通过 GitHub Releases API 在线检查 ShellKeep 新版本（零第三方依赖）。"""
+        import urllib.error
+        import urllib.request
+
+        cfg = ui_config.load_ui_config()
+        use_beta = (cfg.get("update_channel") == "beta") if include_beta is None else bool(include_beta)
+        m = re.match(r"^https?://github\.com/([^/]+)/([^/]+?)(?:\.git|/)?$", REPO_URL.strip())
+        if not m:
+            return 400, {"ok": False, "error": "仓库地址格式无效，无法检查更新。"}
+        owner, repo = m.group(1), m.group(2)
+        api_url = (
+            f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=10"
+            if use_beta
+            else f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+        )
+
+        def _parse_ver(raw: str) -> tuple[int, int, int, int]:
+            s = raw.strip().lstrip("vV")
+            is_pre = 0 if ("-" in s or "beta" in s.lower() or "rc" in s.lower() or "alpha" in s.lower()) else 1
+            nums = [int(x) for x in re.findall(r"\d+", s.split("-", 1)[0])[:3]]
+            while len(nums) < 3:
+                nums.append(0)
+            return (nums[0], nums[1], nums[2], is_pre)
+
+        req = urllib.request.Request(
+            api_url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"{APP_NAME}/{__version__}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return 200, {
+                    "ok": True,
+                    "has_update": False,
+                    "current_version": __version__,
+                    "latest_version": __version__,
+                    "channel": "beta" if use_beta else "stable",
+                    "release_url": f"{REPO_URL.rstrip('/')}/releases",
+                    "message": "GitHub 仓库暂未发布 Release（推送代码并创建 Release 后即可自动在线检测）。",
+                }
+            return 502, {"ok": False, "error": f"连接 GitHub 检查更新失败（HTTP {exc.code}）"}
+        except Exception as exc:
+            return 502, {"ok": False, "error": f"检查更新超时或网络不可用：{exc}"}
+
+        rel: dict[str, Any] | None = None
+        if isinstance(payload, list):
+            valid = [r for r in payload if isinstance(r, dict) and not r.get("draft")]
+            rel = valid[0] if valid else None
+        elif isinstance(payload, dict) and payload.get("tag_name"):
+            rel = payload
+
+        if not rel:
+            return 200, {
+                "ok": True,
+                "has_update": False,
+                "current_version": __version__,
+                "latest_version": __version__,
+                "channel": "beta" if use_beta else "stable",
+                "release_url": f"{REPO_URL.rstrip('/')}/releases",
+                "message": "当前暂无可用更新版本。",
+            }
+
+        latest_tag = str(rel.get("tag_name") or "").strip()
+        latest_clean = latest_tag.lstrip("vV") or __version__
+        has_update = _parse_ver(latest_tag) > _parse_ver(__version__)
+        release_url = str(rel.get("html_url") or f"{REPO_URL.rstrip('/')}/releases")
+        notes = str(rel.get("body") or "").strip()[:1200]
+        published_at = str(rel.get("published_at") or "")
+
+        asset_url = ""
+        asset_name = ""
+        for a in (rel.get("assets") or []):
+            if not isinstance(a, dict):
+                continue
+            aname = str(a.get("name") or "")
+            aurl = str(a.get("browser_download_url") or "")
+            if aurl and aname.lower().endswith((".dmg", ".zip", ".pkg")):
+                asset_url = aurl
+                asset_name = aname
+                if "shellkeep" in aname.lower() or "macos" in aname.lower():
+                    break
+
+        return 200, {
+            "ok": True,
+            "has_update": has_update,
+            "current_version": __version__,
+            "latest_version": latest_clean,
+            "latest_tag": latest_tag,
+            "prerelease": bool(rel.get("prerelease")),
+            "channel": "beta" if use_beta else "stable",
+            "published_at": published_at,
+            "notes": notes,
+            "release_url": release_url,
+            "asset_url": asset_url,
+            "asset_name": asset_name,
+            "message": f"发现新版本 v{latest_clean}" if has_update else f"当前已是最新版本（v{__version__}）",
+        }
+
+    def download_app_update(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """安全下载 GitHub Release 安装包至 ~/Downloads 并在访达中定位，或打开 Release 页面。"""
+        import urllib.parse
+        import urllib.request
+
+        raw_url = str(body.get("download_url") or body.get("release_url") or "").strip()
+        if not raw_url:
+            return 400, {"ok": False, "error": "缺少下载地址。"}
+        parsed = urllib.parse.urlparse(raw_url)
+        allowed_hosts = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
+        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in allowed_hosts:
+            return 400, {"ok": False, "error": "安全限制：仅允许从 GitHub 官方域名下载更新。"}
+
+        fname = Path(parsed.path).name
+        if fname.lower().endswith((".dmg", ".zip", ".pkg")):
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", fname)[:120]
+            dest = Path.home() / "Downloads" / safe_name
+            req = urllib.request.Request(raw_url, headers={"User-Agent": f"{APP_NAME}/{__version__}"})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
+                    shutil.copyfileobj(resp, out)
+                subprocess.run(["open", "-R", str(dest)], capture_output=True, timeout=5, check=False)
+                self._add_log("config", "ok", "下载 ShellKeep 更新包", f"已下载至 ~/Downloads/{safe_name}")
+                return 200, {
+                    "ok": True,
+                    "downloaded_path": str(dest),
+                    "message": f"已下载更新包至 ~/Downloads/{safe_name}，已在访达中打开。",
+                }
+            except Exception as exc:
+                return 502, {"ok": False, "error": f"下载更新包失败：{exc}"}
+
+        webbrowser.open(raw_url)
+        return 200, {"ok": True, "opened_browser": True, "message": "已在浏览器打开 GitHub Release 页面。"}
 
     def enable_shell_init(self) -> tuple[int, dict[str, Any]]:
         """幂等地向 ~/.zshrc 写入 eval "$(agy-keep shell-init)"，让新终端直接输 agy/codex/claude 自动纳管。"""
@@ -2175,6 +2319,15 @@ def create_http_server(
                 self._send_json(200, service.get_progress())
                 return
 
+            if path == "/api/app/check-update":
+                if not self._check_auth():
+                    return
+                beta_q = query.get("beta", [None])[0]
+                inc_beta = (beta_q == "1") if beta_q in ("0", "1") else None
+                code, res = service.check_app_update(include_beta=inc_beta)
+                self._send_json(code, res)
+                return
+
             if path == "/api/migration/export":
                 if not self._check_auth():
                     return
@@ -2259,6 +2412,10 @@ def create_http_server(
                 return
             if path == "/api/shell-init/enable":
                 code, res = service.enable_shell_init()
+                self._send_json(code, res)
+                return
+            if path == "/api/app/download-update":
+                code, res = service.download_app_update(body)
                 self._send_json(code, res)
                 return
             if path == "/api/accounts/add":

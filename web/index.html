@@ -1402,6 +1402,129 @@
       cursor: wait;
     }
 
+    /* ================= 独立「关于与更新」页面（参考 macOS 原生设置页） ================= */
+    .about-page-shell {
+      max-width: 760px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      padding: 6px 4px 14px;
+    }
+
+    .about-page-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .about-page-title-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .about-page-title {
+      font-size: 20px;
+      font-weight: 800;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
+    }
+
+    .about-section-card {
+      background: rgba(255, 255, 255, 0.88);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 16px;
+      padding: 16px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+    }
+
+    html[data-theme="dark"] .about-section-card {
+      background: rgba(30, 41, 59, 0.72);
+      border-color: rgba(148, 163, 184, 0.18);
+    }
+
+    .about-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .about-row + .about-row {
+      padding-top: 14px;
+      border-top: 1px solid rgba(148, 163, 184, 0.16);
+    }
+
+    .about-row-label {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .about-row-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 3px;
+      line-height: 1.45;
+    }
+
+    .about-update-box {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: rgba(63, 110, 232, 0.06);
+      border: 1px solid rgba(63, 110, 232, 0.22);
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.55;
+    }
+
+    .about-update-box.show {
+      display: flex;
+    }
+
+    .about-update-box.has-new {
+      background: rgba(56, 153, 72, 0.08);
+      border-color: rgba(56, 153, 72, 0.30);
+    }
+
+    .about-cards-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .about-link-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-top: 2px;
+    }
+
+    .about-ext-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+      text-decoration: none;
+      width: fit-content;
+      transition: color 0.14s var(--ease);
+    }
+
+    .about-ext-link:hover {
+      color: var(--blue-deep);
+    }
+
     /* 受管终端顶部工具栏分组胶囊（参考 macOS 原生分段工具条） */
     .term-toolbar-groups {
       display: flex;
@@ -4880,6 +5003,79 @@
       <div class="log-cards-list glass-scroll" id="logCardsList"></div>
     </section>
 
+    <!-- ============ ⑤ 独立「关于与检查更新」页面 ============ -->
+    <section class="view-panel" id="view-about">
+      <div class="about-page-shell glass-scroll" style="overflow-y:auto; flex:1; min-height:0;">
+        <div class="about-page-head">
+          <div class="about-page-title-row">
+            <span class="brand-mark-tile" style="width:32px; height:32px; border-radius:9px;" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
+            <div>
+              <div class="about-page-title">关于 <span id="aboutPageAppName">ShellKeep</span></div>
+              <div style="font-size:12px; color:var(--text-muted);">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
+            </div>
+          </div>
+          <button type="button" class="pill-btn neutral sm" id="aboutBackBtn">← 返回工作台</button>
+        </div>
+
+        <div class="about-section-card">
+          <div class="about-row">
+            <div>
+              <div class="about-row-label">版本</div>
+              <div class="about-row-sub" style="font-family:var(--font-mono); font-size:13px; color:var(--text-secondary);">
+                <span id="aboutPageVersion">0.2.0</span>
+                <span id="aboutUpdateBadge" style="margin-left:8px;"></span>
+              </div>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <button type="button" class="pill-btn primary sm local-only" id="aboutDownloadUpdateBtn" style="display:none;">下载并更新</button>
+              <button type="button" class="pill-btn neutral sm" id="aboutCheckUpdateBtn">检查更新</button>
+            </div>
+          </div>
+
+          <div class="about-update-box" id="aboutUpdateBox">
+            <div id="aboutUpdateMsg" style="font-weight:700; color:var(--text-primary);"></div>
+            <pre id="aboutUpdateNotes" style="display:none; margin:0; white-space:pre-wrap; font-family:inherit; font-size:11.5px; color:var(--text-secondary); max-height:130px; overflow-y:auto;"></pre>
+          </div>
+
+          <div class="about-row">
+            <div>
+              <div class="about-row-label">Beta 更新</div>
+              <div class="about-row-sub">ShellKeep 检查应用更新时包含 GitHub Pre-release（预发布）通道。</div>
+            </div>
+            <label class="switch-wrap" aria-label="开启 Beta 更新通道">
+              <input type="checkbox" class="switch-input" id="aboutBetaToggle" />
+            </label>
+          </div>
+        </div>
+
+        <div class="about-cards-grid">
+          <div class="about-section-card" style="gap:10px;">
+            <div class="about-row-label">项目</div>
+            <div class="about-link-list">
+              <a class="about-ext-link" id="aboutPageGithubLink" href="https://github.com/shellkeep/shellkeep" target="_blank" rel="noopener">
+                <span>GitHub 仓库</span><span style="opacity:0.6;">↗</span>
+              </a>
+              <a class="about-ext-link" id="aboutPageReleasesLink" href="https://github.com/shellkeep/shellkeep/releases" target="_blank" rel="noopener">
+                <span>Releases 发行版与更新日志</span><span style="opacity:0.6;">↗</span>
+              </a>
+              <a class="about-ext-link" id="aboutPageIssuesLink" href="https://github.com/shellkeep/shellkeep/issues" target="_blank" rel="noopener">
+                <span>问题反馈（Issues）</span><span style="opacity:0.6;">↗</span>
+              </a>
+            </div>
+          </div>
+
+          <div class="about-section-card" style="gap:10px;">
+            <div class="about-row-label">架构与隐私</div>
+            <div class="about-link-list" style="font-size:12.5px; color:var(--text-secondary); gap:8px;">
+              <div>零第三方依赖 · Python 3.11+ 标准库 &amp; 原生 Swift</div>
+              <div>纯本地运行 · 不保存明文凭据、不中转任何 API 流量</div>
+              <div>支持 Antigravity · Codex · Claude Code · Copilot · Kimi · DeepSeek</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- ============ 底部栏 ============ -->
     <footer class="footer-bar">
       <div class="brand-group">
@@ -7678,7 +7874,20 @@
       if (aboutNameEl) aboutNameEl.textContent = appName;
       const aboutVerEl = document.getElementById("aboutVersionBadge");
       if (aboutVerEl) aboutVerEl.textContent = state.version ? `v${state.version}` : "v0.2.0";
+      const aboutPageNameEl = document.getElementById("aboutPageAppName");
+      if (aboutPageNameEl) aboutPageNameEl.textContent = appName;
+      const aboutPageVerEl = document.getElementById("aboutPageVersion");
+      if (aboutPageVerEl) aboutPageVerEl.textContent = state.version || "0.2.0";
+      const aboutBetaEl = document.getElementById("aboutBetaToggle");
+      if (aboutBetaEl) aboutBetaEl.checked = (state.updateChannel === "beta");
       const repoUrl = state.repoUrl || "https://github.com/shellkeep/shellkeep";
+      const repoClean = repoUrl.replace(/\/+$/, "");
+      const ghLink = document.getElementById("aboutPageGithubLink");
+      if (ghLink) ghLink.href = repoClean;
+      const relLink = document.getElementById("aboutPageReleasesLink");
+      if (relLink) relLink.href = `${repoClean}/releases`;
+      const issLink = document.getElementById("aboutPageIssuesLink");
+      if (issLink) issLink.href = `${repoClean}/issues`;
       const repoTextEl = document.getElementById("aboutRepoUrlText");
       if (repoTextEl) { repoTextEl.textContent = repoUrl; repoTextEl.title = repoUrl; }
       const repoOpenEl = document.getElementById("aboutRepoOpenLink");
@@ -7867,6 +8076,7 @@
         state.snapshotPath = data.snapshot_path || state.snapshotPath;
         if (data.config) {
           if (data.config.theme) applyTheme(data.config.theme, false);
+          state.updateChannel = data.config.update_channel || "stable";
           state.defaultPresetId = data.config.default_preset_id || "preserve-original";
           state.switchPolicy = Object.assign({}, state.switchPolicy, data.config.switch_policy || {});
         }
@@ -8766,13 +8976,93 @@
       `).join("");
     }
 
+    let lastUpdateCheckInfo = null;
     function openAboutModal() {
-      document.getElementById("aboutModal").classList.add("open");
-      applyLanguageDom(document.getElementById("aboutModal"));
+      switchView("about");
     }
     document.getElementById("footerAboutBtn").addEventListener("click", openAboutModal);
     document.getElementById("footerBrandName").addEventListener("click", openAboutModal);
     document.getElementById("footerBrandTile").addEventListener("click", openAboutModal);
+    const aboutBackBtnEl = document.getElementById("aboutBackBtn");
+    if (aboutBackBtnEl) aboutBackBtnEl.addEventListener("click", () => switchView("dashboard"));
+    const aboutBetaToggleEl = document.getElementById("aboutBetaToggle");
+    if (aboutBetaToggleEl) {
+      aboutBetaToggleEl.addEventListener("change", async (e) => {
+        const ch = e.target.checked ? "beta" : "stable";
+        state.updateChannel = ch;
+        try {
+          await apiFetch("/api/config", "POST", { update_channel: ch });
+          showToast(ch === "beta" ? "已切换至 Beta 预发布更新通道" : "已切换至正式版更新通道");
+        } catch (err) {
+          showToast(err.message || "保存更新通道失败");
+        }
+      });
+    }
+    const aboutCheckUpdateBtnEl = document.getElementById("aboutCheckUpdateBtn");
+    if (aboutCheckUpdateBtnEl) {
+      aboutCheckUpdateBtnEl.addEventListener("click", async () => {
+        const btn = aboutCheckUpdateBtnEl;
+        const box = document.getElementById("aboutUpdateBox");
+        const msgEl = document.getElementById("aboutUpdateMsg");
+        const notesEl = document.getElementById("aboutUpdateNotes");
+        const badgeEl = document.getElementById("aboutUpdateBadge");
+        const dlBtn = document.getElementById("aboutDownloadUpdateBtn");
+        btn.disabled = true;
+        btn.textContent = "检查中…";
+        try {
+          const betaFlag = state.updateChannel === "beta" ? "1" : "0";
+          const res = await apiFetch(`/api/app/check-update?beta=${betaFlag}`, "GET");
+          lastUpdateCheckInfo = res;
+          if (box) {
+            box.classList.add("show");
+            box.classList.toggle("has-new", Boolean(res.has_update));
+          }
+          if (msgEl) msgEl.textContent = res.message || "检查完成";
+          if (notesEl) {
+            if (res.notes) {
+              notesEl.textContent = res.notes;
+              notesEl.style.display = "block";
+            } else {
+              notesEl.style.display = "none";
+            }
+          }
+          if (badgeEl) {
+            badgeEl.innerHTML = res.has_update
+              ? `<span class="badge badge-safe">有新版本 v${escapeHtml(res.latest_version || "")}</span>`
+              : `<span class="badge badge-neutral">已是最新</span>`;
+          }
+          if (dlBtn) {
+            dlBtn.style.display = res.has_update ? "inline-flex" : "none";
+            dlBtn.textContent = res.asset_url ? `下载 ${res.asset_name || "更新包"}` : "前往 GitHub 下载";
+          }
+        } catch (err) {
+          showToast((err && err.message) || "检查更新失败");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "检查更新";
+        }
+      });
+    }
+    const aboutDownloadUpdateBtnEl = document.getElementById("aboutDownloadUpdateBtn");
+    if (aboutDownloadUpdateBtnEl) {
+      aboutDownloadUpdateBtnEl.addEventListener("click", async () => {
+        if (!lastUpdateCheckInfo) return;
+        const url = lastUpdateCheckInfo.asset_url || lastUpdateCheckInfo.release_url;
+        if (!url) return;
+        const btn = aboutDownloadUpdateBtnEl;
+        btn.disabled = true;
+        btn.textContent = "下载中…";
+        try {
+          const res = await apiFetch("/api/app/download-update", "POST", { download_url: url });
+          showToast(res.message || "已开始下载更新");
+        } catch (err) {
+          showToast((err && err.message) || "下载更新失败");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = lastUpdateCheckInfo.asset_url ? `下载 ${lastUpdateCheckInfo.asset_name || "更新包"}` : "前往 GitHub 下载";
+        }
+      });
+    }
     document.getElementById("closeAboutModal").addEventListener("click", () => document.getElementById("aboutModal").classList.remove("open"));
     document.getElementById("doneAboutModalBtn").addEventListener("click", () => document.getElementById("aboutModal").classList.remove("open"));
     document.getElementById("aboutModal").addEventListener("click", e => {

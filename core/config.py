@@ -99,6 +99,7 @@ RISK_LABELS = {
 DEFAULT_CONFIG: dict[str, Any] = {
     "theme": "light",
     "provider_mode": "auto",
+    "update_channel": "stable",
     "default_preset_id": "preserve-original",
     "custom_presets": [],
     "switch_policy": {
@@ -169,6 +170,9 @@ def load_ui_config() -> dict[str, Any]:
 
     if isinstance(raw.get("provider_mode"), str) and raw["provider_mode"] in ("auto", "magpie", "native"):
         cfg["provider_mode"] = raw["provider_mode"]
+
+    if isinstance(raw.get("update_channel"), str) and raw["update_channel"] in ("stable", "beta"):
+        cfg["update_channel"] = raw["update_channel"]
 
     if isinstance(raw.get("default_preset_id"), str) and raw["default_preset_id"]:
         cfg["default_preset_id"] = raw["default_preset_id"]
@@ -258,6 +262,7 @@ def save_ui_config(cfg: dict[str, Any]) -> dict[str, Any]:
         out = {
             "theme": cfg.get("theme") if cfg.get("theme") in ("light", "dark") else "light",
             "provider_mode": cfg.get("provider_mode") if cfg.get("provider_mode") in ("auto", "magpie", "native") else "auto",
+            "update_channel": cfg.get("update_channel") if cfg.get("update_channel") in ("stable", "beta") else "stable",
             "default_preset_id": cfg.get("default_preset_id") or "preserve-original",
             "custom_presets": [_normalize_preset(p) for p in (cfg.get("custom_presets") or []) if not p.get("builtin")],
             "switch_policy": {
