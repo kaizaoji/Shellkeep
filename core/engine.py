@@ -627,15 +627,15 @@ def pause_all_instances(timeout: float = 18.0, agent: str | None = "agy") -> tup
 
 
 def pause_single_instance(wrap_pid: int, timeout: float = 12.0) -> dict[str, Any] | None:
-    """仅暂停单个受管 agy-wrap 终端（不影响其他终端）。"""
-    if not is_pid_alive(wrap_pid):
+    """仅暂停单个受管 agy-wrap 终端（不影响其他终端），发信号前校验受管记录文件存在。"""
+    inst_file = INSTANCES_DIR / f"{wrap_pid}.json"
+    if not inst_file.is_file() or not is_pid_alive(wrap_pid):
         return None
     try:
         os.kill(wrap_pid, signal.SIGUSR1)
     except OSError:
         return None
     deadline = time.time() + timeout
-    inst_file = INSTANCES_DIR / f"{wrap_pid}.json"
     while time.time() < deadline:
         data = read_json(inst_file)
         if data.get("state") == "paused":
@@ -645,8 +645,9 @@ def pause_single_instance(wrap_pid: int, timeout: float = 12.0) -> dict[str, Any
 
 
 def wake_single_instance(wrap_pid: int) -> bool:
-    """仅唤醒单个处于暂停状态的 agy-wrap 终端。"""
-    if not is_pid_alive(wrap_pid):
+    """仅唤醒单个处于暂停状态的 agy-wrap 终端，发信号前校验受管记录文件存在。"""
+    inst_file = INSTANCES_DIR / f"{wrap_pid}.json"
+    if not inst_file.is_file() or not is_pid_alive(wrap_pid):
         return False
     try:
         os.kill(wrap_pid, signal.SIGUSR2)

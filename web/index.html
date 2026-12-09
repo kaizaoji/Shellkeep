@@ -8052,6 +8052,7 @@
           err.data = data;
           throw err;
         }
+        if (mySeq !== statusFetchSeq) return; // 丢弃已被更新请求超越的旧轮询响应，防止删除/修改回弹及 ETag/进度倒退
         const nextEtag = resp.headers.get("ETag") || "";
         if (nextEtag) lastStatusEtag = nextEtag;
         state.lastRefreshCooldownBlocked = Boolean(data.refresh_cooldown_blocked);
@@ -8062,7 +8063,6 @@
           if (state.refreshCooldown <= 0) startRefreshCooldown(30);
         }
         updateRefreshAllBtnUI();
-        if (mySeq !== statusFetchSeq) return; // 丢弃已被更新请求超越的旧轮询响应，防止删除/修改回弹
         setAuthError("");
         state.loaded = true;
         if (maybeReloadForNewUi(data.ui_version)) return;

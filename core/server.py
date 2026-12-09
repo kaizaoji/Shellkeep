@@ -551,14 +551,16 @@ class AgyKeepStateService:
                 f"触发低额度自动切号（{get_adapter(ag).short_label}）",
                 f"{reason}，自动切换至 {best}（冷却 {cooldown}s）",
             )
+            def _run_auto_switch(target_u: str = best, target_ag: str = ag) -> None:
+                code, _ = self.switch_account(target=target_u, auto_best=False, agent=target_ag)
+                if code == 409:
+                    with self._auto_switch_lock:
+                        self._last_auto_switch_at.pop(target_ag, None)
+
             if async_run:
-                threading.Thread(
-                    target=self.switch_account,
-                    kwargs={"target": best, "auto_best": False, "agent": ag},
-                    daemon=True,
-                ).start()
+                threading.Thread(target=_run_auto_switch, daemon=True).start()
             else:
-                self.switch_account(target=best, auto_best=False, agent=ag)
+                _run_auto_switch()
             # 单次检查最多触发一个 CLI 的切换，避免多端并发抢锁
             break
         return triggered
@@ -1044,7 +1046,9 @@ class AgyKeepStateService:
                 except (TypeError, ValueError):
                     continue
 
-            if clean_pids:
+            if wrap_pids is not None:
+                if not clean_pids:
+                    return 400, {"ok": False, "error": "所选终端 PID 无效，未执行重启。"}
                 restarted = 0
                 for pid in clean_pids:
                     inst = engine.pause_single_instance(pid)
@@ -1690,17 +1694,24 @@ class AgyKeepStateService:
             return 400, {"ok": False, "error": "缺少下载地址。"}
         parsed = urllib.parse.urlparse(raw_url)
         allowed_hosts = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
-        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in allowed_hosts:
+        host_low = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or host_low not in allowed_hosts:
             return 400, {"ok": False, "error": "安全限制：仅允许从 GitHub 官方域名下载更新。"}
+        if host_low == "github.com":
+            repo_prefix = urllib.parse.urlparse(REPO_URL.rstrip("/")).path.rstrip("/") + "/"
+            if not parsed.path.startswith(repo_prefix):
+                return 400, {"ok": False, "error": "安全限制：仅允许下载本项目官方仓库的 Release 资源。"}
 
         fname = Path(parsed.path).name
         if fname.lower().endswith((".dmg", ".zip", ".pkg")):
             safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", fname)[:120]
             dest = Path.home() / "Downloads" / safe_name
+            tmp_dest = dest.with_name(f".{safe_name}.{os.getpid()}.part")
             req = urllib.request.Request(raw_url, headers={"User-Agent": f"{APP_NAME}/{__version__}"})
             try:
-                with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
+                with urllib.request.urlopen(req, timeout=60) as resp, tmp_dest.open("wb") as out:
                     shutil.copyfileobj(resp, out)
+                tmp_dest.replace(dest)
                 subprocess.run(["open", "-R", str(dest)], capture_output=True, timeout=5, check=False)
                 self._add_log("config", "ok", "下载 ShellKeep 更新包", f"已下载至 ~/Downloads/{safe_name}")
                 return 200, {
@@ -1709,6 +1720,10 @@ class AgyKeepStateService:
                     "message": f"已下载更新包至 ~/Downloads/{safe_name}，已在访达中打开。",
                 }
             except Exception as exc:
+                try:
+                    tmp_dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 return 502, {"ok": False, "error": f"下载更新包失败：{exc}"}
 
         webbrowser.open(raw_url)
@@ -2026,9 +2041,11 @@ class AgyKeepStateService:
         if not ok:
             return 500, {"ok": False, "error": msg}
 
-        agy_bin = engine.resolve_agy_binary()
-        master_fd, slave_fd = pty.openpty()
+        master_fd: int | None = None
+        slave_fd: int | None = None
         try:
+            agy_bin = engine.resolve_agy_binary()
+            master_fd, slave_fd = pty.openpty()
             # 1024 列宽防止官方 agy 输出的 Google OAuth URL 折行截断
             fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 1024, 0, 0))
             proc = subprocess.Popen(
@@ -2039,8 +2056,16 @@ class AgyKeepStateService:
                 close_fds=True,
             )
         except Exception as exc:
-            os.close(slave_fd)
-            os.close(master_fd)
+            if slave_fd is not None:
+                try:
+                    os.close(slave_fd)
+                except OSError:
+                    pass
+            if master_fd is not None:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
             NativeProvider().cancel_add_new_account()
             return 500, {"ok": False, "error": f"启动官方 agy 失败：{exc}"}
         os.close(slave_fd)
