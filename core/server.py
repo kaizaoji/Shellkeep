@@ -1156,6 +1156,35 @@ class AgyKeepStateService:
                 steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"无运行中 {adapter.short_label} 受管终端"})
 
             remaining = engine.list_live_processes(ag)
+            if remaining and instances:
+                # 若残留进程本身是受管 wrap 的子进程（例如正在生成中响应 SIGTERM 较慢），由服务端协助兜底终止，避免误报成「未纳管野生进程」导致切号失败
+                managed_wrap_pids = {int(i["wrap_pid"]) for i in instances if i.get("wrap_pid")}
+                managed_child_pids = {int(i["child_pid"]) for i in instances if i.get("child_pid")}
+                stuck_managed = [
+                    p for p in remaining
+                    if int(p.get("ppid") or 0) in managed_wrap_pids or int(p.get("pid") or 0) in managed_child_pids
+                ]
+                if stuck_managed:
+                    for p in stuck_managed:
+                        try:
+                            os.kill(int(p["pid"]), signal.SIGTERM)
+                        except OSError:
+                            pass
+                    deadline_kill = time.time() + 2.5
+                    while time.time() < deadline_kill:
+                        if not any(engine.is_pid_alive(int(p["pid"])) for p in stuck_managed):
+                            break
+                        time.sleep(0.15)
+                    for p in stuck_managed:
+                        pid_i = int(p["pid"])
+                        if engine.is_pid_alive(pid_i):
+                            try:
+                                os.kill(pid_i, signal.SIGKILL)
+                            except OSError:
+                                pass
+                    time.sleep(0.25)
+                    remaining = engine.list_live_processes(ag)
+
             if remaining:
                 steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程存活"})
                 self._add_log("switch", "warn", f"{adapter.short_label} 切号中止并回滚", f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程未退出", steps=steps)

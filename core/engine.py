@@ -587,7 +587,7 @@ def write_snapshot(instances: list[dict[str, Any]]) -> Path:
     return SNAPSHOT_FILE
 
 
-def pause_all_instances(timeout: float = 15.0, agent: str | None = "agy") -> tuple[int, list[dict[str, Any]]]:
+def pause_all_instances(timeout: float = 18.0, agent: str | None = "agy") -> tuple[int, list[dict[str, Any]]]:
     """向指定 CLI（或全部）受管 wrap 发送 SIGUSR1 并等待其全部进入 paused 状态（按 CLI 分池隔离）。"""
     ag = normalize_agent_id(agent) if agent is not None else None
     instances = load_live_instances(cleanup_stale=True, agent=ag)
@@ -828,7 +828,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     except OSError:
                         pass
                     exited = False
-                    for _ in range(80):
+                    for _ in range(35):
                         if child.poll() is not None:
                             exited = True
                             break
@@ -838,7 +838,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                             child.terminate()
                         except OSError:
                             pass
-                        for _ in range(40):
+                        for _ in range(15):
                             if child.poll() is not None:
                                 exited = True
                                 break
