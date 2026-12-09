@@ -120,7 +120,7 @@ def install_commands() -> int:
     engine.BIN_DIR.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).resolve()
     os.chmod(source, 0o755)
-    for name in ("agy-wrap", "codex-wrap", "claude-wrap", "agy-keep", "agy-switch"):
+    for name in ("shellkeep", "agy-wrap", "codex-wrap", "claude-wrap", "agy-keep", "agy-switch"):
         link_path = engine.BIN_DIR / name
         if link_path.is_symlink() or link_path.exists():
             if link_path.is_symlink() and link_path.resolve() == source:
@@ -131,13 +131,13 @@ def install_commands() -> int:
         print(f"已安装：{link_path} -> {source}")
     print("\n安装完成！请确认 ~/.local/bin 已在 PATH 中。")
     print("日常启动：agy-wrap / codex-wrap / claude-wrap")
-    print("控制台：agy-keep ui（或直接打开 ~/Applications/AgyKeep.app）")
+    print("控制台：shellkeep ui（或直接打开 ~/Applications/ShellKeep.app）")
     return 0
 
 
 def uninstall_commands() -> int:
     source = Path(__file__).resolve()
-    for name in ("agy-wrap", "codex-wrap", "claude-wrap", "agy-keep", "agy-switch"):
+    for name in ("shellkeep", "agy-wrap", "codex-wrap", "claude-wrap", "agy-keep", "agy-switch"):
         link_path = engine.BIN_DIR / name
         if link_path.is_symlink():
             if link_path.resolve() == source:
@@ -176,7 +176,7 @@ def run_keep(argv: list[str]) -> int:
         print_help()
         return 0
     if "--version" in argv or "-V" in argv:
-        print(f"agy-keep {__version__}")
+        print(f"ShellKeep {__version__}")
         return 0
 
     cmd = argv[0] if argv else ""

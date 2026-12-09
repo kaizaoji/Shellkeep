@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import WebKit
 
-private let reopenNotificationName = Notification.Name("dev.agykeep.reopenMainWindow")
+private let reopenNotificationName = Notification.Name("dev.shellkeep.reopenMainWindow")
 
 struct WebAccessConfig {
     let port: Int
@@ -96,8 +96,11 @@ final class AgyKeepBridge {
     private func resolveAgyKeepBinary() -> String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let candidates = [
+            "\(home)/.local/bin/shellkeep",
             "\(home)/.local/bin/agy-keep",
+            "/opt/homebrew/bin/shellkeep",
             "/opt/homebrew/bin/agy-keep",
+            "/usr/local/bin/shellkeep",
             "/usr/local/bin/agy-keep",
         ]
         return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
@@ -389,7 +392,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
             backing: .buffered,
             defer: false
         )
-        win.title = "AgyKeep · AGY / Codex / Claude 多终端无缝切号控制台"
+        win.title = "ShellKeep · 多平台 AI 终端会话托管"
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.minSize = NSSize(width: 920, height: 640)
@@ -409,7 +412,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
     private func setupWebView() {
         let config = WKWebViewConfiguration()
         config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeepDesktop")
-        config.applicationNameForUserAgent = "AgyKeepDesktop/0.1.0"
+        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.0"
         let container = NSView(frame: window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1120, height: 780))
         container.autoresizingMask = [.width, .height]
 
@@ -545,7 +548,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 单实例保护：若已有 AgyKeep 运行，通过分布式通知唤醒其主窗口并退出新实例
-        let bundleId = Bundle.main.bundleIdentifier ?? "dev.agykeep.menubar"
+        let bundleId = Bundle.main.bundleIdentifier ?? "dev.shellkeep.menubar"
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
         if running.count > 1 {
             DistributedNotificationCenter.default().post(name: reopenNotificationName, object: nil)
@@ -625,9 +628,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "打开主窗口", action: #selector(openMainWindowAction), keyEquivalent: "0")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "隐藏 AgyKeep", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "隐藏 ShellKeep", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "退出 AgyKeep", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出 ShellKeep", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
@@ -674,18 +677,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let otherTip = summary.otherUnmanaged > 0 ? " · 其他工具 \(summary.otherUnmanaged) 未纳管" : ""
         let multiTip = otherTip + (summary.multiAgentTooltip.isEmpty ? "" : " | \(summary.multiAgentTooltip)")
         if !summary.connected {
-            btn.title = " AK"
-            btn.toolTip = "AgyKeep · 正在连接本地服务"
+            btn.title = " SK"
+            btn.toolTip = "ShellKeep · 正在连接本地服务"
         } else if summary.unmanaged > 0 {
             let pctStr = summary.bottleneckPct.map { " · 最低\($0)%" } ?? ""
             btn.title = " \(summary.managed)·\(summary.unmanaged)!\(pctStr)"
-            btn.toolTip = "AgyKeep · \(summary.managed) 受管 · 当前 \(summary.unmanaged) 未纳管\(multiTip)"
+            btn.toolTip = "ShellKeep · \(summary.managed) 受管 · 当前 \(summary.unmanaged) 未纳管\(multiTip)"
         } else if let pct = summary.bottleneckPct {
             btn.title = " \(summary.managed) · \(pct)%"
-            btn.toolTip = "AgyKeep · \(summary.managed) 受管\(multiTip)"
+            btn.toolTip = "ShellKeep · \(summary.managed) 受管\(multiTip)"
         } else {
             btn.title = " \(summary.managed)"
-            btn.toolTip = "AgyKeep · \(summary.managed) 受管\(multiTip)"
+            btn.toolTip = "ShellKeep · \(summary.managed) 受管\(multiTip)"
         }
     }
 
@@ -755,11 +758,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if event.type == .rightMouseDown || event.type == .rightMouseUp {
             if popover.isShown { popover.performClose(nil) }
             let menu = NSMenu()
-            menu.addItem(withTitle: "打开 AgyKeep 主窗口", action: #selector(openMainWindowAction), keyEquivalent: "")
+            menu.addItem(withTitle: "打开 ShellKeep 主窗口", action: #selector(openMainWindowAction), keyEquivalent: "")
             menu.addItem(withTitle: "在浏览器中打开", action: #selector(openInBrowserAction), keyEquivalent: "")
             menu.addItem(withTitle: "立即刷新配额", action: #selector(reloadActiveViewAction), keyEquivalent: "")
             menu.addItem(NSMenuItem.separator())
-            menu.addItem(withTitle: "退出 AgyKeep", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+            menu.addItem(withTitle: "退出 ShellKeep", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: btn.bounds.height + 4), in: btn)
         } else {
             togglePopover(sender)

@@ -2,20 +2,21 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_BUNDLE="${DIR}/AgyKeep.app"
+APP_BUNDLE="${DIR}/ShellKeep.app"
+LEGACY_BUNDLE="${DIR}/AgyKeep.app"
 MACOS_DIR="${APP_BUNDLE}/Contents/MacOS"
 PLIST_PATH="${APP_BUNDLE}/Contents/Info.plist"
 
-rm -rf "${APP_BUNDLE}"
+rm -rf "${APP_BUNDLE}" "${LEGACY_BUNDLE}"
 mkdir -p "${MACOS_DIR}"
 
-echo "正在编译 AgyKeep 菜单栏应用（零第三方依赖）..."
+echo "正在编译 ShellKeep 菜单栏应用（零第三方依赖）..."
 swiftc -O \
   -framework AppKit \
   -framework Foundation \
   -framework WebKit \
   "${DIR}/AgyKeepMenuBar.swift" \
-  -o "${MACOS_DIR}/AgyKeep"
+  -o "${MACOS_DIR}/ShellKeep"
 
 # 品牌图标统一来自 brand/（由 brand/build_brand.py 生成），这里只复制、不另存副本
 BRAND_DIR="${DIR}/../brand"
@@ -35,19 +36,19 @@ cat > "${PLIST_PATH}" <<'EOF'
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>AgyKeep</string>
+  <string>ShellKeep</string>
   <key>CFBundleDisplayName</key>
-  <string>AgyKeep</string>
+  <string>ShellKeep</string>
   <key>CFBundleIdentifier</key>
-  <string>dev.agykeep.menubar</string>
+  <string>dev.shellkeep.menubar</string>
   <key>CFBundleVersion</key>
-  <string>0.1.0</string>
+  <string>0.2.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>0.2.0</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleExecutable</key>
-  <string>AgyKeep</string>
+  <string>ShellKeep</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSUIElement</key>
@@ -58,12 +59,12 @@ cat > "${PLIST_PATH}" <<'EOF'
 </plist>
 EOF
 
-chmod +x "${MACOS_DIR}/AgyKeep"
+chmod +x "${MACOS_DIR}/ShellKeep"
 echo "编译完成：${APP_BUNDLE}"
 
 if [[ "${1:-}" == "--install" ]]; then
   mkdir -p "${HOME}/Applications"
-  rm -rf "${HOME}/Applications/AgyKeep.app"
-  cp -R "${APP_BUNDLE}" "${HOME}/Applications/AgyKeep.app"
-  echo "已安装至：${HOME}/Applications/AgyKeep.app"
+  rm -rf "${HOME}/Applications/ShellKeep.app" "${HOME}/Applications/AgyKeep.app"
+  cp -R "${APP_BUNDLE}" "${HOME}/Applications/ShellKeep.app"
+  echo "已安装至：${HOME}/Applications/ShellKeep.app"
 fi
