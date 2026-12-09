@@ -1556,6 +1556,61 @@ class AgyKeepStateService:
             r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=5, check=False)
             focused = r.returncode == 0 and r.stdout.strip() == "OK"
             detail = f"已切到 iTerm2 · {safe_tty}" if focused else f"iTerm2 里没找到 {safe_tty}，可能已关闭"
+        elif app in ("ighostvt", "iGhostVT"):
+            cli_bin = shutil.which("ighostvt-cli") or (
+                "/Applications/iGhostVT.app/Contents/MacOS/ighostvt-cli"
+                if Path("/Applications/iGhostVT.app/Contents/MacOS/ighostvt-cli").is_file()
+                else None
+            )
+            target_cwd = str(body.get("cwd") or "").strip()
+            norm_target_cwd = str(Path(target_cwd).expanduser()) if target_cwd else ""
+            matched_sid = ""
+            if cli_bin and (norm_target_cwd or project):
+                r_list = subprocess.run([cli_bin, "list"], capture_output=True, text=True, timeout=4, check=False)
+                if r_list.returncode == 0:
+                    candidates_sid: list[tuple[int, str]] = []
+                    for line in r_list.stdout.splitlines()[1:]:
+                        parts = line.split(None, 5)
+                        if len(parts) < 6:
+                            continue
+                        sid, proc_name, _sz, _att, _lock, row_cwd = parts
+                        if not sid.isdigit():
+                            continue
+                        row_cwd_exp = str(Path(row_cwd.strip()).expanduser())
+                        score = 0
+                        if norm_target_cwd and row_cwd_exp == norm_target_cwd:
+                            score += 10
+                        elif project and Path(row_cwd_exp).name == project:
+                            score += 5
+                        if score > 0:
+                            if proc_name.lower().startswith("python"):
+                                score += 2
+                            candidates_sid.append((score, sid))
+                    if candidates_sid:
+                        candidates_sid.sort(key=lambda x: (-x[0], -int(x[1])))
+                        matched_sid = candidates_sid[0][1]
+            if cli_bin and matched_sid:
+                r_att = subprocess.run([cli_bin, "app", "attach", matched_sid], capture_output=True, text=True, timeout=4, check=False)
+                if r_att.returncode == 0:
+                    subprocess.run(
+                        ["osascript", "-e", 'tell application "iGhostVT" to activate'],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
+                    focused = True
+                    detail = f"已切到 iGhostVT 标签 #{matched_sid}（{project or safe_tty}）"
+            if not focused:
+                r = subprocess.run(
+                    ["osascript", "-e", 'tell application "iGhostVT" to activate'],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                focused = r.returncode == 0
+                detail = f"已前置 iGhostVT（{project or safe_tty}）" if focused else f"未找到运行中的 iGhostVT（{project or safe_tty}）"
         else:
             # 仅允许白名单内的终端宿主应用，防止任意字符串注入 AppleScript
             app_candidates = {
