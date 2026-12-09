@@ -1,0 +1,22 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>favicon 清晰度对比</title>
+<style>
+body{font:14px -apple-system,"PingFang SC",sans-serif;margin:28px;color:#16181D;background:#fff}
+h2{font-size:16px;margin:0 0 10px} .row{display:flex;gap:28px;align-items:flex-end;margin-bottom:26px}
+.cell{text-align:center} .cell div{margin-top:6px;color:#5B606B;font-size:12px}
+.px{image-rendering:pixelated;border:1px solid #E4E6EB}
+.tab{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 12px;border-radius:8px 8px 0 0;font-size:13px;margin-right:10px}
+.l{background:#F1F2F4;color:#222}.d{background:#2B2D33;color:#eee}
+</style></head><body>
+<h2>修改前（64 格缩小，半像素边缘）</h2>
+<div class="row">
+ <div class="cell"><img class="px" src="old-favicon-16.png" width="128" height="128"><div>16px ×8</div></div>
+ <div class="cell"><img class="px" src="old-favicon-32.png" width="128" height="128"><div>32px ×4</div></div>
+ <div class="cell"><span class="tab l"><img src="old-favicon-16.png" width="16" height="16">agy-keep</span><span class="tab d"><img src="old-favicon-16.png" width="16" height="16">agy-keep</span><div>实际 16px</div></div>
+</div>
+<h2>修改后（16 / 32 各自按像素网格重画）</h2>
+<div class="row">
+ <div class="cell"><img class="px" src="favicon-16.png" width="128" height="128"><div>16px ×8</div></div>
+ <div class="cell"><img class="px" src="favicon-32.png" width="128" height="128"><div>32px ×4</div></div>
+ <div class="cell"><span class="tab l"><img src="favicon-16.png" width="16" height="16">agy-keep</span><span class="tab d"><img src="favicon-16.png" width="16" height="16">agy-keep</span><div>实际 16px</div></div>
+</div>
+</body></html>

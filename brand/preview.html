@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agy-keep 品牌图标总览</title>
+<link rel="icon" href="web/favicon.ico" sizes="16x16 32x32">
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<style>
+  body { margin:0; font:15px/1.6 -apple-system,"PingFang SC",sans-serif; color:#16181D; background:#F6F7F9; }
+  header { padding:36px 48px 4px; } h1 { font-size:26px; margin:0 0 4px; } header p { margin:0; color:#5B606B; }
+  section { margin:22px 48px; padding:22px 24px; background:#fff; border:1px solid #E4E6EB; border-radius:16px; }
+  h2 { font-size:17px; margin:0 0 14px; }
+  .row { display:flex; flex-wrap:wrap; gap:22px; align-items:flex-end; }
+  .cell { text-align:center; font-size:12px; color:#5B606B; }
+  .cell img { display:block; margin:0 auto 6px; }
+  .dark { background:#16181D; border-radius:12px; padding:18px; }
+  .lightbox { background:#fff; border:1px solid #E4E6EB; border-radius:12px; padding:18px; }
+  .px { image-rendering:pixelated; border:1px solid #E4E6EB; }
+  .bar { display:inline-flex; align-items:center; gap:5px; height:24px; padding:0 12px; border-radius:6px; font-size:13px; }
+  .bar.l { background:#ECECEC; } .bar.d { background:#1E1F23; color:#eee; } .bar.d img { filter:invert(1); }
+  .tab { display:inline-flex; align-items:center; gap:8px; height:32px; padding:0 14px; border-radius:8px 8px 0 0; font-size:13px; }
+  .tab.l { background:#F1F2F4; } .tab.d { background:#2B2D33; color:#eee; }
+  .swatch { display:inline-flex; align-items:center; gap:10px; margin-right:24px; font-size:13px; }
+  .swatch i { width:34px; height:34px; border-radius:8px; border:1px solid #0001; display:inline-block; }
+  code { background:#F1F2F4; padding:1px 6px; border-radius:5px; font-size:12.5px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>agy-keep 品牌图标总览 · 搬进终端的寄居蟹</h1>
+  <p>寄居蟹背着终端窗口当壳：壳（账号）可以换，住在里面的还是同一只（会话）。所有文件都在 <code>brand/</code>，用 <code>python3 brand/build_brand.py</code> 重新生成。</p>
+</header>
+
+<section><h2>配色</h2>
+  <span class="swatch"><i style="background:#FF6B4A"></i>珊瑚红 #FF6B4A（小图标加深为 #E5432A）</span>
+  <span class="swatch"><i style="background:#22304A"></i>墨蓝 #22304A</span>
+  <span class="swatch"><i style="background:#CFE6DE"></i>浅青绿 #CFE6DE</span>
+  <span class="swatch"><i style="background:#F4F1EA"></i>暖白 #F4F1EA（深色底用）</span>
+</section>
+
+<section><h2>主图形（logo/symbol-*.svg）</h2>
+  <div class="row">
+    <div class="cell"><div class="lightbox"><img src="logo/symbol-color.svg" width="160"></div>彩色</div>
+    <div class="cell"><div class="lightbox"><img src="logo/symbol-black.svg" width="160"></div>黑色单色</div>
+    <div class="cell"><div class="dark"><img src="logo/symbol-white.svg" width="160"></div>白色单色</div>
+  </div>
+</section>
+
+<section><h2>横版组合标（logo/lockup-*.svg）</h2>
+  <div class="row" style="flex-direction:column;align-items:stretch">
+    <div class="lightbox"><img src="logo/lockup-light.svg" height="72"></div>
+    <div class="dark"><img src="logo/lockup-dark.svg" height="72"></div>
+    <div class="row">
+      <div class="lightbox" style="flex:1"><img src="logo/lockup-black.svg" height="52"></div>
+      <div class="dark" style="flex:1"><img src="logo/lockup-white.svg" height="52"></div>
+    </div>
+  </div>
+</section>
+
+<section><h2>macOS App 图标（app-icon/AppIcon.icns，含 16–1024 全部 10 档）</h2>
+  <div class="row">
+    <div class="cell"><img src="app-icon/AppIcon.iconset/icon_512x512@2x.png" width="200">1024</div>
+    <div class="cell"><img src="app-icon/AppIcon.iconset/icon_128x128@2x.png" width="128">256 显示为 128</div>
+    <div class="cell"><img src="app-icon/AppIcon.iconset/icon_32x32@2x.png" width="64">64</div>
+    <div class="cell"><img src="app-icon/AppIcon.iconset/icon_16x16@2x.png" width="32">32（像素版）</div>
+    <div class="cell"><img src="app-icon/AppIcon.iconset/icon_16x16.png" width="16">16（像素版）</div>
+  </div>
+</section>
+
+<section><h2>浏览器图标（web/）</h2>
+  <div class="row">
+    <div class="cell"><img class="px" src="web/favicon-16.png" width="128" height="128">16px ×8</div>
+    <div class="cell"><img class="px" src="web/favicon-32.png" width="128" height="128">32px ×4</div>
+    <div class="cell"><span class="tab l"><img src="web/favicon-16.png" width="16">agy-keep 本地控制台</span><br><span class="tab d"><img src="web/favicon-16.png" width="16">agy-keep 本地控制台</span><br>标签页实际 16px</div>
+    <div class="cell"><img src="web/apple-touch-icon.png" width="90" style="border-radius:20px">apple-touch-icon 180</div>
+    <div class="cell"><img src="web/icon-192.png" width="96" style="border-radius:50%">icon-192（安卓圆形裁切）</div>
+  </div>
+</section>
+
+<section><h2>菜单栏模板图标（menubar/MenubarTemplate.png、@2x）</h2>
+  <div class="row">
+    <div class="cell"><img class="px" src="menubar/MenubarTemplate.png" width="144" height="144" style="background:#fff">18px ×8</div>
+    <div class="cell"><img class="px" src="menubar/MenubarTemplate@2x.png" width="144" height="144" style="background:#fff">36px ×4</div>
+    <div class="cell"><span class="bar l"><img src="menubar/MenubarTemplate.png" width="18">3</span>&nbsp;<span class="bar d"><img src="menubar/MenubarTemplate.png" width="18">3</span><br><br>普通屏</div>
+    <div class="cell"><span class="bar l"><img src="menubar/MenubarTemplate@2x.png" width="18">3</span>&nbsp;<span class="bar d"><img src="menubar/MenubarTemplate@2x.png" width="18">3</span><br><br>Retina 屏</div>
+  </div>
+</section>
+</body>
+</html>

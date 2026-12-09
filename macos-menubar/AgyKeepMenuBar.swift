@@ -1,0 +1,790 @@
+import AppKit
+import Foundation
+import WebKit
+
+private let reopenNotificationName = Notification.Name("dev.agykeep.reopenMainWindow")
+
+struct WebAccessConfig {
+    let port: Int
+    let token: String
+}
+
+struct StatusSummary {
+    let connected: Bool
+    let managed: Int
+    let unmanaged: Int
+    let bottleneckPct: Int?
+    let activeAccountLabel: String
+    let multiAgentTooltip: String
+    /// 其他 CLI（非当前工具）的未纳管进程数：只放进悬停提示，不进菜单栏数字，口径与控制台顶部一致
+    var otherUnmanaged: Int = 0
+}
+
+/// 弱引用消息代理，避免 WKUserContentController.add(_:name:) 造成的循环引用
+final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) {
+        self.target = target
+    }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+final class AgyKeepBridge {
+    private let configPath: URL
+    private var managedServerProcess: Process?
+    private let serverLock = NSLock()
+
+    init() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let stateDir = ProcessInfo.processInfo.environment["AGY_KEEP_STATE_DIR"]
+            ?? home.appendingPathComponent(".local/state/agy-switch").path
+        self.configPath = URL(fileURLWithPath: stateDir).appendingPathComponent("ui_config.json")
+    }
+
+    func loadConfig() -> WebAccessConfig {
+        guard let data = try? Data(contentsOf: configPath),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let wa = json["web_access"] as? [String: Any]
+        else {
+            return WebAccessConfig(port: 19527, token: "")
+        }
+        return WebAccessConfig(
+            port: (wa["port"] as? Int) ?? 19527,
+            token: (wa["token"] as? String) ?? ""
+        )
+    }
+
+    func consoleURL() -> URL? {
+        let cfg = loadConfig()
+        return URL(string: "http://127.0.0.1:\(cfg.port)/#token=\(cfg.token)")
+    }
+
+    func popoverURL() -> URL? {
+        let cfg = loadConfig()
+        return URL(string: "http://127.0.0.1:\(cfg.port)/popover#token=\(cfg.token)")
+    }
+
+    func ensureServerRunning(completion: @escaping (Bool) -> Void) {
+        fetchStatus { [weak self] summary in
+            if summary.connected {
+                completion(true)
+                return
+            }
+            guard let self else {
+                completion(false)
+                return
+            }
+            self.launchLocalServer()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
+                self.fetchStatus { summary2 in
+                    if summary2.connected {
+                        completion(true)
+                        return
+                    }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) {
+                        self.fetchStatus { summary3 in
+                            completion(summary3.connected)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func resolveAgyKeepBinary() -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "\(home)/.local/bin/agy-keep",
+            "/opt/homebrew/bin/agy-keep",
+            "/usr/local/bin/agy-keep",
+        ]
+        return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+    }
+
+    private func resolvePython311Binary() -> String {
+        let candidates = [
+            "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3",
+            "/opt/homebrew/bin/python3.13",
+            "/opt/homebrew/bin/python3.12",
+            "/opt/homebrew/bin/python3.11",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3",
+        ]
+        return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) ?? "/usr/bin/python3"
+    }
+
+    private func launchLocalServer() {
+        serverLock.lock()
+        defer { serverLock.unlock() }
+        if let proc = managedServerProcess, proc.isRunning { return }
+        guard let agyKeepBin = resolveAgyKeepBinary() else { return }
+
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let pyBin = resolvePython311Binary()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pyBin)
+        proc.arguments = [agyKeepBin, "ui", "--no-open"]
+        var env = ProcessInfo.processInfo.environment
+        let extraPath = "\(home.path)/.local/bin:/Library/Frameworks/Python.framework/Versions/3.13/bin:/Library/Frameworks/Python.framework/Versions/3.12/bin:/Library/Frameworks/Python.framework/Versions/3.11/bin:/opt/homebrew/bin:/usr/local/bin"
+        env["PATH"] = "\(extraPath):\(env["PATH"] ?? "/usr/bin:/bin")"
+        proc.environment = env
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            self.managedServerProcess = proc
+        } catch {
+            self.managedServerProcess = nil
+        }
+    }
+
+    func shutdownManagedServer() {
+        serverLock.lock()
+        defer { serverLock.unlock() }
+        if let proc = managedServerProcess, proc.isRunning {
+            proc.terminate()
+        }
+        managedServerProcess = nil
+    }
+
+    func fetchStatus(completion: @escaping (StatusSummary) -> Void) {
+        let cfg = loadConfig()
+        guard let url = URL(string: "http://127.0.0.1:\(cfg.port)/api/status") else {
+            DispatchQueue.main.async {
+                completion(StatusSummary(connected: false, managed: 0, unmanaged: 0, bottleneckPct: nil, activeAccountLabel: "", multiAgentTooltip: ""))
+            }
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 3.5)
+        req.setValue(cfg.token, forHTTPHeaderField: "X-AgyKeep-Token")
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200,
+                  let data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                DispatchQueue.main.async {
+                    completion(StatusSummary(connected: false, managed: 0, unmanaged: 0, bottleneckPct: nil, activeAccountLabel: "", multiAgentTooltip: ""))
+                }
+                return
+            }
+            let managed = (json["instances"] as? [[String: Any]])?.count ?? 0
+            // 与控制台顶部胶囊同一口径：菜单栏数字只算当前工具（active_agent）的未纳管进程，
+            // 其他工具的只进悬停提示，否则菜单栏显示 53、控制台显示 1，同一件事两个数
+            let totalUnmanaged = (json["unmanaged"] as? [[String: Any]])?.count ?? 0
+            let activeAgent = (json["active_agent"] as? String) ?? "agy"
+            let unmanaged: Int = {
+                if let agentsInfo = json["agents"] as? [String: [String: Any]],
+                   let current = agentsInfo[activeAgent]?["unmanaged_count"] as? Int {
+                    return current
+                }
+                let list = (json["unmanaged"] as? [[String: Any]]) ?? []
+                return list.filter { (($0["agent"] as? String) ?? "agy") == activeAgent }.count
+            }()
+            let otherUnmanaged = max(0, totalUnmanaged - unmanaged)
+
+            // 读取三端（AGY / Codex / Claude）汇总信息用于菜单栏悬停提示
+            var agParts: [String] = []
+            if let agents = json["agents"] as? [String: [String: Any]] {
+                for (key, lbl) in [("agy", "AGY"), ("codex", "Codex"), ("claude", "Claude")] {
+                    if let info = agents[key] {
+                        let cnt = (info["accounts"] as? [[String: Any]])?.count ?? 0
+                        if cnt > 0 {
+                            if let rem = info["min_remaining"] as? Int {
+                                agParts.append("\(lbl) \(rem)%")
+                            } else {
+                                agParts.append("\(lbl) \(cnt)号")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 仅读取真正 active 账号的瓶颈（最低）剩余配额，不把耗尽窗口平均掩盖掉
+            var bottleneckPct: Int? = nil
+            var activeLabel = ""
+            if let accounts = json["accounts"] as? [[String: Any]],
+               let acc = accounts.first(where: { ($0["active"] as? Bool) == true }) {
+                activeLabel = (acc["alias"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? (acc["user"] as? String) ?? ""
+                if let windows = acc["windows"] as? [[String: Any]] {
+                    let vals = windows.compactMap { w -> Double? in
+                        if let d = w["remaining"] as? Double { return d }
+                        if let i = w["remaining"] as? Int { return Double(i) }
+                        return nil
+                    }
+                    if let minVal = vals.min() {
+                        bottleneckPct = Int(minVal.rounded())
+                    }
+                }
+            }
+            // 若 AGY 无激活账号/额度，自动回退到 Codex / Claude 的最低剩余配额，确保三端用户均可见实时 %
+            if bottleneckPct == nil, let agents = json["agents"] as? [String: [String: Any]] {
+                let rems = ["agy", "codex", "claude"].compactMap { key -> Int? in
+                    guard let info = agents[key] else { return nil }
+                    if let i = info["min_remaining"] as? Int { return i }
+                    if let d = info["min_remaining"] as? Double { return Int(d.rounded()) }
+                    return nil
+                }
+                if let fallbackMin = rems.min() {
+                    bottleneckPct = fallbackMin
+                }
+            }
+            DispatchQueue.main.async {
+                completion(StatusSummary(
+                    connected: true,
+                    managed: managed,
+                    unmanaged: unmanaged,
+                    bottleneckPct: bottleneckPct,
+                    activeAccountLabel: activeLabel,
+                    multiAgentTooltip: agParts.joined(separator: " · "),
+                    otherUnmanaged: otherUnmanaged
+                ))
+            }
+        }.resume()
+    }
+}
+
+// MARK: - 菜单栏快速 Popover 控制器（预加载 0ms 瞬开 + 令牌轮换自动感知）
+final class PopoverViewController: NSViewController, WKScriptMessageHandler, WKNavigationDelegate {
+    private let bridge: AgyKeepBridge
+    private var webView: WKWebView!
+    private var hasLoadedOnce = false
+    private var lastLoadedToken = ""
+    private var onClosePopover: () -> Void
+    private var onOpenMainWindow: () -> Void
+    private var onRefreshBadge: () -> Void
+
+    init(
+        bridge: AgyKeepBridge,
+        onClosePopover: @escaping () -> Void,
+        onOpenMainWindow: @escaping () -> Void,
+        onRefreshBadge: @escaping () -> Void
+    ) {
+        self.bridge = bridge
+        self.onClosePopover = onClosePopover
+        self.onOpenMainWindow = onOpenMainWindow
+        self.onRefreshBadge = onRefreshBadge
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not implemented") }
+
+    deinit {
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "agyKeep")
+    }
+
+    override func loadView() {
+        let config = WKWebViewConfiguration()
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeep")
+        webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 416, height: 580), configuration: config)
+        webView.navigationDelegate = self
+        self.view = webView
+    }
+
+    func preloadIfNeeded() {
+        loadViewIfNeeded()
+        guard !hasLoadedOnce else { return }
+        reloadContent(forceFullReload: true)
+    }
+
+    func reloadContent(forceFullReload: Bool = false) {
+        loadViewIfNeeded()
+        bridge.ensureServerRunning { [weak self] ok in
+            guard let self, ok, let url = self.bridge.popoverURL() else { return }
+            self.loadViewIfNeeded()
+            let curToken = self.bridge.loadConfig().token
+            let tokenChanged = !self.lastLoadedToken.isEmpty && self.lastLoadedToken != curToken
+            if !self.hasLoadedOnce || forceFullReload || tokenChanged || self.webView.url == nil {
+                self.hasLoadedOnce = true
+                self.lastLoadedToken = curToken
+                self.webView.load(URLRequest(url: url))
+            } else {
+                self.webView.evaluateJavaScript("if (typeof fetchStatus === 'function') fetchStatus(false);", completionHandler: nil)
+            }
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if let url = navigationAction.request.url,
+           let host = url.host,
+           host != "127.0.0.1" && host != "localhost" && host != "::1",
+           navigationAction.navigationType == .linkActivated {
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any],
+              let action = body["action"] as? String
+        else { return }
+
+        switch action {
+        case "openWeb", "openAppWindow":
+            onClosePopover()
+            onOpenMainWindow()
+        case "openBrowser":
+            onClosePopover()
+            if let url = bridge.consoleURL() {
+                NSWorkspace.shared.open(url)
+            }
+        case "closePopover":
+            onClosePopover()
+        case "refreshBadge":
+            onRefreshBadge()
+        case "copy":
+            if let text = body["text"] as? String {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        case "quit":
+            NSApplication.shared.terminate(nil)
+        default:
+            break
+        }
+    }
+}
+
+/// 原生透明标题栏拖拽条：叠加在 WKWebView 顶部 36px，支持原生拖拽窗口与双击缩放
+final class TitlebarDragView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            window?.zoom(nil)
+        } else {
+            window?.performDrag(with: event)
+        }
+    }
+}
+
+// MARK: - 原生 macOS 完整桌面主窗口控制器
+final class MainWindowController: NSWindowController, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    private let bridge: AgyKeepBridge
+    private var webView: WKWebView!
+    private var hasLoaded = false
+    private var lastLoadedToken = ""
+    var onWindowClosed: (() -> Void)?
+
+    init(bridge: AgyKeepBridge) {
+        self.bridge = bridge
+        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let initW = min(1120, max(960, screenFrame.width - 48))
+        let initH = min(780, max(660, screenFrame.height - 48))
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: initW, height: initH),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "AgyKeep · AGY / Codex / Claude 多终端无缝切号控制台"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.minSize = NSSize(width: 920, height: 640)
+        win.setFrameAutosaveName("AgyKeepMainWindowFrame")
+        win.center()
+        super.init(window: win)
+        win.delegate = self
+        setupWebView()
+    }
+
+    required init?(coder: NSCoder) { fatalError("not implemented") }
+
+    deinit {
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "agyKeepDesktop")
+    }
+
+    private func setupWebView() {
+        let config = WKWebViewConfiguration()
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeepDesktop")
+        config.applicationNameForUserAgent = "AgyKeepDesktop/0.1.0"
+        let container = NSView(frame: window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1120, height: 780))
+        container.autoresizingMask = [.width, .height]
+
+        webView = WKWebView(frame: container.bounds, configuration: config)
+        webView.autoresizingMask = [.width, .height]
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        container.addSubview(webView)
+
+        // 顶部 36px 原生标题栏拖拽区（避开左侧 76px 系统红黄绿交通灯）
+        let dragView = TitlebarDragView(frame: NSRect(x: 76, y: container.bounds.height - 36, width: container.bounds.width - 76, height: 36))
+        dragView.autoresizingMask = [.width, .minYMargin]
+        container.addSubview(dragView)
+
+        window?.contentView = container
+    }
+
+    func showAndFocus() {
+        NSApp.setActivationPolicy(.regular)
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        loadConsole(force: !hasLoaded)
+    }
+
+    func loadConsole(force: Bool = false) {
+        bridge.ensureServerRunning { [weak self] ok in
+            guard let self, ok, let url = self.bridge.consoleURL() else { return }
+            let curToken = self.bridge.loadConfig().token
+            let tokenChanged = !self.lastLoadedToken.isEmpty && self.lastLoadedToken != curToken
+            if force || !self.hasLoaded || tokenChanged || self.webView.url == nil {
+                self.hasLoaded = true
+                self.lastLoadedToken = curToken
+                self.webView.load(URLRequest(url: url))
+            } else {
+                self.webView.evaluateJavaScript("if (typeof fetchStatus === 'function') fetchStatus(false);", completionHandler: nil)
+            }
+        }
+    }
+
+    func softRefresh() {
+        loadConsole(force: false)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        onWindowClosed?()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if let url = navigationAction.request.url,
+           let host = url.host,
+           host != "127.0.0.1" && host != "localhost" && host != "::1",
+           navigationAction.navigationType == .linkActivated {
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    // 支持页面内 target="_blank" 或 window.open 外链直接用默认浏览器打开
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            NSWorkspace.shared.open(url)
+        }
+        return nil
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any],
+              let action = body["action"] as? String
+        else { return }
+
+        switch action {
+        case "saveFile":
+            guard let win = self.window else { return }
+            let filename = (body["filename"] as? String) ?? "agy-keep-config.agykeep.json"
+            let content = (body["content"] as? String) ?? "{}"
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = filename
+            panel.canCreateDirectories = true
+            panel.beginSheetModal(for: win) { resp in
+                if resp == .OK, let dest = panel.url {
+                    try? content.data(using: .utf8)?.write(to: dest, options: .atomic)
+                }
+            }
+        case "ensureServer":
+            bridge.ensureServerRunning { [weak self] ok in
+                if ok {
+                    self?.softRefresh()
+                }
+            }
+        case "closeWindow":
+            window?.performClose(nil)
+        case "minimizeWindow":
+            window?.miniaturize(nil)
+        case "zoomWindow":
+            window?.zoom(nil)
+        case "copy":
+            if let text = body["text"] as? String {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        default:
+            break
+        }
+    }
+}
+
+// MARK: - 应用主代理（单实例保护 + Spotlight 重开唤醒 + 菜单栏常驻 + 原生桌面主窗口）
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private var statusItem: NSStatusItem!
+    private var popover: NSPopover!
+    private var popoverVC: PopoverViewController!
+    private var mainWindowController: MainWindowController?
+    private let bridge = AgyKeepBridge()
+    private var pollTimer: Timer?
+    private var eventMonitor: Any?
+    private var lastPopoverCloseTime: TimeInterval = 0
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // 单实例保护：若已有 AgyKeep 运行，通过分布式通知唤醒其主窗口并退出新实例
+        let bundleId = Bundle.main.bundleIdentifier ?? "dev.agykeep.menubar"
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+        if running.count > 1 {
+            DistributedNotificationCenter.default().post(name: reopenNotificationName, object: nil)
+            NSApp.terminate(nil)
+            return
+        }
+
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(openMainWindowAction),
+            name: reopenNotificationName,
+            object: nil
+        )
+
+        setupMainMenu()
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        configureButton(StatusSummary(connected: false, managed: 0, unmanaged: 0, bottleneckPct: nil, activeAccountLabel: "", multiAgentTooltip: ""))
+        if let btn = statusItem.button {
+            btn.action = #selector(handleStatusBarClick(_:))
+            btn.target = self
+            btn.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        }
+
+        popover = NSPopover()
+        popover.contentSize = NSSize(width: 416, height: 580)
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+
+        popoverVC = PopoverViewController(
+            bridge: bridge,
+            onClosePopover: { [weak self] in self?.popover.performClose(nil) },
+            onOpenMainWindow: { [weak self] in self?.openMainWindow() },
+            onRefreshBadge: { [weak self] in self?.refreshBadge() }
+        )
+        popover.contentViewController = popoverVC
+
+        eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            if let pop = self?.popover, pop.isShown {
+                pop.performClose(nil)
+            }
+        }
+
+        bridge.ensureServerRunning { [weak self] _ in
+            self?.refreshBadge()
+            self?.popoverVC.preloadIfNeeded()
+        }
+
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
+            self?.refreshBadge()
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        lastPopoverCloseTime = Date.timeIntervalSinceReferenceDate
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openMainWindow()
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        DistributedNotificationCenter.default().removeObserver(self)
+        pollTimer?.invalidate()
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        bridge.shutdownManagedServer()
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "打开主窗口", action: #selector(openMainWindowAction), keyEquivalent: "0")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "隐藏 AgyKeep", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "退出 AgyKeep", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let viewMenuItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "视图")
+        viewMenu.addItem(withTitle: "刷新当前视图", action: #selector(reloadActiveViewAction), keyEquivalent: "r")
+        viewMenu.addItem(withTitle: "在浏览器中打开", action: #selector(openInBrowserAction), keyEquivalent: "o")
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口（保持菜单栏常驻）", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    private func configureButton(_ summary: StatusSummary) {
+        guard let btn = statusItem.button else { return }
+        let brandIcon = NSImage(named: "MenubarTemplate")
+        let img = brandIcon ?? NSImage(systemSymbolName: "bolt.horizontal.circle", accessibilityDescription: "agy-keep")
+        if let img {
+            img.isTemplate = true
+            img.size = NSSize(width: 18, height: 18)
+            btn.image = img
+            btn.imagePosition = .imageLeading
+        }
+
+        let otherTip = summary.otherUnmanaged > 0 ? " · 其他工具 \(summary.otherUnmanaged) 未纳管" : ""
+        let multiTip = otherTip + (summary.multiAgentTooltip.isEmpty ? "" : " | \(summary.multiAgentTooltip)")
+        if !summary.connected {
+            btn.title = " AK"
+            btn.toolTip = "AgyKeep · 正在连接本地服务"
+        } else if summary.unmanaged > 0 {
+            let pctStr = summary.bottleneckPct.map { " · 最低\($0)%" } ?? ""
+            btn.title = " \(summary.managed)·\(summary.unmanaged)!\(pctStr)"
+            btn.toolTip = "AgyKeep · \(summary.managed) 受管 · 当前 \(summary.unmanaged) 未纳管\(multiTip)"
+        } else if let pct = summary.bottleneckPct {
+            btn.title = " \(summary.managed) · \(pct)%"
+            btn.toolTip = "AgyKeep · \(summary.managed) 受管\(multiTip)"
+        } else {
+            btn.title = " \(summary.managed)"
+            btn.toolTip = "AgyKeep · \(summary.managed) 受管\(multiTip)"
+        }
+    }
+
+    private var lastAutoHealTime: TimeInterval = 0
+
+    private func refreshBadge() {
+        bridge.fetchStatus { [weak self] summary in
+            guard let self else { return }
+            self.configureButton(summary)
+            // 自愈：若本地 19527 服务因外部重启/休眠断开，AgyKeep.app 自动重新拉起并刷新已开窗口
+            if !summary.connected {
+                let now = Date.timeIntervalSinceReferenceDate
+                if now - self.lastAutoHealTime > 10.0 {
+                    self.lastAutoHealTime = now
+                    self.bridge.ensureServerRunning { [weak self] ok in
+                        guard let self, ok else { return }
+                        self.bridge.fetchStatus { s2 in self.configureButton(s2) }
+                        self.mainWindowController?.softRefresh()
+                        if self.popover.isShown {
+                            self.popoverVC.reloadContent(forceFullReload: false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @objc private func openMainWindowAction() {
+        openMainWindow()
+    }
+
+    @objc private func reloadActiveViewAction() {
+        if popover.isShown {
+            popoverVC.reloadContent(forceFullReload: false)
+        } else {
+            mainWindowController?.softRefresh()
+        }
+        refreshBadge()
+    }
+
+    @objc private func openInBrowserAction() {
+        if let url = bridge.consoleURL() {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openMainWindow() {
+        if mainWindowController == nil {
+            let wc = MainWindowController(bridge: bridge)
+            wc.onWindowClosed = { [weak self] in
+                // 释放主窗口与 WKWebView 内存，并自动切回轻量菜单栏常驻模式
+                DispatchQueue.main.async {
+                    self?.mainWindowController = nil
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            }
+            mainWindowController = wc
+        }
+        mainWindowController?.showAndFocus()
+    }
+
+    @objc private func handleStatusBarClick(_ sender: AnyObject?) {
+        guard let btn = statusItem.button, let event = NSApp.currentEvent else {
+            togglePopover(sender)
+            return
+        }
+        if event.type == .rightMouseDown || event.type == .rightMouseUp {
+            if popover.isShown { popover.performClose(nil) }
+            let menu = NSMenu()
+            menu.addItem(withTitle: "打开 AgyKeep 主窗口", action: #selector(openMainWindowAction), keyEquivalent: "")
+            menu.addItem(withTitle: "在浏览器中打开", action: #selector(openInBrowserAction), keyEquivalent: "")
+            menu.addItem(withTitle: "立即刷新配额", action: #selector(reloadActiveViewAction), keyEquivalent: "")
+            menu.addItem(NSMenuItem.separator())
+            menu.addItem(withTitle: "退出 AgyKeep", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: btn.bounds.height + 4), in: btn)
+        } else {
+            togglePopover(sender)
+        }
+    }
+
+    private func togglePopover(_ sender: AnyObject?) {
+        guard let btn = statusItem.button else { return }
+        // 防双击抖动：若 .transient 刚在 180ms 内关闭则不再立即重开
+        if Date.timeIntervalSinceReferenceDate - lastPopoverCloseTime < 0.18 {
+            return
+        }
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            popoverVC.reloadContent(forceFullReload: false)
+            popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+            refreshBadge()
+        }
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()

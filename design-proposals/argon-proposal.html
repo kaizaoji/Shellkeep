@@ -1,0 +1,4814 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>agy-keep · Argon 原生 macOS 多页面交互原型</title>
+<style>
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
+    --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, "Cascadia Mono", monospace;
+
+    /* Argon 核心色板（精确对齐参考图与原生 macOS 磨砂玻璃美学） */
+    --popover-bg: rgba(235, 237, 240, 0.88);
+    --popover-border-inner: rgba(255, 255, 255, 0.80);
+    --popover-border-outer: rgba(15, 23, 42, 0.11);
+    --popover-shadow:
+      0 28px 68px rgba(15, 23, 42, 0.22),
+      0 6px 18px rgba(15, 23, 42, 0.09),
+      0 0 0 1px rgba(15, 23, 42, 0.08);
+
+    --seg-track-bg: rgba(0, 0, 0, 0.058);
+    --seg-track-border: rgba(0, 0, 0, 0.06);
+    --seg-active-bg: linear-gradient(180deg, #ffffff 0%, #e4eafe 100%);
+    --seg-active-border: rgba(94, 130, 240, 0.44);
+    --seg-active-shadow:
+      0 2px 7px rgba(45, 92, 230, 0.16),
+      inset 0 1px 0 rgba(255, 255, 255, 0.95);
+
+    --card-bg: linear-gradient(148deg, #f8f9fc 0%, #f4f7fd 58%, #eaf0fc 100%);
+    --card-bg-active: linear-gradient(148deg, #fafbfe 0%, #f0f5fe 52%, #e4edfd 100%);
+    --card-bg-subtle: rgba(255, 255, 255, 0.68);
+    --card-border: rgba(176, 190, 218, 0.68);
+    --card-border-active: rgba(92, 132, 242, 0.84);
+    --card-shadow: 0 2px 8px rgba(30, 50, 100, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+    --card-shadow-active: 0 6px 20px rgba(59, 108, 244, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.94);
+
+    --accent: #3567eb;
+    --accent-bright: #4678f6;
+    --accent-pill-bg: rgba(226, 236, 255, 0.92);
+    --accent-pill-border: rgba(114, 147, 240, 0.46);
+    --accent-pill-text: #2e60e5;
+
+    --track-bg: #dcdfe5;
+    --bar-green: #2f8d41;
+    --bar-amber: #d47b16;
+    --bar-red: #d63b3b;
+    --cursor-color: #676f7d;
+
+    --text-primary: #1b1f27;
+    --text-secondary: #5c6573;
+    --text-muted: #7c8492;
+
+    --ok-bg: rgba(220, 246, 228, 0.90);
+    --ok-border: rgba(65, 166, 92, 0.38);
+    --ok-text: #1c7334;
+
+    --warn-bg: rgba(254, 243, 219, 0.94);
+    --warn-border: rgba(217, 138, 28, 0.40);
+    --warn-text: #9a4f06;
+
+    --danger-bg: rgba(254, 232, 232, 0.94);
+    --danger-border: rgba(224, 82, 82, 0.40);
+    --danger-text: #b92626;
+
+    --purple-bg: rgba(235, 232, 255, 0.92);
+    --purple-border: rgba(132, 118, 232, 0.42);
+    --purple-text: #4c3bc4;
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background: rgba(53, 103, 235, 0.18);
+    color: #162447;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100vh;
+    font-family: var(--font-sans);
+    color: var(--text-primary);
+    background: #cfd7e3;
+  }
+
+  button, input, select {
+    font-family: var(--font-sans);
+  }
+
+  button:focus-visible, input:focus-visible, select:focus-visible {
+    outline: 2px solid rgba(53, 103, 235, 0.55);
+    outline-offset: 1px;
+  }
+
+  /* =========================================================
+     macOS Sequoia 清晨磨砂桌面画布
+     ========================================================= */
+  .desktop-canvas {
+    position: relative;
+    min-height: 100vh;
+    width: 100%;
+    overflow-x: hidden;
+    background:
+      radial-gradient(ellipse 90% 70% at 15% 15%, rgba(212, 228, 250, 0.95) 0%, transparent 60%),
+      radial-gradient(ellipse 80% 65% at 85% 22%, rgba(224, 219, 248, 0.88) 0%, transparent 58%),
+      radial-gradient(ellipse 75% 70% at 62% 88%, rgba(196, 222, 245, 0.90) 0%, transparent 62%),
+      radial-gradient(ellipse 70% 60% at 22% 82%, rgba(235, 228, 224, 0.85) 0%, transparent 55%),
+      linear-gradient(135deg, #dce5f2 0%, #d3dced 48%, #c7d5e8 100%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding-bottom: 44px;
+  }
+
+  .desktop-canvas::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(circle at 50% 25%, rgba(255, 255, 255, 0.36) 0%, transparent 55%),
+      linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0) 40%);
+  }
+
+  /* macOS 顶部菜单栏 */
+  .macos-menubar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    width: 100%;
+    height: 28px;
+    padding: 0 14px;
+    background: rgba(246, 248, 252, 0.72);
+    backdrop-filter: blur(22px) saturate(160%);
+    -webkit-backdrop-filter: blur(22px) saturate(160%);
+    border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: rgba(22, 26, 34, 0.88);
+    user-select: none;
+  }
+
+  .menubar-left {
+    display: flex;
+    align-items: center;
+    gap: 15px;
+  }
+  .menubar-apple {
+    display: inline-flex;
+    align-items: center;
+    opacity: 0.9;
+  }
+  .menubar-app { font-weight: 700; }
+  .menubar-item {
+    opacity: 0.78;
+    cursor: pointer;
+    transition: opacity 0.15s ease;
+  }
+  .menubar-item:hover { opacity: 1; }
+
+  .menubar-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .menubar-center-tray {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 10px;
+    border-radius: 5px;
+    background: rgba(53, 103, 235, 0.14);
+    border: 1px solid rgba(53, 103, 235, 0.22);
+    color: #214fc9;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.2s ease, background 0.2s ease;
+  }
+  body.mode-desktop .menubar-center-tray {
+    opacity: 0.56;
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-secondary);
+  }
+  body.mode-desktop .menubar-center-tray:hover {
+    opacity: 0.92;
+    background: rgba(255, 255, 255, 0.5);
+  }
+
+  /* 顶部悬浮预览控制条 */
+  .preview-toolbar {
+    position: relative;
+    z-index: 30;
+    margin-top: 12px;
+    margin-bottom: 8px;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.68);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(255, 255, 255, 0.88);
+    box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+  }
+
+  .preview-badge {
+    font-size: 11px;
+    font-weight: 700;
+    color: #465060;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.055);
+    letter-spacing: 0.01em;
+  }
+
+  .preview-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: #363e4a;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 11px;
+    border-radius: 999px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: all 0.18s ease;
+  }
+  .preview-btn:hover {
+    background: rgba(255, 255, 255, 0.82);
+  }
+  .preview-btn.is-active {
+    background: #ffffff;
+    color: var(--accent);
+    border-color: rgba(53, 103, 235, 0.28);
+    box-shadow: 0 2px 6px rgba(37, 99, 235, 0.12);
+  }
+
+  /* 主舞台 */
+  .stage {
+    position: relative;
+    z-index: 10;
+    width: 100%;
+    max-width: 1280px;
+    margin: 6px auto 0;
+    padding: 0 18px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .popover-column {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: 100%;
+    max-width: 448px;
+    margin: 0 auto;
+    transition: max-width 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  body.mode-desktop .popover-column {
+    max-width: 1120px;
+  }
+
+  /* Popover 小三角 */
+  .popover-caret {
+    width: 18px;
+    height: 9px;
+    overflow: hidden;
+    position: relative;
+    margin-bottom: -1px;
+    z-index: 2;
+    transition: opacity 0.2s ease, height 0.2s ease;
+  }
+  .popover-caret::after {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 3px;
+    width: 14px;
+    height: 14px;
+    transform: rotate(45deg);
+    background: rgba(238, 240, 243, 0.94);
+    border-left: 1px solid rgba(255, 255, 255, 0.8);
+    border-top: 1px solid rgba(255, 255, 255, 0.8);
+    box-shadow: -1px -1px 2px rgba(15, 23, 42, 0.06);
+  }
+  body.mode-desktop .popover-caret {
+    opacity: 0;
+    height: 0;
+    margin-bottom: 0;
+  }
+
+  /* =========================================================
+     Argon 原生 macOS 窗口 / Popover 容器
+     ========================================================= */
+  .argon-shell {
+    position: relative;
+    width: 100%;
+    border-radius: 19px;
+    background: var(--popover-bg);
+    backdrop-filter: blur(34px) saturate(165%);
+    -webkit-backdrop-filter: blur(34px) saturate(165%);
+    border: 1px solid var(--popover-border-inner);
+    box-shadow: var(--popover-shadow);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition: border-radius 0.3s ease, box-shadow 0.3s ease;
+  }
+  body.mode-desktop .argon-shell {
+    border-radius: 17px;
+  }
+
+  /* macOS 桌面窗口标题栏 */
+  .desktop-window-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 18px 6px;
+    user-select: none;
+  }
+  body.mode-desktop .desktop-window-bar {
+    display: flex;
+  }
+
+  .traffic-lights {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .tl {
+    width: 11.5px;
+    height: 11.5px;
+    border-radius: 50%;
+    border: 0.5px solid rgba(0, 0, 0, 0.14);
+  }
+  .tl-red { background: #ff5f57; }
+  .tl-yellow { background: #febc2e; }
+  .tl-green { background: #28c840; }
+
+  .window-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    letter-spacing: 0.005em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .window-title-tag {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: #4c5666;
+    background: rgba(15, 23, 42, 0.055);
+    padding: 1.5px 7px;
+    border-radius: 6px;
+  }
+
+  .window-right-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .window-mode-pill {
+    font-size: 11px;
+    color: var(--accent-pill-text);
+    background: var(--accent-pill-bg);
+    border: 1px solid var(--accent-pill-border);
+    padding: 2.5px 9px;
+    border-radius: 999px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .window-mode-pill:hover {
+    background: rgba(214, 228, 255, 0.98);
+  }
+  .window-preset-pill {
+    font-size: 11px;
+    color: #364152;
+    background: rgba(255, 255, 255, 0.72);
+    border: 1px solid rgba(154, 168, 196, 0.48);
+    padding: 2.5px 9px;
+    border-radius: 999px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .window-preset-pill:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  /* =========================================================
+     顶部 5 页精致胶囊分段导航（对齐参考截图）
+     ========================================================= */
+  .shell-header {
+    padding: 11px 13px 9px;
+    flex-shrink: 0;
+  }
+  body.mode-desktop .shell-header {
+    padding: 6px 20px 10px;
+  }
+
+  .seg-nav {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 3px;
+    padding: 4px;
+    border-radius: 999px;
+    background: var(--seg-track-bg);
+    border: 1px solid var(--seg-track-border);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.045);
+  }
+  body.mode-desktop .seg-nav {
+    max-width: 720px;
+    margin: 0 auto;
+    gap: 4px;
+  }
+
+  .seg-tab {
+    position: relative;
+    min-width: 0;
+    border: 1px solid transparent;
+    background: transparent;
+    border-radius: 999px;
+    padding: 5.5px 4px 4.5px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    cursor: pointer;
+    color: #5b626f;
+    transition: all 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  body.mode-desktop .seg-tab {
+    padding: 6px 10px 5px;
+  }
+
+  .seg-tab:hover:not(.is-active) {
+    background: rgba(255, 255, 255, 0.45);
+    color: #2c3340;
+  }
+
+  .seg-tab.is-active {
+    background: var(--seg-active-bg);
+    border-color: var(--seg-active-border);
+    box-shadow: var(--seg-active-shadow);
+    color: var(--text-primary);
+  }
+
+  .seg-tab-icon {
+    width: 18px;
+    height: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #656d7b;
+    transition: color 0.2s ease, transform 0.2s ease;
+  }
+  .seg-tab.is-active .seg-tab-icon {
+    color: #3c6df4;
+    transform: translateY(-0.5px);
+  }
+
+  .seg-tab-label {
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.15;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  body.mode-desktop .seg-tab-label {
+    font-size: 11.5px;
+  }
+  .seg-tab.is-active .seg-tab-label {
+    font-weight: 650;
+  }
+
+  .seg-tab-count {
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 0.5px 5px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.08);
+    color: #525b68;
+    font-variant-numeric: tabular-nums;
+  }
+  .seg-tab.is-active .seg-tab-count {
+    background: rgba(53, 103, 235, 0.14);
+    color: var(--accent);
+  }
+  .seg-tab-sub {
+    display: none;
+    font-size: 10px;
+    opacity: 0.62;
+    font-weight: 500;
+  }
+  body.mode-desktop .seg-tab-sub {
+    display: inline;
+  }
+  body:not(.mode-desktop) .seg-tab-count {
+    display: none;
+  }
+
+  /* 滚动内容区 */
+  .shell-body {
+    padding: 2px 14px 14px;
+    overflow-y: auto;
+    max-height: min(650px, calc(100vh - 185px));
+    scrollbar-width: thin;
+    scrollbar-color: rgba(100, 112, 132, 0.28) transparent;
+  }
+  body.mode-desktop .shell-body {
+    max-height: min(720px, calc(100vh - 190px));
+    padding: 4px 22px 18px;
+  }
+  .shell-body::-webkit-scrollbar { width: 5px; }
+  .shell-body::-webkit-scrollbar-track { background: transparent; }
+  .shell-body::-webkit-scrollbar-thumb {
+    background: rgba(100, 112, 132, 0.25);
+    border-radius: 999px;
+  }
+  .shell-body::-webkit-scrollbar-thumb:hover {
+    background: rgba(100, 112, 132, 0.42);
+  }
+
+  .tab-panel { display: none; }
+  .tab-panel.is-active { display: block; }
+  .tab-panel.is-entered {
+    animation: tabFadeIn 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  @keyframes tabFadeIn {
+    from { opacity: 0.94; transform: translateY(3px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* 共用顶部信息条 */
+  .sub-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding: 0 2px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+  .sub-meta-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .micro-toggle-btn {
+    border: 1px solid rgba(140, 154, 178, 0.36);
+    background: rgba(255, 255, 255, 0.64);
+    color: #485160;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3.5px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    transition: all 0.16s ease;
+    white-space: nowrap;
+  }
+  .micro-toggle-btn:hover {
+    background: rgba(255, 255, 255, 0.94);
+    color: var(--text-primary);
+    border-color: rgba(114, 147, 240, 0.55);
+  }
+  .micro-toggle-btn.is-primary {
+    background: linear-gradient(180deg, #4b7df8 0%, #3162e6 100%);
+    border-color: rgba(53, 103, 235, 0.5);
+    color: #ffffff;
+    box-shadow: 0 2px 8px rgba(49, 98, 230, 0.22);
+  }
+  .micro-toggle-btn.is-primary:hover {
+    background: linear-gradient(180deg, #5787fa 0%, #2a5be0 100%);
+    color: #ffffff;
+  }
+
+  /* 网格布局（Popover 单列 -> 宽屏桌面自适应多列） */
+  .cards-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-left: 2px;
+  }
+  body.mode-desktop .cards-grid-accounts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 13px;
+    align-items: stretch;
+  }
+  body.mode-desktop .cards-grid-two {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    align-items: stretch;
+  }
+
+  /* =========================================================
+     Argon 卡片系统（白底微蓝渐变 + 左侧 3.5px 激活蓝条）
+     ========================================================= */
+  .argon-card {
+    position: relative;
+    min-width: 0;
+    border-radius: 16px;
+    padding: 12px 14px 12px 15px;
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    box-shadow: var(--card-shadow);
+    transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+  }
+  .argon-card:hover {
+    border-color: rgba(130, 158, 232, 0.80);
+  }
+  .argon-card.is-active {
+    background: var(--card-bg-active);
+    border: 1.5px solid var(--card-border-active);
+    box-shadow: var(--card-shadow-active);
+  }
+  .argon-card.is-active::before {
+    content: "";
+    position: absolute;
+    left: -2px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 3.5px;
+    height: 44px;
+    border-radius: 4px;
+    background: linear-gradient(180deg, #5283f8 0%, #3466eb 100%);
+    box-shadow: 0 2px 8px rgba(59, 110, 246, 0.36);
+  }
+
+  /* 账号卡片（Tab 1: 总览） */
+  .acc-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 9px;
+  }
+  .acc-identity {
+    min-width: 0;
+    flex: 1;
+  }
+  .acc-email-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .acc-email {
+    font-size: 14.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+    letter-spacing: -0.01em;
+    line-height: 1.25;
+    word-break: break-all;
+    cursor: pointer;
+  }
+  .acc-email:hover { color: #1f44b8; }
+  body.mode-desktop .acc-email {
+    font-size: 13.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .alias-pill {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1.5px 6.5px;
+    border-radius: 999px;
+    background: rgba(53, 103, 235, 0.10);
+    border: 1px solid rgba(53, 103, 235, 0.22);
+    color: #2852c4;
+    white-space: nowrap;
+  }
+  .no-rotate-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1.5px 6px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.06);
+    border: 1px solid rgba(15, 23, 42, 0.10);
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .acc-plan {
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  body.mode-desktop .acc-plan { font-size: 11.5px; }
+
+  .acc-action-col {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    flex-shrink: 0;
+  }
+
+  .pill-btn {
+    border: 1px solid var(--accent-pill-border);
+    background: var(--accent-pill-bg);
+    color: var(--accent-pill-text);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3.5px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4.5px;
+    line-height: 1.2;
+    white-space: nowrap;
+    transition: all 0.16s ease;
+  }
+  .pill-btn:hover:not(:disabled) {
+    background: rgba(212, 226, 255, 0.98);
+    border-color: rgba(78, 118, 236, 0.72);
+    transform: translateY(-0.5px);
+  }
+  .pill-btn:disabled {
+    opacity: 0.65;
+    cursor: wait;
+  }
+
+  .pill-status-active {
+    border: 1px solid var(--accent-pill-border);
+    background: var(--accent-pill-bg);
+    color: var(--accent-pill-text);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3.5px 10px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+  .pill-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #3567eb;
+    box-shadow: 0 0 0 2px rgba(53, 103, 235, 0.18);
+  }
+
+  .acc-sync-time {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    margin-top: 3px;
+    padding-right: 3px;
+  }
+
+  /* 模型池与细进度条 + ▼ 时间游标 */
+  .pool-group + .pool-group { margin-top: 8px; }
+  .pool-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #343b48;
+    margin-bottom: 4px;
+    letter-spacing: -0.005em;
+  }
+
+  .quota-row + .quota-row { margin-top: 4px; }
+  .quota-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .quota-win {
+    width: 19px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    text-align: right;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .quota-track-wrap {
+    position: relative;
+    flex: 1;
+    padding-top: 5px;
+  }
+  .time-cursor {
+    position: absolute;
+    top: -1px;
+    transform: translateX(-50%);
+    width: 7px;
+    height: 5px;
+    color: var(--cursor-color);
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .quota-track {
+    width: 100%;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--track-bg);
+    overflow: hidden;
+    position: relative;
+  }
+  .quota-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--bar-green);
+    transition: width 0.45s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.25s ease;
+  }
+  .quota-fill.is-amber { background: var(--bar-amber); }
+  .quota-fill.is-red { background: var(--bar-red); }
+
+  .quota-pct {
+    min-width: 32px;
+    text-align: right;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--bar-green);
+    font-variant-numeric: tabular-nums;
+    padding-top: 4px;
+  }
+  .quota-pct.is-amber { color: var(--bar-amber); }
+  .quota-pct.is-red { color: var(--bar-red); }
+
+  .quota-reset {
+    margin-left: 27px;
+    margin-top: 2px;
+    font-size: 11px;
+    color: #777f8c;
+    line-height: 1.25;
+  }
+  body.mode-desktop .quota-reset { font-size: 10.5px; }
+
+  /* 底部智能切号 + 野生进程提示条 */
+  .accounts-footer-actions {
+    position: sticky;
+    bottom: -14px;
+    margin: 10px -6px -14px;
+    padding: 10px 6px 14px;
+    background: linear-gradient(180deg, rgba(235, 237, 240, 0.72) 0%, rgba(235, 237, 240, 0.96) 18%, rgba(235, 237, 240, 0.99) 100%);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-top: 1px solid rgba(15, 23, 42, 0.06);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 4;
+  }
+  body.mode-desktop .accounts-footer-actions {
+    position: static;
+    margin: 14px 0 0;
+    padding: 0;
+    background: transparent;
+    backdrop-filter: none;
+    border-top: none;
+    display: grid;
+    grid-template-columns: 340px 1fr;
+    gap: 12px;
+    align-items: stretch;
+  }
+
+  .smart-switch-btn {
+    width: 100%;
+    border: 1px solid rgba(53, 103, 235, 0.45);
+    background: linear-gradient(180deg, #4b7df8 0%, #3162e6 100%);
+    color: #ffffff;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 10px 14px;
+    border-radius: 12px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    box-shadow: 0 4px 14px rgba(49, 98, 230, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+    transition: all 0.18s ease;
+  }
+  .smart-switch-btn:hover:not(:disabled) {
+    background: linear-gradient(180deg, #5685fa 0%, #2b5ce0 100%);
+    transform: translateY(-0.5px);
+    box-shadow: 0 6px 18px rgba(49, 98, 230, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.32);
+  }
+  .smart-switch-btn:disabled {
+    opacity: 0.7;
+    cursor: wait;
+  }
+
+  .wild-alert {
+    border-radius: 12px;
+    padding: 9px 12px;
+    font-size: 11.5px;
+    border: 1px solid var(--warn-border);
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    transition: all 0.2s ease;
+  }
+  .wild-alert.is-clean {
+    border-color: var(--ok-border);
+    background: var(--ok-bg);
+    color: var(--ok-text);
+  }
+  .wild-alert-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .wild-alert-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    line-height: 1.3;
+  }
+  .wild-alert-btn {
+    border: 1px solid currentColor;
+    background: rgba(255, 255, 255, 0.62);
+    color: inherit;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2.5px 8px;
+    border-radius: 999px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .wild-alert-btn:hover { background: rgba(255, 255, 255, 0.94); }
+  .wild-alert-detail {
+    display: none;
+    margin-top: 7px;
+    padding-top: 7px;
+    border-top: 1px dashed rgba(165, 86, 8, 0.28);
+    font-size: 11px;
+    line-height: 1.45;
+  }
+  .wild-alert-detail.is-open { display: block; }
+  .wild-code {
+    display: block;
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 4px 7px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.72);
+    color: #6b3806;
+    word-break: break-all;
+  }
+
+  /* =========================================================
+     Tab 2: 账号管理 & 添加账号 (Accounts)
+     ========================================================= */
+  .add-wizard {
+    display: none;
+    margin-bottom: 14px;
+    border-radius: 16px;
+    padding: 15px 16px;
+    background: linear-gradient(155deg, #ffffff 0%, #f1f5fe 100%);
+    border: 1.5px solid rgba(92, 132, 242, 0.56);
+    box-shadow: 0 10px 28px rgba(37, 99, 235, 0.10);
+  }
+  .add-wizard.is-open {
+    display: block;
+    animation: tabFadeIn 0.22s ease;
+  }
+  .wizard-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .wizard-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .wizard-mode-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  body.mode-desktop .wizard-mode-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .wizard-mode-opt {
+    border: 1.5px solid rgba(176, 190, 218, 0.72);
+    background: rgba(255, 255, 255, 0.82);
+    border-radius: 12px;
+    padding: 10px 12px;
+    text-align: left;
+    cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  .wizard-mode-opt:hover {
+    border-color: rgba(114, 147, 240, 0.85);
+  }
+  .wizard-mode-opt.is-selected {
+    background: linear-gradient(148deg, #fafbfe 0%, #e7effe 100%);
+    border-color: var(--accent);
+    box-shadow: 0 4px 14px rgba(53, 103, 235, 0.12);
+  }
+  .wizard-mode-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin-bottom: 3px;
+  }
+  .wizard-mode-cmd {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: #2956cc;
+    background: rgba(53, 103, 235, 0.08);
+    padding: 2px 6px;
+    border-radius: 5px;
+    display: inline-block;
+    margin-bottom: 4px;
+  }
+  .wizard-mode-desc {
+    font-size: 11px;
+    color: var(--text-secondary);
+    line-height: 1.4;
+  }
+
+  .compliance-box {
+    border-radius: 11px;
+    padding: 9px 11px;
+    background: rgba(220, 246, 228, 0.56);
+    border: 1px solid rgba(65, 166, 92, 0.34);
+    color: #165e2b;
+    font-size: 11px;
+    line-height: 1.48;
+    margin-bottom: 11px;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .wizard-form-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  body.mode-desktop .wizard-form-grid {
+    grid-template-columns: 1.3fr 1fr 0.9fr;
+  }
+
+  .wizard-steps-panel {
+    border-radius: 11px;
+    padding: 10px 12px;
+    background: rgba(235, 240, 250, 0.72);
+    border: 1px solid rgba(164, 178, 206, 0.45);
+    margin-bottom: 10px;
+  }
+  .wizard-step-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    padding: 4px 0;
+  }
+  .wizard-step-row.is-running {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .wizard-step-row.is-done {
+    color: var(--ok-text);
+    font-weight: 600;
+  }
+  .step-indicator {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 1.5px solid rgba(130, 144, 168, 0.45);
+    background: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .wizard-step-row.is-running .step-indicator {
+    border-color: var(--accent);
+    background: var(--accent-pill-bg);
+    color: var(--accent);
+  }
+  .wizard-step-row.is-done .step-indicator {
+    border-color: var(--ok-border);
+    background: var(--ok-bg);
+    color: var(--ok-text);
+  }
+
+  /* 账号管理列表项 */
+  .acct-mgr-card {
+    padding: 13px 15px;
+  }
+  .acct-mgr-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 9px;
+  }
+  .acct-mgr-badges {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 4px;
+  }
+  .source-chip {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1.5px 7px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.055);
+    color: #465060;
+    border: 1px solid rgba(15, 23, 42, 0.08);
+  }
+  .source-chip.is-magpie {
+    background: var(--accent-pill-bg);
+    color: var(--accent-pill-text);
+    border-color: var(--accent-pill-border);
+  }
+  .source-chip.is-keychain {
+    background: var(--purple-bg);
+    color: var(--purple-text);
+    border-color: var(--purple-border);
+  }
+
+  .acct-mgr-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding-top: 9px;
+    border-top: 1px solid rgba(15, 23, 42, 0.065);
+  }
+  .acct-alias-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .acct-alias-input {
+    width: 148px;
+    font-size: 11.5px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--accent);
+    background: #ffffff;
+    color: var(--text-primary);
+  }
+  .acct-rotate-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    font-weight: 500;
+  }
+  .acct-btn-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .btn-danger-ghost {
+    border: 1px solid rgba(214, 59, 59, 0.34);
+    background: rgba(254, 238, 238, 0.72);
+    color: #b92b2b;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3.5px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .btn-danger-ghost:hover { background: #fee2e2; border-color: rgba(214, 59, 59, 0.55); }
+  .btn-danger-solid {
+    border: 1px solid #c53030;
+    background: #dc2626;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3.5px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+
+  /* =========================================================
+     Tab 3: 受管终端 (Terminals)
+     ========================================================= */
+  .term-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding: 6px;
+    border-radius: 13px;
+    background: rgba(255, 255, 255, 0.58);
+    border: 1px solid rgba(176, 190, 218, 0.58);
+  }
+  .term-toolbar-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+
+  .tool-chip-btn {
+    flex: 1;
+    min-width: 96px;
+    border: 1px solid rgba(164, 178, 206, 0.58);
+    background: linear-gradient(180deg, #ffffff 0%, #f3f6fc 100%);
+    color: #29313d;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 7px 10px;
+    border-radius: 9px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+  }
+  .tool-chip-btn:hover {
+    border-color: rgba(88, 128, 240, 0.65);
+    color: var(--accent-pill-text);
+    background: #ffffff;
+  }
+  .tool-chip-btn.is-warn:hover { color: #b45309; border-color: rgba(217, 119, 6, 0.45); }
+  .tool-chip-btn.is-ok:hover { color: #15803d; border-color: rgba(22, 163, 74, 0.45); }
+
+  .preset-sync-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding: 8px 12px;
+    border-radius: 11px;
+    background: rgba(227, 236, 255, 0.68);
+    border: 1px solid rgba(124, 156, 244, 0.42);
+    font-size: 11.5px;
+    color: #264291;
+  }
+  .preset-sync-link {
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+    padding: 2px 4px;
+    white-space: nowrap;
+  }
+  .preset-sync-link:hover { text-decoration: underline; }
+
+  .snapshot-preview-drawer {
+    display: none;
+    margin-bottom: 11px;
+    border-radius: 13px;
+    padding: 11px 13px;
+    background: rgba(25, 32, 48, 0.94);
+    color: #e2e8f0;
+    border: 1px solid rgba(100, 120, 165, 0.35);
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
+  }
+  .snapshot-preview-drawer.is-open {
+    display: block;
+    animation: tabFadeIn 0.18s ease;
+  }
+  .snapshot-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 7px;
+    font-size: 11.5px;
+    color: #93c5fd;
+    font-weight: 600;
+  }
+  .snapshot-pre {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-all;
+    color: #cbd5e1;
+    max-height: 170px;
+    overflow-y: auto;
+  }
+
+  .term-card { padding: 12px 14px; }
+  .term-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .term-path {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    word-break: break-all;
+  }
+  .term-head-right {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .term-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2.5px 8px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4.5px;
+    white-space: nowrap;
+  }
+  .term-badge.is-running {
+    background: var(--ok-bg);
+    border: 1px solid var(--ok-border);
+    color: var(--ok-text);
+  }
+  .term-badge.is-paused {
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    color: var(--warn-text);
+  }
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+
+  .term-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px 7px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    margin-bottom: 8px;
+  }
+  .term-meta-chip {
+    background: rgba(15, 23, 42, 0.048);
+    padding: 2px 6.5px;
+    border-radius: 5px;
+  }
+
+  .cmd-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+    padding: 6.5px 8px 6.5px 10px;
+    border-radius: 9px;
+    background: rgba(232, 238, 249, 0.74);
+    border: 1px solid rgba(150, 170, 210, 0.44);
+  }
+  .cmd-code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.45;
+    color: #1f2a44;
+    white-space: pre-wrap;
+    word-break: normal;
+    overflow-wrap: anywhere;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .copy-btn {
+    border: 1px solid rgba(124, 152, 230, 0.45);
+    background: rgba(255, 255, 255, 0.90);
+    color: #2f5ee0;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3.5px 9px;
+    border-radius: 7px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 0.15s ease;
+  }
+  .copy-btn:hover { background: #ffffff; border-color: var(--accent); }
+  .copy-btn.is-copied {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    color: var(--ok-text);
+  }
+
+  /* =========================================================
+     Tab 4: 恢复命令 & 配套命令库 (Commands)
+     ========================================================= */
+  .section-divider-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 2px 0 10px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(15, 23, 42, 0.07);
+  }
+  .section-divider-head.has-top-space {
+    margin-top: 20px;
+  }
+  .sec-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .sec-title svg, .term-path svg, .wizard-title svg {
+    flex-shrink: 0;
+  }
+  .sec-sub {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .preset-card { padding: 12px 14px 12px 16px; }
+  .preset-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .preset-title-wrap {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .preset-name {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .risk-tag {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 6.5px;
+    border-radius: 999px;
+  }
+  .risk-safe { background: var(--ok-bg); color: var(--ok-text); border: 1px solid var(--ok-border); }
+  .risk-balanced { background: rgba(226, 237, 255, 0.92); color: #2959d9; border: 1px solid rgba(114, 147, 240, 0.45); }
+  .risk-danger { background: var(--danger-bg); color: var(--danger-text); border: 1px solid var(--danger-border); }
+  .risk-preserve { background: rgba(233, 236, 244, 0.95); color: #495264; border: 1px solid rgba(145, 156, 178, 0.45); }
+
+  .preset-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .preset-del-btn {
+    border: 1px solid rgba(200, 120, 120, 0.35);
+    background: rgba(255, 240, 240, 0.72);
+    color: #c23939;
+    font-size: 11px;
+    padding: 3.5px 7px;
+    border-radius: 999px;
+    cursor: pointer;
+    line-height: 1;
+  }
+  .preset-del-btn:hover { background: #fee2e2; }
+
+  .preset-cmd {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    letter-spacing: -0.015em;
+    padding: 6px 9px;
+    border-radius: 8px;
+    background: rgba(232, 238, 249, 0.72);
+    border: 1px solid rgba(150, 170, 210, 0.36);
+    color: #23304c;
+    margin-bottom: 6px;
+    overflow-x: auto;
+    white-space: nowrap;
+    scrollbar-width: none;
+  }
+  .preset-cmd::-webkit-scrollbar { display: none; }
+  .preset-cmd .id-token {
+    color: #2d5de3;
+    font-weight: 700;
+    background: rgba(53, 103, 235, 0.11);
+    padding: 0 3px;
+    border-radius: 3px;
+  }
+  .preset-desc {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+    margin-bottom: 7px;
+  }
+  .boundary-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .boundary-chip {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: rgba(15, 23, 42, 0.045);
+    color: #465060;
+    border: 1px solid rgba(15, 23, 42, 0.06);
+  }
+
+  .add-preset-trigger {
+    margin-top: 10px;
+    width: 100%;
+    border: 1.5px dashed rgba(108, 138, 224, 0.55);
+    background: rgba(255, 255, 255, 0.48);
+    color: #2e5ee2;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 9px 12px;
+    border-radius: 13px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: all 0.16s ease;
+  }
+  .add-preset-trigger:hover {
+    background: rgba(240, 245, 255, 0.9);
+    border-color: var(--accent);
+  }
+
+  .custom-preset-form {
+    display: none;
+    margin-top: 10px;
+    border-radius: 15px;
+    padding: 13px 14px;
+    background: linear-gradient(155deg, #ffffff 0%, #f1f5fe 100%);
+    border: 1.5px solid rgba(92, 132, 242, 0.52);
+    box-shadow: 0 8px 24px rgba(37, 99, 235, 0.08);
+  }
+  .custom-preset-form.is-open {
+    display: block;
+    animation: tabFadeIn 0.2s ease;
+  }
+  .form-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin-bottom: 9px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .form-field { margin-bottom: 8px; }
+  .form-label {
+    display: block;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin-bottom: 3px;
+  }
+  .form-input, .form-select {
+    width: 100%;
+    font-size: 12px;
+    padding: 6.5px 9px;
+    border-radius: 8px;
+    border: 1px solid rgba(154, 168, 196, 0.55);
+    background: rgba(255, 255, 255, 0.92);
+    color: var(--text-primary);
+    outline: none;
+    transition: border-color 0.15s ease;
+  }
+  .form-input.is-mono { font-family: var(--font-mono); font-size: 11.5px; }
+  .form-input:focus, .form-select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(53, 103, 235, 0.14);
+  }
+  .form-preview-cmd {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: #2f58cc;
+    background: rgba(226, 236, 255, 0.65);
+    padding: 5px 8px;
+    border-radius: 6px;
+    margin-bottom: 9px;
+    word-break: break-all;
+  }
+  .form-btns {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .btn-ghost {
+    border: 1px solid rgba(154, 168, 196, 0.48);
+    background: rgba(255, 255, 255, 0.82);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  .btn-ghost:hover { background: #ffffff; color: var(--text-primary); }
+  .btn-primary-sm {
+    border: 1px solid rgba(53, 103, 235, 0.45);
+    background: linear-gradient(180deg, #4b7df8 0%, #3162e6 100%);
+    color: #ffffff;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 5px 11px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+
+  /* 下半区：配套命令库 */
+  .cmdlib-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 11px;
+  }
+  body.mode-desktop .cmdlib-controls {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .search-wrap {
+    position: relative;
+    flex: 0 0 auto;
+    width: 100%;
+  }
+  body.mode-desktop .search-wrap {
+    width: 270px;
+  }
+  .search-icon {
+    position: absolute;
+    left: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--text-muted);
+    pointer-events: none;
+  }
+  .search-input {
+    width: 100%;
+    padding: 6.5px 10px 6.5px 30px;
+    border-radius: 999px;
+    border: 1px solid rgba(154, 168, 196, 0.52);
+    background: rgba(255, 255, 255, 0.80);
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+  .search-input:focus {
+    border-color: var(--accent);
+    background: #ffffff;
+    outline: none;
+  }
+
+  .filter-pills {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .filter-pill {
+    border: 1px solid rgba(154, 168, 196, 0.42);
+    background: rgba(255, 255, 255, 0.62);
+    color: #495264;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+  }
+  .filter-pill:hover { background: rgba(255, 255, 255, 0.92); color: var(--text-primary); }
+  .filter-pill.is-active {
+    background: var(--accent-pill-bg);
+    border-color: var(--accent-pill-border);
+    color: var(--accent-pill-text);
+  }
+
+  .lib-card {
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 7px;
+  }
+  .lib-card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .lib-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+  .lib-cat-tag {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(53, 103, 235, 0.09);
+    color: #2956cc;
+    border: 1px solid rgba(53, 103, 235, 0.20);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .lib-desc {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+
+  /* =========================================================
+     Tab 5: 执行恢复日志 (Logs)
+     ========================================================= */
+  .logs-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .log-card {
+    padding: 12px 14px;
+  }
+  .log-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .log-head-left {
+    min-width: 0;
+    flex: 1;
+  }
+  .log-meta-top {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 4px;
+  }
+  .log-time {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .log-type-tag {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1.5px 7px;
+    border-radius: 999px;
+  }
+  .log-type-switch { background: var(--accent-pill-bg); color: var(--accent-pill-text); border: 1px solid var(--accent-pill-border); }
+  .log-type-account { background: var(--purple-bg); color: var(--purple-text); border: 1px solid var(--purple-border); }
+  .log-type-alert { background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-border); }
+
+  .log-status-pill {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1.5px 7px;
+    border-radius: 999px;
+  }
+  .log-status-ok { background: var(--ok-bg); color: var(--ok-text); border: 1px solid var(--ok-border); }
+  .log-status-warn { background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-border); }
+  .log-status-fail { background: var(--danger-bg); color: var(--danger-text); border: 1px solid var(--danger-border); }
+
+  .log-duration {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+  .log-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text-primary);
+    line-height: 1.35;
+  }
+  .log-summary {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+    line-height: 1.4;
+  }
+
+  .log-detail-box {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px dashed rgba(15, 23, 42, 0.10);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .log-steps-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .log-step-chip {
+    font-size: 10.5px;
+    padding: 3px 8px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.72);
+    border: 1px solid rgba(164, 178, 206, 0.45);
+    color: #364152;
+  }
+
+  .log-term-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .log-term-row {
+    border-radius: 10px;
+    padding: 8px 10px;
+    background: rgba(255, 255, 255, 0.68);
+    border: 1px solid rgba(176, 190, 218, 0.52);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .log-term-row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-size: 11.5px;
+  }
+  .log-term-ident {
+    font-weight: 700;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .log-term-cmd {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: #1f2a44;
+    background: rgba(232, 238, 249, 0.72);
+    padding: 4px 7px;
+    border-radius: 6px;
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+
+  .empty-state {
+    border-radius: 14px;
+    padding: 24px 16px;
+    text-align: center;
+    background: rgba(255, 255, 255, 0.55);
+    border: 1px dashed rgba(154, 168, 196, 0.55);
+    color: var(--text-secondary);
+    font-size: 12px;
+  }
+
+  /* =========================================================
+     内联设置抽屉（由底部 ⚙ 控制）
+     ========================================================= */
+  .settings-drawer {
+    display: none;
+    margin: 0 14px 10px;
+    border-radius: 14px;
+    padding: 11px 13px;
+    background: rgba(255, 255, 255, 0.76);
+    border: 1px solid rgba(176, 190, 218, 0.68);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  }
+  body.mode-desktop .settings-drawer { margin: 0 22px 12px; }
+  .settings-drawer.is-open {
+    display: block;
+    animation: tabFadeIn 0.2s ease;
+  }
+  .settings-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 8px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5.5px 0;
+    border-top: 1px solid rgba(15, 23, 42, 0.06);
+    font-size: 11.5px;
+  }
+  .setting-row:first-of-type { border-top: none; }
+  .setting-label { font-weight: 500; color: #2b323f; }
+  .setting-sub { font-size: 10.5px; color: var(--text-muted); }
+
+  .mac-switch {
+    position: relative;
+    width: 34px;
+    height: 20px;
+    border-radius: 999px;
+    background: #c8ced8;
+    border: none;
+    cursor: pointer;
+    padding: 0;
+    flex-shrink: 0;
+    transition: background 0.2s ease;
+  }
+  .mac-switch::after {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .mac-switch.is-on { background: #3567eb; }
+  .mac-switch.is-on::after { transform: translateX(14px); }
+
+  /* =========================================================
+     极简底部栏（严格还原参考图）
+     ========================================================= */
+  .shell-footer {
+    position: relative;
+    padding: 8px 16px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-top: 1px solid rgba(0, 0, 0, 0.05);
+    flex-shrink: 0;
+  }
+  body.mode-desktop .shell-footer {
+    padding: 8px 22px 12px;
+  }
+
+  .brand-lockup {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    user-select: none;
+  }
+  .brand-pill-glyph {
+    width: 30px;
+    height: 17px;
+    border-radius: 999px;
+    background: #8f96a3;
+    padding: 2px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.15);
+  }
+  .brand-glyph-spark {
+    width: 13px;
+    height: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255, 255, 255, 0.88);
+  }
+  .brand-glyph-knob {
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  }
+  .brand-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: #5c6370;
+    letter-spacing: -0.01em;
+  }
+  .brand-status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #2e9a49;
+    box-shadow: 0 0 0 2.5px rgba(46, 154, 73, 0.18);
+    transition: background 0.2s ease, box-shadow 0.2s ease;
+  }
+  .brand-status-dot.is-busy {
+    background: #3567eb;
+    box-shadow: 0 0 0 3px rgba(53, 103, 235, 0.25);
+    animation: pulseDot 0.9s infinite alternate;
+  }
+  @keyframes pulseDot {
+    from { opacity: 0.65; }
+    to { opacity: 1; }
+  }
+
+  .footer-tools {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    position: relative;
+  }
+  .icon-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #5e6573;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .icon-btn:hover { background: rgba(0, 0, 0, 0.055); color: var(--text-primary); }
+  .icon-btn.is-active {
+    background: rgba(53, 103, 235, 0.12);
+    color: var(--accent);
+    border-color: rgba(53, 103, 235, 0.22);
+  }
+
+  .plus-popover {
+    display: none;
+    position: absolute;
+    right: 32px;
+    bottom: 36px;
+    width: 204px;
+    padding: 5px;
+    border-radius: 12px;
+    background: rgba(250, 251, 253, 0.96);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border: 1px solid rgba(15, 23, 42, 0.10);
+    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18);
+    z-index: 25;
+  }
+  .plus-popover.is-open { display: block; animation: tabFadeIn 0.16s ease; }
+  .plus-menu-item {
+    width: 100%;
+    border: none;
+    background: transparent;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary);
+    padding: 7px 9px;
+    border-radius: 8px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .plus-menu-item:hover { background: rgba(53, 103, 235, 0.11); color: var(--accent); }
+
+  /* Toast 轻量浮层通知 */
+  .shell-toast {
+    position: absolute;
+    left: 16px;
+    right: 16px;
+    bottom: 52px;
+    padding: 8.5px 13px;
+    border-radius: 11px;
+    background: rgba(24, 30, 44, 0.90);
+    backdrop-filter: blur(14px);
+    color: #f8fafc;
+    font-size: 11.5px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.24);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(8px);
+    transition: all 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    z-index: 30;
+  }
+  .shell-toast.is-visible {
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+
+  /* 旁侧/弹窗设计说明卡 */
+  .design-notes-card {
+    width: 300px;
+    flex-shrink: 0;
+    border-radius: 17px;
+    padding: 15px 16px;
+    background: rgba(255, 255, 255, 0.76);
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    border: 1px solid rgba(255, 255, 255, 0.88);
+    box-shadow: 0 14px 36px rgba(15, 23, 42, 0.11);
+    font-size: 11.5px;
+    color: #343c4a;
+    line-height: 1.55;
+    margin-top: 14px;
+  }
+  .design-notes-card.is-hidden { display: none; }
+  @media (min-width: 1120px) {
+    body:not(.mode-desktop) .design-notes-card {
+      position: absolute;
+      left: calc(50% + 224px + 28px);
+      top: 9px;
+      margin-top: 0;
+    }
+  }
+  body.mode-desktop .design-notes-card {
+    width: 100%;
+    max-width: 1120px;
+    margin-top: 12px;
+  }
+  .dn-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--accent);
+    background: var(--accent-pill-bg);
+    border: 1px solid var(--accent-pill-border);
+    padding: 2px 8px;
+    border-radius: 999px;
+    margin-bottom: 7px;
+  }
+  .dn-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin: 0 0 7px;
+  }
+  .dn-list {
+    margin: 0;
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  @media (max-width: 900px) {
+    body.mode-desktop .cards-grid-accounts,
+    body.mode-desktop .cards-grid-two,
+    body.mode-desktop .accounts-footer-actions {
+      grid-template-columns: 1fr;
+    }
+    body.mode-desktop .seg-tab-sub { display: none; }
+  }
+</style>
+</head>
+<body class="mode-desktop">
+<div class="desktop-canvas">
+  <!-- 模拟 macOS 顶部菜单栏 -->
+  <header class="macos-menubar" aria-label="macOS 菜单栏预览">
+    <div class="menubar-left">
+      <span class="menubar-apple" aria-hidden="true">
+        <svg width="13" height="15" viewBox="0 0 14 17" fill="currentColor">
+          <path d="M11.6 9.1c0-2.1 1.7-3.1 1.8-3.2-1-1.4-2.5-1.6-3-1.7-1.3-.1-2.5.8-3.1.8-.6 0-1.6-.7-2.7-.7-1.4 0-2.7.8-3.4 2.1-1.5 2.5-.4 6.2 1 8.2.7 1 1.5 2.1 2.6 2 1 0 1.4-.7 2.7-.7 1.3 0 1.6.7 2.7.7 1.1 0 1.8-1 2.5-2 .8-1.1 1.1-2.2 1.1-2.3-.1 0-2.2-.8-2.2-3.2zM9.5 2.9c.6-.7 1-1.7.9-2.7-.9 0-1.9.6-2.5 1.3-.5.6-1 1.6-.9 2.6 1 .1 1.9-.5 2.5-1.2z"/>
+        </svg>
+      </span>
+      <span class="menubar-app">agy-keep</span>
+      <span class="menubar-item" onclick="switchTab('overview')">总览</span>
+      <span class="menubar-item" onclick="switchTab('accounts')">账号管理</span>
+      <span class="menubar-item" onclick="switchTab('terminals')">受管终端</span>
+      <span class="menubar-item" onclick="switchTab('commands')">命令库</span>
+      <span class="menubar-item" onclick="switchTab('logs')">日志</span>
+    </div>
+
+    <div class="menubar-center-tray" onclick="setViewMode(state.viewMode === 'desktop' ? 'popover' : 'desktop')" title="点击切换 Popover / 宽屏窗口">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M5 19L12 4L19 19" />
+        <path d="M8.2 13.5C10.4 11.8 13.6 11.8 15.8 13.5" />
+      </svg>
+      <span id="menubarTrayText">agy-keep · 4 终端</span>
+    </div>
+
+    <div class="menubar-right">
+      <span style="opacity:0.75">127.0.0.1</span>
+      <span style="opacity:0.75">Wi‑Fi</span>
+      <span id="clockText">周日 16:19</span>
+    </div>
+  </header>
+
+  <!-- 预览模式控制条 -->
+  <div class="preview-toolbar" role="toolbar" aria-label="视图模式切换">
+    <span class="preview-badge">Argon · 5页完整交互原型</span>
+    <button type="button" class="preview-btn is-active" id="btnModeDesktop" onclick="setViewMode('desktop')">
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="1.5" y1="5.5" x2="14.5" y2="5.5"/></svg>
+      macOS 宽屏窗口（默认）
+    </button>
+    <button type="button" class="preview-btn" id="btnModePopover" onclick="setViewMode('popover')">
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="2" width="8" height="12" rx="2"/></svg>
+      紧凑 Popover 448px
+    </button>
+    <button type="button" class="preview-btn" id="btnToggleNotes" onclick="toggleDesignNotes()">
+      ⓘ 设计说明
+    </button>
+  </div>
+
+  <!-- 主展示舞台 -->
+  <main class="stage">
+    <section class="popover-column" aria-label="agy-keep Argon 控制台">
+      <div class="popover-caret" aria-hidden="true"></div>
+
+      <div class="argon-shell">
+        <!-- macOS 宽屏窗口标题栏 -->
+        <div class="desktop-window-bar">
+          <div class="traffic-lights" aria-hidden="true">
+            <span class="tl tl-red"></span>
+            <span class="tl tl-yellow"></span>
+            <span class="tl tl-green"></span>
+          </div>
+          <div class="window-title">
+            <span>agy-keep · 跨终端会话托管控制台</span>
+            <span class="window-title-tag">127.0.0.1:49218</span>
+          </div>
+          <div class="window-right-pills">
+            <button type="button" class="window-preset-pill" id="desktopPresetBadge" onclick="switchTab('commands')" title="点击修改默认恢复预设">预设：默认安全模式</button>
+            <button type="button" class="window-mode-pill" id="desktopProviderBadge" onclick="toggleProviderMode()" title="点击切换 Magpie / 独立模式">Magpie 联动就绪</button>
+          </div>
+        </div>
+
+        <!-- 顶部 5 页精致胶囊分段导航 -->
+        <header class="shell-header">
+          <nav class="seg-nav" role="tablist" aria-label="主业务导航">
+            <button type="button" class="seg-tab is-active" role="tab" aria-selected="true" data-tab="overview" onclick="switchTab('overview')">
+              <span class="seg-tab-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M5.5 18.5C7.6 10.8 10 5.5 12 5.5C14 5.5 16.4 10.8 18.5 18.5" />
+                  <path d="M8.5 14.5C10.6 12.9 13.4 12.9 15.5 14.5" />
+                </svg>
+              </span>
+              <span class="seg-tab-label">总览 <span class="seg-tab-sub">Overview</span></span>
+            </button>
+
+            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-tab="accounts" onclick="switchTab('accounts')">
+              <span class="seg-tab-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+                  <circle cx="9" cy="7" r="3.5"/>
+                  <path d="M19 8v6"/><path d="M22 11h-6"/>
+                </svg>
+              </span>
+              <span class="seg-tab-label">账号 <span class="seg-tab-count" id="tabAccountCount">3</span></span>
+            </button>
+
+            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-tab="terminals" onclick="switchTab('terminals')">
+              <span class="seg-tab-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3.5" y="4.5" width="17" height="15" rx="3.5" />
+                  <path d="M8 9.5L11 12L8 14.5" />
+                  <line x1="12.5" y1="14.5" x2="16" y2="14.5" />
+                </svg>
+              </span>
+              <span class="seg-tab-label">终端 <span class="seg-tab-count" id="tabTerminalCount">4</span></span>
+            </button>
+
+            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-tab="commands" onclick="switchTab('commands')">
+              <span class="seg-tab-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3.8L18.5 6.4V11.8C18.5 16 15.7 19.3 12 20.5C8.3 19.3 5.5 16 5.5 11.8V6.4L12 3.8Z" />
+                  <path d="M9.5 12.2L11.3 14L14.8 10.2" />
+                </svg>
+              </span>
+              <span class="seg-tab-label">命令 <span class="seg-tab-sub">预设库</span></span>
+            </button>
+
+            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-tab="logs" onclick="switchTab('logs')">
+              <span class="seg-tab-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/>
+                  <circle cx="4.5" cy="6" r="1.2" fill="currentColor" stroke="none"/>
+                  <circle cx="4.5" cy="12" r="1.2" fill="currentColor" stroke="none"/>
+                  <circle cx="4.5" cy="18" r="1.2" fill="currentColor" stroke="none"/>
+                </svg>
+              </span>
+              <span class="seg-tab-label">日志 <span class="seg-tab-count" id="tabLogCount">3</span></span>
+            </button>
+          </nav>
+        </header>
+
+        <!-- 主体滚动区域 -->
+        <div class="shell-body" id="shellBody">
+          <!-- ① 账号总览 Overview -->
+          <section class="tab-panel is-active" id="panel-overview" role="tabpanel">
+            <div class="sub-meta-row">
+              <span id="overviewSummaryText">3 个已托管账号 · 实时配额窗口</span>
+              <div class="sub-meta-actions">
+                <button type="button" class="micro-toggle-btn" onclick="openAddWizardFromOverview()">+ 添加账号</button>
+                <button type="button" class="micro-toggle-btn" id="btnMaskToggle" onclick="toggleMaskEmails()">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/>
+                    <circle cx="12" cy="12" r="3"/>
+                  </svg>
+                  <span id="maskToggleLabel">显示完整邮箱</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="cards-stack cards-grid-accounts" id="overviewAccountsList"></div>
+
+            <div class="accounts-footer-actions">
+              <button type="button" class="smart-switch-btn" id="btnSmartSwitch" onclick="switchBestAccount()">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+                </svg>
+                <span id="smartSwitchBtnText">智能切到额度最多</span>
+              </button>
+
+              <div id="wildProcessAlert" class="wild-alert"></div>
+            </div>
+          </section>
+
+          <!-- ② 账号管理 & 添加账号 Accounts -->
+          <section class="tab-panel" id="panel-accounts" role="tabpanel">
+            <div class="sub-meta-row">
+              <span id="mgrSummaryText">管理已纳管账号备注、轮换策略、配额刷新与安全槽位</span>
+              <div class="sub-meta-actions">
+                <button type="button" class="micro-toggle-btn" onclick="refreshAllAccounts()">↻ 刷新全部额度</button>
+                <button type="button" class="micro-toggle-btn is-primary" id="btnOpenAddWizard" onclick="toggleAddWizard()">+ 添加账号</button>
+              </div>
+            </div>
+
+            <!-- 添加账号向导 -->
+            <div class="add-wizard" id="addAccountWizard">
+              <div class="wizard-head">
+                <div class="wizard-title">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#3567eb" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  </svg>
+                  <span>添加新 Antigravity 账号向导</span>
+                </div>
+                <button type="button" class="btn-ghost" style="padding:2px 8px;font-size:11px;" onclick="toggleAddWizard(false)">收起</button>
+              </div>
+
+              <div class="wizard-mode-grid">
+                <button type="button" class="wizard-mode-opt is-selected" id="wizOptMagpie" onclick="selectWizardMode('magpie')">
+                  <div class="wizard-mode-top">
+                    <span>Magpie 联动添加</span>
+                    <span class="risk-tag risk-balanced">推荐多号</span>
+                  </div>
+                  <div class="wizard-mode-cmd">magpie accounts add agy-cli</div>
+                  <div class="wizard-mode-desc">调用官方 OAuth 并托管于 Magpie，自动获得 7d / 5h 实时配额窗口与一键无感知切换能力。</div>
+                </button>
+
+                <button type="button" class="wizard-mode-opt" id="wizOptKeychain" onclick="selectWizardMode('keychain')">
+                  <div class="wizard-mode-top">
+                    <span>独立模式 · 本机 Keychain 槽位登录</span>
+                    <span class="risk-tag risk-preserve">零外部工具</span>
+                  </div>
+                  <div class="wizard-mode-cmd">agy-keep slot add --keychain</div>
+                  <div class="wizard-mode-desc">暂停终端后完成官方登录，按槽位隔离绑定本机 macOS Keychain 凭据项，不依赖 Magpie。</div>
+                </button>
+              </div>
+
+              <div class="compliance-box">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;margin-top:1px;">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/>
+                </svg>
+                <div id="wizardComplianceText">
+                  <strong>合规与安全边界：</strong>不代理或转发模型流量（100% 官方 <code style="font-family:var(--font-mono)">agy</code> 直连）、不修改二进制；状态目录 <code style="font-family:var(--font-mono)">~/.local/state/agy-switch/</code> 权限 <code style="font-family:var(--font-mono)">0700/0600</code>，绝不落盘明文 OAuth 密钥或对话正文。
+                </div>
+              </div>
+
+              <form id="addAccountForm" onsubmit="startAddAccountSimulation(event)">
+                <div class="wizard-form-grid">
+                  <div class="form-field" style="margin-bottom:0;">
+                    <label class="form-label" for="wizEmail">Google 账号邮箱（模拟添加）</label>
+                    <input class="form-input" id="wizEmail" type="email" placeholder="例如：nova.team@gmail.com" required />
+                  </div>
+                  <div class="form-field" style="margin-bottom:0;">
+                    <label class="form-label" for="wizAlias">备注别名</label>
+                    <input class="form-input" id="wizAlias" type="text" placeholder="例如：Ultra-4 备战" maxlength="20" />
+                  </div>
+                  <div class="form-field" style="margin-bottom:0;">
+                    <label class="form-label" for="wizPlan">订阅层级</label>
+                    <select class="form-select" id="wizPlan">
+                      <option value="Google AI Ultra">Google AI Ultra</option>
+                      <option value="Google AI Pro" selected>Google AI Pro</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-secondary);cursor:pointer;">
+                    <input type="checkbox" id="wizAutoRotate" checked />
+                    <span>加入「智能切到额度最多」轮换池</span>
+                  </label>
+                  <button type="button" class="btn-ghost" style="padding:3px 9px;font-size:11px;" onclick="fillWizardSample()">填入示例账号</button>
+                </div>
+
+                <div class="wizard-steps-panel" id="wizardStepsPanel" style="display:none;"></div>
+
+                <div class="form-btns">
+                  <button type="button" class="btn-ghost" onclick="toggleAddWizard(false)">取消</button>
+                  <button type="submit" class="btn-primary-sm" id="btnWizardSubmit">开始授权并模拟纳管</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="cards-stack" id="accountsManageList"></div>
+          </section>
+
+          <!-- ③ 受管终端 Terminals -->
+          <section class="tab-panel" id="panel-terminals" role="tabpanel">
+            <div class="term-toolbar">
+              <div class="term-toolbar-group">
+                <button type="button" class="tool-chip-btn is-warn" onclick="pauseAllTerminals()">
+                  ⏸ 暂停全部
+                </button>
+                <button type="button" class="tool-chip-btn is-ok" onclick="resumeAllTerminals()">
+                  ▶ 恢复全部
+                </button>
+                <button type="button" class="tool-chip-btn" onclick="generateSnapshot()">
+                  📸 生成快照
+                </button>
+              </div>
+            </div>
+
+            <div class="preset-sync-banner">
+              <span>当前默认恢复预设：<strong id="terminalsPresetName">默认安全模式</strong> · <code id="terminalsPresetTemplate" style="font-family:var(--font-mono);font-size:10.5px;">agy --conversation {id}</code></span>
+              <button type="button" class="preset-sync-link" onclick="switchTab('commands')">修改恢复预设 ›</button>
+            </div>
+
+            <div class="snapshot-preview-drawer" id="snapshotPreviewDrawer">
+              <div class="snapshot-head">
+                <span>~/.local/state/agy-switch/last_snapshot.txt（权限 0600 · 已生成）</span>
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="copy-btn" onclick="copyCurrentSnapshot()">复制全文</button>
+                  <button type="button" class="copy-btn" style="color:#94a3b8;border-color:rgba(148,163,184,0.35);background:transparent;" onclick="closeSnapshotDrawer()">收起</button>
+                </div>
+              </div>
+              <pre class="snapshot-pre" id="snapshotPreviewContent"></pre>
+            </div>
+
+            <div class="cards-stack cards-grid-two" id="terminalsList"></div>
+          </section>
+
+          <!-- ④ 恢复命令 & 配套命令库 Commands -->
+          <section class="tab-panel" id="panel-commands" role="tabpanel">
+            <!-- 上半区：恢复命令预设与权限管理 -->
+            <div class="section-divider-head">
+              <div>
+                <div class="sec-title">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#3567eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 3.8L18.5 6.4V11.8C18.5 16 15.7 19.3 12 20.5C8.3 19.3 5.5 16 5.5 11.8V6.4L12 3.8Z" />
+                  </svg>
+                  <span>恢复命令预设与权限管理（6 种官方模式）</span>
+                </div>
+                <div class="sec-sub">任意条目可设为默认，实时联动刷新「受管终端」恢复命令并写入「执行日志」</div>
+              </div>
+              <button type="button" class="micro-toggle-btn" onclick="scrollToCommandLibrary()">↓ 跳至配套命令库</button>
+            </div>
+
+            <div class="cards-stack cards-grid-two" id="presetsList"></div>
+
+            <button type="button" class="add-preset-trigger" id="btnOpenCustomForm" onclick="toggleCustomPresetForm(true)">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              新增自定义恢复预设
+            </button>
+
+            <form class="custom-preset-form" id="customPresetForm" onsubmit="submitCustomPreset(event)">
+              <div class="form-title">
+                <span>新建恢复预设</span>
+                <button type="button" class="btn-ghost" style="padding:2px 7px;font-size:10.5px;" onclick="toggleCustomPresetForm(false)">收起</button>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="cpName">预设名称</label>
+                <input class="form-input" id="cpName" type="text" placeholder="例如：编辑免确认 + 沙盒" required maxlength="28" />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="cpFlags">附加参数或完整模板（支持 {id} 占位符）</label>
+                <input class="form-input is-mono" id="cpFlags" type="text" placeholder="--mode accept-edits --sandbox" oninput="updateCustomCmdPreview()" required />
+              </div>
+              <div class="form-preview-cmd" id="cpPreview">预览：agy --conversation {id} --mode accept-edits --sandbox</div>
+              <div class="form-field">
+                <label class="form-label" for="cpDesc">权限边界说明</label>
+                <input class="form-input" id="cpDesc" type="text" placeholder="简要描述文件修改与命令执行权限边界" required maxlength="80" />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="cpRisk">权限风险等级</label>
+                <select class="form-select" id="cpRisk">
+                  <option value="safe">安全 / 受限</option>
+                  <option value="balanced" selected>均衡 / 部分自动</option>
+                  <option value="danger">高风险 / 全自动</option>
+                </select>
+              </div>
+              <div class="form-btns">
+                <button type="button" class="btn-ghost" onclick="toggleCustomPresetForm(false)">取消</button>
+                <button type="submit" class="btn-primary-sm" data-set-default="1">保存并设为默认</button>
+                <button type="submit" class="btn-ghost" data-set-default="0">仅保存</button>
+              </div>
+            </form>
+
+            <!-- 下半区：配套命令库 -->
+            <div class="section-divider-head has-top-space" id="cmdLibraryAnchor">
+              <div>
+                <div class="sec-title">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#3567eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 9l3 3-3 3"/><line x1="13" y1="15" x2="17" y2="15"/>
+                  </svg>
+                  <span>配套命令库（Command Library）</span>
+                </div>
+                <div class="sec-sub" id="cmdLibrarySummary">收录 30 条真实运维命令 · 按场景分类检索与一键复制</div>
+              </div>
+            </div>
+
+            <div class="cmdlib-controls">
+              <div class="filter-pills" id="cmdCategoryPills"></div>
+              <div class="search-wrap">
+                <svg class="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                  <circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                </svg>
+                <input class="search-input" id="cmdSearchInput" type="search" placeholder="搜索命令、参数或中文用途…" oninput="onCmdSearchInput(this.value)" />
+              </div>
+            </div>
+
+            <div class="cards-stack cards-grid-two" id="commandLibraryGrid"></div>
+          </section>
+
+          <!-- ⑤ 执行恢复日志 Logs -->
+          <section class="tab-panel" id="panel-logs" role="tabpanel">
+            <div class="logs-toolbar">
+              <div class="filter-pills" id="logFilterPills"></div>
+              <div class="sub-meta-actions">
+                <button type="button" class="micro-toggle-btn" onclick="toggleExpandAllLogs()">↕ 展开/收起全部</button>
+                <button type="button" class="micro-toggle-btn is-primary" onclick="copyDesensitizedLogs()">📋 复制脱敏日志</button>
+              </div>
+            </div>
+
+            <div class="cards-stack" id="logsList"></div>
+          </section>
+        </div>
+
+        <!-- 可折叠设置抽屉（由底部 ⚙ 控制） -->
+        <div class="settings-drawer" id="settingsDrawer" aria-label="全局设置">
+          <div class="settings-head">
+            <span>agy-keep 偏好设置</span>
+            <button type="button" class="btn-ghost" style="padding:2px 8px;font-size:10.5px;" onclick="toggleSettings(false)">完成</button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">邮箱脱敏展示</div>
+              <div class="setting-sub">录屏、演示或复制脱敏日志时隐藏邮箱中间字符</div>
+            </div>
+            <button type="button" class="mac-switch is-on" id="swMaskSetting" onclick="toggleMaskEmails()" aria-label="邮箱脱敏展示"></button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">切号前检测未纳管野生进程</div>
+              <div class="setting-sub">发现原生直启 agy 时拦截并提示手动退出，防止回写旧凭据</div>
+            </div>
+            <button type="button" class="mac-switch is-on" id="swWildSetting" onclick="toggleWildDemo()" aria-label="切号前检测野生进程"></button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">适配器模式</div>
+              <div class="setting-sub" id="providerSubText">Magpie 联动（实时配额 + 一键切号）</div>
+            </div>
+            <button type="button" class="micro-toggle-btn" id="btnToggleProvider" onclick="toggleProviderMode()">切换独立模式</button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">本地回环与目录权限</div>
+              <div class="setting-sub">仅绑定 127.0.0.1 · ~/.local/state/agy-switch (0700/0600)</div>
+            </div>
+            <span style="font-size:10.5px;color:var(--ok-text);font-weight:600;">安全合规</span>
+          </div>
+        </div>
+
+        <!-- 极简底部栏（严格还原参考图：左侧品牌锁扣+状态点，右侧 + 与 ⚙） -->
+        <footer class="shell-footer">
+          <div class="brand-lockup" title="agy-keep 协调守护状态">
+            <span class="brand-pill-glyph" aria-hidden="true">
+              <span class="brand-glyph-spark">
+                <svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M12 2L14.5 9.5L22 12L14.5 14.5L12 22L9.5 14.5L2 12L9.5 9.5L12 2Z"/>
+                </svg>
+              </span>
+              <span class="brand-glyph-knob"></span>
+            </span>
+            <span class="brand-name">agy-keep</span>
+            <span class="brand-status-dot" id="brandStatusDot"></span>
+          </div>
+
+          <div class="footer-tools">
+            <div class="plus-popover" id="plusPopover" role="menu">
+              <button type="button" class="plus-menu-item" onclick="openAddWizardFromOverview()">
+                <span>＋</span> 打开添加账号向导…
+              </button>
+              <button type="button" class="plus-menu-item" onclick="quickAddPreset()">
+                <span>🛡</span> 新增恢复命令预设…
+              </button>
+              <button type="button" class="plus-menu-item" onclick="quickGenerateSnapshot()">
+                <span>📸</span> 生成恢复快照并查看…
+              </button>
+            </div>
+
+            <button type="button" class="icon-btn" id="btnPlus" title="快捷新增" aria-label="快捷新增" onclick="togglePlusMenu()">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <line x1="12" y1="5" x2="12" y2="19"/>
+                <line x1="5" y1="12" x2="19" y2="12"/>
+              </svg>
+            </button>
+
+            <button type="button" class="icon-btn" id="btnGear" title="打开 / 折叠设置" aria-label="设置" onclick="toggleSettings()">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3"/>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+              </svg>
+            </button>
+          </div>
+        </footer>
+
+        <!-- 轻量交互反馈条 -->
+        <div class="shell-toast" id="shellToast" role="status" aria-live="polite">
+          <span id="toastMessage">已就绪</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 设计说明卡（点击顶部「ⓘ 设计说明」展开） -->
+    <aside class="design-notes-card is-hidden" id="designNotesCard" aria-label="Argon 设计说明">
+      <div class="dn-tag">Argon Multi-Page Prototype</div>
+      <h2 class="dn-title">原生 macOS 磨砂玻璃 · 5 页全链路交互</h2>
+      <ul class="dn-list">
+        <li><strong>视觉语言延续</strong>：保留参考图柔蓝描边卡片、左侧 3.5px 激活蓝条、<code style="font-family:var(--font-mono)">⇄ Switch / • Active</code>、模型池细进度条与 <code style="font-family:var(--font-mono)">▼</code> 时间游标。</li>
+        <li><strong>默认宽屏 + 紧凑切换</strong>：默认以 1120px macOS 窗口展示全业务信息密度，顶部可一键切回 448px 菜单栏 Popover。</li>
+        <li><strong>跨页真实状态联动</strong>：添加账号、修改别名/轮换开关、更改恢复预设、暂停/恢复终端或切号，均实时同步至总览、终端与执行日志页。</li>
+      </ul>
+    </aside>
+  </main>
+</div>
+
+<script>
+  // =========================================================
+  // Argon 5 页交互原型状态与真实领域数据
+  // =========================================================
+  const state = {
+    viewMode: 'desktop',
+    activeTab: 'overview',
+    maskEmails: true,
+    showWildProcess: true,
+    wildExpanded: false,
+    providerMode: 'magpie', // 'magpie' | 'standalone'
+    switching: false,
+    settingsOpen: false,
+    plusOpen: false,
+    addWizardOpen: false,
+    wizardMode: 'magpie', // 'magpie' | 'keychain'
+    wizardRunning: false,
+    customFormOpen: false,
+    snapshotDrawerOpen: false,
+    lastSnapshotText: '',
+    defaultPresetId: 'preset-safe',
+    editingAliasId: null,
+    confirmRemoveId: null,
+    refreshingAccountId: null,
+    cmdCategory: '全部',
+    cmdSearch: '',
+    logFilter: '全部',
+    accounts: [
+      {
+        id: 'acc-1',
+        email: 'xiaolin.work@gmail.com',
+        masked: 'x••••••@g••••••',
+        alias: 'Pro-1 备用',
+        plan: 'Google AI Pro',
+        source: 'magpie',
+        autoRotate: true,
+        active: false,
+        lastSync: '18m ago',
+        pools: [
+          {
+            name: 'Gemini Models',
+            windows: [
+              { label: '7d', used: 0, cursorPct: 1.5, reset: 'resets 6d 23h · Dec 1 09:09' },
+              { label: '5h', used: 0, cursorPct: null, reset: 'resets 4h 59m · 14:09' }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'acc-2',
+        email: 'terry.studio@gmail.com',
+        masked: 't••••••@g••••••',
+        alias: 'Ultra 主力',
+        plan: 'Google AI Ultra',
+        source: 'magpie',
+        autoRotate: true,
+        active: true,
+        lastSync: 'just now',
+        pools: [
+          {
+            name: 'Gemini Models',
+            windows: [
+              { label: '7d', used: 1, cursorPct: 1.8, reset: 'resets 6d 23h · Dec 1 09:00' },
+              { label: '5h', used: 2, cursorPct: null, reset: 'resets 4h 50m · 14:00' }
+            ]
+          },
+          {
+            name: 'Claude and GPT models',
+            windows: [
+              { label: '7d', used: 3, cursorPct: 54, reset: 'resets 3d 5h · Nov 27 14:24' },
+              { label: '5h', used: 0, cursorPct: null, reset: 'resets 4h 59m · 14:09' }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'acc-3',
+        email: 'kyle.research@gmail.com',
+        masked: 'k••••••@g••••••',
+        alias: 'Pro-2 研发',
+        plan: 'Google AI Pro',
+        source: 'keychain',
+        autoRotate: true,
+        active: false,
+        lastSync: '3h ago',
+        pools: [
+          {
+            name: 'Gemini Models',
+            windows: [
+              { label: '7d', used: 38, cursorPct: 62, reset: 'resets 2d 16h · Nov 27 01:00' },
+              { label: '5h', used: 68, cursorPct: null, reset: 'resets 1h 42m · 10:52' }
+            ]
+          },
+          {
+            name: 'Claude and GPT models',
+            windows: [
+              { label: '7d', used: 52, cursorPct: 62, reset: 'resets 2d 16h · Nov 27 01:00' },
+              { label: '5h', used: 84, cursorPct: null, reset: 'resets 1h 42m · 10:52' }
+            ]
+          }
+        ]
+      }
+    ],
+    terminals: [
+      {
+        id: 'term-1',
+        cwd: '~/Projects/agy-keep',
+        tty: 'ttys001',
+        shellApp: 'Ghostty',
+        wrapPid: 34120,
+        childPid: 34124,
+        uuid: '7b4e91c2-38a4-4f19-b2d0-8e1a9f04c112',
+        status: 'running',
+        originalArgs: '--mode accept-edits'
+      },
+      {
+        id: 'term-2',
+        cwd: '~/Projects/magpie-bridge',
+        tty: 'ttys002',
+        shellApp: 'iTerm2',
+        wrapPid: 34408,
+        childPid: 34411,
+        uuid: 'c91f30d8-72b5-4a0e-941c-5d3b22e809a4',
+        status: 'running',
+        originalArgs: '--dangerously-skip-permissions'
+      },
+      {
+        id: 'term-3',
+        cwd: '~/Work/atlas-frontend',
+        tty: 'ttys005',
+        shellApp: 'Terminal',
+        wrapPid: 35012,
+        childPid: 35019,
+        uuid: '2f80ab14-6e31-49c7-8a55-19cd7301e6b8',
+        status: 'running',
+        originalArgs: '--sandbox'
+      },
+      {
+        id: 'term-4',
+        cwd: '~/Notes/paper-agent',
+        tty: 'ttys009',
+        shellApp: 'tmux',
+        wrapPid: 35890,
+        childPid: null,
+        uuid: 'e54d1190-904c-43b8-a11e-6f70c822d401',
+        status: 'paused',
+        originalArgs: ''
+      }
+    ],
+    presets: [
+      {
+        id: 'preset-safe',
+        name: '默认安全模式',
+        template: 'agy --conversation {id}',
+        flags: '',
+        mode: 'fixed',
+        risk: 'safe',
+        riskLabel: '推荐安全',
+        desc: '每次编辑文件与执行终端命令均弹窗确认，适合生产仓库或未知代码库。',
+        boundaries: ['文件修改: 需确认', '终端命令: 需确认', '沙盒: 默认标准'],
+        builtin: true
+      },
+      {
+        id: 'preset-accept-edits',
+        name: '自动接受编辑',
+        template: 'agy --conversation {id} --mode accept-edits',
+        flags: '--mode accept-edits',
+        mode: 'fixed',
+        risk: 'balanced',
+        riskLabel: '编辑免确认',
+        desc: '自动批准代码与文档编辑操作，Shell 命令与外部工具仍弹出确认。',
+        boundaries: ['文件修改: 自动放行', '终端命令: 需确认', '平衡效率与安全'],
+        builtin: true
+      },
+      {
+        id: 'preset-auto',
+        name: '智能自动模式',
+        template: 'agy --conversation {id} --mode auto',
+        flags: '--mode auto',
+        mode: 'fixed',
+        risk: 'balanced',
+        riskLabel: '智能决策',
+        desc: '按官方安全边界自动决策常规只读/低风险调用，高危写入或越界操作拦截确认。',
+        boundaries: ['常规工具: 智能放行', '高危变更: 弹窗拦截', '官方边界策略'],
+        builtin: true
+      },
+      {
+        id: 'preset-sandbox',
+        name: '终端沙盒模式',
+        template: 'agy --conversation {id} --sandbox',
+        flags: '--sandbox',
+        mode: 'fixed',
+        risk: 'safe',
+        riskLabel: '沙盒隔离',
+        desc: '启用官方终端沙盒限制，隔离工作目录外写入与高风险系统调用。',
+        boundaries: ['目录越界: 阻止', '网络/系统: 沙盒受限', '适合探索性任务'],
+        builtin: true
+      },
+      {
+        id: 'preset-yolo',
+        name: '跳过全部权限（高风险）',
+        template: 'agy --conversation {id} --dangerously-skip-permissions',
+        flags: '--dangerously-skip-permissions',
+        mode: 'fixed',
+        risk: 'danger',
+        riskLabel: '高风险',
+        desc: '跳过所有权限确认弹窗自动执行。仅限完全信任且有 Git 备份的独立环境使用。',
+        boundaries: ['文件修改: 无确认', '终端命令: 无确认', '风险: 极高'],
+        builtin: true
+      },
+      {
+        id: 'preset-preserve',
+        name: '跟随原终端参数',
+        template: 'agy --conversation {id} <原终端参数>',
+        flags: '',
+        mode: 'preserve',
+        risk: 'preserve',
+        riskLabel: '原样保留',
+        desc: '按每个终端最初启动 agy-wrap 时的参数（如各自不同的 --mode/--sandbox）原样恢复。',
+        boundaries: ['保留每终端独立参数', '自动替换最新 UUID', '剔除一次性 -i 提示'],
+        builtin: true
+      }
+    ],
+    commandLibrary: [
+      {
+        id: 'cmd-wrap-safe',
+        category: '日常纳管启动',
+        title: '默认安全模式纳管启动 agy',
+        cmd: 'agy-wrap',
+        desc: '以受管方式前台启动 agy（每次编辑/命令均确认），切号时自动捕获会话并原地保留窗口。'
+      },
+      {
+        id: 'cmd-wrap-edits',
+        category: '日常纳管启动',
+        title: '自动接受编辑模式纳管启动',
+        cmd: 'agy-wrap --mode accept-edits',
+        desc: '自动放行工作区文件编辑，Shell 命令仍确认；参数会在切号恢复时保留。'
+      },
+      {
+        id: 'cmd-wrap-sandbox',
+        category: '日常纳管启动',
+        title: '沙盒受限模式纳管启动',
+        cmd: 'agy-wrap --sandbox',
+        desc: '开启终端沙盒隔离，适合在不受信任或陌生脚本仓库中安全工作。'
+      },
+      {
+        id: 'cmd-wrap-yolo',
+        category: '日常纳管启动',
+        title: '全自动跳过权限纳管启动',
+        cmd: 'agy-wrap --dangerously-skip-permissions',
+        desc: '透传官方免确认参数启动受管终端（仅建议用于完全信任的可回滚仓库）。'
+      },
+      {
+        id: 'cmd-wrap-resume',
+        category: '日常纳管启动',
+        title: '接续已有对话并纳入托管',
+        cmd: 'agy-wrap --conversation <会话UUID> --mode auto',
+        desc: '恢复指定 UUID 会话并挂入 agy-wrap 信号循环，后续切号不会丢失上下文。'
+      },
+      {
+        id: 'cmd-keep-default',
+        category: '切号与控制',
+        title: '默认 GUI 配合切号',
+        cmd: 'agy-keep',
+        desc: '自动暂停全部受管终端并写快照 → 等待 Magpie 界面点击新账号 → 自动全终端原位恢复。'
+      },
+      {
+        id: 'cmd-keep-ui',
+        category: '切号与控制',
+        title: '启动本地 Web 控制台',
+        cmd: 'agy-keep ui',
+        desc: '仅监听 127.0.0.1 并生成一次性随机令牌打开控制台，支持可视化查看额度与切号。'
+      },
+      {
+        id: 'cmd-keep-ui-port',
+        category: '切号与控制',
+        title: '指定端口启动 Web 控制台（不自动弹窗）',
+        cmd: 'agy-keep ui --port 49218 --no-open',
+        desc: '固定本机回环端口启动控制台服务，终端打印带令牌的访问地址。'
+      },
+      {
+        id: 'cmd-keep-pick',
+        category: '切号与控制',
+        title: '终端交互式按剩余额度选号直切',
+        cmd: 'agy-keep --pick',
+        desc: '列出各账号 5h / 7d 剩余额度百分比，输入数字编号一步完成暂停、切号与恢复。'
+      },
+      {
+        id: 'cmd-keep-direct',
+        category: '切号与控制',
+        title: '命令行免交互直切指定账号',
+        cmd: 'agy-keep xiaolin.work@gmail.com',
+        desc: '支持传邮箱或 Magpie 别名，跳过人工确认直接暂停全终端、切号并原位恢复。'
+      },
+      {
+        id: 'cmd-keep-list',
+        category: '切号与控制',
+        title: '检查受管终端与野生进程',
+        cmd: 'agy-keep list',
+        desc: '打印全部存活 agy-wrap 的 TTY、PID、捕获 UUID，以及未纳管的野生 agy 进程。'
+      },
+      {
+        id: 'cmd-keep-snapshot',
+        category: '切号与控制',
+        title: '生成恢复命令快照（只读不暂停）',
+        cmd: 'agy-keep snapshot',
+        desc: '通过 lsof 刷新全部会话锁并写入 ~/.local/state/agy-switch/last_snapshot.txt。'
+      },
+      {
+        id: 'cmd-keep-resume',
+        category: '切号与控制',
+        title: '应急唤醒全部已暂停终端',
+        cmd: 'agy-keep resume',
+        desc: '若中途取消或外部完成重登，向所有暂停中的 agy-wrap 发送 SIGUSR2 唤醒恢复。'
+      },
+      {
+        id: 'cmd-agy-usage',
+        category: '官方 agy 常用',
+        title: '查看当前官方账号剩余配额',
+        cmd: 'agy usage --json',
+        desc: '独立模式下查询当前已登录账号的额度窗口与重置时间，支持 text / json 输出。'
+      },
+      {
+        id: 'cmd-agy-conv',
+        category: '官方 agy 常用',
+        title: '原生按 UUID 精确恢复对话',
+        cmd: 'agy --conversation <会话UUID>',
+        desc: '同目录多开场景下精确定位单个对话（等价 -r / --resume），避免 -c 串线。'
+      },
+      {
+        id: 'cmd-agy-continue',
+        category: '官方 agy 常用',
+        title: '继续当前目录最近一次对话',
+        cmd: 'agy -c',
+        desc: '单终端快速续写当前目录最新会话（等价 --continue）。'
+      },
+      {
+        id: 'cmd-agy-models',
+        category: '官方 agy 常用',
+        title: '列出可用模型与标识',
+        cmd: 'agy models',
+        desc: '查看当前账号订阅层级下可调用的 Gemini / Claude / GPT 模型清单。'
+      },
+      {
+        id: 'cmd-agy-convs-list',
+        category: '官方 agy 常用',
+        title: '查看本机保存的会话与占用空间',
+        cmd: 'agy conversations list',
+        desc: '列出本机所有历史会话记录与磁盘大小，便于核对 UUID。'
+      },
+      {
+        id: 'cmd-agy-convs-compact',
+        category: '官方 agy 常用',
+        title: '压缩空闲历史会话并保留备份',
+        cmd: 'agy conversations compact',
+        desc: '瘦身长期累积的空闲会话数据库，官方自动保留原始备份。'
+      },
+      {
+        id: 'cmd-agy-mcp',
+        category: '官方 agy 常用',
+        title: '查看已配置 MCP 服务状态',
+        cmd: 'agy mcp list',
+        desc: '检查当前 Antigravity CLI 挂载的工具服务列表与启用状态。'
+      },
+      {
+        id: 'cmd-magpie-list',
+        category: 'Magpie 账号命令',
+        title: '查询 Magpie 托管的 agy-cli 账号池',
+        cmd: 'magpie accounts agy-cli --json',
+        desc: '以 JSON 格式输出全部 Antigravity 账号、激活状态及 5h/7d 实时配额窗口。'
+      },
+      {
+        id: 'cmd-magpie-add',
+        category: 'Magpie 账号命令',
+        title: '新增 Antigravity 订阅账号到 Magpie',
+        cmd: 'magpie accounts add agy-cli',
+        desc: '拉起 Google OAuth 官方授权页面，将新账号安全加入 Magpie 轮换池。'
+      },
+      {
+        id: 'cmd-magpie-switch',
+        category: 'Magpie 账号命令',
+        title: '通过 Magpie 切换激活账号',
+        cmd: 'magpie accounts switch agy-cli <邮箱或别名>',
+        desc: '将 agy CLI 与桌面端切换至目标账号（需先退出或暂停全部存活 agy 进程）。'
+      },
+      {
+        id: 'cmd-magpie-switchonly',
+        category: 'Magpie 账号命令',
+        title: '开启 agy-cli 仅切号直连模式',
+        cmd: 'magpie accounts switch-only agy-cli on',
+        desc: '仅切换登录账号，所有模型请求直连 Google 官方，不经过 Magpie 本地网关。'
+      },
+      {
+        id: 'cmd-magpie-autoswitch',
+        category: 'Magpie 账号命令',
+        title: '开启 switch-only 低额度自动切号',
+        cmd: 'magpie accounts auto-switch agy-cli on',
+        desc: '在仅切号模式下，当前账号配额耗尽时自动轮换到下一可用账号。'
+      },
+      {
+        id: 'cmd-magpie-alias',
+        category: 'Magpie 账号命令',
+        title: '为托管账号设置中文备注别名',
+        cmd: 'magpie accounts alias agy-cli <邮箱> "Ultra 主力"',
+        desc: '自定义易读别名，在菜单栏面板、magpie quota 与 agy-keep 中同步展示。'
+      },
+      {
+        id: 'cmd-magpie-refresh',
+        category: 'Magpie 账号命令',
+        title: '强制刷新 agy-cli 最新配额读数',
+        cmd: 'magpie quota refresh agy-cli',
+        desc: '向官方刷新账号当前剩余额度与重置倒计时（间隔 30 秒以上生效）。'
+      },
+      {
+        id: 'cmd-install-sh',
+        category: '新机安装卸载',
+        title: '一键安装入口命令至 ~/.local/bin',
+        cmd: './install.sh',
+        desc: '在仓库根目录执行，自动创建 agy-wrap、agy-keep、agy-switch 软链接。'
+      },
+      {
+        id: 'cmd-install-py',
+        category: '新机安装卸载',
+        title: '直接通过 Python 脚本安装',
+        cmd: 'python3 agy_keep.py install',
+        desc: '不依赖外部 pip 包，纯 Python 3.11+ 标准库完成命令安装与权限初始化。'
+      },
+      {
+        id: 'cmd-install-which',
+        category: '新机安装卸载',
+        title: '校验命令是否已加入 PATH',
+        cmd: 'which agy-wrap agy-keep agy-switch',
+        desc: '新机部署后确认 3 个软链接均解析到 ~/.local/bin 且可直接调用。'
+      },
+      {
+        id: 'cmd-snapshot-cat',
+        category: '新机安装卸载',
+        title: '查看最近一次恢复命令兜底快照',
+        cmd: 'cat ~/.local/state/agy-switch/last_snapshot.txt',
+        desc: '终端被意外关闭时，读取 0600 权限快照文件复制对应工作目录恢复命令。'
+      },
+      {
+        id: 'cmd-uninstall-py',
+        category: '新机安装卸载',
+        title: '干净卸载 agy-keep 软链接',
+        cmd: 'python3 agy_keep.py uninstall',
+        desc: '仅移除 ~/.local/bin 下由本工具创建的软链接，保留用户的对话与脚本源码。'
+      }
+    ],
+    logs: [
+      {
+        id: 'log-init-1',
+        time: '16:08:42',
+        category: '切号恢复',
+        status: 'ok',
+        statusLabel: '✓ 成功',
+        durationMs: 694,
+        title: '智能切号并原位恢复：kyle.research@gmail.com → terry.studio@gmail.com',
+        rawEmails: ['kyle.research@gmail.com', 'terry.studio@gmail.com'],
+        summary: '触发方式：⚡ 智能切到额度最多 · 预设：默认安全模式 · 4/4 受管终端原位恢复',
+        expanded: true,
+        steps: [
+          '1. 野生进程预检：0 未纳管进程 (18ms)',
+          '2. SIGUSR1 暂停 4 终端并写 last_snapshot.txt (146ms)',
+          '3. Magpie 切号至 terry.studio@gmail.com (312ms)',
+          '4. SIGUSR2 按「默认安全模式」原位恢复 4 终端 (218ms)'
+        ],
+        terminalRecords: [
+          {
+            tty: 'ttys001',
+            shellApp: 'Ghostty',
+            cwd: '~/Projects/agy-keep',
+            uuid: '7b4e91c2-38a4-4f19-b2d0-8e1a9f04c112',
+            cmd: 'agy --conversation 7b4e91c2-38a4-4f19-b2d0-8e1a9f04c112',
+            durationMs: 52,
+            status: 'ok',
+            statusText: '✓ 已恢复'
+          },
+          {
+            tty: 'ttys002',
+            shellApp: 'iTerm2',
+            cwd: '~/Projects/magpie-bridge',
+            uuid: 'c91f30d8-72b5-4a0e-941c-5d3b22e809a4',
+            cmd: 'agy --conversation c91f30d8-72b5-4a0e-941c-5d3b22e809a4',
+            durationMs: 61,
+            status: 'ok',
+            statusText: '✓ 已恢复'
+          },
+          {
+            tty: 'ttys005',
+            shellApp: 'Terminal',
+            cwd: '~/Work/atlas-frontend',
+            uuid: '2f80ab14-6e31-49c7-8a55-19cd7301e6b8',
+            cmd: 'agy --conversation 2f80ab14-6e31-49c7-8a55-19cd7301e6b8',
+            durationMs: 49,
+            status: 'ok',
+            statusText: '✓ 已恢复'
+          },
+          {
+            tty: 'ttys009',
+            shellApp: 'tmux',
+            cwd: '~/Notes/paper-agent',
+            uuid: 'e54d1190-904c-43b8-a11e-6f70c822d401',
+            cmd: 'agy --conversation e54d1190-904c-43b8-a11e-6f70c822d401',
+            durationMs: 56,
+            status: 'ok',
+            statusText: '✓ 已恢复'
+          }
+        ]
+      },
+      {
+        id: 'log-init-2',
+        time: '15:41:10',
+        category: '告警',
+        status: 'warn',
+        statusLabel: '⚠ 拦截提示',
+        durationMs: 14,
+        title: '检测到未通过 agy-wrap 启动的野生 agy 进程（PID 48291）',
+        rawEmails: [],
+        summary: '切号预检安全拦截：发现原生进程占用 ttys004，不强杀未知进程，等待用户手动退出。',
+        expanded: false,
+        steps: [
+          '1. 扫描 ps -axo pid,tty,comm,args 对比 instances/*.json (14ms)',
+          '2. 发现未纳管进程：PID 48291 · ttys004 · agy --conversation 9a12e8f0...',
+          '3. 已暂停等待或提示用户关闭后重试切号'
+        ],
+        terminalRecords: []
+      },
+      {
+        id: 'log-init-3',
+        time: '14:20:05',
+        category: '账号变更',
+        status: 'ok',
+        statusLabel: 'ℹ 已同步',
+        durationMs: 280,
+        title: '已设置账号别名并同步配额：terry.studio@gmail.com → 「Ultra 主力」',
+        rawEmails: ['terry.studio@gmail.com'],
+        summary: '来源：Magpie 联动 · 已启用智能轮换 · Gemini 7d 1% / Claude 7d 3%',
+        expanded: false,
+        steps: [
+          '1. 执行 magpie accounts alias agy-cli terry.studio@gmail.com "Ultra 主力"',
+          '2. 刷新 magpie accounts agy-cli --json 配额窗口'
+        ],
+        terminalRecords: []
+      }
+    ]
+  };
+
+  let toastTimer = null;
+
+  function escapeHtml(str) {
+    return String(str || '').replace(/[&<>"']/g, ch => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    }[ch]));
+  }
+
+  function maskEmailAddress(email) {
+    const raw = String(email || '').trim();
+    if (!raw.includes('@')) return raw;
+    const [local, domain] = raw.split('@');
+    const lHead = local ? local[0] : 'u';
+    const dHead = domain ? domain[0] : 'g';
+    return `${lHead}••••••@${dHead}••••••`;
+  }
+
+  function formatAccountLabel(acc) {
+    return state.maskEmails ? acc.masked : acc.email;
+  }
+
+  function nowTimeStr() {
+    const d = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById('shellToast');
+    document.getElementById('toastMessage').textContent = msg;
+    el.classList.add('is-visible');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.classList.remove('is-visible');
+    }, 3400);
+  }
+
+  function getActivePreset() {
+    return state.presets.find(p => p.id === state.defaultPresetId) || state.presets[0];
+  }
+
+  function buildTerminalResumeCommand(term, preset) {
+    if (preset.mode === 'preserve') {
+      return term.originalArgs
+        ? `agy --conversation ${term.uuid} ${term.originalArgs}`
+        : `agy --conversation ${term.uuid}`;
+    }
+    if (preset.template && preset.template.includes('{id}')) {
+      return preset.template.replaceAll('{id}', term.uuid);
+    }
+    return preset.flags
+      ? `agy --conversation ${term.uuid} ${preset.flags}`
+      : `agy --conversation ${term.uuid}`;
+  }
+
+  function buildSnapshotText() {
+    const preset = getActivePreset();
+    return [
+      `# agy-keep 会话恢复快照（生成时间：${nowTimeStr()}）`,
+      `# 当前默认恢复预设：${preset.name}（${preset.template}）`,
+      '# 若某个终端意外关闭，可直接复制下面对应目录与命令原位恢复：',
+      '',
+      ...state.terminals.map((t, i) =>
+        `# [${i + 1}] 目录: ${t.cwd}  终端: ${t.tty} (${t.shellApp})  会话: ${t.uuid}\ncd ${t.cwd} && ${buildTerminalResumeCommand(t, preset)}`
+      )
+    ].join('\n');
+  }
+
+  function computeBestAccount() {
+    let best = null;
+    let bestScore = Infinity;
+    for (const acc of state.accounts) {
+      if (!acc.autoRotate) continue;
+      const allUsed = acc.pools.flatMap(p => p.windows.map(w => w.used));
+      const maxUsed = allUsed.length ? Math.max(...allUsed) : 0;
+      const avgUsed = allUsed.length ? allUsed.reduce((a, b) => a + b, 0) / allUsed.length : 0;
+      const score = maxUsed * 100 + avgUsed;
+      if (score < bestScore) {
+        bestScore = score;
+        best = acc;
+      }
+    }
+    return best;
+  }
+
+  function appendLog(entry) {
+    const record = {
+      id: `log-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      time: nowTimeStr(),
+      category: entry.category || '切号恢复',
+      status: entry.status || 'ok',
+      statusLabel: entry.statusLabel || '✓ 成功',
+      durationMs: typeof entry.durationMs === 'number' ? entry.durationMs : null,
+      title: entry.title,
+      rawEmails: entry.rawEmails || [],
+      summary: entry.summary || '',
+      expanded: !!entry.expanded,
+      steps: entry.steps || [],
+      terminalRecords: entry.terminalRecords || []
+    };
+    state.logs.unshift(record);
+    renderLogs();
+    updateNavBadges();
+  }
+
+  function updateNavBadges() {
+    document.getElementById('tabAccountCount').textContent = String(state.accounts.length);
+    document.getElementById('tabTerminalCount').textContent = String(state.terminals.length);
+    document.getElementById('tabLogCount').textContent = String(state.logs.length);
+    document.getElementById('menubarTrayText').textContent = `agy-keep · ${state.terminals.length} 终端`;
+    const preset = getActivePreset();
+    const badge = document.getElementById('desktopPresetBadge');
+    if (badge) badge.textContent = `预设：${preset.name}`;
+  }
+
+  // =========================================================
+  // ① 渲染：账号总览 (Overview)
+  // =========================================================
+  function renderOverview() {
+    const listEl = document.getElementById('overviewAccountsList');
+    const summaryEl = document.getElementById('overviewSummaryText');
+    const maskLabel = document.getElementById('maskToggleLabel');
+    const swMask = document.getElementById('swMaskSetting');
+    const smartBtn = document.getElementById('btnSmartSwitch');
+    const smartBtnText = document.getElementById('smartSwitchBtnText');
+
+    maskLabel.textContent = state.maskEmails ? '显示完整邮箱' : '脱敏显示';
+    swMask.classList.toggle('is-on', state.maskEmails);
+
+    if (state.providerMode === 'standalone') {
+      summaryEl.textContent = '独立模式 · 暂停全部终端后手动重登官方 agy 并自动原位恢复';
+      const activeAcc = state.accounts.find(a => a.active) || state.accounts[0];
+      const displayEmail = activeAcc ? formatAccountLabel(activeAcc) : '当前官方账号';
+      listEl.innerHTML = `
+        <article class="argon-card is-active">
+          <div class="acc-header">
+            <div class="acc-identity">
+              <div class="acc-email-row">
+                <span class="acc-email" onclick="toggleMaskEmails()" title="点击切换完整/脱敏">${escapeHtml(displayEmail)}</span>
+                ${activeAcc && activeAcc.alias ? `<span class="alias-pill">${escapeHtml(activeAcc.alias)}</span>` : ''}
+              </div>
+              <div class="acc-plan">${escapeHtml(activeAcc ? activeAcc.plan : 'Google AI')} · 官方 CLI 直连（agy usage）</div>
+            </div>
+            <div class="acc-action-col">
+              <span class="pill-status-active"><span class="pill-dot"></span>Active</span>
+              <span class="acc-sync-time">${escapeHtml(activeAcc ? activeAcc.lastSync : 'just now')}</span>
+            </div>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-secondary);line-height:1.55;background:rgba(255,255,255,0.60);padding:10px 11px;border-radius:10px;border:1px solid rgba(176,190,218,0.45);">
+            当前处于无 Magpie 独立模式。请前往「终端」点击 <strong>暂停全部</strong>，在任意终端执行 <code style="font-family:var(--font-mono)">agy</code> 登录或切入本机 Keychain 槽位后一键 <strong>恢复全部</strong>；也可以在「账号」页添加并管理独立 Keychain 槽位。
+          </div>
+        </article>`;
+      smartBtn.style.display = 'none';
+    } else {
+      smartBtn.style.display = 'flex';
+      const rotateCount = state.accounts.filter(a => a.autoRotate).length;
+      summaryEl.textContent = `${state.accounts.length} 个已托管账号 · ${rotateCount} 个参与智能轮换 · 实时配额窗口`;
+
+      const best = computeBestAccount();
+      if (best && !best.active) {
+        const minRem = 100 - Math.max(...best.pools.flatMap(p => p.windows.map(w => w.used)), 0);
+        smartBtnText.textContent = `智能切到额度最多（推荐：${best.alias || formatAccountLabel(best)} · 剩 ${minRem}%）`;
+      } else {
+        smartBtnText.textContent = '智能切到额度最多（当前已是最佳）';
+      }
+
+      listEl.innerHTML = state.accounts.map(acc => {
+        const displayEmail = formatAccountLabel(acc);
+        const actionHtml = acc.active
+          ? `<span class="pill-status-active"><span class="pill-dot"></span>Active</span>
+             <span class="acc-sync-time">${escapeHtml(acc.lastSync)}</span>`
+          : `<button type="button" class="pill-btn" ${state.switching ? 'disabled' : ''} onclick="switchAccount('${acc.id}')">
+               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                 <polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/>
+                 <polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+               </svg>
+               Switch
+             </button>`;
+
+        const poolsHtml = acc.pools.map(pool => {
+          const rowsHtml = pool.windows.map(win => {
+            const pct = Math.max(0, Math.min(100, win.used));
+            const colorCls = pct >= 80 ? 'is-red' : (pct >= 55 ? 'is-amber' : '');
+            const cursorHtml = typeof win.cursorPct === 'number'
+              ? `<span class="time-cursor" style="left:${Math.max(1.5, Math.min(98.5, win.cursorPct))}%" title="时间窗口已过约 ${win.cursorPct}%">
+                   <svg width="7" height="5" viewBox="0 0 7 5" fill="currentColor"><path d="M0 0h7L3.5 5z"/></svg>
+                 </span>`
+              : '';
+            return `
+              <div class="quota-row" title="已用 ${pct}% · 剩余 ${100 - pct}%">
+                <div class="quota-main">
+                  <span class="quota-win">${escapeHtml(win.label)}</span>
+                  <div class="quota-track-wrap">
+                    ${cursorHtml}
+                    <div class="quota-track">
+                      <div class="quota-fill ${colorCls}" style="width:${pct}%;${pct > 0 ? 'min-width:7px;' : ''}"></div>
+                    </div>
+                  </div>
+                  <span class="quota-pct ${colorCls}">${pct}%</span>
+                </div>
+                <div class="quota-reset">${escapeHtml(win.reset)}</div>
+              </div>`;
+          }).join('');
+
+          return `
+            <div class="pool-group">
+              <div class="pool-title">${escapeHtml(pool.name)}</div>
+              ${rowsHtml}
+            </div>`;
+        }).join('');
+
+        return `
+          <article class="argon-card ${acc.active ? 'is-active' : ''}">
+            <div class="acc-header">
+              <div class="acc-identity">
+                <div class="acc-email-row">
+                  <span class="acc-email" onclick="toggleMaskEmails()" title="点击切换完整 / 脱敏邮箱">${escapeHtml(displayEmail)}</span>
+                  ${acc.alias ? `<span class="alias-pill">${escapeHtml(acc.alias)}</span>` : ''}
+                  ${!acc.autoRotate ? '<span class="no-rotate-pill">不参与轮换</span>' : ''}
+                </div>
+                <div class="acc-plan">
+                  <span>${escapeHtml(acc.plan)}</span>
+                  <span style="opacity:0.5">·</span>
+                  <span>${acc.source === 'magpie' ? 'Magpie' : 'Keychain 槽位'}</span>
+                </div>
+              </div>
+              <div class="acc-action-col">
+                ${actionHtml}
+              </div>
+            </div>
+            ${poolsHtml}
+          </article>`;
+      }).join('');
+    }
+
+    renderWildProcessAlert();
+  }
+
+  function renderWildProcessAlert() {
+    const box = document.getElementById('wildProcessAlert');
+    const swWild = document.getElementById('swWildSetting');
+    swWild.classList.toggle('is-on', state.showWildProcess);
+
+    if (state.showWildProcess) {
+      box.className = 'wild-alert';
+      box.innerHTML = `
+        <div class="wild-alert-top">
+          <div class="wild-alert-title">
+            <span>⚠</span>
+            <span>发现 1 个未通过 agy-wrap 启动的野生进程</span>
+          </div>
+          <div style="display:flex;gap:4px;">
+            <button type="button" class="wild-alert-btn" onclick="toggleWildDetail()">${state.wildExpanded ? '收起' : '详情'}</button>
+            <button type="button" class="wild-alert-btn" onclick="simulateWildExit()">模拟退出</button>
+          </div>
+        </div>
+        <div class="wild-alert-detail ${state.wildExpanded ? 'is-open' : ''}">
+          检测到原生直启的 <code style="font-family:var(--font-mono)">agy</code>，切号前需手动关闭以免回写旧凭据：
+          <code class="wild-code">PID 48291 · ttys004 · agy --conversation 9a12e8f0-11c4-49d2-903a...</code>
+        </div>`;
+    } else {
+      box.className = 'wild-alert is-clean';
+      box.innerHTML = `
+        <div class="wild-alert-top">
+          <div class="wild-alert-title">
+            <span>✓</span>
+            <span>全部 agy 进程均已通过 agy-wrap 纳管，可安全无缝切号</span>
+          </div>
+          <button type="button" class="wild-alert-btn" onclick="restoreWildDemo()">演示野生告警</button>
+        </div>`;
+    }
+  }
+
+  // =========================================================
+  // ② 渲染：账号管理 & 添加账号 (Accounts)
+  // =========================================================
+  function renderAccountsManage() {
+    const listEl = document.getElementById('accountsManageList');
+    const summaryEl = document.getElementById('mgrSummaryText');
+    const rotateCount = state.accounts.filter(a => a.autoRotate).length;
+    summaryEl.textContent = `共 ${state.accounts.length} 个账号（${rotateCount} 个参与智能轮换）· 凭据隔离于本机槽位`;
+
+    listEl.innerHTML = state.accounts.map(acc => {
+      const displayEmail = formatAccountLabel(acc);
+      const isEditing = state.editingAliasId === acc.id;
+      const isConfirmDel = state.confirmRemoveId === acc.id;
+      const isRefreshing = state.refreshingAccountId === acc.id;
+
+      const quotaBrief = acc.pools.map(p => {
+        const winText = p.windows.map(w => `${w.label} 已用 ${w.used}%`).join(' / ');
+        return `${p.name}: ${winText}`;
+      }).join(' · ');
+
+      const aliasArea = isEditing
+        ? `<div class="acct-alias-group">
+             <input class="acct-alias-input" id="aliasInput-${acc.id}" type="text" value="${escapeHtml(acc.alias || '')}" placeholder="输入备注别名" maxlength="20" onkeydown="handleAliasKey(event, '${acc.id}')" />
+             <button type="button" class="btn-primary-sm" style="padding:3.5px 9px;font-size:11px;" onclick="saveAccountAlias('${acc.id}')">保存</button>
+             <button type="button" class="btn-ghost" style="padding:3.5px 8px;font-size:11px;" onclick="cancelEditAlias()">取消</button>
+           </div>`
+        : `<div class="acct-alias-group">
+             <span style="font-size:11.5px;color:var(--text-secondary);">备注别名：</span>
+             <span class="alias-pill">${escapeHtml(acc.alias || '未设置别名')}</span>
+             <button type="button" class="micro-toggle-btn" onclick="startEditAlias('${acc.id}')">✎ 修改别名</button>
+           </div>`;
+
+      const removeArea = isConfirmDel
+        ? `<span style="font-size:11px;color:var(--danger-text);font-weight:600;">确认移除？</span>
+           <button type="button" class="btn-danger-solid" onclick="confirmRemoveAccount('${acc.id}')">确认遗忘</button>
+           <button type="button" class="btn-ghost" style="padding:3px 8px;font-size:11px;" onclick="cancelRemoveAccount()">取消</button>`
+        : `<button type="button" class="btn-danger-ghost" onclick="askRemoveAccount('${acc.id}')">移除/遗忘</button>`;
+
+      return `
+        <article class="argon-card acct-mgr-card ${acc.active ? 'is-active' : ''}">
+          <div class="acct-mgr-top">
+            <div class="acc-identity">
+              <div class="acc-email-row">
+                <span class="acc-email" onclick="toggleMaskEmails()" title="点击切换完整 / 脱敏">${escapeHtml(displayEmail)}</span>
+                ${acc.active ? '<span class="pill-status-active"><span class="pill-dot"></span>Active</span>' : ''}
+              </div>
+              <div class="acct-mgr-badges">
+                <span class="source-chip">${escapeHtml(acc.plan)}</span>
+                <span class="source-chip ${acc.source === 'magpie' ? 'is-magpie' : 'is-keychain'}">${acc.source === 'magpie' ? 'Magpie 联动' : 'Keychain 独立槽位'}</span>
+                <span class="source-chip">最近同步：${escapeHtml(acc.lastSync)}</span>
+              </div>
+              <div style="font-size:11px;color:var(--text-secondary);margin-top:5px;">${escapeHtml(quotaBrief)}</div>
+            </div>
+
+            <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+              ${!acc.active ? `<button type="button" class="pill-btn" onclick="switchAccount('${acc.id}')">⇄ 切至此号</button>` : ''}
+            </div>
+          </div>
+
+          <div class="acct-mgr-controls">
+            ${aliasArea}
+
+            <div class="acct-btn-row">
+              <label class="acct-rotate-wrap" title="关闭后「智能切到额度最多」将跳过此账号">
+                <span>参与智能轮换</span>
+                <button type="button" class="mac-switch ${acc.autoRotate ? 'is-on' : ''}" onclick="toggleAccountRotate('${acc.id}')" aria-label="切换是否参与智能轮换"></button>
+              </label>
+
+              <button type="button" class="micro-toggle-btn" ${isRefreshing ? 'disabled' : ''} onclick="refreshSingleAccount('${acc.id}')">
+                ${isRefreshing ? '↻ 刷新中…' : '↻ 刷新额度'}
+              </button>
+
+              ${removeArea}
+            </div>
+          </div>
+        </article>`;
+    }).join('');
+  }
+
+  // =========================================================
+  // ③ 渲染：受管终端 (Terminals)
+  // =========================================================
+  function renderTerminals() {
+    const activePreset = getActivePreset();
+    document.getElementById('terminalsPresetName').textContent = activePreset.name;
+    document.getElementById('terminalsPresetTemplate').textContent = activePreset.template;
+
+    const listEl = document.getElementById('terminalsList');
+    listEl.innerHTML = state.terminals.map(term => {
+      const isRunning = term.status === 'running';
+      const cmd = buildTerminalResumeCommand(term, activePreset);
+      const shortUuid = `${term.uuid.slice(0, 8)}…${term.uuid.slice(-4)}`;
+      return `
+        <article class="argon-card term-card">
+          <div class="term-head">
+            <div class="term-path">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#3567eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+              </svg>
+              <span>${escapeHtml(term.cwd)}</span>
+            </div>
+            <div class="term-head-right">
+              <button type="button" class="micro-toggle-btn" onclick="toggleSingleTerminal('${term.id}')">${isRunning ? '暂停' : '恢复'}</button>
+              <span class="term-badge ${isRunning ? 'is-running' : 'is-paused'}">
+                <span class="status-dot"></span>
+                ${isRunning ? '运行中' : '已暂停'}
+              </span>
+            </div>
+          </div>
+
+          <div class="term-meta">
+            <span class="term-meta-chip">${escapeHtml(term.tty)} · ${escapeHtml(term.shellApp)}</span>
+            <span class="term-meta-chip">wrap=${term.wrapPid}${term.childPid ? ` child=${term.childPid}` : ''}</span>
+            <span class="term-meta-chip" title="完整会话 UUID：${escapeHtml(term.uuid)}（源自 lsof presence/*.lock）">UUID: ${escapeHtml(shortUuid)}</span>
+            <span class="term-meta-chip">${term.originalArgs ? '原参数: ' + escapeHtml(term.originalArgs) : '无原附加参数'}</span>
+          </div>
+
+          <div class="cmd-box">
+            <code class="cmd-code" title="${escapeHtml(cmd)}">${escapeHtml(cmd)}</code>
+            <button type="button" class="copy-btn" onclick="copyTerminalCommand(this, '${term.id}')">复制</button>
+          </div>
+        </article>`;
+    }).join('');
+  }
+
+  // =========================================================
+  // ④ 渲染：恢复预设 & 配套命令库 (Commands)
+  // =========================================================
+  function renderPresets() {
+    const listEl = document.getElementById('presetsList');
+    listEl.innerHTML = state.presets.map(preset => {
+      const isDefault = preset.id === state.defaultPresetId;
+      const riskClass = {
+        safe: 'risk-safe',
+        balanced: 'risk-balanced',
+        danger: 'risk-danger',
+        preserve: 'risk-preserve'
+      }[preset.risk] || 'risk-balanced';
+
+      const formattedTemplate = escapeHtml(preset.template).replaceAll(
+        '{id}',
+        '<span class="id-token">{id}</span>'
+      );
+
+      const actionHtml = isDefault
+        ? `<span class="pill-status-active"><span class="pill-dot"></span>当前默认</span>`
+        : `<button type="button" class="pill-btn" onclick="setDefaultPreset('${preset.id}')">设为当前默认</button>`;
+
+      const delHtml = !preset.builtin && !isDefault
+        ? `<button type="button" class="preset-del-btn" title="删除自定义预设" onclick="deleteCustomPreset('${preset.id}')">✕ 删除</button>`
+        : '';
+
+      const boundariesHtml = (preset.boundaries || []).map(b =>
+        `<span class="boundary-chip">${escapeHtml(b)}</span>`
+      ).join('');
+
+      return `
+        <article class="argon-card preset-card ${isDefault ? 'is-active' : ''}">
+          <div class="preset-head">
+            <div class="preset-title-wrap">
+              <span class="preset-name">${escapeHtml(preset.name)}</span>
+              <span class="risk-tag ${riskClass}">${escapeHtml(preset.riskLabel)}</span>
+            </div>
+            <div class="preset-actions">
+              ${delHtml}
+              ${actionHtml}
+            </div>
+          </div>
+          <div class="preset-cmd">${formattedTemplate}</div>
+          <div class="preset-desc">${escapeHtml(preset.desc)}</div>
+          <div class="boundary-chips">${boundariesHtml}</div>
+        </article>`;
+    }).join('');
+  }
+
+  function renderCommandLibrary() {
+    const categories = ['全部', '日常纳管启动', '切号与控制', '官方 agy 常用', 'Magpie 账号命令', '新机安装卸载'];
+    const pillsEl = document.getElementById('cmdCategoryPills');
+    pillsEl.innerHTML = categories.map(cat => {
+      const count = cat === '全部'
+        ? state.commandLibrary.length
+        : state.commandLibrary.filter(c => c.category === cat).length;
+      return `<button type="button" class="filter-pill ${state.cmdCategory === cat ? 'is-active' : ''}" data-cat="${escapeHtml(cat)}" onclick="setCmdCategory(this.dataset.cat)">${escapeHtml(cat)} (${count})</button>`;
+    }).join('');
+
+    const q = state.cmdSearch.trim().toLowerCase();
+    const filtered = state.commandLibrary.filter(item => {
+      const matchCat = state.cmdCategory === '全部' || item.category === state.cmdCategory;
+      if (!matchCat) return false;
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.cmd.toLowerCase().includes(q) ||
+        item.desc.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q)
+      );
+    });
+
+    document.getElementById('cmdLibrarySummary').textContent =
+      `已匹配 ${filtered.length} / ${state.commandLibrary.length} 条常用命令 · 点击即可复制执行`;
+
+    const gridEl = document.getElementById('commandLibraryGrid');
+    if (!filtered.length) {
+      gridEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">未找到包含「${escapeHtml(state.cmdSearch)}」的命令，请尝试清空关键词或切换分类。</div>`;
+      return;
+    }
+
+    gridEl.innerHTML = filtered.map(item => `
+      <article class="argon-card lib-card">
+        <div>
+          <div class="lib-card-head">
+            <div class="lib-title">${escapeHtml(item.title)}</div>
+            <span class="lib-cat-tag">${escapeHtml(item.category)}</span>
+          </div>
+          <div class="lib-desc" style="margin-top:5px;">${escapeHtml(item.desc)}</div>
+        </div>
+        <div class="cmd-box">
+          <code class="cmd-code" title="${escapeHtml(item.cmd)}">${escapeHtml(item.cmd)}</code>
+          <button type="button" class="copy-btn" onclick="copyLibraryCommand(this, '${item.id}')">复制</button>
+        </div>
+      </article>`).join('');
+  }
+
+  // =========================================================
+  // ⑤ 渲染：执行恢复日志 (Logs)
+  // =========================================================
+  function formatLogTitleDisplay(log) {
+    let text = log.title || '';
+    if (state.maskEmails && Array.isArray(log.rawEmails)) {
+      for (const email of log.rawEmails) {
+        if (email) text = text.replaceAll(email, maskEmailAddress(email));
+      }
+    }
+    return text;
+  }
+
+  function formatLogStepDisplay(step, rawEmails) {
+    let text = step || '';
+    if (state.maskEmails && Array.isArray(rawEmails)) {
+      for (const email of rawEmails) {
+        if (email) text = text.replaceAll(email, maskEmailAddress(email));
+      }
+    }
+    return text;
+  }
+
+  function renderLogs() {
+    const filterTypes = ['全部', '切号恢复', '账号变更', '告警'];
+    const pillsEl = document.getElementById('logFilterPills');
+    pillsEl.innerHTML = filterTypes.map(type => {
+      const count = type === '全部'
+        ? state.logs.length
+        : state.logs.filter(l => l.category === type).length;
+      return `<button type="button" class="filter-pill ${state.logFilter === type ? 'is-active' : ''}" data-logtype="${escapeHtml(type)}" onclick="setLogFilter(this.dataset.logtype)">${escapeHtml(type)} (${count})</button>`;
+    }).join('');
+
+    const filtered = state.logs.filter(l => state.logFilter === '全部' || l.category === state.logFilter);
+    const listEl = document.getElementById('logsList');
+
+    if (!filtered.length) {
+      listEl.innerHTML = `<div class="empty-state">当前筛选类型「${escapeHtml(state.logFilter)}」暂无执行日志。</div>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered.map(log => {
+      const typeCls = log.category === '切号恢复'
+        ? 'log-type-switch'
+        : (log.category === '账号变更' ? 'log-type-account' : 'log-type-alert');
+      const statusCls = log.status === 'ok'
+        ? 'log-status-ok'
+        : (log.status === 'warn' ? 'log-status-warn' : 'log-status-fail');
+
+      const hasDetail = (log.steps && log.steps.length > 0) || (log.terminalRecords && log.terminalRecords.length > 0);
+      const displayTitle = formatLogTitleDisplay(log);
+
+      const stepsHtml = (log.steps && log.steps.length > 0)
+        ? `<div class="log-steps-strip">
+             ${log.steps.map(s => `<span class="log-step-chip">${escapeHtml(formatLogStepDisplay(s, log.rawEmails))}</span>`).join('')}
+           </div>`
+        : '';
+
+      const termsHtml = (log.terminalRecords && log.terminalRecords.length > 0)
+        ? `<div class="log-term-rows">
+             ${log.terminalRecords.map(tr => `
+               <div class="log-term-row">
+                 <div class="log-term-row-top">
+                   <div class="log-term-ident">
+                     <span>${escapeHtml(tr.tty)} · ${escapeHtml(tr.shellApp)}</span>
+                     <span style="font-weight:500;color:var(--text-secondary)">${escapeHtml(tr.cwd)}</span>
+                     <span class="term-meta-chip" style="font-family:var(--font-mono);font-size:10px;">UUID: ${escapeHtml(tr.uuid)}</span>
+                   </div>
+                   <div style="display:flex;align-items:center;gap:6px;">
+                     <span class="log-duration">${tr.durationMs}ms</span>
+                     <span class="log-status-pill ${tr.status === 'ok' ? 'log-status-ok' : (tr.status === 'warn' ? 'log-status-warn' : 'log-status-fail')}">${escapeHtml(tr.statusText)}</span>
+                   </div>
+                 </div>
+                 <div class="log-term-cmd">${escapeHtml(tr.cmd)}</div>
+               </div>`).join('')}
+           </div>`
+        : '';
+
+      return `
+        <article class="argon-card log-card ${log.expanded ? 'is-active' : ''}">
+          <div class="log-head">
+            <div class="log-head-left">
+              <div class="log-meta-top">
+                <span class="log-time">${escapeHtml(log.time)}</span>
+                <span class="log-type-tag ${typeCls}">${escapeHtml(log.category)}</span>
+                <span class="log-status-pill ${statusCls}">${escapeHtml(log.statusLabel)}</span>
+                ${log.durationMs !== null ? `<span class="log-duration">耗时 ${log.durationMs}ms</span>` : ''}
+              </div>
+              <div class="log-title">${escapeHtml(displayTitle)}</div>
+              <div class="log-summary">${escapeHtml(log.summary)}</div>
+            </div>
+            ${hasDetail ? `<button type="button" class="micro-toggle-btn" onclick="toggleLogExpand('${log.id}')">${log.expanded ? '收起详情 ▴' : '链路详情 ▾'}</button>` : ''}
+          </div>
+          ${log.expanded && hasDetail ? `<div class="log-detail-box">${stepsHtml}${termsHtml}</div>` : ''}
+        </article>`;
+    }).join('');
+  }
+
+  function renderAll() {
+    renderOverview();
+    renderAccountsManage();
+    renderTerminals();
+    renderPresets();
+    renderCommandLibrary();
+    renderLogs();
+    updateNavBadges();
+  }
+
+  // =========================================================
+  // 交互控制与业务动作（全部实时同步 Logs）
+  // =========================================================
+  function switchTab(tabName, animate = true) {
+    state.activeTab = tabName;
+    document.querySelectorAll('.seg-tab').forEach(btn => {
+      const active = btn.dataset.tab === tabName;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    document.querySelectorAll('.tab-panel').forEach(panel => {
+      const active = panel.id === `panel-${tabName}`;
+      panel.classList.toggle('is-active', active);
+      panel.classList.toggle('is-entered', active && animate);
+    });
+    closeFloatingMenus();
+    document.getElementById('shellBody').scrollTop = 0;
+  }
+
+  function setViewMode(mode) {
+    state.viewMode = mode;
+    document.body.classList.toggle('mode-desktop', mode === 'desktop');
+    document.getElementById('btnModePopover').classList.toggle('is-active', mode === 'popover');
+    document.getElementById('btnModeDesktop').classList.toggle('is-active', mode === 'desktop');
+  }
+
+  function toggleDesignNotes() {
+    const card = document.getElementById('designNotesCard');
+    const hidden = card.classList.toggle('is-hidden');
+    document.getElementById('btnToggleNotes').classList.toggle('is-active', !hidden);
+  }
+
+  function toggleMaskEmails() {
+    state.maskEmails = !state.maskEmails;
+    renderOverview();
+    renderAccountsManage();
+    renderLogs();
+    showToast(state.maskEmails ? '已启用邮箱脱敏展示' : '已切换为完整邮箱展示');
+  }
+
+  function toggleWildDetail() {
+    state.wildExpanded = !state.wildExpanded;
+    renderWildProcessAlert();
+  }
+
+  function simulateWildExit() {
+    state.showWildProcess = false;
+    state.wildExpanded = false;
+    renderWildProcessAlert();
+    appendLog({
+      category: '告警',
+      status: 'ok',
+      statusLabel: '✓ 已清理',
+      durationMs: 32,
+      title: '未受管野生进程 PID 48291 (ttys004) 已退出',
+      summary: '全机现已 100% 由 agy-wrap 纳管，可安全执行账号切换。',
+      steps: ['1. 复检 ps 列表，PID 48291 已不在运行', '2. 解除切号预检阻塞']
+    });
+    showToast('野生进程已退出，现在可以安全执行切号');
+  }
+
+  function restoreWildDemo() {
+    state.showWildProcess = true;
+    state.wildExpanded = true;
+    renderWildProcessAlert();
+    appendLog({
+      category: '告警',
+      status: 'warn',
+      statusLabel: '⚠ 检测到野生进程',
+      durationMs: 15,
+      title: '检测到未通过 agy-wrap 启动的野生进程 PID 48291 (ttys004)',
+      summary: '切号前需手动关闭原生 agy 窗口以免回写旧凭据。',
+      steps: ['1. ps 扫描发现未经 agy-wrap 启动的 PID 48291']
+    });
+  }
+
+  function toggleWildDemo() {
+    if (state.showWildProcess) simulateWildExit();
+    else restoreWildDemo();
+  }
+
+  function toggleProviderMode() {
+    state.providerMode = state.providerMode === 'magpie' ? 'standalone' : 'magpie';
+    const isMagpie = state.providerMode === 'magpie';
+    document.getElementById('providerSubText').textContent = isMagpie
+      ? 'Magpie 联动（实时配额 + 一键切号）'
+      : '独立模式（本机 Keychain 槽位 + 手动重登恢复）';
+    document.getElementById('btnToggleProvider').textContent = isMagpie ? '切换独立模式' : '切回 Magpie';
+    document.getElementById('desktopProviderBadge').textContent = isMagpie ? 'Magpie 联动就绪' : '独立模式';
+    renderOverview();
+    appendLog({
+      category: '账号变更',
+      status: 'ok',
+      statusLabel: 'ℹ 模式切换',
+      durationMs: 18,
+      title: isMagpie ? '适配器已切换为「Magpie 联动模式」' : '适配器已切换为「无 Magpie 独立模式」',
+      summary: isMagpie ? '启用实时多账号配额查询与一键直切' : '切换为暂停等待官方重登与 Keychain 槽位管理'
+    });
+    showToast(isMagpie ? '已切换至 Magpie 联动模式' : '已切换至独立模式');
+  }
+
+  function performSwitchSequence(targetAcc, reasonPrefix) {
+    if (state.switching || !targetAcc) return;
+    if (targetAcc.active) {
+      showToast(`${formatAccountLabel(targetAcc)} 已是当前激活账号`);
+      return;
+    }
+    if (state.showWildProcess) {
+      state.wildExpanded = true;
+      renderWildProcessAlert();
+      appendLog({
+        category: '告警',
+        status: 'warn',
+        statusLabel: '⚠ 预检拦截',
+        durationMs: 19,
+        title: `切号预检已拦截（目标：${targetAcc.email}）：存在野生 agy 进程`,
+        rawEmails: [targetAcc.email],
+        summary: '检测到未通过 agy-wrap 启动的 PID 48291 (ttys004)，请先点「模拟退出」后再切号。',
+        steps: [
+          '1. 执行切号前进程预检：发现未受管 PID 48291',
+          '2. 安全策略生效：不强杀未知终端，终止本次切换'
+        ]
+      });
+      showToast('预检拦截：请先在底部告警条点击「模拟退出」关闭野生进程后再切号');
+      return;
+    }
+
+    const prevActive = state.accounts.find(a => a.active);
+    const activePreset = getActivePreset();
+
+    state.switching = true;
+    const dot = document.getElementById('brandStatusDot');
+    const btnSmart = document.getElementById('btnSmartSwitch');
+    dot.classList.add('is-busy');
+    if (btnSmart) btnSmart.disabled = true;
+    renderOverview();
+
+    showToast(`${reasonPrefix}：正在暂停 ${state.terminals.length} 个终端并切换凭据…`);
+
+    setTimeout(() => {
+      state.accounts.forEach(a => {
+        if (a.id === targetAcc.id) {
+          a.active = true;
+          a.lastSync = 'just now';
+        } else if (a.active) {
+          a.active = false;
+          a.lastSync = '1m ago';
+        }
+      });
+      state.terminals.forEach(t => { t.status = 'running'; });
+      state.switching = false;
+      dot.classList.remove('is-busy');
+      if (btnSmart) btnSmart.disabled = false;
+
+      const termRecords = state.terminals.map((t, i) => ({
+        tty: t.tty,
+        shellApp: t.shellApp,
+        cwd: t.cwd,
+        uuid: t.uuid,
+        cmd: buildTerminalResumeCommand(t, activePreset),
+        durationMs: 44 + i * 9,
+        status: 'ok',
+        statusText: '✓ 已恢复'
+      }));
+
+      const prevEmail = prevActive ? prevActive.email : '当前账号';
+      appendLog({
+        category: '切号恢复',
+        status: 'ok',
+        statusLabel: '✓ 成功',
+        durationMs: 682,
+        title: `${reasonPrefix}并原位恢复：${prevEmail} → ${targetAcc.email}`,
+        rawEmails: prevActive ? [prevActive.email, targetAcc.email] : [targetAcc.email],
+        summary: `预设：${activePreset.name} · ${termRecords.length}/${termRecords.length} 个受管终端恢复成功`,
+        expanded: true,
+        steps: [
+          '1. 野生进程预检：0 未纳管进程 (16ms)',
+          `2. SIGUSR1 暂停 ${state.terminals.length} 终端并写 last_snapshot.txt (148ms)`,
+          `3. ${targetAcc.source === 'magpie' ? 'Magpie' : 'Keychain 槽位'} 切号至 ${targetAcc.email} (298ms)`,
+          `4. SIGUSR2 按「${activePreset.name}」原位恢复 ${state.terminals.length} 终端 (220ms)`
+        ],
+        terminalRecords: termRecords
+      });
+
+      renderOverview();
+      renderAccountsManage();
+      renderTerminals();
+      showToast(`已切换至 ${formatAccountLabel(targetAcc)} · 终端已按「${activePreset.name}」原位恢复`);
+    }, 640);
+  }
+
+  function switchAccount(accId) {
+    const target = state.accounts.find(a => a.id === accId);
+    performSwitchSequence(target, '手动切号');
+  }
+
+  function switchBestAccount() {
+    const best = computeBestAccount();
+    if (!best) {
+      showToast('当前没有已开启「参与智能轮换」的可用账号');
+      return;
+    }
+    if (best.active) {
+      showToast('当前激活账号已是轮换池内剩余额度最充裕的账号');
+      return;
+    }
+    performSwitchSequence(best, '智能选号');
+  }
+
+  // =========================================================
+  // ② 账号管理与添加向导交互
+  // =========================================================
+  function openAddWizardFromOverview() {
+    closeFloatingMenus();
+    switchTab('accounts');
+    toggleAddWizard(true);
+  }
+
+  function toggleAddWizard(force) {
+    state.addWizardOpen = typeof force === 'boolean' ? force : !state.addWizardOpen;
+    const el = document.getElementById('addAccountWizard');
+    el.classList.toggle('is-open', state.addWizardOpen);
+    if (state.addWizardOpen) {
+      document.getElementById('wizardStepsPanel').style.display = 'none';
+      document.getElementById('shellBody').scrollTop = 0;
+      setTimeout(() => document.getElementById('wizEmail').focus({ preventScroll: true }), 80);
+    }
+  }
+
+  function selectWizardMode(mode) {
+    state.wizardMode = mode;
+    document.getElementById('wizOptMagpie').classList.toggle('is-selected', mode === 'magpie');
+    document.getElementById('wizOptKeychain').classList.toggle('is-selected', mode === 'keychain');
+    document.getElementById('wizardComplianceText').innerHTML = mode === 'magpie'
+      ? '<strong>Magpie 合规边界：</strong>通过 <code style="font-family:var(--font-mono)">magpie accounts add agy-cli</code> 完成官方 OAuth 授权，switch-only 模式下模型请求 100% 直连 Google，不修改 <code style="font-family:var(--font-mono)">agy</code> 二进制。'
+      : '<strong>独立 Keychain 槽位安全边界：</strong>凭据仅存于系统 macOS Keychain 隔离槽位，<code style="font-family:var(--font-mono)">~/.local/state/agy-switch/</code>（0700/0600）仅保存槽位别名与索引，绝不落盘任何 Token。';
+  }
+
+  function fillWizardSample() {
+    const samples = [
+      { email: 'nova.studio@gmail.com', alias: 'Ultra-3 机动', plan: 'Google AI Ultra' },
+      { email: 'alex.infra@gmail.com', alias: 'Pro-3 备份', plan: 'Google AI Pro' },
+      { email: 'mia.design@gmail.com', alias: 'Pro-4 协作', plan: 'Google AI Pro' }
+    ];
+    const usedEmails = new Set(state.accounts.map(a => a.email));
+    const pick = samples.find(s => !usedEmails.has(s.email)) || {
+      email: `dev.slot${state.accounts.length + 1}@gmail.com`,
+      alias: `槽位-${state.accounts.length + 1}`,
+      plan: 'Google AI Pro'
+    };
+    document.getElementById('wizEmail').value = pick.email;
+    document.getElementById('wizAlias').value = pick.alias;
+    document.getElementById('wizPlan').value = pick.plan;
+  }
+
+  function startAddAccountSimulation(event) {
+    event.preventDefault();
+    if (state.wizardRunning) return;
+    const email = document.getElementById('wizEmail').value.trim();
+    const alias = document.getElementById('wizAlias').value.trim();
+    const plan = document.getElementById('wizPlan').value;
+    const autoRotate = document.getElementById('wizAutoRotate').checked;
+    if (!email || !email.includes('@')) {
+      showToast('请输入合法的账号邮箱');
+      return;
+    }
+    if (state.accounts.some(a => a.email.toLowerCase() === email.toLowerCase())) {
+      showToast('该账号已在托管列表中，请直接管理或更换邮箱');
+      return;
+    }
+
+    state.wizardRunning = true;
+    const submitBtn = document.getElementById('btnWizardSubmit');
+    submitBtn.disabled = true;
+    submitBtn.textContent = '正在执行安全纳管…';
+
+    const stepsPanel = document.getElementById('wizardStepsPanel');
+    stepsPanel.style.display = 'block';
+    const isMagpie = state.wizardMode === 'magpie';
+    const stepLabels = isMagpie
+      ? [
+          '检测 magpie CLI 与 0600 状态目录权限',
+          `执行 magpie accounts add agy-cli 完成 ${maskEmailAddress(email)} OAuth 授权`,
+          '拉取 Gemini Models / Claude 7d & 5h 初始配额窗口',
+          '写入托管列表并绑定备注别名'
+        ]
+      : [
+          '核验本机 macOS Keychain 隔离槽位与 0700 状态目录',
+          `引导官方 agy 登录并封存凭据至 Keychain 槽位 (${maskEmailAddress(email)})`,
+          '调用 agy usage --json 校验账号可用性与配额窗口',
+          '写入槽位索引并完成独立模式纳管'
+        ];
+
+    const renderSteps = (activeIdx, doneAll = false) => {
+      stepsPanel.innerHTML = stepLabels.map((text, idx) => {
+        const isDone = doneAll || idx < activeIdx;
+        const isRun = !doneAll && idx === activeIdx;
+        const cls = isDone ? 'is-done' : (isRun ? 'is-running' : '');
+        const icon = isDone ? '✓' : (isRun ? '⋯' : String(idx + 1));
+        return `<div class="wizard-step-row ${cls}"><span class="step-indicator">${icon}</span><span>${escapeHtml(text)}</span></div>`;
+      }).join('');
+    };
+
+    renderSteps(0);
+    setTimeout(() => renderSteps(1), 360);
+    setTimeout(() => renderSteps(2), 780);
+    setTimeout(() => renderSteps(3), 1140);
+    setTimeout(() => {
+      renderSteps(4, true);
+
+      const newPools = [
+        {
+          name: 'Gemini Models',
+          windows: [
+            { label: '7d', used: 0, cursorPct: 1, reset: 'resets 6d 23h · Dec 1 09:30' },
+            { label: '5h', used: 0, cursorPct: null, reset: 'resets 5h 00m · 14:30' }
+          ]
+        }
+      ];
+      if (plan === 'Google AI Ultra') {
+        newPools.push({
+          name: 'Claude and GPT models',
+          windows: [
+            { label: '7d', used: 0, cursorPct: 1, reset: 'resets 6d 23h · Dec 1 09:30' },
+            { label: '5h', used: 0, cursorPct: null, reset: 'resets 5h 00m · 14:30' }
+          ]
+        });
+      }
+
+      const newAcc = {
+        id: `acc-${Date.now()}`,
+        email,
+        masked: maskEmailAddress(email),
+        alias: alias || `新槽位-${state.accounts.length + 1}`,
+        plan,
+        source: isMagpie ? 'magpie' : 'keychain',
+        autoRotate,
+        active: false,
+        lastSync: 'just now',
+        pools: newPools
+      };
+
+      state.accounts.push(newAcc);
+      if (isMagpie && state.providerMode === 'standalone') {
+        toggleProviderMode();
+      }
+
+      appendLog({
+        category: '账号变更',
+        status: 'ok',
+        statusLabel: '✓ 已纳管',
+        durationMs: 1380,
+        title: `新增账号：${email}（${newAcc.alias} · ${isMagpie ? 'Magpie' : 'Keychain 槽位'}）`,
+        rawEmails: [email],
+        summary: `层级：${plan} · 智能轮换：${autoRotate ? '已开启' : '已关闭'} · 初始配额已就绪`,
+        steps: stepLabels
+      });
+
+      state.wizardRunning = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = '开始授权并模拟纳管';
+      document.getElementById('addAccountForm').reset();
+      document.getElementById('wizAutoRotate').checked = true;
+
+      renderAll();
+      showToast(`已成功纳管账号 ${formatAccountLabel(newAcc)}，总览与轮换池已同步更新`);
+    }, 1450);
+  }
+
+  function startEditAlias(accId) {
+    state.editingAliasId = accId;
+    renderAccountsManage();
+    setTimeout(() => {
+      const inp = document.getElementById(`aliasInput-${accId}`);
+      if (inp) { inp.focus({ preventScroll: true }); inp.select(); }
+    }, 30);
+  }
+
+  function cancelEditAlias() {
+    state.editingAliasId = null;
+    renderAccountsManage();
+  }
+
+  function handleAliasKey(e, accId) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveAccountAlias(accId);
+    } else if (e.key === 'Escape') {
+      cancelEditAlias();
+    }
+  }
+
+  function saveAccountAlias(accId) {
+    const acc = state.accounts.find(a => a.id === accId);
+    const inp = document.getElementById(`aliasInput-${accId}`);
+    if (!acc || !inp) return;
+    const nextAlias = inp.value.trim();
+    const prevAlias = acc.alias || '未设置';
+    acc.alias = nextAlias;
+    state.editingAliasId = null;
+
+    appendLog({
+      category: '账号变更',
+      status: 'ok',
+      statusLabel: '✓ 已更新',
+      durationMs: 65,
+      title: `修改账号别名：${acc.email}（${prevAlias} → ${nextAlias || '已清空'}）`,
+      rawEmails: [acc.email],
+      summary: '已同步至总览卡片与智能轮换候选展示'
+    });
+
+    renderAll();
+    showToast(`已更新别名：${nextAlias || '已清空'}`);
+  }
+
+  function toggleAccountRotate(accId) {
+    const acc = state.accounts.find(a => a.id === accId);
+    if (!acc) return;
+    acc.autoRotate = !acc.autoRotate;
+
+    appendLog({
+      category: '账号变更',
+      status: 'ok',
+      statusLabel: acc.autoRotate ? '✓ 已开启' : 'ℹ 已停用',
+      durationMs: 12,
+      title: `${acc.autoRotate ? '开启' : '关闭'}智能轮换：${acc.email}`,
+      rawEmails: [acc.email],
+      summary: acc.autoRotate ? '该账号将参与「智能切到额度最多」评分' : '智能选号将跳过该账号，仍支持手动点击 Switch'
+    });
+
+    renderAll();
+    showToast(acc.autoRotate ? '已加入智能轮换池' : '已从智能轮换池排除');
+  }
+
+  function refreshSingleAccount(accId) {
+    const acc = state.accounts.find(a => a.id === accId);
+    if (!acc || state.refreshingAccountId) return;
+    state.refreshingAccountId = accId;
+    renderAccountsManage();
+
+    setTimeout(() => {
+      acc.lastSync = 'just now';
+      state.refreshingAccountId = null;
+
+      appendLog({
+        category: '账号变更',
+        status: 'ok',
+        statusLabel: '✓ 已刷新',
+        durationMs: 245,
+        title: `单独刷新账号配额：${acc.email}`,
+        rawEmails: [acc.email],
+        summary: `执行 ${acc.source === 'magpie' ? 'magpie quota refresh agy-cli' : 'agy usage --json'}，窗口读数已同步至最新`
+      });
+
+      renderAll();
+      showToast(`已刷新 ${formatAccountLabel(acc)} 的配额状态`);
+    }, 450);
+  }
+
+  function refreshAllAccounts() {
+    state.accounts.forEach(a => { a.lastSync = 'just now'; });
+    appendLog({
+      category: '账号变更',
+      status: 'ok',
+      statusLabel: '✓ 全部刷新',
+      durationMs: 390,
+      title: `批量刷新 ${state.accounts.length} 个账号实时配额窗口`,
+      summary: '已同步更新 7d / 5h 用量及重置倒计时'
+    });
+    renderAll();
+    showToast(`已刷新全部 ${state.accounts.length} 个账号配额`);
+  }
+
+  function askRemoveAccount(accId) {
+    const acc = state.accounts.find(a => a.id === accId);
+    if (!acc) return;
+    if (acc.active) {
+      showToast('当前正在使用中的账号不可直接移除，请先切换到其他账号');
+      return;
+    }
+    state.confirmRemoveId = accId;
+    renderAccountsManage();
+  }
+
+  function cancelRemoveAccount() {
+    state.confirmRemoveId = null;
+    renderAccountsManage();
+  }
+
+  function confirmRemoveAccount(accId) {
+    const acc = state.accounts.find(a => a.id === accId);
+    if (!acc) return;
+    state.accounts = state.accounts.filter(a => a.id !== accId);
+    state.confirmRemoveId = null;
+
+    appendLog({
+      category: '账号变更',
+      status: 'warn',
+      statusLabel: 'ℹ 已遗忘',
+      durationMs: 48,
+      title: `已移除/遗忘账号：${acc.email}（${acc.alias || acc.plan}）`,
+      rawEmails: [acc.email],
+      summary: '已从托管槽位索引删除，本地历史对话数据库不受影响'
+    });
+
+    renderAll();
+    showToast(`已移除账号 ${formatAccountLabel(acc)}`);
+  }
+
+  // =========================================================
+  // ③ 受管终端交互
+  // =========================================================
+  function pauseAllTerminals() {
+    state.terminals.forEach(t => { t.status = 'paused'; });
+    const snapText = buildSnapshotText();
+    state.lastSnapshotText = snapText;
+
+    appendLog({
+      category: '切号恢复',
+      status: 'ok',
+      statusLabel: '⏸ 已暂停',
+      durationMs: 162,
+      title: `暂停全部 ${state.terminals.length} 个受管 agy-wrap 终端`,
+      summary: '已发送 SIGUSR1 并写入 ~/.local/state/agy-switch/last_snapshot.txt (0600)',
+      expanded: false,
+      steps: [
+        `1. 向 ${state.terminals.length} 个 agy-wrap 发送 SIGUSR1 (24ms)`,
+        '2. 通过 lsof 读取 presence/*.lock 锁定会话 UUID (96ms)',
+        '3. 原子写入 0600 恢复快照 last_snapshot.txt (42ms)'
+      ],
+      terminalRecords: state.terminals.map((t, i) => ({
+        tty: t.tty,
+        shellApp: t.shellApp,
+        cwd: t.cwd,
+        uuid: t.uuid,
+        cmd: buildTerminalResumeCommand(t, getActivePreset()),
+        durationMs: 32 + i * 6,
+        status: 'warn',
+        statusText: '⏸ 已暂停'
+      }))
+    });
+
+    renderTerminals();
+    showToast(`已发送 SIGUSR1 暂停 ${state.terminals.length} 个终端并备份快照`);
+  }
+
+  function resumeAllTerminals() {
+    const preset = getActivePreset();
+    state.terminals.forEach(t => { t.status = 'running'; });
+
+    appendLog({
+      category: '切号恢复',
+      status: 'ok',
+      statusLabel: '✓ 已恢复',
+      durationMs: 214,
+      title: `手动恢复全部 ${state.terminals.length} 个受管终端（${preset.name}）`,
+      summary: `已发送 SIGUSR2 并按「${preset.name}」原位重启各终端会话`,
+      expanded: true,
+      steps: [
+        '1. 写入 switch.state.json=idle 且递增 generation (18ms)',
+        `2. 向 ${state.terminals.length} 个 agy-wrap 发送 SIGUSR2 唤醒信号 (196ms)`
+      ],
+      terminalRecords: state.terminals.map((t, i) => ({
+        tty: t.tty,
+        shellApp: t.shellApp,
+        cwd: t.cwd,
+        uuid: t.uuid,
+        cmd: buildTerminalResumeCommand(t, preset),
+        durationMs: 45 + i * 7,
+        status: 'ok',
+        statusText: '✓ 已恢复'
+      }))
+    });
+
+    renderTerminals();
+    showToast(`已按「${preset.name}」原位恢复全部 ${state.terminals.length} 个终端`);
+  }
+
+  function toggleSingleTerminal(termId) {
+    const term = state.terminals.find(t => t.id === termId);
+    if (!term) return;
+    const preset = getActivePreset();
+    const nextPaused = term.status === 'running';
+    term.status = nextPaused ? 'paused' : 'running';
+
+    appendLog({
+      category: '切号恢复',
+      status: 'ok',
+      statusLabel: nextPaused ? '⏸ 单终端暂停' : '✓ 单终端恢复',
+      durationMs: 58,
+      title: `${nextPaused ? '暂停' : '恢复'}受管终端 ${term.tty} (${term.cwd})`,
+      summary: `会话 ${term.uuid.slice(0, 8)}… · 预设：${preset.name}`,
+      terminalRecords: [{
+        tty: term.tty,
+        shellApp: term.shellApp,
+        cwd: term.cwd,
+        uuid: term.uuid,
+        cmd: buildTerminalResumeCommand(term, preset),
+        durationMs: 58,
+        status: nextPaused ? 'warn' : 'ok',
+        statusText: nextPaused ? '⏸ 已暂停' : '✓ 已恢复'
+      }]
+    });
+
+    renderTerminals();
+    showToast(`${term.tty} 已${nextPaused ? '暂停并记住会话 ID' : '原位恢复'}`);
+  }
+
+  function generateSnapshot() {
+    const text = buildSnapshotText();
+    state.lastSnapshotText = text;
+    state.snapshotDrawerOpen = true;
+    document.getElementById('snapshotPreviewContent').textContent = text;
+    document.getElementById('snapshotPreviewDrawer').classList.add('is-open');
+    copyRawText(text, `已生成 ${state.terminals.length} 个终端恢复快照并复制到剪贴板`);
+
+    appendLog({
+      category: '切号恢复',
+      status: 'ok',
+      statusLabel: '📸 已生成快照',
+      durationMs: 41,
+      title: `生成恢复快照 last_snapshot.txt（${state.terminals.length} 个终端）`,
+      summary: `当前默认预设：${getActivePreset().name} · 文件权限 0600`
+    });
+  }
+
+  function quickGenerateSnapshot() {
+    closeFloatingMenus();
+    switchTab('terminals');
+    generateSnapshot();
+  }
+
+  function copyCurrentSnapshot() {
+    const text = state.lastSnapshotText || buildSnapshotText();
+    copyRawText(text, '已复制全部快照命令到剪贴板');
+  }
+
+  function closeSnapshotDrawer() {
+    state.snapshotDrawerOpen = false;
+    document.getElementById('snapshotPreviewDrawer').classList.remove('is-open');
+  }
+
+  function copyTerminalCommand(btn, termId) {
+    const term = state.terminals.find(t => t.id === termId);
+    if (!term) return;
+    const cmd = buildTerminalResumeCommand(term, getActivePreset());
+    copyRawText(cmd, '已复制终端恢复命令到剪贴板');
+    markCopiedBtn(btn);
+  }
+
+  // =========================================================
+  // ④ 恢复预设 & 配套命令库交互
+  // =========================================================
+  function setDefaultPreset(presetId) {
+    const prev = getActivePreset();
+    state.defaultPresetId = presetId;
+    const preset = getActivePreset();
+    renderPresets();
+    renderTerminals();
+    updateNavBadges();
+
+    appendLog({
+      category: '账号变更',
+      status: 'ok',
+      statusLabel: '✓ 预设变更',
+      durationMs: 19,
+      title: `切换默认恢复预设：「${prev.name}」 → 「${preset.name}」`,
+      summary: `命令模板：${preset.template} · 已实时刷新 ${state.terminals.length} 个受管终端的恢复指令`,
+      terminalRecords: state.terminals.map(t => ({
+        tty: t.tty,
+        shellApp: t.shellApp,
+        cwd: t.cwd,
+        uuid: t.uuid,
+        cmd: buildTerminalResumeCommand(t, preset),
+        durationMs: 4,
+        status: 'ok',
+        statusText: '↻ 命令已同步'
+      }))
+    });
+
+    showToast(`默认恢复预设已切换为「${preset.name}」，终端命令与日志已联动更新`);
+  }
+
+  function deleteCustomPreset(presetId) {
+    const target = state.presets.find(p => p.id === presetId);
+    state.presets = state.presets.filter(p => p.id !== presetId);
+    if (target) {
+      appendLog({
+        category: '账号变更',
+        status: 'warn',
+        statusLabel: 'ℹ 删除预设',
+        durationMs: 11,
+        title: `删除自定义恢复预设：「${target.name}」`,
+        summary: `原模板：${target.template}`
+      });
+    }
+    renderPresets();
+    showToast('已删除自定义预设');
+  }
+
+  function toggleCustomPresetForm(open) {
+    state.customFormOpen = typeof open === 'boolean' ? open : !state.customFormOpen;
+    const form = document.getElementById('customPresetForm');
+    const trigger = document.getElementById('btnOpenCustomForm');
+    form.classList.toggle('is-open', state.customFormOpen);
+    trigger.style.display = state.customFormOpen ? 'none' : 'flex';
+    if (state.customFormOpen) {
+      setTimeout(() => {
+        document.getElementById('cpName').focus({ preventScroll: true });
+        form.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, 60);
+    }
+  }
+
+  function updateCustomCmdPreview() {
+    const raw = document.getElementById('cpFlags').value.trim();
+    const preview = !raw
+      ? 'agy --conversation {id}'
+      : (raw.includes('{id}') ? raw : `agy --conversation {id} ${raw}`);
+    document.getElementById('cpPreview').textContent = `预览：${preview}`;
+  }
+
+  function submitCustomPreset(event) {
+    event.preventDefault();
+    const form = event.target;
+    const name = document.getElementById('cpName').value.trim();
+    const rawFlags = document.getElementById('cpFlags').value.trim();
+    const desc = document.getElementById('cpDesc').value.trim();
+    const risk = document.getElementById('cpRisk').value;
+    if (!name || !rawFlags || !desc) return;
+
+    const template = rawFlags.includes('{id}') ? rawFlags : `agy --conversation {id} ${rawFlags}`;
+    const riskLabelMap = {
+      safe: '自定义安全',
+      balanced: '自定义预设',
+      danger: '自定义高风险'
+    };
+
+    const newId = `preset-custom-${Date.now()}`;
+    state.presets.push({
+      id: newId,
+      name,
+      template,
+      flags: rawFlags.includes('{id}') ? '' : rawFlags,
+      mode: 'fixed',
+      risk,
+      riskLabel: riskLabelMap[risk] || '自定义',
+      desc,
+      boundaries: ['自定义恢复参数', `模板: ${rawFlags}`],
+      builtin: false
+    });
+
+    const makeDefault = (event.submitter && event.submitter.dataset.setDefault) !== '0';
+    if (makeDefault) {
+      state.defaultPresetId = newId;
+    }
+
+    form.reset();
+    updateCustomCmdPreview();
+    toggleCustomPresetForm(false);
+    renderPresets();
+    renderTerminals();
+    updateNavBadges();
+
+    appendLog({
+      category: '账号变更',
+      status: 'ok',
+      statusLabel: makeDefault ? '✓ 新建并启用' : '✓ 新建预设',
+      durationMs: 22,
+      title: `${makeDefault ? '创建并设为默认' : '保存'}自定义预设：「${name}」`,
+      summary: `模板：${template} · 说明：${desc}`
+    });
+
+    showToast(makeDefault
+      ? `已创建「${name}」并设为当前默认，终端命令已同步`
+      : `已保存自定义预设「${name}」`);
+  }
+
+  function setCmdCategory(cat) {
+    state.cmdCategory = cat;
+    renderCommandLibrary();
+  }
+
+  function onCmdSearchInput(val) {
+    state.cmdSearch = val;
+    renderCommandLibrary();
+  }
+
+  function scrollToCommandLibrary() {
+    const el = document.getElementById('cmdLibraryAnchor');
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function copyLibraryCommand(btn, cmdId) {
+    const item = state.commandLibrary.find(c => c.id === cmdId);
+    if (!item) return;
+    copyRawText(item.cmd, `已复制命令：${item.cmd}`);
+    markCopiedBtn(btn);
+  }
+
+  // =========================================================
+  // ⑤ 日志筛选、展开与复制脱敏日志
+  // =========================================================
+  function setLogFilter(type) {
+    state.logFilter = type;
+    renderLogs();
+  }
+
+  function toggleLogExpand(logId) {
+    const log = state.logs.find(l => l.id === logId);
+    if (!log) return;
+    log.expanded = !log.expanded;
+    renderLogs();
+  }
+
+  function toggleExpandAllLogs() {
+    const visible = state.logs.filter(l => state.logFilter === '全部' || l.category === state.logFilter);
+    const anyCollapsed = visible.some(l => !l.expanded && ((l.steps && l.steps.length) || (l.terminalRecords && l.terminalRecords.length)));
+    visible.forEach(l => { l.expanded = anyCollapsed; });
+    renderLogs();
+  }
+
+  function sanitizeTextForExport(text) {
+    return String(text || '')
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, m => maskEmailAddress(m))
+      .replace(/\/Users\/[^/\s]+/g, '~');
+  }
+
+  function copyDesensitizedLogs() {
+    const visible = state.logs.filter(l => state.logFilter === '全部' || l.category === state.logFilter);
+    const lines = [
+      `# agy-keep 脱敏执行日志导出（共 ${visible.length} 条 · 筛选：${state.logFilter}）`,
+      `# 导出时间：${nowTimeStr()} · 已自动脱敏全部邮箱与本机用户路径`,
+      ''
+    ];
+    for (const log of visible) {
+      const dur = log.durationMs !== null ? ` (${log.durationMs}ms)` : '';
+      lines.push(`[${log.time}] [${log.category}] [${log.statusLabel}]${dur} ${sanitizeTextForExport(log.title)}`);
+      if (log.summary) lines.push(`  摘要: ${sanitizeTextForExport(log.summary)}`);
+      for (const s of (log.steps || [])) {
+        lines.push(`  - ${sanitizeTextForExport(s)}`);
+      }
+      for (const tr of (log.terminalRecords || [])) {
+        lines.push(`  * ${tr.tty}(${tr.shellApp}) ${tr.cwd} | UUID=${tr.uuid} | ${tr.statusText} (${tr.durationMs}ms)`);
+        lines.push(`    $ ${tr.cmd}`);
+      }
+      lines.push('');
+    }
+    copyRawText(lines.join('\n'), `已复制 ${visible.length} 条脱敏执行日志到剪贴板`);
+  }
+
+  // =========================================================
+  // 共用剪贴板、设置、浮层菜单
+  // =========================================================
+  function markCopiedBtn(btn) {
+    btn.classList.add('is-copied');
+    btn.textContent = '✓ 已复制';
+    setTimeout(() => {
+      btn.classList.remove('is-copied');
+      btn.textContent = '复制';
+    }, 1500);
+  }
+
+  function copyRawText(text, successMsg) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => showToast(successMsg)).catch(() => showToast(successMsg));
+    } else {
+      showToast(successMsg);
+    }
+  }
+
+  function toggleSettings(force) {
+    state.settingsOpen = typeof force === 'boolean' ? force : !state.settingsOpen;
+    if (state.settingsOpen) state.plusOpen = false;
+    document.getElementById('settingsDrawer').classList.toggle('is-open', state.settingsOpen);
+    document.getElementById('btnGear').classList.toggle('is-active', state.settingsOpen);
+    document.getElementById('plusPopover').classList.remove('is-open');
+    document.getElementById('btnPlus').classList.remove('is-active');
+  }
+
+  function togglePlusMenu(force) {
+    state.plusOpen = typeof force === 'boolean' ? force : !state.plusOpen;
+    if (state.plusOpen) state.settingsOpen = false;
+    document.getElementById('plusPopover').classList.toggle('is-open', state.plusOpen);
+    document.getElementById('btnPlus').classList.toggle('is-active', state.plusOpen);
+    document.getElementById('settingsDrawer').classList.remove('is-open');
+    document.getElementById('btnGear').classList.remove('is-active');
+  }
+
+  function closeFloatingMenus() {
+    state.plusOpen = false;
+    document.getElementById('plusPopover').classList.remove('is-open');
+    document.getElementById('btnPlus').classList.remove('is-active');
+  }
+
+  function quickAddPreset() {
+    closeFloatingMenus();
+    toggleSettings(false);
+    switchTab('commands');
+    toggleCustomPresetForm(true);
+  }
+
+  document.addEventListener('click', (e) => {
+    const plusPop = document.getElementById('plusPopover');
+    const btnPlus = document.getElementById('btnPlus');
+    if (state.plusOpen && !plusPop.contains(e.target) && !btnPlus.contains(e.target)) {
+      closeFloatingMenus();
+    }
+  });
+
+  // 初始化渲染与 URL Hash 快捷预览 (#tab=overview|accounts|terminals|commands|logs&mode=desktop|popover)
+  renderAll();
+  (function applyUrlPreviewParams() {
+    const rawHash = window.location.hash.replace(/^#/, '');
+    if (!rawHash) return;
+    const params = new URLSearchParams(rawHash);
+    const tab = params.get('tab');
+    const mode = params.get('mode');
+    if (tab && ['overview', 'accounts', 'terminals', 'commands', 'logs'].includes(tab)) {
+      switchTab(tab, false);
+    }
+    if (mode && ['popover', 'desktop'].includes(mode)) {
+      setViewMode(mode);
+    }
+  })();
+</script>
+</body>
+</html>

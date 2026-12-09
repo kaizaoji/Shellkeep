@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-labelledby="title">
+  <title id="title">agy-keep macOS app icon</title>
+  <defs>
+    <linearGradient id="icon-bg" x1="120" y1="900" x2="904" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#102352"/>
+      <stop offset="50%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="icon-rim" x1="200" y1="100" x2="824" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#93C5FD" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+    </linearGradient>
+    <linearGradient id="pillar-left" x1="0" y1="48" x2="0" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DCE8FF"/>
+    </linearGradient>
+    <linearGradient id="pillar-right" x1="0" y1="28" x2="0" y2="208" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EBF2FF"/>
+    </linearGradient>
+    <linearGradient id="core-cyan" x1="104" y1="104" x2="152" y2="152" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BAE6FD"/>
+      <stop offset="45%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#icon-bg)"/>
+  <rect x="102" y="102" width="820" height="820" rx="184" fill="none" stroke="url(#icon-rim)" stroke-width="3"/>
+  <g id="symbol" transform="translate(204.8, 204.8) scale(2.4)">
+    <path fill="url(#pillar-left)" d="M 68 48 H 100 A 12 12 0 0 1 112 60 V 76.15 A 10 10 0 0 1 106.48 85.09 A 48 48 0 0 0 106.48 170.91 A 10 10 0 0 1 112 179.85 V 216 A 12 12 0 0 1 100 228 H 68 A 36 36 0 0 1 32 192 V 84 A 36 36 0 0 1 68 48 Z"/>
+    <path fill="url(#pillar-right)" d="M 188 208 H 156 A 12 12 0 0 1 144 196 V 179.85 A 10 10 0 0 1 149.52 170.91 A 48 48 0 0 0 149.52 85.09 A 10 10 0 0 1 144 76.15 V 40 A 12 12 0 0 1 156 28 H 188 A 36 36 0 0 1 224 64 V 172 A 36 36 0 0 1 188 208 Z"/>
+    <circle cx="128" cy="128" r="24" fill="url(#core-cyan)"/>
+  </g>
+</svg>

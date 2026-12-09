@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">agy-keep symbol (monochrome)</title>
+  <path fill="#000000" d="M 68 48 H 100 A 12 12 0 0 1 112 60 V 76.15 A 10 10 0 0 1 106.48 85.09 A 48 48 0 0 0 106.48 170.91 A 10 10 0 0 1 112 179.85 V 216 A 12 12 0 0 1 100 228 H 68 A 36 36 0 0 1 32 192 V 84 A 36 36 0 0 1 68 48 Z"/>
+  <path fill="#000000" d="M 188 208 H 156 A 12 12 0 0 1 144 196 V 179.85 A 10 10 0 0 1 149.52 170.91 A 48 48 0 0 0 149.52 85.09 A 10 10 0 0 1 144 76.15 V 40 A 12 12 0 0 1 156 28 H 188 A 36 36 0 0 1 224 64 V 172 A 36 36 0 0 1 188 208 Z"/>
+  <circle cx="128" cy="128" r="24" fill="#000000"/>
+</svg>

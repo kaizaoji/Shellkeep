@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1220 256" width="1220" height="256" role="img" aria-labelledby="t"><title id="t">agy-keep 横版组合标</title>
+<g transform="translate(-24 -26) scale(1.2)"><path fill="#2A2C33" d="M64 72 A24 24 0 0 1 112 72 V184 A24 24 0 0 1 64 184 Z"/>
+<path fill="#F2A516" d="M144 72 A24 24 0 0 1 192 72 V208 L168 184 L144 208 Z"/></g>
+<g stroke="#2A2C33" fill="none" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="348" cy="140" r="48"/><path d="M396 92 V188"/>
+  <circle cx="476" cy="140" r="48"/><path d="M524 92 V196 A40 40 0 0 1 484 236 H462"/>
+  <path d="M552 92 V140 A48 48 0 0 0 648 140 M648 92 V196 A40 40 0 0 1 608 236 H586"/>
+  <path d="M680 140 H708"/>
+  <path d="M740 44 V188 M796 92 L740 148 M762 126 L824 188"/>
+  <path d="M852 140 H948 A48 48 0 1 0 934 174"/>
+  <path d="M980 140 H1076 A48 48 0 1 0 1062 174"/>
+  <circle cx="1152" cy="140" r="48"/><path d="M1104 92 V236"/>
+</g></svg>

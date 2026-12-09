@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1220 256" width="1220" height="256" role="img" aria-labelledby="t"><title id="t">agy-keep 横版组合标</title>
+  <g transform="translate(-12 -12) scale(1.1)"><g fill="#FF6B4A">
+    <rect x="70" y="176" width="18" height="44" rx="9"/>
+    <rect x="100" y="180" width="18" height="40" rx="9"/>
+    <rect x="48" y="124" width="124" height="66" rx="33"/>
+    <rect x="66" y="92" width="14" height="44" rx="7"/>
+    <rect x="96" y="86" width="14" height="48" rx="7"/>
+    <circle cx="73" cy="88" r="17"/>
+    <circle cx="103" cy="82" r="17"/>
+    <rect x="44" y="140" width="30" height="18" rx="9"/>
+    <path d="M14.7 129.2 A22 30 0 1 1 14.7 144.8 L32 137 Z"/>
+  </g>
+  <rect x="116" y="44" width="124" height="140" rx="30" fill="#22304A"/>
+  <rect x="182" y="96" width="22" height="38" rx="6" fill="#FF6B4A"/>
+  <circle cx="70" cy="88" r="6.5" fill="#22304A"/>
+  <circle cx="100" cy="82" r="6.5" fill="#22304A"/></g>
+  <g fill="none" stroke="#22304A" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="348" cy="140" r="48"/><path d="M396 92 V188"/>
+    <circle cx="476" cy="140" r="48"/><path d="M524 92 V196 A40 40 0 0 1 484 236 H462"/>
+    <path d="M552 92 V140 A48 48 0 0 0 648 140 M648 92 V196 A40 40 0 0 1 608 236 H586"/>
+    <path d="M740 44 V188 M796 92 L740 148 M762 126 L824 188"/>
+    <path d="M852 140 H948 A48 48 0 1 0 934 174"/>
+    <path d="M980 140 H1076 A48 48 0 1 0 1062 174"/>
+    <circle cx="1152" cy="140" r="48"/><path d="M1104 92 V236"/>
+  </g>
+  <path d="M678 140 H710" stroke="#FF6B4A" stroke-width="18" stroke-linecap="round"/>
+</svg>

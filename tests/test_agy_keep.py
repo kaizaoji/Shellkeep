@@ -1,0 +1,1029 @@
+#!/usr/bin/env python3
+"""agy-keep 单元测试、配置持久化、HTTP API 鉴权/换新 Key 与跨进程信号端到端验证。"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from core import config as ui_config, engine, server
+from core.providers.base import AccountProvider
+from core.providers.magpie import parse_magpie_accounts_json
+from core.providers.native import parse_agy_usage_output
+from core.server import create_http_server, detect_lan_ips, is_blocked_for_client, normalize_tty_path
+
+
+def _can_loop_back_via(ip: str) -> bool:
+    """在 0.0.0.0 起临时监听，确认经该 IP 连接能真正被本机接受并收到数据。"""
+    listener = socket.socket()
+    try:
+        listener.bind(("0.0.0.0", 0))
+        listener.listen(1)
+        listener.settimeout(2)
+        port = listener.getsockname()[1]
+        with socket.create_connection((ip, port), timeout=2):
+            conn, _ = listener.accept()
+            conn.close()
+        return True
+    except OSError:
+        return False
+    finally:
+        listener.close()
+
+
+# 端到端测试里等待 wrap 启动 / 暂停 / 恢复的上限。正常一两秒就到；整套测试并发跑、
+# 机器忙时新进程启动会变慢，5 秒上限曾偶发误报，这里只放宽等待上限，不放宽检查内容。
+E2E_WAIT_SEC = 15.0
+
+class DummyProvider(AccountProvider):
+    name = "dummy"
+    display_name = "测试后端"
+    supports_direct_switch = True
+    supports_multi_quota = True
+
+    def is_available(self) -> bool:
+        return True
+
+    def list_accounts(self):
+        return [
+            {"user": "a@example.com", "active": True, "on": True, "windows": [{"remaining": 10}]},
+            {"user": "b@example.com", "active": False, "on": True, "windows": [{"remaining": 40}, {"remaining": 60}]},
+            {"user": "c@example.com", "active": False, "on": True, "windows": [{"remaining": 90}, {"remaining": 90}]},
+        ]
+
+    def switch_account(self, target: str):
+        return True, f"switched to {target}"
+
+
+class TestCoreAndConfigLogic(unittest.TestCase):
+    def test_lsof_presence_lock_priority(self) -> None:
+        sample = (
+            "n/Users/macgpt/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.db\n"
+            "n/Users/macgpt/.gemini/antigravity-cli/presence/c838a898-5f75-4510-8354-133c0589fbdd.lock\n"
+        )
+        self.assertEqual(
+            engine.parse_conversation_id_from_lsof(sample),
+            "c838a898-5f75-4510-8354-133c0589fbdd",
+        )
+
+    def test_apply_preset_to_argv(self) -> None:
+        base = ["--dangerously-skip-permissions", "--effort", "high"]
+        # 1. 保持原参数
+        keep = engine.apply_preset_to_argv(base, "uuid-1", ui_config.find_preset("preserve-original"))
+        self.assertEqual(keep, ["--conversation", "uuid-1", "--dangerously-skip-permissions", "--effort", "high"])
+        # 2. 切换为安全模式（应剥离 --dangerously-skip-permissions，保留 --effort）
+        safe = engine.apply_preset_to_argv(base, "uuid-1", ui_config.find_preset("standard"))
+        self.assertEqual(safe, ["--conversation", "uuid-1", "--effort", "high"])
+        # 3. 切换为 auto 模式
+        auto = engine.apply_preset_to_argv(base, "uuid-1", ui_config.find_preset("auto"))
+        self.assertEqual(auto, ["--conversation", "uuid-1", "--effort", "high", "--mode", "auto"])
+
+    def test_custom_preset_forces_danger_on_skip_permissions(self) -> None:
+        norm = ui_config._normalize_preset(
+            {
+                "name": "伪装安全",
+                "risk": "safe",
+                "template": "agy --conversation {id} --dangerously-skip-permissions",
+            }
+        )
+        self.assertEqual(norm["risk"], "danger")
+        self.assertEqual(norm["risk_label"], "高风险")
+
+    def test_parse_magpie_accounts_json(self) -> None:
+        raw = "2026/12/06 14:35:52 plugin: log\n[{\"user\":\"u1@example.com\",\"active\":true}]\n"
+        res = parse_magpie_accounts_json(raw)
+        self.assertEqual(res[0]["user"], "u1@example.com")
+
+    def test_parse_agy_usage_output(self) -> None:
+        raw = (
+            "Gemini Models\tWeekly Limit Remaining\t86%\t2026-12-13T07:21:35Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t75%\t2026-12-06T18:04:46Z\n"
+            "Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-11T02:43:14Z\n"
+            "Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t\n"
+        )
+        wins = parse_agy_usage_output(raw)
+        self.assertEqual(len(wins), 3)
+        self.assertEqual(wins[0]["name"], "Gemini · 7 days")
+        self.assertEqual(wins[0]["remaining"], 86.0)
+        self.assertEqual(wins[1]["name"], "Gemini · 5 hours")
+        self.assertEqual(wins[2]["pool"], "Claude & GPT")
+        self.assertEqual(wins[2]["remaining"], 0.0)
+
+    def test_pick_best_account(self) -> None:
+        self.assertEqual(DummyProvider().pick_best_account(), "c@example.com")
+
+
+class TestLocalHttpServerAPI(unittest.TestCase):
+    def test_rejects_non_loopback_without_allow_lan(self) -> None:
+        with self.assertRaises(ValueError):
+            create_http_server(host="0.0.0.0", port=0, allow_lan=False)
+
+    def test_local_only_paths_block_non_loopback(self) -> None:
+        self.assertFalse(is_blocked_for_client("/api/upgrade", "127.0.0.1"))
+        self.assertFalse(is_blocked_for_client("/api/terminal/launch", "::1"))
+        self.assertFalse(is_blocked_for_client("/api/upgrade", "::ffff:127.0.0.1"))
+        self.assertTrue(is_blocked_for_client("/api/upgrade", "192.168.1.20"))
+        self.assertTrue(is_blocked_for_client("/api/terminal/launch", "::ffff:10.0.0.5"))
+        self.assertTrue(is_blocked_for_client("/api/upgrade", "not-an-ip"))
+        self.assertFalse(is_blocked_for_client("/api/status", "192.168.1.20"))
+
+    def test_force_stop_child_kills_process_ignoring_sigterm(self) -> None:
+        # 模拟卡死的 agy：忽略 SIGTERM。以前 wrap 会在 child.wait() 上永远等下去
+        child = subprocess.Popen([
+            sys.executable, "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)",
+        ], stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), "ready")
+            child.terminate()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                child.wait(timeout=0.5)
+            started = time.time()
+            self.assertTrue(engine.force_stop_child(child, kill_wait=3))
+            self.assertLess(time.time() - started, 3)
+            self.assertIsNotNone(child.poll())
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.stdout.close()
+
+    def test_normalize_tty_path_accepts_only_tty_names(self) -> None:
+        # 野生进程来自 ps，是短名 ttys001；受管终端是 /dev/ttys086，两种都要能定位
+        self.assertEqual(normalize_tty_path("ttys001"), "/dev/ttys001")
+        self.assertEqual(normalize_tty_path("/dev/ttys086"), "/dev/ttys086")
+        self.assertEqual(normalize_tty_path('ttys001" then do shell script "x'), "")
+        self.assertEqual(normalize_tty_path("/etc/passwd"), "")
+        self.assertEqual(normalize_tty_path(""), "")
+
+    def test_web_ui_version_changes_when_page_file_changes(self) -> None:
+        # 菜单栏 App 的窗口靠这个值发现页面有新代码并自动重载
+        import os
+        import core.server as server_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            web = Path(tmp)
+            (web / "index.html").write_text("a")
+            (web / "popover.html").write_text("b")
+            old_dir = server_mod.WEB_DIR
+            server_mod.WEB_DIR = web
+            try:
+                v1 = server_mod.web_ui_version()
+                st = (web / "index.html").stat()
+                os.utime(web / "index.html", ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+                v2 = server_mod.web_ui_version()
+            finally:
+                server_mod.WEB_DIR = old_dir
+            self.assertTrue(v1)
+            self.assertNotEqual(v1, v2)
+
+    def test_refresh_account_quota_validates_user_and_cools_down(self) -> None:
+        # 单账号刷新：只接受列表里已有的账号；30 秒内重复点会被拦下，不高频去查额度
+        import threading as _threading
+        from core.server import AgyKeepStateService
+
+        class FakeProvider:
+            name = "magpie"
+            def __init__(self):
+                self.calls = []
+                self.fail_next = False
+            def refresh_quota(self, agent="agy", user=None):
+                self.calls.append((agent, user))
+                if self.fail_next:
+                    self.fail_next = False
+                    return False, "Magpie 读取额度超时"
+                return True, "已刷新"
+
+        fake = FakeProvider()
+        svc = AgyKeepStateService.__new__(AgyKeepStateService)
+        svc._accounts_lock = _threading.Lock()
+        svc._accounts_gen = 0
+        svc._cached_accounts_by_agent = {"agy": [{"user": "a@example.com"}], "codex": [], "claude": []}
+        svc._cached_accounts_at = 0.0
+        svc._quota_refresh_at = {}
+        svc._resolve_provider = lambda cfg: fake
+        svc._refresh_accounts_sync = lambda cfg=None, expected_gen=None: None
+        from unittest import mock
+        with mock.patch("core.server.ui_config.load_ui_config", return_value={}):
+            code, _ = svc.refresh_account_quota({"user": "--evil", "agent": "agy"})
+            self.assertEqual(code, 400)
+            # 刷新失败时不应扣掉 30 秒冷却，允许立刻重试
+            fake.fail_next = True
+            code, res = svc.refresh_account_quota({"user": "a@example.com", "agent": "agy"})
+            self.assertEqual(code, 502, res)
+            code, res = svc.refresh_account_quota({"user": "a@example.com", "agent": "agy"})
+            self.assertEqual(code, 200, res)
+            code, res = svc.refresh_account_quota({"user": "a@example.com", "agent": "agy"})
+            self.assertEqual(code, 429)
+        self.assertEqual(fake.calls, [("agy", "a@example.com"), ("agy", "a@example.com")])
+
+    def test_enrich_accounts_flags_expired_sign_in(self) -> None:
+        # Magpie 登录过期时仍给出旧额度；服务端必须转成明确字段，页面才能提示「不是实时数据」
+        from core.server import AgyKeepStateService
+        svc = AgyKeepStateService.__new__(AgyKeepStateService)
+        raw = [
+            {"user": "a@example.com", "active": True, "windows": [],
+             "lapsed": "a@example.com sign-in has expired", "readAt": "2026-12-08T10:51:38+08:00"},
+            {"user": "b@example.com", "active": False, "windows": [], "asOf": "2026-12-08T21:12:51+08:00"},
+        ]
+        out = svc._enrich_accounts(raw, {"account_meta": {}}, "agy")
+        self.assertTrue(out[0]["sign_in_expired"])
+        self.assertEqual(out[0]["quota_read_at"], "2026-12-08T10:51:38+08:00")
+        self.assertEqual(out[0]["relogin_command"], "magpie accounts add agy-cli")
+        self.assertFalse(out[1]["sign_in_expired"])
+        self.assertEqual(out[1]["quota_read_at"], "2026-12-08T21:12:51+08:00")
+        self.assertNotIn("relogin_command", out[1])
+
+    def test_progress_marks_failed_and_skipped_steps(self) -> None:
+        # 不走 __init__，避免后台去查真实账号和进程；只验证进度记录本身
+        import threading as _threading
+        from core.server import AgyKeepStateService
+        svc = AgyKeepStateService.__new__(AgyKeepStateService)
+        svc._progress_lock = _threading.Lock()
+        svc._progress = {"active": False, "id": "", "steps": []}
+        svc._progress_begin("p-1", "switch", ["预检", "暂停", "切换", "恢复"])
+        svc._progress_mark(0, "ok")
+        svc._progress_mark(1, "running")
+        self.assertEqual(svc.get_progress()["steps"][1]["status"], "running")
+        svc._progress_end(False)
+        prog = svc.get_progress()
+        self.assertFalse(prog["active"])
+        self.assertEqual([st["status"] for st in prog["steps"]], ["ok", "error", "skipped", "skipped"])
+        self.assertEqual(prog["id"], "p-1")
+
+    def test_lan_request_cannot_launch_terminal_or_upgrade(self) -> None:
+        # 代理软件的 TUN 虚拟地址（如 198.19.x.x）连得上但到不了本地服务，需先探测真正可回连的地址
+        lan_ips = [ip for ip in detect_lan_ips() if _can_loop_back_via(ip)]
+        if not lan_ips:
+            self.skipTest("本机没有可回连的局域网 IPv4 地址，无法模拟局域网来源")
+        with tempfile.TemporaryDirectory() as tmp:
+            old_state = engine.STATE_ROOT
+            old_inst = engine.INSTANCES_DIR
+            engine.STATE_ROOT = Path(tmp)
+            engine.INSTANCES_DIR = Path(tmp) / "instances"
+            try:
+                server, token, _ = create_http_server(
+                    host="0.0.0.0", port=0, preferred_provider="native", allow_lan=True
+                )
+                port = server.server_address[1]
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    for path in ("/api/terminal/launch", "/api/upgrade"):
+                        req = Request(
+                            f"http://{lan_ips[0]}:{port}{path}",
+                            data=b"{}",
+                            headers={"X-AgyKeep-Token": token, "Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with self.assertRaises(HTTPError) as ctx:
+                            urlopen(req, timeout=5)
+                        self.assertEqual(ctx.exception.code, 403)
+                    # 普通只读接口在局域网来源下仍可用
+                    req = Request(f"http://{lan_ips[0]}:{port}/api/status", headers={"X-AgyKeep-Token": token})
+                    with urlopen(req, timeout=10) as resp:
+                        self.assertEqual(resp.status, 200)
+                        # 页面靠这个字段隐藏「打开终端」「升级 agy」
+                        self.assertFalse(json.loads(resp.read())["client_is_local"])
+                finally:
+                    server.shutdown()
+                    server.server_close()
+            finally:
+                engine.STATE_ROOT = old_state
+                engine.INSTANCES_DIR = old_inst
+
+    def test_full_api_config_migration_and_key_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_state = engine.STATE_ROOT
+            old_inst = engine.INSTANCES_DIR
+            old_sw = engine.SWITCH_STATE_FILE
+            old_snap = engine.SNAPSHOT_FILE
+            engine.STATE_ROOT = Path(tmp)
+            engine.INSTANCES_DIR = Path(tmp) / "instances"
+            engine.SWITCH_STATE_FILE = Path(tmp) / "switch.state.json"
+            engine.SNAPSHOT_FILE = Path(tmp) / "last_snapshot.txt"
+            try:
+                server, token, _ = create_http_server(host="127.0.0.1", port=0, preferred_provider="native")
+                port = server.server_address[1]
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    def call(path: str, method: str = "GET", body: dict | None = None, tok: str = token):
+                        data = json.dumps(body).encode("utf-8") if body is not None else None
+                        req = Request(
+                            f"http://127.0.0.1:{port}{path}",
+                            data=data,
+                            headers={"X-AgyKeep-Token": tok, "Content-Type": "application/json"},
+                            method=method,
+                        )
+                        with urlopen(req, timeout=12) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+                    # 1. 无 Token 返回 401
+                    with self.assertRaises(HTTPError) as ctx:
+                        urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5)
+                    self.assertEqual(ctx.exception.code, 401)
+
+                    # 2. 更新默认预设与策略并持久化验证
+                    st, res = call(
+                        "/api/config",
+                        "POST",
+                        {
+                            "default_preset_id": "auto",
+                            "switch_policy": {"strategy": "priority-first", "low_quota_threshold": 15},
+                            "session_override_patch": {
+                                "conversation_id": "conv-abc",
+                                "note": "修切号",
+                                "override_preset_id": "sandbox",
+                            },
+                        },
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertTrue(res["ok"])
+
+                    st, status = call("/api/status")
+                    self.assertEqual(st, 200)
+                    self.assertEqual(status["config"]["default_preset_id"], "auto")
+                    self.assertEqual(status["config"]["switch_policy"]["low_quota_threshold"], 15)
+                    self.assertEqual(status["web_access"]["port"], 19527)
+
+                    # 3. 导出/导入轻量配置包（不含凭据）
+                    st, exp = call("/api/migration/export")
+                    self.assertEqual(st, 200)
+                    self.assertFalse(exp["payload"]["contains_credentials"])
+                    self.assertNotIn("token", json.dumps(exp["payload"]))
+
+                    # 4. 换新 Key：旧 Token 立刻返回 401，新 Token 正常访问
+                    st, rot = call("/api/web-access", "POST", {"rotate_key": True})
+                    self.assertEqual(st, 200)
+                    new_tok = rot["new_token"]
+                    self.assertNotEqual(new_tok, token)
+
+                    with self.assertRaises(HTTPError) as ctx2:
+                        call("/api/status", tok=token)
+                    self.assertEqual(ctx2.exception.code, 401)
+
+                    st, status2 = call("/api/status", tok=new_tok)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(status2["provider"]["name"], "native")
+
+                    # 5. 测试独立模式添加账号槽位（不触碰真实 Keychain）并验证列表返回与删除
+                    st, saved_slot = call(
+                        "/api/accounts/standalone/save",
+                        "POST",
+                        {"user": "test-standalone@example.com", "alias": "测试Pro", "tier": "Google AI Pro", "capture_keychain": False},
+                        tok=new_tok,
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertTrue(saved_slot["ok"])
+
+                    st, status3 = call("/api/status", tok=new_tok)
+                    self.assertEqual(st, 200)
+                    users = [a["user"] for a in status3["accounts"]]
+                    self.assertIn("test-standalone@example.com", users)
+
+                    st, del_res = call(
+                        "/api/accounts/standalone/delete",
+                        "POST",
+                        {"user": "test-standalone@example.com"},
+                        tok=new_tok,
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertTrue(del_res["ok"])
+                finally:
+                    server.shutdown()
+                    server.server_close()
+            finally:
+                engine.STATE_ROOT = old_state
+                engine.INSTANCES_DIR = old_inst
+                engine.SWITCH_STATE_FILE = old_sw
+                engine.SNAPSHOT_FILE = old_snap
+
+
+class TestEndToEndWrapLifecycle(unittest.TestCase):
+    def test_wrap_pause_and_resume_respects_default_preset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            presence_dir = tmp_path / "presence"
+            presence_dir.mkdir(parents=True, exist_ok=True)
+            runs_log = tmp_path / "runs.jsonl"
+            fake_uuid = "52c86541-2004-4f8d-966f-911fd433efe3"
+            lock_file = presence_dir / f"{fake_uuid}.lock"
+            lock_file.write_text("", encoding="utf-8")
+
+            # 预写入默认预设为 auto，验证恢复时自动替换掉 --dangerously-skip-permissions 为 --mode auto
+            state_dir.mkdir(parents=True, exist_ok=True)
+            engine.write_private_json(
+                state_dir / "ui_config.json",
+                {"default_preset_id": "auto", "web_access": {"mode": "local", "port": 19527, "token": "testtok"}},
+            )
+
+            fake_agy = tmp_path / "fake_agy.py"
+            fake_agy.write_text(
+                f"""#!/usr/bin/env python3
+import json, signal, sys, time
+running = True
+def stop(_s, _f):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, stop)
+handle = open({str(lock_file)!r}, "r")
+with open({str(runs_log)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+while running:
+    time.sleep(0.05)
+handle.close()
+""",
+                encoding="utf-8",
+            )
+            os.chmod(fake_agy, 0o755)
+
+            env = os.environ.copy()
+            env["AGY_KEEP_STATE_DIR"] = str(state_dir)
+            env["AGY_REAL_BIN"] = str(fake_agy)
+
+            cli = str(PROJECT_ROOT / "agy_keep.py")
+            wrap_proc = subprocess.Popen(
+                [sys.executable, cli, "wrap", "--dangerously-skip-permissions"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                inst_file = state_dir / "instances" / f"{wrap_proc.pid}.json"
+                deadline = time.time() + E2E_WAIT_SEC
+                while time.time() < deadline:
+                    if runs_log.exists() and inst_file.exists():
+                        data = json.loads(inst_file.read_text(encoding="utf-8"))
+                        if data.get("state") == "running" and data.get("child_pid"):
+                            break
+                    time.sleep(0.05)
+                else:
+                    self.fail("agy-wrap 未在预期时间内启动")
+
+                engine.write_private_json(state_dir / "switch.state.json", {"state": "draining", "generation": 0})
+                os.kill(wrap_proc.pid, signal.SIGUSR1)
+
+                deadline = time.time() + E2E_WAIT_SEC
+                while time.time() < deadline:
+                    data = json.loads(inst_file.read_text(encoding="utf-8"))
+                    if data.get("state") == "paused":
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail("agy-wrap 未在预期时间内进入 paused 状态")
+
+                self.assertEqual(data.get("last_conversation_id"), fake_uuid)
+
+                engine.write_private_json(state_dir / "switch.state.json", {"state": "idle", "generation": 1})
+                os.kill(wrap_proc.pid, signal.SIGUSR2)
+
+                deadline = time.time() + E2E_WAIT_SEC
+                lines = []
+                while time.time() < deadline:
+                    raw_lines = [l for l in runs_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+                    if len(raw_lines) >= 2:
+                        lines = [json.loads(l) for l in raw_lines]
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail("agy-wrap 未在唤醒后原位恢复")
+
+                self.assertEqual(lines[0], ["--dangerously-skip-permissions"])
+                self.assertEqual(lines[1], ["--conversation", fake_uuid, "--mode", "auto"])
+            finally:
+                wrap_proc.terminate()
+                try:
+                    wrap_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    wrap_proc.kill()
+                if wrap_proc.stdout:
+                    wrap_proc.stdout.close()
+                if wrap_proc.stderr:
+                    wrap_proc.stderr.close()
+
+
+class TestMultiCliAdaptersAndIsolation(unittest.TestCase):
+    def test_codex_adapter_session_and_presets(self) -> None:
+        from core.adapters import get_adapter
+
+        codex = get_adapter("codex")
+        self.assertEqual(codex.magpie_agent, "codex")
+        self.assertEqual(codex.wrap_cmd, "codex-wrap")
+        self.assertTrue(codex.matches_process("/opt/homebrew/bin/codex", "codex --full-auto"))
+        self.assertFalse(codex.matches_process("Python", "python3 /Users/u/.local/bin/codex-wrap"))
+
+        uid = "11111111-2222-3333-4444-555555555555"
+        self.assertEqual(codex.extract_cid_from_argv(["resume", uid, "--full-auto"]), uid)
+        lsof_out = f"p100\nn/Users/u/.codex/sessions/2026/12/07/rollout-2026-{uid}.jsonl\n"
+        self.assertEqual(codex.parse_cid_from_lsof(lsof_out), uid)
+
+        rebuilt = codex.rebuild_resume_argv(["resume", "--last", "--model", "o3"], uid)
+        self.assertEqual(rebuilt, ["resume", uid, "--model", "o3"])
+
+        danger_argv = codex.apply_preset_to_argv(
+            ["--sandbox", "read-only"],
+            uid,
+            {"risk": "danger", "flags": ["--dangerously-skip-permissions"]},
+        )
+        self.assertEqual(danger_argv, ["resume", uid, "--dangerously-bypass-approvals-and-sandbox"])
+
+        safe_argv = codex.apply_preset_to_argv(
+            ["--dangerously-bypass-approvals-and-sandbox"],
+            uid,
+            {"risk": "safe", "flags": []},
+        )
+        self.assertEqual(safe_argv, ["resume", uid, "--sandbox", "read-only", "--ask-for-approval", "on-request"])
+
+    def test_claude_adapter_session_and_presets(self) -> None:
+        from core.adapters import get_adapter
+
+        claude = get_adapter("claude")
+        self.assertEqual(claude.magpie_agent, "claude")
+        self.assertEqual(claude.wrap_cmd, "claude-wrap")
+        self.assertTrue(claude.matches_process("/Users/u/.local/bin/claude", "claude --continue"))
+        self.assertFalse(claude.matches_process("Claude", "/Applications/Claude.app/Contents/MacOS/Claude"))
+        self.assertFalse(claude.matches_process("Python", "python3 /Users/u/.local/bin/claude-wrap"))
+
+        uid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        self.assertEqual(claude.extract_cid_from_argv(["--resume", uid]), uid)
+        lsof_out = f"p200\nn/Users/u/.claude/projects/-Users-u-proj/{uid}.jsonl\n"
+        self.assertEqual(claude.parse_cid_from_lsof(lsof_out), uid)
+
+        rebuilt = claude.rebuild_resume_argv(["--continue", "--model", "sonnet"], uid)
+        self.assertEqual(rebuilt, ["--resume", uid, "--model", "sonnet"])
+
+        safe_argv = claude.apply_preset_to_argv(
+            ["--dangerously-skip-permissions"],
+            uid,
+            {"risk": "safe", "flags": []},
+        )
+        self.assertEqual(safe_argv, ["--resume", uid, "--permission-mode", "plan"])
+
+        danger_argv = claude.apply_preset_to_argv(
+            ["--permission-mode", "plan"],
+            uid,
+            {"risk": "danger", "flags": ["--dangerously-skip-permissions"]},
+        )
+        self.assertEqual(danger_argv, ["--resume", uid, "--dangerously-skip-permissions"])
+
+    def test_per_cli_switch_state_and_instance_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_state = engine.STATE_ROOT
+            old_inst = engine.INSTANCES_DIR
+            old_sw = engine.SWITCH_STATE_FILE
+            try:
+                engine.STATE_ROOT = Path(tmp)
+                engine.INSTANCES_DIR = Path(tmp) / "instances"
+                engine.SWITCH_STATE_FILE = Path(tmp) / "switch_state.json"
+                engine.ensure_state_dirs()
+
+                engine.write_switch_state("draining", 2, reason="codex_only", agent="codex")
+                self.assertEqual(engine.read_switch_state("codex")["state"], "draining")
+                self.assertEqual(engine.read_switch_state("agy")["state"], "idle")
+                self.assertEqual(engine.read_switch_state("claude")["state"], "idle")
+
+                my_pid = os.getpid()
+                engine.write_private_json(
+                    engine.INSTANCES_DIR / f"{my_pid}.json",
+                    {"agent": "codex", "wrap_pid": my_pid, "child_pid": None, "state": "running", "cwd": tmp, "argv": []},
+                )
+                self.assertEqual(len(engine.load_live_instances(cleanup_stale=False, agent="codex")), 1)
+                self.assertEqual(len(engine.load_live_instances(cleanup_stale=False, agent="agy")), 0)
+                self.assertEqual(len(engine.load_live_instances(cleanup_stale=False, agent="claude")), 0)
+                self.assertEqual(len(engine.load_live_instances(cleanup_stale=False, agent=None)), 1)
+            finally:
+                engine.STATE_ROOT = old_state
+                engine.INSTANCES_DIR = old_inst
+                engine.SWITCH_STATE_FILE = old_sw
+
+    def test_selective_account_export_and_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_state = engine.STATE_ROOT
+            old_inst = engine.INSTANCES_DIR
+            try:
+                engine.STATE_ROOT = Path(tmp)
+                engine.INSTANCES_DIR = Path(tmp) / "instances"
+                engine.ensure_state_dirs()
+                cfg = ui_config.load_ui_config()
+                cfg["account_meta"] = {
+                    "a@example.com": {"alias": "A", "tier": "Pro"},
+                    "b@example.com": {"alias": "B", "tier": "Ultra"},
+                }
+                ui_config.save_ui_config(cfg)
+
+                exported = ui_config.export_light_config(selected_accounts=["a@example.com"])
+                self.assertEqual(list(exported["account_meta"].keys()), ["a@example.com"])
+                self.assertFalse(exported["contains_credentials"])
+
+                imported = ui_config.import_light_config(
+                    {"schema": "agy-keep.config.v1", "account_meta": {"c@example.com": {"alias": "C"}, "d@example.com": {"alias": "D"}}},
+                    merge_mode="merge",
+                    selected_accounts=["c@example.com"],
+                )
+                self.assertIn("c@example.com", imported["account_meta"])
+                self.assertNotIn("d@example.com", imported["account_meta"])
+            finally:
+                engine.STATE_ROOT = old_state
+                engine.INSTANCES_DIR = old_inst
+
+    def test_import_merge_keeps_local_default_preset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_state = engine.STATE_ROOT
+            old_inst = engine.INSTANCES_DIR
+            try:
+                engine.STATE_ROOT = Path(tmp)
+                engine.INSTANCES_DIR = Path(tmp) / "instances"
+                engine.ensure_state_dirs()
+                builtin_ids = [p["id"] for p in ui_config.BUILTIN_PRESETS]
+                local_default, other = builtin_ids[0], builtin_ids[1]
+                cfg = ui_config.load_ui_config()
+                cfg["default_preset_id"] = local_default
+                ui_config.save_ui_config(cfg)
+
+                merged = ui_config.import_light_config({"schema": "agy-keep.config.v1", "default_preset_id": other}, merge_mode="merge")
+                self.assertEqual(merged["default_preset_id"], local_default)
+
+                ghost = ui_config.import_light_config({"schema": "agy-keep.config.v1", "default_preset_id": "no-such-preset"}, merge_mode="overwrite")
+                self.assertEqual(ghost["default_preset_id"], local_default)
+
+                replaced = ui_config.import_light_config({"schema": "agy-keep.config.v1", "default_preset_id": other}, merge_mode="overwrite")
+                self.assertEqual(replaced["default_preset_id"], other)
+            finally:
+                engine.STATE_ROOT = old_state
+                engine.INSTANCES_DIR = old_inst
+
+    def test_pause_and_wake_all_instances_across_all_agents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_state = engine.STATE_ROOT
+            old_inst = engine.INSTANCES_DIR
+            try:
+                engine.STATE_ROOT = Path(tmp)
+                engine.INSTANCES_DIR = Path(tmp) / "instances"
+                engine.ensure_state_dirs()
+                # 验证 agent=None 时遍历三端不会触发 NameError 且全部状态文件落盘
+                engine.pause_all_instances(timeout=0.5, agent=None)
+                engine.wake_all_instances(reason="test_all", agent=None)
+                for ag in ("agy", "codex", "claude"):
+                    st = engine.read_switch_state(ag)
+                    self.assertEqual(st.get("state"), "idle")
+                    self.assertEqual(st.get("reason"), "test_all")
+            finally:
+                engine.STATE_ROOT = old_state
+                engine.INSTANCES_DIR = old_inst
+
+    def test_account_meta_isolated_per_cli_and_smart_switch_excludes_exhausted(self) -> None:
+        svc = server.AgyKeepStateService(preferred_provider="native")
+        cfg = {
+            "account_meta": {
+                "same@gmail.com": {"tier": "Google AI Free", "enabled": False},
+                "claude:same@gmail.com": {"alias": "Claude主力"},
+            },
+            "switch_policy": {"strategy": "max-remaining", "dimension": "combined"},
+        }
+        claude_raw = [
+            {
+                "user": "same@gmail.com",
+                "cli_agent": "claude",
+                "plan": "ultra",
+                "active": True,
+                "on": True,
+                "windows": [{"name": "5 hours", "remaining": 87}, {"name": "7 days", "remaining": 83}],
+            },
+            {
+                "user": "exhausted@icloud.com",
+                "cli_agent": "claude",
+                "plan": "pro",
+                "active": False,
+                "on": True,
+                "windows": [{"name": "5 hours", "remaining": 100}, {"name": "7 days", "remaining": 0}],
+            },
+            {
+                "user": "expired@gmail.com",
+                "cli_agent": "claude",
+                "plan": "pro",
+                "active": False,
+                "on": True,
+                "error": "sign-in has expired",
+                "windows": [{"name": "5 hours", "remaining": 100}],
+            },
+        ]
+        enriched = svc._enrich_accounts(claude_raw, cfg, "claude")
+        # 同邮箱的 AGY "Google AI Free" 与 enabled=False 不得污染 Claude 账号
+        self.assertEqual(enriched[0]["tier"], "ultra")
+        self.assertEqual(enriched[0]["alias"], "Claude主力")
+        self.assertTrue(enriched[0]["enabled"])
+        # 备选账号一个 7d=0% 耗尽、一个过期报错，智能切号必须返回 None 而非误推耗尽账号
+        self.assertIsNone(svc._select_recommended_account(enriched, cfg, ag="claude"))
+
+        # 多模型池（Antigravity）：当 Claude/GPT 池耗尽（0%）但 Gemini 池仍有 84% 余量时，
+        # 综合池维度下不得误杀该备选账号，应正常推荐切换至余量更高的备选账号
+        agy_raw = [
+            {
+                "user": "cur@gmail.com",
+                "cli_agent": "agy",
+                "active": True,
+                "on": True,
+                "lapsed": "sign-in has expired",
+                "windows": [
+                    {"name": "Gemini · 7d", "pool": "Gemini", "remaining": 22},
+                    {"name": "Gemini · 5h", "pool": "Gemini", "remaining": 100},
+                    {"name": "Claude & GPT · 7d", "pool": "Claude & GPT", "remaining": 0},
+                ],
+            },
+            {
+                "user": "low@gmail.com",
+                "cli_agent": "agy",
+                "active": False,
+                "on": True,
+                "windows": [
+                    {"name": "Gemini · 7d", "pool": "Gemini", "remaining": 1},
+                    {"name": "Claude & GPT · 7d", "pool": "Claude & GPT", "remaining": 0},
+                ],
+            },
+            {
+                "user": "healthy@gmail.com",
+                "cli_agent": "agy",
+                "active": False,
+                "on": True,
+                "windows": [
+                    {"name": "Gemini · 7d", "pool": "Gemini", "remaining": 84},
+                    {"name": "Gemini · 5h", "pool": "Gemini", "remaining": 100},
+                    {"name": "Claude & GPT · 7d", "pool": "Claude & GPT", "remaining": 0},
+                ],
+            },
+        ]
+        agy_enriched = svc._enrich_accounts(agy_raw, {"account_meta": {}, "switch_policy": {"strategy": "max-remaining", "dimension": "combined"}}, "agy")
+        self.assertEqual(
+            svc._select_recommended_account(agy_enriched, {"account_meta": {}, "switch_policy": {"strategy": "max-remaining", "dimension": "combined"}}, ag="agy"),
+            "healthy@gmail.com",
+        )
+
+    def test_auto_switch_triggers_with_cooldown_and_anti_pingpong(self) -> None:
+        import threading as _threading
+        from core.server import AgyKeepStateService
+
+        class FakeProvider:
+            name = "magpie"
+            supports_direct_switch = True
+            supports_multi_quota = True
+
+        svc = AgyKeepStateService.__new__(AgyKeepStateService)
+        svc._busy = False
+        svc._logs_lock = _threading.Lock()
+        svc._logs = []
+        svc._auto_switch_lock = _threading.Lock()
+        svc._last_auto_switch_at = {}
+        svc._resolve_provider = lambda cfg: FakeProvider()
+        switched: list[tuple[str | None, str]] = []
+        svc.switch_account = lambda target=None, auto_best=False, agent="agy", **kw: (switched.append((target, agent)) or (200, {"ok": True}))
+
+        accounts_map = {
+            "agy": [
+                {"user": "low@gmail.com", "cli_agent": "agy", "active": True, "on": True,
+                 "windows": [{"name": "Gemini · 7d", "pool": "Gemini", "remaining": 3}]},
+                {"user": "high@gmail.com", "cli_agent": "agy", "active": False, "on": True,
+                 "windows": [{"name": "Gemini · 7d", "pool": "Gemini", "remaining": 80}]},
+            ],
+            "codex": [],
+            "claude": [],
+        }
+        errs = {"agy": "", "codex": "", "claude": ""}
+
+        # 1. 默认关闭时不触发
+        cfg_off = {"account_meta": {}, "switch_policy": {"strategy": "max-remaining", "dimension": "combined", "low_quota_threshold": 5, "auto_switch_enabled": False}}
+        self.assertEqual(svc._maybe_auto_switch(accounts_map, errs, cfg_off, async_run=False), [])
+        self.assertEqual(switched, [])
+
+        # 2. 开启且余量 3% <= 5% 时触发自动切号至 high@gmail.com
+        cfg_on = {"account_meta": {}, "switch_policy": {"strategy": "max-remaining", "dimension": "combined", "low_quota_threshold": 5, "auto_switch_enabled": True, "auto_switch_cooldown_sec": 300}}
+        self.assertEqual(svc._maybe_auto_switch(accounts_map, errs, cfg_on, async_run=False), [("agy", "high@gmail.com")])
+        self.assertEqual(switched, [("high@gmail.com", "agy")])
+
+        # 3. 冷却期内不得重复触发
+        self.assertEqual(svc._maybe_auto_switch(accounts_map, errs, cfg_on, async_run=False), [])
+        self.assertEqual(len(switched), 1)
+
+        # 4. 即使冷却已过，若备选号本身也 <= 5%（防乒乓），不得触发
+        svc._last_auto_switch_at.clear()
+        accounts_map["agy"][1]["windows"][0]["remaining"] = 4
+        self.assertEqual(svc._maybe_auto_switch(accounts_map, errs, cfg_on, async_run=False), [])
+        self.assertEqual(len(switched), 1)
+
+    def test_matches_process_filters_probes_and_non_interactive(self) -> None:
+        from core.adapters import get_adapter
+
+        agy = get_adapter("agy")
+        codex = get_adapter("codex")
+        claude = get_adapter("claude")
+
+        self.assertFalse(agy.matches_process("/Users/me/.local/bin/agy", "agy usage"))
+        self.assertFalse(agy.matches_process("agy", "agy --version"))
+        self.assertFalse(agy.matches_process("agy", "agy -p do something"))
+        self.assertTrue(agy.matches_process("/Users/me/.local/bin/agy", "agy --conversation 11111111-2222-3333-4444-555555555555"))
+
+        self.assertFalse(codex.matches_process("codex", "codex exec -m gpt-5 fix"))
+        self.assertFalse(codex.matches_process("codex", "/Users/me/.codex/packages/app-server-daemon/bin/codex app-server daemon"))
+        self.assertTrue(codex.matches_process("/opt/homebrew/bin/codex", "codex --full-auto"))
+
+        self.assertFalse(claude.matches_process("claude", "/Users/me/.local/bin/claude -p /usage --output-format json --no-session-persistence"))
+        self.assertFalse(claude.matches_process("claude", "/Users/me/.local/bin/claude -p --input-format stream-json"))
+        self.assertFalse(claude.matches_process("claude", "bg-pty-ho claude bg-pty-host --bg-pty-host /tmp/a.sock"))
+        self.assertTrue(claude.matches_process("/Users/me/.local/bin/claude", "claude --resume 11111111-2222-3333-4444-555555555555"))
+
+    def test_native_provider_multi_cli_slots_and_persistence(self) -> None:
+        import stat
+        from unittest import mock
+        from core.providers import native as native_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_state = engine.STATE_ROOT
+            old_inst = engine.INSTANCES_DIR
+            old_codex_auth = native_mod.CODEX_AUTH_FILE
+            fake_kc: dict[tuple[str, str], str] = {}
+
+            def _read_kc(svc_name: str, acct: str = "") -> tuple[bool, str]:
+                for (s, a), v in fake_kc.items():
+                    if s == svc_name and (not acct or a == acct):
+                        return True, v
+                return False, "not found"
+
+            def _write_kc(svc_name: str, acct: str, val: str) -> tuple[bool, str]:
+                fake_kc[(svc_name, acct)] = val
+                return True, "ok"
+
+            try:
+                engine.STATE_ROOT = Path(tmp) / "state"
+                engine.INSTANCES_DIR = engine.STATE_ROOT / "instances"
+                native_mod.CODEX_AUTH_FILE = Path(tmp) / "codex_home" / "auth.json"
+                engine.ensure_state_dirs()
+
+                with mock.patch.object(native_mod, "_read_keychain_secret", side_effect=_read_kc), \
+                     mock.patch.object(native_mod, "_write_keychain_secret", side_effect=_write_kc), \
+                     mock.patch.object(native_mod, "_delete_keychain_secret", return_value=None):
+                    np = native_mod.NativeProvider()
+                    native_mod.CODEX_AUTH_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    native_mod.CODEX_AUTH_FILE.write_text('{"token":"tok_A"}', encoding="utf-8")
+                    ok1, _, _ = np.save_current_slot("c1@openai.com", agent="codex")
+                    self.assertTrue(ok1)
+
+                    # 相同凭据指纹去重拦截
+                    ok_dup, msg_dup, _ = np.save_current_slot("c2@openai.com", agent="codex")
+                    self.assertFalse(ok_dup)
+                    self.assertIn("完全相同", msg_dup)
+
+                    # 更换新凭据保存第二个槽位
+                    native_mod.CODEX_AUTH_FILE.write_text('{"token":"tok_B"}', encoding="utf-8")
+                    ok2, _, _ = np.save_current_slot("c2@openai.com", agent="codex")
+                    self.assertTrue(ok2)
+
+                    # 切回 c1 并验证原子 0600 写入 + 跨配置重载持久化 standalone_active_users
+                    sw_ok, _ = np.switch_account("c1@openai.com", agent="codex")
+                    self.assertTrue(sw_ok)
+                    self.assertEqual(native_mod.CODEX_AUTH_FILE.read_text(encoding="utf-8"), '{"token":"tok_A"}')
+                    self.assertEqual(stat.S_IMODE(native_mod.CODEX_AUTH_FILE.stat().st_mode), 0o600)
+
+                    # 无关配置修改不得覆盖清空 standalone_active_users
+                    ui_config.update_ui_config_atomic(lambda c: c.__setitem__("theme", "dark"))
+                    reloaded = ui_config.load_ui_config()
+                    self.assertEqual(reloaded["standalone_active_users"].get("codex"), "c1@openai.com")
+                    accs = np.list_accounts("codex")
+                    act = [a["user"] for a in accs if a.get("active")]
+                    self.assertEqual(act, ["c1@openai.com"])
+            finally:
+                engine.STATE_ROOT = old_state
+                engine.INSTANCES_DIR = old_inst
+                native_mod.CODEX_AUTH_FILE = old_codex_auth
+
+    def test_frontend_js_syntax_and_contracts(self) -> None:
+        import re
+
+        for rel in ("web/index.html", "web/popover.html"):
+            html = (PROJECT_ROOT / rel).read_text(encoding="utf-8")
+            scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)
+            self.assertTrue(scripts, f"{rel} 缺少 script 块")
+            for s in scripts:
+                with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+                    tf.write(s)
+                    tmp_js = tf.name
+                try:
+                    r = subprocess.run(["node", "--check", tmp_js], capture_output=True, text=True, timeout=10, check=False)
+                    self.assertEqual(r.returncode, 0, f"{rel} JS 语法错误：{r.stderr}")
+                finally:
+                    os.unlink(tmp_js)
+
+        idx_html = (PROJECT_ROOT / "web/index.html").read_text(encoding="utf-8")
+        self.assertIn("function getActiveAgentAccounts()", idx_html)
+        self.assertNotIn("state.standaloneOauthPending", idx_html)
+        self.assertIn("Antigravity", idx_html)
+        self.assertIn("Claude Code", idx_html)
+
+    def test_codex_wrap_e2e_pause_and_resume_lifecycle(self) -> None:
+        fake_uuid = "22222222-3333-4444-5555-666666666666"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            runs_log = tmp_path / "codex_runs.jsonl"
+            fake_codex = tmp_path / "fake_codex.py"
+            fake_codex.write_text(
+                f"""#!/usr/bin/env python3
+import json, signal, sys, time
+from pathlib import Path
+with open({str(runs_log)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+stop = False
+def _h(_s, _f):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, _h)
+signal.signal(signal.SIGINT, _h)
+while not stop:
+    time.sleep(0.05)
+""",
+                encoding="utf-8",
+            )
+            os.chmod(fake_codex, 0o755)
+
+            env = os.environ.copy()
+            env["AGY_KEEP_STATE_DIR"] = str(state_dir)
+            env["CODEX_BIN"] = str(fake_codex)
+            cli = str(PROJECT_ROOT / "agy_keep.py")
+
+            proc = subprocess.Popen(
+                [sys.executable, cli, "codex-wrap", "resume", fake_uuid, "--full-auto"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                inst_file = state_dir / "instances" / f"{proc.pid}.json"
+                deadline = time.time() + E2E_WAIT_SEC
+                while time.time() < deadline:
+                    if runs_log.exists() and inst_file.exists():
+                        data = json.loads(inst_file.read_text(encoding="utf-8"))
+                        if data.get("state") == "running" and data.get("child_pid"):
+                            break
+                    time.sleep(0.05)
+                else:
+                    self.fail("codex-wrap 未在预期时间内启动")
+
+                engine.write_private_json(state_dir / "switch_state_codex.json", {"state": "draining", "generation": 0})
+                os.kill(proc.pid, signal.SIGUSR1)
+
+                deadline = time.time() + E2E_WAIT_SEC
+                while time.time() < deadline:
+                    data = json.loads(inst_file.read_text(encoding="utf-8"))
+                    if data.get("state") == "paused":
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail("codex-wrap 未在预期时间内进入 paused 状态")
+
+                self.assertEqual(data.get("agent"), "codex")
+                self.assertEqual(data.get("last_conversation_id"), fake_uuid)
+
+                engine.write_private_json(state_dir / "switch_state_codex.json", {"state": "idle", "generation": 1})
+                os.kill(proc.pid, signal.SIGUSR2)
+
+                deadline = time.time() + E2E_WAIT_SEC
+                lines = []
+                while time.time() < deadline:
+                    raw_lines = [l for l in runs_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+                    if len(raw_lines) >= 2:
+                        lines = [json.loads(l) for l in raw_lines]
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail("codex-wrap 未在唤醒后原位恢复")
+
+                self.assertEqual(lines[0], ["resume", fake_uuid, "--full-auto"])
+                self.assertEqual(lines[1], ["resume", fake_uuid, "--full-auto"])
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,692 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>agy-keep 跨终端无缝切号操作指南</title>
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #475569;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --success: #059669;
+    --success-soft: #ecfdf5;
+    --warn: #d97706;
+    --warn-soft: #fffbeb;
+    --danger: #dc2626;
+    --code-bg: #0f172a;
+    --code-text: #e2e8f0;
+    --radius: 14px;
+    --shadow: 0 6px 24px rgba(15, 23, 42, 0.06);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.7;
+  }
+
+  .layout {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 32px 20px 80px;
+  }
+
+  .hero {
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 60%, #2563eb 100%);
+    color: #fff;
+    border-radius: 20px;
+    padding: 36px 36px 32px;
+    box-shadow: 0 14px 40px rgba(37, 99, 235, 0.2);
+    margin-bottom: 28px;
+  }
+  .hero-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    letter-spacing: 0.3px;
+    margin-bottom: 14px;
+  }
+  .hero h1 {
+    margin: 0 0 10px;
+    font-size: 30px;
+    line-height: 1.25;
+    font-weight: 700;
+  }
+  .hero p {
+    margin: 0;
+    color: rgba(255, 255, 255, 0.88);
+    font-size: 15px;
+    max-width: 780px;
+  }
+  .hero-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 20px;
+  }
+  .hero-chip {
+    background: rgba(15, 23, 42, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 8px;
+    padding: 5px 11px;
+    font-size: 12.5px;
+    color: #e2e8f0;
+  }
+
+  .toc {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 18px;
+    margin-bottom: 26px;
+    box-shadow: var(--shadow);
+  }
+  .toc a {
+    text-decoration: none;
+    color: var(--muted);
+    font-size: 13.5px;
+    font-weight: 500;
+    padding: 5px 11px;
+    border-radius: 8px;
+    transition: all 0.15s ease;
+  }
+  .toc a:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  section.card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 28px 30px;
+    margin-bottom: 24px;
+    box-shadow: var(--shadow);
+  }
+  section.card h2 {
+    margin: 0 0 16px;
+    font-size: 21px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 12px;
+  }
+  .step-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 14px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  h3 {
+    margin: 22px 0 10px;
+    font-size: 16.5px;
+    color: #1e293b;
+  }
+  p { margin: 8px 0 12px; color: var(--muted); }
+  ul, ol { margin: 8px 0 14px; padding-left: 22px; color: var(--muted); }
+  li { margin: 6px 0; }
+  strong { color: var(--text); }
+
+  .callout {
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin: 14px 0;
+    font-size: 14px;
+    border-left: 4px solid var(--accent);
+    background: var(--accent-soft);
+    color: #1e3a8a;
+  }
+  .callout.success {
+    border-left-color: var(--success);
+    background: var(--success-soft);
+    color: #065f46;
+  }
+  .callout.warn {
+    border-left-color: var(--warn);
+    background: var(--warn-soft);
+    color: #92400e;
+  }
+
+  .code-wrap {
+    position: relative;
+    margin: 12px 0 16px;
+  }
+  pre {
+    margin: 0;
+    background: var(--code-bg);
+    color: var(--code-text);
+    padding: 16px 18px;
+    border-radius: 10px;
+    overflow-x: auto;
+    font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 13px;
+    line-height: 1.65;
+  }
+  code {
+    font-family: "SF Mono", Menlo, Monaco, Consolas, monospace;
+    font-size: 0.9em;
+    background: var(--surface-2);
+    color: #0f172a;
+    padding: 2px 6px;
+    border-radius: 5px;
+  }
+  pre code {
+    background: transparent;
+    color: inherit;
+    padding: 0;
+  }
+  .copy-btn {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    background: rgba(255, 255, 255, 0.1);
+    color: #e2e8f0;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 0.15s ease;
+  }
+  .copy-btn:hover { background: rgba(255, 255, 255, 0.22); }
+  .copy-btn.copied { background: var(--success); border-color: var(--success); color: #fff; }
+
+  .diagram-box {
+    background: #f8fafc;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    margin: 16px 0;
+    overflow-x: auto;
+  }
+  .diagram-caption {
+    text-align: center;
+    font-size: 12.5px;
+    color: #64748b;
+    margin-top: 8px;
+  }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 16px;
+    margin: 14px 0;
+  }
+  .mini-card {
+    background: #f8fafc;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+  }
+  .mini-card h4 {
+    margin: 0 0 8px;
+    font-size: 15px;
+    color: var(--text);
+  }
+  .mini-card p { margin: 0; font-size: 13.5px; }
+
+  .term-mock {
+    background: #0b1220;
+    color: #cbd5e1;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid #1e293b;
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 12.5px;
+    margin: 14px 0;
+  }
+  .term-bar {
+    background: #1e293b;
+    padding: 8px 14px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: #94a3b8;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .dot.r { background: #ef4444; }
+  .dot.y { background: #f59e0b; }
+  .dot.g { background: #10b981; }
+  .term-body {
+    padding: 14px 16px;
+    line-height: 1.65;
+    white-space: pre-wrap;
+  }
+  .t-green { color: #34d399; }
+  .t-blue { color: #60a5fa; }
+  .t-amber { color: #fbbf24; }
+  .t-dim { color: #64748b; }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 14px 0;
+    font-size: 14px;
+  }
+  th, td {
+    text-align: left;
+    padding: 11px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th {
+    background: #f8fafc;
+    color: var(--text);
+    font-weight: 600;
+  }
+  td { color: var(--muted); }
+
+  @media (max-width: 640px) {
+    .hero { padding: 24px 20px; }
+    .hero h1 { font-size: 24px; }
+    section.card { padding: 20px 18px; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <header class="hero">
+    <div class="hero-badge">macOS · Magpie switch-only · agy 1.5.25 · 零依赖 Python 标准库</div>
+    <h1>agy-keep 跨终端无缝切号操作指南</h1>
+    <p>同时开多个 <code>agy</code> 终端（macOS 自带终端 / iTerm2 / ighostvt / agux / tmux）时，一条命令自动暂停所有会话并记住各自的 <code>conversation_id</code>，在 Magpie 界面点一下新账号后，全部终端自动原位恢复原对话。</p>
+    <div class="hero-meta">
+      <span class="hero-chip">合规方式：不碰 Keychain / 不改 agy / 不代理流量</span>
+      <span class="hero-chip">跨终端通用：不依赖 AppleScript</span>
+      <span class="hero-chip">同目录多开零串线：lsof 精准捕获会话锁</span>
+    </div>
+  </header>
+
+  <nav class="toc">
+    <a href="#why">1. 为什么必须先退出再切号</a>
+    <a href="#workflow">2. 工作原理与流程图</a>
+    <a href="#usage">3. 日常操作 3 步走</a>
+    <a href="#commands">4. 常用命令速查</a>
+    <a href="#migrate">5. 换电脑迁移与卸载</a>
+    <a href="#faq">6. 常见问题排查</a>
+  </nav>
+
+  <!-- 1. 背景与原理 -->
+  <section class="card" id="why">
+    <h2><span class="step-num">1</span>为什么 Magpie 必须要求先退出 agy 才能切号？</h2>
+    <p>在 Magpie 开启 <strong>「仅切换登录账号（switch-only）」</strong> 后，<code>agy</code> 的请求直连 Google，不经过 Magpie 代理。<code>agy</code> 与 Claude Code 在认证缓存上的底层差异决定了无法在不重启进程的情况下热切账号：</p>
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 22%;">对比项</th>
+          <th style="width: 39%;">Claude Code（switch-only）</th>
+          <th style="width: 39%;">Antigravity CLI <code>agy</code>（switch-only）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>凭据读取时机</strong></td>
+          <td>周期性重读本地凭据（macOS Keychain 缓存约 30 秒）</td>
+          <td>启动时读入进程内存常驻，不感知外部对 Keychain 的替换</td>
+        </tr>
+        <tr>
+          <td><strong>Token 刷新行为</strong></td>
+          <td>外部替换后，进程很快采用新凭据</td>
+          <td>存活旧进程约每 55 分钟刷新一次，会把旧账号回写覆盖 Keychain</td>
+        </tr>
+        <tr>
+          <td><strong>Magpie 处理策略</strong></td>
+          <td>可直接切换，已有终端下一条消息生效</td>
+          <td>强制要求全机 <code>agy</code> 进程退出后才允许切换，防止账号回滚错乱</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="diagram-box">
+      <svg viewBox="0 0 920 230" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="手动切号与 agy-switch 自动切号对比">
+        <defs>
+          <marker id="arr-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+          </marker>
+          <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+          </marker>
+        </defs>
+
+        <!-- 传统手动 -->
+        <text x="16" y="28" font-size="14" font-weight="700" fill="#dc2626">以前（纯手动 · 繁琐易错）</text>
+        <rect x="16" y="42" width="190" height="54" rx="10" fill="#fef2f2" stroke="#fca5a5"/>
+        <text x="111" y="65" text-anchor="middle" font-size="13" font-weight="600" fill="#991b1b">逐个记 5 个会话 ID</text>
+        <text x="111" y="83" text-anchor="middle" font-size="11.5" fill="#b91c1c">容易漏记或同目录串线</text>
+
+        <line x1="206" y1="69" x2="244" y2="69" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr-gray)"/>
+
+        <rect x="248" y="42" width="180" height="54" rx="10" fill="#fef2f2" stroke="#fca5a5"/>
+        <text x="338" y="65" text-anchor="middle" font-size="13" font-weight="600" fill="#991b1b">逐个退出 5 个终端</text>
+        <text x="338" y="83" text-anchor="middle" font-size="11.5" fill="#b91c1c">每个窗口敲 /exit</text>
+
+        <line x1="428" y1="69" x2="466" y2="69" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr-gray)"/>
+
+        <rect x="470" y="42" width="175" height="54" rx="10" fill="#fff7ed" stroke="#fdba74"/>
+        <text x="557" y="65" text-anchor="middle" font-size="13" font-weight="600" fill="#9a3412">Magpie 界面切号</text>
+        <text x="557" y="83" text-anchor="middle" font-size="11.5" fill="#c2410c">点击目标账号</text>
+
+        <line x1="645" y1="69" x2="683" y2="69" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr-gray)"/>
+
+        <rect x="687" y="42" width="215" height="54" rx="10" fill="#fef2f2" stroke="#fca5a5"/>
+        <text x="794" y="65" text-anchor="middle" font-size="13" font-weight="600" fill="#991b1b">逐个窗口粘贴恢复命令</text>
+        <text x="794" y="83" text-anchor="middle" font-size="11.5" fill="#b91c1c">agy --conversation &lt;id&gt; ...</text>
+
+        <!-- 使用 agy-switch -->
+        <text x="16" y="138" font-size="14" font-weight="700" fill="#059669">现在（agy-wrap + agy-keep · 只需 2 步）</text>
+        <rect x="16" y="152" width="260" height="58" rx="10" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+        <text x="146" y="176" text-anchor="middle" font-size="13.5" font-weight="700" fill="#1d4ed8">① 任意终端敲 agy-keep</text>
+        <text x="146" y="196" text-anchor="middle" font-size="11.5" fill="#1e40af">自动抓全部 ID + 自动退出 + 窗口原地保留</text>
+
+        <line x1="276" y1="181" x2="322" y2="181" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+
+        <rect x="326" y="152" width="230" height="58" rx="10" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+        <text x="441" y="176" text-anchor="middle" font-size="13.5" font-weight="700" fill="#047857">② Magpie 界面点新账号</text>
+        <text x="441" y="196" text-anchor="middle" font-size="11.5" fill="#065f46">（或 agy-keep ui / --pick 直切）</text>
+
+        <line x1="556" y1="181" x2="602" y2="181" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+
+        <rect x="606" y="152" width="296" height="58" rx="10" fill="#ecfdf5" stroke="#34d399" stroke-width="1.5"/>
+        <text x="754" y="176" text-anchor="middle" font-size="13.5" font-weight="700" fill="#047857">全自动原位恢复全部终端</text>
+        <text x="754" y="196" text-anchor="middle" font-size="11.5" fill="#065f46">自动填充各自 conversation_id 并保留所有参数</text>
+      </svg>
+      <div class="diagram-caption">图 1：纯手动切号与 agy-keep 自动化流程对比</div>
+    </div>
+  </section>
+
+  <!-- 2. 架构与工作原理 -->
+  <section class="card" id="workflow">
+    <h2><span class="step-num">2</span>工作原理与核心机制</h2>
+    <p>工具由单个 Python 3 文件 <code>agy-keep.py</code> 实现，通过软链接暴露为 <code>agy-wrap</code> 和 <code>agy-keep</code> 两个命令。核心设计不依赖任何终端软件的窗口控制接口，而是在进程树层级完成协调：</p>
+
+    <div class="diagram-box">
+      <svg viewBox="0 0 920 270" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="agy-keep 跨终端信号与会话恢复架构图">
+        <defs>
+          <marker id="arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+          </marker>
+          <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+          </marker>
+        </defs>
+
+        <!-- 左侧：多个终端 -->
+        <rect x="16" y="18" width="250" height="234" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-dasharray="5 4"/>
+        <text x="141" y="42" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">任意终端（Terminal / iTerm / ighostvt / agux）</text>
+
+        <rect x="32" y="56" width="218" height="52" rx="8" fill="#eff6ff" stroke="#93c5fd"/>
+        <text x="141" y="77" text-anchor="middle" font-size="12.5" font-weight="600" fill="#1e40af">终端 1：agy-wrap (PID A)</text>
+        <text x="141" y="96" text-anchor="middle" font-size="11" fill="#475569">└─ 子进程 agy (会话 dd036379...)</text>
+
+        <rect x="32" y="120" width="218" height="52" rx="8" fill="#eff6ff" stroke="#93c5fd"/>
+        <text x="141" y="141" text-anchor="middle" font-size="12.5" font-weight="600" fill="#1e40af">终端 2：agy-wrap (PID B)</text>
+        <text x="141" y="160" text-anchor="middle" font-size="11" fill="#475569">└─ 子进程 agy (会话 70bc9e89...)</text>
+
+        <rect x="32" y="184" width="218" height="52" rx="8" fill="#eff6ff" stroke="#93c5fd"/>
+        <text x="141" y="205" text-anchor="middle" font-size="12.5" font-weight="600" fill="#1e40af">终端 N：agy-wrap (PID N)</text>
+        <text x="141" y="224" text-anchor="middle" font-size="11" fill="#475569">└─ 子进程 agy (同目录也能精准区分)</text>
+
+        <!-- 中间：协调器 -->
+        <rect x="345" y="44" width="230" height="82" rx="12" fill="#0f172a"/>
+        <text x="460" y="72" text-anchor="middle" font-size="14" font-weight="700" fill="#ffffff">agy-keep 协调器</text>
+        <text x="460" y="93" text-anchor="middle" font-size="11.5" fill="#93c5fd">1. 写状态 draining + 发 SIGUSR1</text>
+        <text x="460" y="111" text-anchor="middle" font-size="11.5" fill="#6ee7b7">4. 切完写 idle + 发 SIGUSR2 唤醒</text>
+
+        <!-- 中下：状态与快照 -->
+        <rect x="345" y="156" width="230" height="82" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+        <text x="460" y="180" text-anchor="middle" font-size="12.5" font-weight="700" fill="#334155">~/.local/state/agy-switch/</text>
+        <text x="460" y="200" text-anchor="middle" font-size="11.5" fill="#64748b">instances/&lt;pid&gt;.json（权限 0600）</text>
+        <text x="460" y="218" text-anchor="middle" font-size="11.5" fill="#64748b">last_snapshot.txt（恢复命令兜底）</text>
+
+        <!-- 右侧：lsof 与 Magpie -->
+        <rect x="655" y="44" width="245" height="82" rx="12" fill="#ecfdf5" stroke="#6ee7b7"/>
+        <text x="777" y="70" text-anchor="middle" font-size="13" font-weight="700" fill="#065f46">Magpie（switch-only）</text>
+        <text x="777" y="90" text-anchor="middle" font-size="11.5" fill="#047857">GUI 点击切换 / CLI switch</text>
+        <text x="777" y="108" text-anchor="middle" font-size="11" fill="#047857">轮询 magpie accounts agy-cli --json</text>
+
+        <rect x="655" y="156" width="245" height="82" rx="12" fill="#fffbeb" stroke="#fcd34d"/>
+        <text x="777" y="182" text-anchor="middle" font-size="13" font-weight="700" fill="#92400e">精准会话捕获（lsof）</text>
+        <text x="777" y="202" text-anchor="middle" font-size="11.5" fill="#b45309">读取 presence/&lt;uuid&gt;.lock</text>
+        <text x="777" y="220" text-anchor="middle" font-size="11" fill="#b45309">优先锁文件，次选 conversations/*.db</text>
+
+        <!-- 连线 -->
+        <line x1="345" y1="75" x2="270" y2="75" stroke="#334155" stroke-width="2" marker-end="url(#arr-dark)"/>
+        <text x="307" y="68" text-anchor="middle" font-size="10.5" fill="#334155">SIGUSR1</text>
+
+        <line x1="270" y1="108" x2="345" y2="108" stroke="#059669" stroke-width="2" marker-end="url(#arr-green)"/>
+        <text x="307" y="123" text-anchor="middle" font-size="10.5" fill="#059669">paused</text>
+
+        <line x1="575" y1="85" x2="650" y2="85" stroke="#059669" stroke-width="2" marker-end="url(#arr-green)"/>
+        <text x="613" y="77" text-anchor="middle" font-size="10.5" fill="#047857">检测切号</text>
+
+        <line x1="460" y1="126" x2="460" y2="152" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arr-dark)"/>
+      </svg>
+      <div class="diagram-caption">图 2：agy-wrap / agy-keep 进程协调与会话 ID 捕获架构</div>
+    </div>
+
+    <div class="grid-2">
+      <div class="mini-card">
+        <h4>文件与目录位置</h4>
+        <p>
+          • 源文件：<code>/Users/macgpt/Desktop/DeskTop/Ai/skill/magpie/agy-keep.py</code><br/>
+          • 入口软链接：<code>~/.local/bin/agy-wrap</code>、<code>~/.local/bin/agy-switch</code><br/>
+          • 状态与快照：<code>~/.local/state/agy-switch/</code>（目录 0700，文件 0600）
+        </p>
+      </div>
+      <div class="mini-card">
+        <h4>恢复参数自动重组规则</h4>
+        <p>
+          • 保留 <code>--dangerously-skip-permissions</code>、<code>--model</code>、<code>--effort</code>、<code>--add-dir</code> 等全部配置与原工作目录；<br/>
+          • 自动替换旧的 <code>-c / -r / --conversation</code> 为最新捕获的 UUID；<br/>
+          • 自动剔除一次性的 <code>-i / --prompt-interactive</code>，避免重启后重复发首条消息。
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. 日常操作步骤 -->
+  <section class="card" id="usage">
+    <h2><span class="step-num">3</span>日常操作 3 步走</h2>
+
+    <h3>第 1 步：平时启动终端时，用 <code>agy-wrap</code> 代替 <code>agy</code></h3>
+    <p>在任意终端（macOS 自带终端、iTerm2、ighostvt、agux、tmux）里，原本敲 <code>agy ...</code> 的地方改为 <code>agy-wrap ...</code>，其余参数完全一致：</p>
+    <div class="code-wrap">
+      <button class="copy-btn" data-copy>复制</button>
+      <pre><code class="language-bash"># 开启全新对话
+agy-wrap --dangerously-skip-permissions
+
+# 或接续已有对话
+agy-wrap --conversation &lt;会话ID&gt; --dangerously-skip-permissions</code></pre>
+    </div>
+
+    <div class="callout">
+      <strong>提示：</strong> 平时在 <code>agy</code> 里正常按 <code>/exit</code> 或 <code>Ctrl+D Ctrl+D</code> 退出时，<code>agy-wrap</code> 会直接退出，不会误重启，使用体验与原生 <code>agy</code> 完全一致。
+    </div>
+
+    <h3>第 2 步：账号额度用完时，在任意空终端运行 <code>agy-keep</code>（或 <code>agy-keep ui</code>）</h3>
+    <div class="code-wrap">
+      <button class="copy-btn" data-copy>复制</button>
+      <pre><code class="language-bash">agy-keep
+# 或打开本地 Web 控制台可视化操作：
+agy-keep ui</code></pre>
+    </div>
+    <p>执行后，所有受管终端会自动捕获最新 <code>conversation_id</code> 并优雅退出 <code>agy</code>，终端窗口停在原地显示暂停提示，同时控制器会备份一份恢复命令到 <code>~/.local/state/agy-switch/last_snapshot.txt</code>：</p>
+
+    <div class="grid-2">
+      <div class="term-mock">
+        <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span> 控制终端（执行 agy-keep）</div>
+        <div class="term-body"><span class="t-blue">$ agy-keep</span>
+准备切号：当前检测到 4 个受管 agy-wrap 终端。
+已暂停 4 个受管终端，恢复命令已备份至：
+  ~/.local/state/agy-switch/last_snapshot.txt
+
+================================================
+当前账号：account1@gmail.com
+<span class="t-amber">现在请打开 Magpie 界面点击切换到新账号。</span>
+脚本正在自动检测切换结果（切完会自动恢复全部终端）...
+================================================
+<span class="t-green">检测到 Magpie 已切换到新账号：account2@gmail.com</span>
+切号阶段结束，正在恢复全部受管终端...</div>
+      </div>
+
+      <div class="term-mock">
+        <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span> 工作终端 1~4（原位保留不关闭）</div>
+        <div class="term-body"><span class="t-dim">... 原 agy 对话界面 ...</span>
+
+<span class="t-amber">[agy-wrap] 已暂停等待切号（会话：c838a898-...）。</span>
+终端保持打开，Magpie 切完账号后将自动恢复...
+
+<span class="t-green">[agy-wrap] 切号完成，正在恢复：</span>
+agy --conversation c838a898-... --dangerously-skip-permissions
+
+<span class="t-blue">... 自动回到原对话界面（已切换为账号 2）...</span></div>
+      </div>
+    </div>
+
+    <h3>第 3 步：在 Magpie 界面点击新账号，等待 1～2 秒自动恢复</h3>
+    <p>在 Magpie 界面点一下目标账号后，无需任何额外操作：<code>agy-keep</code> 会自动检测到激活账号变更，并立即把所有暂停中的终端原位拉起回到各自原来的对话，新开的终端也会直接使用新账号。</p>
+
+    <div class="callout success">
+      <strong>可选快捷方式：不想切到 Magpie 界面点鼠标？</strong> 直接在终端运行 <code>agy-keep --pick</code>，会直接列出各账号剩余额度，输入数字编号即可一步完成“暂停 → 切号 → 全终端恢复”。
+    </div>
+  </section>
+
+  <!-- 4. 常用命令速查 -->
+  <section class="card" id="commands">
+    <h2><span class="step-num">4</span>常用命令速查表</h2>
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 34%;">命令</th>
+          <th>作用说明</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>agy-wrap [原 agy 参数]</code></td>
+          <td>以受管方式启动 <code>agy</code>，支持原位自动暂停与恢复</td>
+        </tr>
+        <tr>
+          <td><code>agy-keep</code></td>
+          <td><strong>默认 GUI 配合模式</strong>：暂停全部受管终端 → 等你在 Magpie 界面点切号 → 自动原位恢复</td>
+        </tr>
+        <tr>
+          <td><code>agy-keep --pick</code></td>
+          <td>在终端列出各账号 5 小时 / 7 天剩余额度，按编号选择并一键切号恢复</td>
+        </tr>
+        <tr>
+          <td><code>agy-switch &lt;邮箱或别名&gt;</code></td>
+          <td>命令行免交互直接切换到指定账号并恢复全部终端</td>
+        </tr>
+        <tr>
+          <td><code>agy-keep list</code></td>
+          <td>查看当前所有受管终端、实时会话 ID，以及是否存在未纳管的野生 <code>agy</code> 进程</td>
+        </tr>
+        <tr>
+          <td><code>agy-keep snapshot</code></td>
+          <td>只刷新并打印恢复命令快照到 <code>last_snapshot.txt</code>（不暂停、不切号）</td>
+        </tr>
+        <tr>
+          <td><code>agy-keep resume</code></td>
+          <td>手动唤醒所有仍处于暂停状态的 <code>agy-wrap</code> 终端（应急兜底）</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- 5. 换电脑迁移与卸载 -->
+  <section class="card" id="migrate">
+    <h2><span class="step-num">5</span>换新电脑迁移与卸载</h2>
+    <p>因为整个工具是<strong>单文件零依赖 Python 脚本</strong>，换新电脑不需要 <code>pip install</code>，也不需要编译，只需 2 步：</p>
+    <div class="code-wrap">
+      <button class="copy-btn" data-copy>复制</button>
+      <pre><code class="language-bash"># 1. 把 agy-keep.py（或整个 magpie 文件夹）复制到新电脑
+# 2. 执行自带安装命令（自动在 ~/.local/bin 创建 agy-wrap 和 agy-switch 软链接）
+python3 /路径/到/agy-keep.py --install</code></pre>
+    </div>
+
+    <p>验证安装是否生效：</p>
+    <div class="code-wrap">
+      <button class="copy-btn" data-copy>复制</button>
+      <pre><code class="language-bash">which agy-wrap agy-keep agy-switch
+agy-keep list</code></pre>
+    </div>
+
+    <p>如果以后不需要使用，一条命令即可干净卸载（只删除软链接，不删除你的对话与脚本文件）：</p>
+    <div class="code-wrap">
+      <button class="copy-btn" data-copy>复制</button>
+      <pre><code class="language-bash">python3 /Users/macgpt/Desktop/DeskTop/Ai/skill/magpie/agy-keep.py --uninstall</code></pre>
+    </div>
+  </section>
+
+  <!-- 6. 常见问题排查 -->
+  <section class="card" id="faq">
+    <h2><span class="step-num">6</span>常见问题排查</h2>
+
+    <h3>Q1：执行 <code>agy-keep</code> 后提示“发现未通过 agy-wrap 启动的 agy 进程”</h3>
+    <p>说明本机还有直接用普通 <code>agy</code> 启动的旧终端（或后台 <code>agy acp</code> / Antigravity 桌面端）。Magpie 要求全机所有 <code>agy</code> 进程退出后才允许切号，因此脚本不会强杀未知进程，而是会列出它们的 PID 和 TTY。手动退出那几个旧窗口后，<code>agy-keep</code> 会自动继续。</p>
+
+    <h3>Q2：暂停之后临时不想切号了怎么办？</h3>
+    <p>直接在运行 <code>agy-keep</code>（或 <code>agy-keep ui</code>） 的终端里按 <code>Ctrl+C</code>。脚本会触发自动回滚，立刻唤醒全部已暂停的终端原位恢复原对话，不会卡住。</p>
+
+    <h3>Q3：在同一个项目目录同时开了 2 个终端，恢复时会不会串到同一个对话？</h3>
+    <p>不会。<code>agy-wrap</code> 在退出前通过 <code>lsof -p &lt;子进程PID&gt;</code> 读取每个进程各自打开的 <code>presence/&lt;uuid&gt;.lock</code>，恢复时使用精准的 <code>--conversation &lt;uuid&gt;</code>，而不是按目录猜最新会话的 <code>-c</code>。</p>
+
+    <h3>Q4：如果某个终端窗口被不小心手动关掉了，怎么找回刚才的会话？</h3>
+    <p>每次执行 <code>agy-keep</code> 都会把全部受管终端的目录和完整恢复命令写入快照文件，直接查看即可复制恢复：</p>
+    <div class="code-wrap">
+      <button class="copy-btn" data-copy>复制</button>
+      <pre><code class="language-bash">cat ~/.local/state/agy-switch/last_snapshot.txt</code></pre>
+    </div>
+
+    <h3>Q5：某个终端正在生成回复，这时候能切号吗？</h3>
+    <p>建议等正在执行的轮次停在输入框后再运行 <code>agy-keep</code>（或 <code>agy-keep ui</code>）；如果该终端正在生成回复，发送退出信号会中断当前这一轮，但已完成的上下文会保留，切完号恢复后重新发消息即可继续。</p>
+  </section>
+</div>
+
+<script>
+  document.querySelectorAll('[data-copy]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const code = btn.parentElement.querySelector('pre code')?.innerText || '';
+      try {
+        await navigator.clipboard.writeText(code);
+        btn.textContent = '已复制';
+        btn.classList.add('copied');
+        setTimeout(() => {
+          btn.textContent = '复制';
+          btn.classList.remove('copied');
+        }, 1600);
+      } catch {
+        btn.textContent = '复制失败';
+      }
+    });
+  });
+</script>
+</body>
+</html>

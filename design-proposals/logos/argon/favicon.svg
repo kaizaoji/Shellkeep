@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="fav-bg" x1="12%" y1="90%" x2="88%" y2="10%">
+      <stop offset="0%" stop-color="#071C3E"/>
+      <stop offset="52%" stop-color="#1458B2"/>
+      <stop offset="100%" stop-color="#44B6FA"/>
+    </linearGradient>
+    <linearGradient id="fav-rim" x1="12%" y1="4%" x2="88%" y2="96%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#7DD3FC" stop-opacity="0.14"/>
+    </linearGradient>
+  </defs>
+  <path d="M 19.29 1.00 L 44.71 1.00 C 52.77 1.00 56.09 1.96 59.06 4.94 C 62.04 7.91 63.00 11.23 63.00 19.29 L 63.00 44.71 C 63.00 52.77 62.04 56.09 59.06 59.06 C 56.09 62.04 52.77 63.00 44.71 63.00 L 19.29 63.00 C 11.23 63.00 7.91 62.04 4.94 59.06 C 1.96 56.09 1.00 52.77 1.00 44.71 L 1.00 19.29 C 1.00 11.23 1.96 7.91 4.94 4.94 C 7.91 1.96 11.23 1.00 19.29 1.00 Z" fill="url(#fav-bg)"/>
+  <path d="M 19.62 1.80 L 44.38 1.80 C 52.23 1.80 55.47 2.74 58.36 5.64 C 61.26 8.53 62.20 11.77 62.20 19.62 L 62.20 44.38 C 62.20 52.23 61.26 55.47 58.36 58.36 C 55.47 61.26 52.23 62.20 44.38 62.20 L 19.62 62.20 C 11.77 62.20 8.53 61.26 5.64 58.36 C 2.74 55.47 1.80 52.23 1.80 44.38 L 1.80 19.62 C 1.80 11.77 2.74 8.53 5.64 5.64 C 8.53 2.74 11.77 1.80 19.62 1.80 Z" fill="none" stroke="url(#fav-rim)" stroke-width="1.4"/>
+  <path d="M 13.64 39.42 A 19.80 19.80 0 0 1 37.46 12.97" fill="none" stroke="#FFFFFF" stroke-width="5.6" stroke-linecap="round"/>
+  <path d="M 50.36 24.58 A 19.80 19.80 0 0 1 26.54 51.03" fill="none" stroke="#FFFFFF" stroke-width="5.6" stroke-linecap="round"/>
+  <path d="M 23.40 34.40 L 32.00 22.80 L 40.60 34.40" fill="none" stroke="#FFFFFF" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="32.00" cy="40.40" r="3.90" fill="#FFFFFF"/>
+</svg>

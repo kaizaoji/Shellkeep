@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="agy-keep">
+  <title>agy-keep</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1A2342"/>
+      <stop offset="1" stop-color="#0A0F20"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <path fill="#5C89FF" d="M272 588.8H401.6V656H272Z"/>
+  <path fill="#FFFFFF" d="M444.8 272H516.8V752H444.8Z"/>
+  <path fill="#5C89FF" d="M516.8 588.8H574.4V656H516.8Z"/>
+  <path fill="#FFFFFF" d="M574.4 588.8L647.23 492.8L737.6 492.8L639.84 621.66L752 752L657.01 752L574.4 656Z"/>
+</svg>

@@ -1,0 +1,431 @@
+"""agy-keep 本地配置持久化：恢复命令预设、智能切号策略、账号备注、单终端覆写与浏览器访问配置。
+
+所有配置以 0600 权限原子存储在 STATE_ROOT/ui_config.json，不包含任何明文密码或 OAuth 令牌。
+"""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+import secrets
+import shlex
+import threading
+from typing import Any, Callable
+
+from . import engine
+
+_CONFIG_LOCK = threading.RLock()
+
+
+CONFIG_FILE = engine.STATE_ROOT / "ui_config.json"
+
+BUILTIN_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "preserve-original",
+        "name": "保持原终端参数",
+        "risk": "adaptive",
+        "risk_label": "自适应",
+        "template": "跟随各终端最初启动参数",
+        "flags": [],
+        "preserve_original": True,
+        "desc": "恢复时完整沿用每个终端启动时自带的原始参数，不统一覆盖。",
+        "builtin": True,
+    },
+    {
+        "id": "standard",
+        "name": "标准确认模式",
+        "risk": "safe",
+        "risk_label": "安全",
+        "template": "agy --conversation {id}",
+        "flags": [],
+        "preserve_original": False,
+        "desc": "保持 agy 默认交互式权限确认；文件编辑与命令执行前均逐项弹窗确认。",
+        "builtin": True,
+    },
+    {
+        "id": "accept-edits",
+        "name": "自动编辑模式",
+        "risk": "balanced",
+        "risk_label": "平衡",
+        "template": "agy --conversation {id} --mode accept-edits",
+        "flags": ["--mode", "accept-edits"],
+        "preserve_original": False,
+        "desc": "自动批准文件读写编辑，终端 Shell 命令仍需人工确认。",
+        "builtin": True,
+    },
+    {
+        "id": "auto",
+        "name": "智能自动模式",
+        "risk": "balanced",
+        "risk_label": "平衡",
+        "template": "agy --conversation {id} --mode auto",
+        "flags": ["--mode", "auto"],
+        "preserve_original": False,
+        "desc": "由 Agent 在官方安全边界内自动决策常规工具调用。",
+        "builtin": True,
+    },
+    {
+        "id": "sandbox",
+        "name": "终端沙盒模式",
+        "risk": "sandbox",
+        "risk_label": "沙盒",
+        "template": "agy --conversation {id} --sandbox",
+        "flags": ["--sandbox"],
+        "preserve_original": False,
+        "desc": "启用官方终端沙盒限制，隔离越界路径与高危系统命令。",
+        "builtin": True,
+    },
+    {
+        "id": "skip-perms",
+        "name": "跳过权限模式",
+        "risk": "danger",
+        "risk_label": "高风险",
+        "template": "agy --conversation {id} --dangerously-skip-permissions",
+        "flags": ["--dangerously-skip-permissions"],
+        "preserve_original": False,
+        "desc": "跳过所有工具权限确认弹窗（高风险，仅限完全信任的隔离本地项目）。",
+        "builtin": True,
+    },
+]
+
+RISK_LABELS = {
+    "safe": "安全",
+    "balanced": "平衡",
+    "sandbox": "沙盒",
+    "danger": "高风险",
+    "adaptive": "自适应",
+}
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "theme": "light",
+    "provider_mode": "auto",
+    "default_preset_id": "preserve-original",
+    "custom_presets": [],
+    "switch_policy": {
+        "strategy": "max-remaining",
+        "dimension": "combined",
+        "low_quota_threshold": 10,
+        "auto_switch_enabled": False,
+        "auto_switch_cooldown_sec": 300,
+        "wild_policy": "block",
+    },
+    "account_meta": {},
+    "standalone_slots": [],
+    "standalone_active_user": "",
+    "standalone_active_users": {},
+    "conversation_overrides": {},
+    "web_access": {
+        "mode": "local",
+        "port": 19527,
+        "token": "",
+    },
+}
+
+
+def get_config_file() -> Path:
+    return engine.STATE_ROOT / "ui_config.json"
+
+
+def _normalize_preset(item: dict[str, Any]) -> dict[str, Any]:
+    template = str(item.get("template") or "").strip()
+    flags = item.get("flags")
+    if not isinstance(flags, list):
+        # 从 template 提取 {id} 之后的额外参数
+        cleaned = template.replace("agy", "", 1).replace("--conversation", "").replace("{id}", "").strip()
+        try:
+            flags = shlex.split(cleaned) if cleaned else []
+        except ValueError:
+            flags = cleaned.split()
+
+    risk = str(item.get("risk") or "balanced")
+    if risk not in RISK_LABELS:
+        risk = "balanced"
+    # 安全校验：凡包含 --dangerously-skip-permissions 强制锁定为 danger，严禁降标
+    if "--dangerously-skip-permissions" in flags or "--dangerously-skip-permissions" in template:
+        risk = "danger"
+
+    return {
+        "id": str(item.get("id") or f"custom-{secrets.token_hex(4)}"),
+        "name": str(item.get("name") or "自定义预设").strip()[:40],
+        "risk": risk,
+        "risk_label": RISK_LABELS[risk],
+        "template": template or ("agy --conversation {id} " + " ".join(flags)).strip(),
+        "flags": [str(f) for f in flags],
+        "preserve_original": bool(item.get("preserve_original", False)),
+        "desc": str(item.get("desc") or "用户自定义恢复命令预设").strip()[:160],
+        "builtin": False,
+    }
+
+
+def load_ui_config() -> dict[str, Any]:
+    engine.ensure_state_dirs()
+    cfg_path = get_config_file()
+    raw = engine.read_json(cfg_path, {})
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+
+    if isinstance(raw.get("theme"), str) and raw["theme"] in ("light", "dark"):
+        cfg["theme"] = raw["theme"]
+
+    if isinstance(raw.get("provider_mode"), str) and raw["provider_mode"] in ("auto", "magpie", "native"):
+        cfg["provider_mode"] = raw["provider_mode"]
+
+    if isinstance(raw.get("default_preset_id"), str) and raw["default_preset_id"]:
+        cfg["default_preset_id"] = raw["default_preset_id"]
+
+    if isinstance(raw.get("custom_presets"), list):
+        cfg["custom_presets"] = [_normalize_preset(p) for p in raw["custom_presets"] if isinstance(p, dict)]
+
+    if isinstance(raw.get("switch_policy"), dict):
+        sp = cfg["switch_policy"]
+        for key in ("strategy", "dimension", "low_quota_threshold"):
+            if key in raw["switch_policy"]:
+                sp[key] = raw["switch_policy"][key]
+        if "auto_switch_enabled" in raw["switch_policy"]:
+            sp["auto_switch_enabled"] = bool(raw["switch_policy"]["auto_switch_enabled"])
+        if "auto_switch_cooldown_sec" in raw["switch_policy"]:
+            try:
+                sp["auto_switch_cooldown_sec"] = max(60, min(3600, int(raw["switch_policy"]["auto_switch_cooldown_sec"])))
+            except (TypeError, ValueError):
+                sp["auto_switch_cooldown_sec"] = 300
+        # 野生进程策略强制锁定为 block，防止并发写 Keychain
+        sp["wild_policy"] = "block"
+
+    if isinstance(raw.get("account_meta"), dict):
+        cfg["account_meta"] = raw["account_meta"]
+
+    if isinstance(raw.get("standalone_slots"), list):
+        cfg["standalone_slots"] = [s for s in raw["standalone_slots"] if isinstance(s, dict) and s.get("user")]
+
+    if isinstance(raw.get("standalone_active_user"), str):
+        cfg["standalone_active_user"] = raw["standalone_active_user"]
+
+    if isinstance(raw.get("standalone_active_users"), dict):
+        cfg["standalone_active_users"] = {
+            str(k): str(v)
+            for k, v in raw["standalone_active_users"].items()
+            if isinstance(k, str) and isinstance(v, str) and v.strip()
+        }
+
+    if isinstance(raw.get("conversation_overrides"), dict):
+        cfg["conversation_overrides"] = raw["conversation_overrides"]
+
+    if isinstance(raw.get("web_access"), dict):
+        wa = cfg["web_access"]
+        mode = str(raw["web_access"].get("mode") or "local")
+        wa["mode"] = mode if mode in ("off", "local", "lan") else "local"
+        port = raw["web_access"].get("port")
+        if isinstance(port, int) and 1024 <= port <= 65535:
+            wa["port"] = port
+        tok = str(raw["web_access"].get("token") or "")
+        wa["token"] = tok
+
+    if not cfg["web_access"]["token"]:
+        cfg["web_access"]["token"] = secrets.token_urlsafe(24)
+        save_ui_config(cfg)
+
+    return cfg
+
+
+def _safe_threshold(val: Any, default: int = 10) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(0, min(90, num))
+
+
+def save_ui_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    with _CONFIG_LOCK:
+        engine.ensure_state_dirs()
+        sp = cfg.get("switch_policy") or {}
+        out = {
+            "theme": cfg.get("theme") if cfg.get("theme") in ("light", "dark") else "light",
+            "provider_mode": cfg.get("provider_mode") if cfg.get("provider_mode") in ("auto", "magpie", "native") else "auto",
+            "default_preset_id": cfg.get("default_preset_id") or "preserve-original",
+            "custom_presets": [_normalize_preset(p) for p in (cfg.get("custom_presets") or []) if not p.get("builtin")],
+            "switch_policy": {
+                "strategy": sp.get("strategy") or "max-remaining",
+                "dimension": sp.get("dimension") or "combined",
+                "low_quota_threshold": _safe_threshold(sp.get("low_quota_threshold"), 10),
+                "auto_switch_enabled": bool(sp.get("auto_switch_enabled", False)),
+                "auto_switch_cooldown_sec": max(60, min(3600, int(sp.get("auto_switch_cooldown_sec") or 300))),
+                "wild_policy": "block",
+            },
+            "account_meta": cfg.get("account_meta") or {},
+            "standalone_slots": cfg.get("standalone_slots") or [],
+            "standalone_active_user": str(cfg.get("standalone_active_user") or ""),
+            "standalone_active_users": cfg.get("standalone_active_users") if isinstance(cfg.get("standalone_active_users"), dict) else {},
+            "conversation_overrides": cfg.get("conversation_overrides") or {},
+            "web_access": {
+                "mode": (cfg.get("web_access") or {}).get("mode") or "local",
+                "port": int((cfg.get("web_access") or {}).get("port") or 19527),
+                "token": (cfg.get("web_access") or {}).get("token") or secrets.token_urlsafe(24),
+            },
+        }
+        engine.write_private_json(get_config_file(), out)
+        return out
+
+
+def update_ui_config_atomic(mutator: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+    """在互斥锁内执行 读 -> 改 -> 写，防止并发后台线程用旧快照覆盖最新配置。"""
+    with _CONFIG_LOCK:
+        cfg = load_ui_config()
+        mutator(cfg)
+        return save_ui_config(cfg)
+
+
+def sanitize_config_for_response(cfg: dict[str, Any]) -> dict[str, Any]:
+    """返回给 HTTP 响应的安全配置视图（剥离 web_access.token 与 standalone_slots 指纹）。"""
+    return {
+        "theme": cfg.get("theme", "light"),
+        "provider_mode": cfg.get("provider_mode", "auto"),
+        "default_preset_id": cfg.get("default_preset_id", "preserve-original"),
+        "switch_policy": cfg.get("switch_policy") or {},
+    }
+
+
+def get_all_presets(cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    c = cfg if cfg is not None else load_ui_config()
+    return [*copy.deepcopy(BUILTIN_PRESETS), *copy.deepcopy(c.get("custom_presets") or [])]
+
+
+def find_preset(preset_id: str, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    presets = get_all_presets(cfg)
+    for item in presets:
+        if item["id"] == preset_id:
+            return item
+    return copy.deepcopy(BUILTIN_PRESETS[0])
+
+
+def get_override_for_session(
+    cfg: dict[str, Any],
+    conversation_id: str | None,
+    cwd: str | None = None,
+) -> dict[str, Any]:
+    overrides = cfg.get("conversation_overrides") or {}
+    if conversation_id and conversation_id in overrides:
+        return dict(overrides[conversation_id])
+    if cwd and f"cwd:{cwd}" in overrides:
+        return dict(overrides[f"cwd:{cwd}"])
+    return {}
+
+
+def resolve_effective_preset(
+    cfg: dict[str, Any],
+    conversation_id: str | None,
+    cwd: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """返回 (生效 preset, 是否来自单终端覆写)。"""
+    ov = get_override_for_session(cfg, conversation_id, cwd)
+    override_id = ov.get("override_preset_id")
+    if override_id and override_id != "follow-default":
+        return find_preset(str(override_id), cfg), True
+    default_id = str(cfg.get("default_preset_id") or "preserve-original")
+    return find_preset(default_id, cfg), False
+
+
+def export_light_config(
+    cfg: dict[str, Any] | None = None,
+    selected_accounts: list[str] | None = None,
+) -> dict[str, Any]:
+    """导出轻量脱敏配置包（不含任何凭据或本地访问 Token）；支持按需勾选要导出的账号信息。"""
+    c = cfg if cfg is not None else load_ui_config()
+    raw_meta = c.get("account_meta") or {}
+    if selected_accounts is not None:
+        allow = {str(u).strip() for u in selected_accounts if str(u).strip()}
+        filtered_meta = {k: v for k, v in raw_meta.items() if k in allow}
+        # 即使账号尚未填过备注，也在 accounts_selected 中保留所选账号列表（纯邮箱/标识，不含凭据）
+        for u in allow:
+            filtered_meta.setdefault(u, {})
+    else:
+        filtered_meta = dict(raw_meta)
+    return {
+        "schema": "agy-keep.config.v1",
+        "contains_credentials": False,
+        "default_preset_id": c["default_preset_id"],
+        "custom_presets": c["custom_presets"],
+        "switch_policy": c["switch_policy"],
+        "account_meta": filtered_meta,
+        "conversation_overrides": c["conversation_overrides"],
+    }
+
+
+def import_light_config(
+    payload: dict[str, Any],
+    merge_mode: str = "merge",
+    selected_accounts: list[str] | None = None,
+) -> dict[str, Any]:
+    """导入轻量配置包并原子落盘；支持按需勾选要合并的账号元数据。"""
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("配置包格式无效或内容为空")
+    known_keys = {"schema", "default_preset_id", "custom_presets", "switch_policy", "account_meta", "conversation_overrides"}
+    if not (set(payload.keys()) & known_keys):
+        raise ValueError("未识别到有效的 agy-keep 配置字段")
+
+    builtin_ids = {p["id"] for p in BUILTIN_PRESETS}
+    allow = (
+        {str(u).strip() for u in selected_accounts if str(u).strip()}
+        if selected_accounts is not None
+        else None
+    )
+
+    def _apply(cfg: dict[str, Any]) -> None:
+        if merge_mode == "overwrite":
+            cfg["custom_presets"] = []
+            cfg["account_meta"] = {}
+            cfg["conversation_overrides"] = {}
+        if isinstance(payload.get("switch_policy"), dict):
+            sp = payload["switch_policy"]
+            if sp.get("strategy") in ("max-remaining", "priority-first", "round-robin"):
+                cfg["switch_policy"]["strategy"] = sp["strategy"]
+            if sp.get("dimension") in ("combined", "gemini-5h", "claude-5h"):
+                cfg["switch_policy"]["dimension"] = sp["dimension"]
+            if "low_quota_threshold" in sp:
+                cfg["switch_policy"]["low_quota_threshold"] = _safe_threshold(sp.get("low_quota_threshold"), 10)
+            if "auto_switch_enabled" in sp:
+                cfg["switch_policy"]["auto_switch_enabled"] = bool(sp["auto_switch_enabled"])
+            if "auto_switch_cooldown_sec" in sp:
+                try:
+                    cfg["switch_policy"]["auto_switch_cooldown_sec"] = max(60, min(3600, int(sp["auto_switch_cooldown_sec"])))
+                except (TypeError, ValueError):
+                    pass
+            cfg["switch_policy"]["wild_policy"] = "block"
+        if isinstance(payload.get("custom_presets"), list):
+            existing_ids = {p["id"] for p in cfg["custom_presets"]} | builtin_ids
+            for item in payload["custom_presets"]:
+                if isinstance(item, dict):
+                    norm = _normalize_preset(item)
+                    if norm["id"] not in existing_ids:
+                        cfg["custom_presets"].append(norm)
+                        existing_ids.add(norm["id"])
+        # 默认预设只在「覆盖」时替换：合并的意思是保留本机设置、只补充新内容。
+        # 放在预设导入之后，并确认这个预设真的存在，避免默认预设指向一个不存在的 ID
+        incoming_default = payload.get("default_preset_id")
+        if merge_mode == "overwrite" and isinstance(incoming_default, str) and incoming_default.strip():
+            available_ids = builtin_ids | {preset["id"] for preset in cfg["custom_presets"]}
+            if incoming_default.strip() in available_ids:
+                cfg["default_preset_id"] = incoming_default.strip()
+        if isinstance(payload.get("account_meta"), dict):
+            for k, v in payload["account_meta"].items():
+                key = str(k).strip()
+                if not key or not isinstance(v, dict):
+                    continue
+                if allow is not None and key not in allow:
+                    continue
+                cur = cfg["account_meta"].setdefault(key, {})
+                for field in ("alias", "tier", "enabled", "priority"):
+                    if field in v:
+                        cur[field] = v[field]
+        if isinstance(payload.get("conversation_overrides"), dict):
+            for k, v in payload["conversation_overrides"].items():
+                key = str(k).strip()
+                if key and isinstance(v, dict):
+                    cur = cfg["conversation_overrides"].setdefault(key, {})
+                    if "note" in v:
+                        cur["note"] = str(v.get("note") or "").strip()[:40]
+                    if "override_preset_id" in v:
+                        cur["override_preset_id"] = str(v.get("override_preset_id") or "follow-default")
+
+    return update_ui_config_atomic(_apply)

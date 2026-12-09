@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" shape-rendering="crispEdges" role="img" aria-labelledby="t"><title id="t">agy-keep 浏览器图标 16px 像素对齐版</title>
+  <path fill="#E4F2EC" d="M1 0 H15 V1 H16 V15 H15 V16 H1 V15 H0 V1 H1 Z"/>
+  <g fill="#E5432A">
+    <rect x="2" y="9" width="7" height="4"/>
+    <rect x="1" y="10" width="1" height="2"/>
+    <rect x="3" y="13" width="1" height="2"/>
+    <rect x="6" y="13" width="1" height="2"/>
+    <rect x="2" y="6" width="1" height="3"/>
+    <rect x="6" y="5" width="1" height="4"/>
+    <rect x="1" y="3" width="3" height="3"/>
+    <rect x="5" y="2" width="3" height="3"/>
+  </g>
+  <path fill="#22304A" d="M9 2 H14 V3 H15 V11 H14 V12 H8 V3 H9 Z"/>
+  <rect x="11" y="5" width="1" height="4" fill="#E5432A"/>
+  <rect x="2" y="4" width="1" height="1" fill="#22304A"/>
+  <rect x="6" y="3" width="1" height="1" fill="#22304A"/>
+</svg>

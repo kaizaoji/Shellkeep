@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agy-keep Logo 第三轮 · 4 套方案对比</title>
+<style>
+  :root { --ink:#16181D; --muted:#5B606B; --line:#E4E6EB; --bg:#F6F7F9; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.6 -apple-system,"PingFang SC","Helvetica Neue",sans-serif; color:var(--ink); background:var(--bg); }
+  header { padding:40px 48px 8px; }
+  h1 { font-size:26px; margin:0 0 6px; }
+  header p { margin:0; color:var(--muted); }
+  .grid { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:20px; padding:24px 48px 48px; }
+  .set { background:#fff; border:1px solid var(--line); border-radius:16px; padding:22px; display:flex; flex-direction:column; gap:18px; }
+  .tag { display:inline-block; font-size:12px; font-weight:600; padding:2px 10px; border-radius:99px; background:#EEF0F4; color:var(--muted); }
+  h2 { font-size:19px; margin:6px 0 4px; }
+  .idea { margin:0; color:var(--muted); font-size:14px; min-height:66px; }
+  .label { font-size:12px; color:var(--muted); margin-bottom:6px; }
+  .app img { width:100%; max-width:220px; display:block; margin:0 auto; }
+  .dock { display:flex; align-items:flex-end; justify-content:center; gap:14px; padding:10px; background:#E9EBEF; border-radius:12px; }
+  .lockup { background:#fff; border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .lockup img { width:100%; display:block; }
+  .tabs { display:flex; flex-direction:column; gap:8px; }
+  .tab { display:flex; align-items:center; gap:8px; height:34px; padding:0 12px; border-radius:8px 8px 0 0; font-size:13px; }
+  .tab.light { background:#fff; border:1px solid var(--line); color:#333; }
+  .tab.dark { background:#2B2D33; color:#E6E6E6; }
+  .tab img { width:16px; height:16px; }
+  .zoom { display:flex; gap:10px; align-items:center; }
+  .zoom img { image-rendering:pixelated; border:1px solid var(--line); }
+  .menubar { display:flex; align-items:center; justify-content:flex-end; gap:6px; height:28px; padding:0 12px; border-radius:6px; font-size:13px; }
+  .menubar.light { background:rgba(246,246,246,.95); border:1px solid var(--line); color:#111; }
+  .menubar.dark { background:#1E1F23; color:#F2F2F2; }
+  .menubar img { width:18px; height:18px; }
+  .menubar.dark img { filter:invert(1); }
+  .notes { font-size:13px; color:var(--muted); margin:0; padding-left:18px; }
+  .notes li { margin:2px 0; }
+  .search a { display:inline-block; margin:0 6px 6px 0; padding:3px 10px; border-radius:99px; border:1px solid var(--line); color:#2952CC; text-decoration:none; font-size:12.5px; }
+  .search a:hover { background:#EEF3FF; }
+  .pending { color:#A0A4AD; font-style:italic; }
+  @media (max-width:1300px){ .grid{ grid-template-columns:repeat(2, minmax(0,1fr)); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>agy-keep Logo 第三轮 · 4 套方案对比</h1>
+  <p>第二轮因「Google 上能搜到类似 Logo」被否决。本轮 4 个模型各走一个方向：角色、定制字标、字母 k、自由探索。每套下方有 Google 图片查重链接，点开即可在你自己的浏览器里比对。每套都包含：App 图标、横版组合标、浏览器图标、菜单栏图标。</p>
+</header>
+<main class="grid" id="grid"></main>
+<script>
+  // 4 套方案的元信息；图片直接引用各方案目录的 SVG，换图后刷新即可看到最新效果
+  const SETS = [
+    { dir:"v3-opus",  model:"Claude Opus 5.5 · 角色", name:"A · 搬进终端的寄居蟹",
+      idea:"寄居蟹背着一个终端窗口当壳——壳（账号）可以换，住在里面的还是同一只（会话）。",
+      notes:["珊瑚红 #FF6B4A + 墨蓝 #22304A + 浅青绿底 #CFE6DE","风险：红蟹 + 程序员容易联想到 Rust 吉祥物 Ferris；16px 下钳子看不清"],
+      q:["hermit crab logo","hermit crab terminal logo","crab in a box logo"] },
+    { dir:"v3-fable", model:"Claude Fable 5.2 · 定制字标", name:"B · 保持线 -k",
+      idea:"连字符在 k 前断开、又在竖笔另一侧接上成为 k 的腰；图标「-k」正是命令行里「保留」的参数。",
+      notes:["墨色 #0D1326 + 工程蓝 #2B5CFF","风险：图标本质是两个字符，独特性主要靠「-k」这个梗；单色时「线接上」看不出来"],
+      q:["hyphen k lettermark logo","dash k monogram logo","k logo horizontal bar through stem"] },
+    { dir:"v3-argon", model:"Gemini Argon · 字母 k", name:"C · 悬驻接力 k",
+      idea:"把 k 拆成上下两段：上段钩住暂停中的会话，下段是换号的底座，中间一道空隙表示换号不丢上下文。",
+      notes:["钴蓝 #1D4ED8 + 冰青 #0EA5E9 + 深岩墨 #0F172A","风险：上半截像打勾符号、下半截像字母 A，不太读得出 k"],
+      q:["interlocking lowercase k logo","split k letterform logo","two piece geometric k mark"] },
+    { dir:"v3-neon",  model:"Gemini 4 Neon · 自由探索", name:"D · 隐生水熊虫",
+      idea:"水熊虫能「隐生」暂停生命、环境恢复后原地复活，还能在真空中存活——对应暂停后原位恢复与 Antigravity。",
+      notes:["钴蓝 #2563EB + 深海蓝 #1E3A8A + 冰青 #38BDF8","风险：白色背甲加三道切口，第一眼像划了刀口的面包"],
+      q:["minimalist tardigrade logo","water bear app icon","tardigrade developer tool logo"] },
+  ];
+  const v = Date.now();
+  document.getElementById("grid").innerHTML = SETS.map(s => {
+    const p = f => `logos/${s.dir}/${f}?v=${v}`;
+    return `<section class="set">
+      <div><span class="tag">${s.model}</span><h2>${s.name}</h2>
+        <p class="idea">${s.idea || '<span class="pending">方案说明待补充</span>'}</p></div>
+      <div class="app"><div class="label">App 图标</div><img src="${p("app-icon.svg")}" alt="${s.name} App 图标"></div>
+      <div><div class="label">程序坞尺寸（128 / 64 / 32）</div>
+        <div class="dock"><img src="${p("app-icon.svg")}" width="128" alt=""><img src="${p("app-icon.svg")}" width="64" alt=""><img src="${p("app-icon.svg")}" width="32" alt=""></div></div>
+      <div class="lockup"><div class="label">横版组合标</div><img src="${p("lockup.svg")}" alt="${s.name} 横版"></div>
+      <div class="tabs"><div class="label">浏览器标签页（实际 16px）</div>
+        <div class="tab light"><img src="${p("favicon.svg")}" alt="">agy-keep 本地控制台</div>
+        <div class="tab dark"><img src="${p("favicon.svg")}" alt="">agy-keep 本地控制台</div></div>
+      <div><div class="label">浏览器图标放大看像素（16px ×4、32px ×2）</div>
+        <div class="zoom"><img src="${p("renders/favicon-16.png")}" width="64" height="64" alt="16px"><img src="${p("renders/favicon-32.png")}" width="64" height="64" alt="32px"></div></div>
+      <div><div class="label">菜单栏（浅色 / 深色）</div>
+        <div class="menubar light"><img src="${p("menubar-template.svg")}" alt="">3</div>
+        <div style="height:6px"></div>
+        <div class="menubar dark"><img src="${p("menubar-template.svg")}" alt="">3</div></div>
+      <ul class="notes">${s.notes.map(n => `<li>${n}</li>`).join("")}</ul>
+      <div class="search"><div class="label">Google 图片查重（点击在新标签页打开）</div>${s.q.map(k => `<a href="https://www.google.com/search?udm=2&q=${encodeURIComponent(k)}" target="_blank" rel="noopener">${k}</a>`).join("")}</div>
+    </section>`;
+  }).join("");
+</script>
+</body>
+</html>

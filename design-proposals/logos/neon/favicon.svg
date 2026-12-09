@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="fav-bg" x1="4" y1="2" x2="60" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="40%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed High-Contrast Rounded Square -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#fav-bg)"/>
+
+  <!-- Bold High-Contrast Terminal Relay Monogram -->
+  <g stroke-width="6.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 14 16 L 27.5 27.5 L 14 39" stroke="#FFFFFF"/>
+    <path d="M 50 25 L 36.5 36.5 L 50 48" stroke="#E0F2FE"/>
+    <path d="M 14 48 L 27.5 48" stroke="#67E8F9"/>
+  </g>
+</svg>

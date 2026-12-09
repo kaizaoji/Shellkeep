@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+  <g stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Left Terminal Prompt (>) -->
+    <path d="M 4.5 5.5 L 10.25 10.25 L 4.5 15"/>
+    <!-- Right Bidirectional Relay Chevron (<) -->
+    <path d="M 19.5 9 L 13.75 13.75 L 19.5 18.5"/>
+    <!-- Keep-Alive Terminal Cursor (_) -->
+    <path d="M 4.5 18.5 L 10.25 18.5"/>
+  </g>
+</svg>

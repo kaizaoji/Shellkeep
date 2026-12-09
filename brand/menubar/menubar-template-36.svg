@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36" role="img" aria-labelledby="t"><title id="t">agy-keep 菜单栏模板图标 36px（@2x）</title>
+  <g fill="#000000">
+    <path fill-rule="evenodd" d="M22 4 H31 A3 3 0 0 1 34 7 V23 A3 3 0 0 1 31 26 H22 A3 3 0 0 1 19 23 V7 A3 3 0 0 1 22 4 Z M23 8 A1 1 0 0 0 22 9 V21 A1 1 0 0 0 23 22 H30 A1 1 0 0 0 31 21 V9 A1 1 0 0 0 30 8 Z"/>
+    <rect x="25" y="11" width="3" height="7" rx="1"/>
+    <rect x="5" y="21" width="16" height="9" rx="4.5"/>
+    <rect x="7" y="28" width="2.5" height="5" rx="1.25"/>
+    <rect x="13" y="28" width="2.5" height="5" rx="1.25"/>
+    <rect x="5" y="13" width="2.5" height="9"/>
+    <rect x="12" y="11" width="2.5" height="11"/>
+    <path fill-rule="evenodd" d="M6.25 7.5 A3.75 3.75 0 1 1 6.24 7.5 Z M6.25 10 A1.25 1.25 0 1 0 6.26 10 Z"/>
+    <path fill-rule="evenodd" d="M13.25 5.5 A3.75 3.75 0 1 1 13.24 5.5 Z M13.25 8 A1.25 1.25 0 1 0 13.26 8 Z"/>
+    <path fill-rule="evenodd" d="M1 18 A2.5 3.5 0 0 1 6 18 V25 A2.5 3.5 0 0 1 1 25 Z M0 21 H4 V22.5 H0 Z"/>
+  </g>
+</svg>

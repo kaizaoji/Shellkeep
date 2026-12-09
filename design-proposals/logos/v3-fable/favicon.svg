@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="agy-keep">
+  <title>agy-keep</title>
+  <rect width="64" height="64" rx="14" fill="#0D1326"/>
+  <path fill="#8FB0FF" d="M8.61 38.82H20.36V46.81H8.61Z"/>
+  <path fill="#FFFFFF" d="M25.53 8.5H33.52V55.5H25.53Z"/>
+  <path fill="#8FB0FF" d="M33.52 38.82H38.22V46.81H33.52Z"/>
+  <path fill="#FFFFFF" d="M38.22 38.82L43.46 30.12L52.79 30.12L45.17 42.77L54.39 55.5L44.52 55.5L38.22 46.8Z"/>
+</svg>

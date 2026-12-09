@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agy-keep Logo 第二轮 · 4 套方案对比</title>
+<style>
+  :root { --ink:#16181D; --muted:#5B606B; --line:#E4E6EB; --bg:#F6F7F9; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.6 -apple-system,"PingFang SC","Helvetica Neue",sans-serif; color:var(--ink); background:var(--bg); }
+  header { padding:40px 48px 8px; }
+  h1 { font-size:26px; margin:0 0 6px; }
+  header p { margin:0; color:var(--muted); }
+  .grid { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:20px; padding:24px 48px 48px; }
+  .set { background:#fff; border:1px solid var(--line); border-radius:16px; padding:22px; display:flex; flex-direction:column; gap:18px; }
+  .tag { display:inline-block; font-size:12px; font-weight:600; padding:2px 10px; border-radius:99px; background:#EEF0F4; color:var(--muted); }
+  h2 { font-size:19px; margin:6px 0 4px; }
+  .idea { margin:0; color:var(--muted); font-size:14px; min-height:66px; }
+  .label { font-size:12px; color:var(--muted); margin-bottom:6px; }
+  .app img { width:100%; max-width:220px; display:block; margin:0 auto; }
+  .dock { display:flex; align-items:flex-end; justify-content:center; gap:14px; padding:10px; background:#E9EBEF; border-radius:12px; }
+  .lockup { background:#fff; border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .lockup img { width:100%; display:block; }
+  .tabs { display:flex; flex-direction:column; gap:8px; }
+  .tab { display:flex; align-items:center; gap:8px; height:34px; padding:0 12px; border-radius:8px 8px 0 0; font-size:13px; }
+  .tab.light { background:#fff; border:1px solid var(--line); color:#333; }
+  .tab.dark { background:#2B2D33; color:#E6E6E6; }
+  .tab img { width:16px; height:16px; }
+  .zoom { display:flex; gap:10px; align-items:center; }
+  .zoom img { image-rendering:pixelated; border:1px solid var(--line); }
+  .menubar { display:flex; align-items:center; justify-content:flex-end; gap:6px; height:28px; padding:0 12px; border-radius:6px; font-size:13px; }
+  .menubar.light { background:rgba(246,246,246,.95); border:1px solid var(--line); color:#111; }
+  .menubar.dark { background:#1E1F23; color:#F2F2F2; }
+  .menubar img { width:18px; height:18px; }
+  .menubar.dark img { filter:invert(1); }
+  .notes { font-size:13px; color:var(--muted); margin:0; padding-left:18px; }
+  .notes li { margin:2px 0; }
+  .pending { color:#A0A4AD; font-style:italic; }
+  @media (max-width:1300px){ .grid{ grid-template-columns:repeat(2, minmax(0,1fr)); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>agy-keep Logo 第二轮 · 4 套方案对比</h1>
+  <p>同一份品牌简报（<code>logos/v2-brief.md</code>，由 Gemini Argon 读项目写成），4 个模型各自独立设计。每套都包含：App 图标、横版组合标、浏览器图标、菜单栏图标。</p>
+</header>
+<main class="grid" id="grid"></main>
+<script>
+  // 4 套方案的元信息；图片直接引用各方案目录的 SVG，换图后刷新即可看到最新效果
+  const SETS = [
+    { dir:"v2-opus",  model:"Claude Opus 5.5", name:"A · 留位",
+      idea:"暂停键的两根竖条，右边那根剪成书签缺口——停下来，但位置留着。",
+      notes:["琥珀 #F2A516 + 暖白 + 墨黑，和旧三套的蓝色拉开距离","风险：琥珀与控制台的警告色重叠；单看像普通暂停键"] },
+    { dir:"v2-fable", model:"Claude Fable 5.2", name:"B · 延音光标",
+      idea:"乐谱的延音记号罩住一枚终端光标——这个位置被保持住，换完账号接着走。",
+      notes:["靛蓝 #3D4BF5 + 冰青 #22C7E8","风险：不懂乐谱的人可能看成拱门或耳机；图形偏扁"] },
+    { dir:"v2-argon", model:"Gemini Argon", name:"C · 双轨定核",
+      idea:"两根错位的暂停柱用内凹弧托住中心一颗圆核——后台换号，会话稳在原位。",
+      notes:["深蓝 #1D4ED8 + 工程蓝 #3F6EE8 + 冰青 #0EA5E9（和控制台现有蓝色一致）","风险：同为蓝色系，和 D 套放一起容易混；小尺寸有点像插头"] },
+    { dir:"v2-neon",  model:"Gemini 4 Neon", name:"D · 双轨浮锚",
+      idea:"两条 45° 错位的换轨托住中心悬浮的菱形锚芯——后台换号，前台会话不动。",
+      notes:["钴蓝 #2563EB + 深海蓝 #1E3A8A + 冰青 #0EA5E9","风险：构图接近对焦框或同步图标，辨识度一般"] },
+  ];
+  const v = Date.now();
+  document.getElementById("grid").innerHTML = SETS.map(s => {
+    const p = f => `logos/${s.dir}/${f}?v=${v}`;
+    return `<section class="set">
+      <div><span class="tag">${s.model}</span><h2>${s.name}</h2>
+        <p class="idea">${s.idea || '<span class="pending">方案说明待补充</span>'}</p></div>
+      <div class="app"><div class="label">App 图标</div><img src="${p("app-icon.svg")}" alt="${s.name} App 图标"></div>
+      <div><div class="label">程序坞尺寸（128 / 64 / 32）</div>
+        <div class="dock"><img src="${p("app-icon.svg")}" width="128" alt=""><img src="${p("app-icon.svg")}" width="64" alt=""><img src="${p("app-icon.svg")}" width="32" alt=""></div></div>
+      <div class="lockup"><div class="label">横版组合标</div><img src="${p("lockup.svg")}" alt="${s.name} 横版"></div>
+      <div class="tabs"><div class="label">浏览器标签页（实际 16px）</div>
+        <div class="tab light"><img src="${p("favicon.svg")}" alt="">agy-keep 本地控制台</div>
+        <div class="tab dark"><img src="${p("favicon.svg")}" alt="">agy-keep 本地控制台</div></div>
+      <div><div class="label">浏览器图标放大看像素（16px ×4、32px ×2）</div>
+        <div class="zoom"><img src="${p("renders/favicon-16.png")}" width="64" height="64" alt="16px"><img src="${p("renders/favicon-32.png")}" width="64" height="64" alt="32px"></div></div>
+      <div><div class="label">菜单栏（浅色 / 深色）</div>
+        <div class="menubar light"><img src="${p("menubar-template.svg")}" alt="">3</div>
+        <div style="height:6px"></div>
+        <div class="menubar dark"><img src="${p("menubar-template.svg")}" alt="">3</div></div>
+      <ul class="notes">${s.notes.map(n => `<li>${n}</li>`).join("")}</ul>
+    </section>`;
+  }).join("");
+</script>
+</body>
+</html>

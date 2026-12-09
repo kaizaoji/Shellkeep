@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-labelledby="title">
+  <title id="title">agy-keep macOS app icon</title>
+  <defs>
+    <linearGradient id="bg-grad" x1="100" y1="100" x2="924" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1224"/>
+      <stop offset="100%" stop-color="#162B54"/>
+    </linearGradient>
+    <linearGradient id="base-grad" x1="322" y1="475" x2="701" y2="741" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg-grad)"/>
+  <rect x="102" y="102" width="820" height="820" rx="184" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="4"/>
+  <path fill="#FFFFFF" d="M 322.80 283.20 H 393.20 V 459.20 A 8.80 8.80 0 0 0 408.22 465.42 L 502.45 371.20 H 602.01 L 458.00 515.20 A 79.20 79.20 0 0 1 322.80 459.20 Z"/>
+  <path fill="url(#base-grad)" d="M 322.80 541.75 A 114.40 114.40 0 0 0 482.89 540.09 L 547.77 475.22 L 701.10 740.80 H 619.81 L 532.67 589.87 A 184.80 184.80 0 0 1 393.20 643.79 V 740.80 H 322.80 Z"/>
+</svg>

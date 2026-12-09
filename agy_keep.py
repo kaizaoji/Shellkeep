@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""agy-keep：Antigravity CLI（agy）跨终端会话托管与无缝切号工具。
+
+入口分发：
+- agy-wrap [原 agy 参数]     ：在前台托管 agy，切号时自动捕获会话 ID、优雅退出并原位恢复
+- agy-keep [命令/参数]       ：一键切号、查看受管终端、启动本地 Web 控制台（agy-keep ui）
+- agy-switch [参数]          ：agy-keep 的兼容别名
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import select
+import sys
+import time
+from typing import Any
+
+# 确保软链接执行时也能找到同目录下的 core 包
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from core import __version__, engine
+from core.providers import get_provider
+from core.server import serve_ui
+
+
+def summarize_windows(account: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for win in account.get("windows") or []:
+        name = str(win.get("name") or win.get("pool") or "")
+        rem = win.get("remaining")
+        if isinstance(rem, (int, float)):
+            parts.append(f"{name}: 剩余 {rem:.0f}%")
+    return " | ".join(parts) if parts else "无额度信息"
+
+
+def print_status_list() -> int:
+    instances = engine.load_live_instances(cleanup_stale=True, refresh_cid=True, agent=None)
+    unmanaged = engine.get_unmanaged_processes(instances, agent=None)
+
+    print(f"受管终端数量（AGY / Codex / Claude）：{len(instances)}")
+    for idx, inst in enumerate(instances, start=1):
+        ag = str(inst.get("agent") or "agy").upper()
+        print(
+            f"  [{idx}] [{ag}] wrap_pid={inst['wrap_pid']} child_pid={inst.get('child_pid')} "
+            f"状态={inst.get('state')} 终端={inst.get('tty')}"
+        )
+        print(f"      目录: {inst.get('cwd')}")
+        print(f"      恢复命令: {inst.get('resume_command')}")
+
+    if unmanaged:
+        print(f"\n发现 {len(unmanaged)} 个未通过 wrap 启动的野生 CLI 进程：")
+        for p in unmanaged:
+            ag = str(p.get("agent") or "agy").upper()
+            print(f"  - [{ag}] PID={p['pid']} TTY={p['tty']} 项目={p.get('project') or '-'} 命令={p['args'][:90]}")
+    else:
+        print("\n未发现其他未受管的野生 CLI 进程。")
+    return 0
+
+
+def pick_account_interactively(accounts: list[dict[str, Any]]) -> str | None:
+    print("\n可选账号：")
+    for idx, acc in enumerate(accounts, start=1):
+        mark = "（当前）" if acc.get("active") else ""
+        print(f"  [{idx}] {acc.get('user')} {mark}")
+        print(f"      {summarize_windows(acc)}")
+    try:
+        choice = input("\n请输入要切换的账号编号（直接回车取消）：").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if not choice or not choice.isdigit():
+        return None
+    num = int(choice)
+    if num < 1 or num > len(accounts):
+        print("编号超出范围，已取消。")
+        return None
+    return str(accounts[num - 1].get("user") or "")
+
+
+def wait_for_gui_account_change(provider: Any, before_active: str | None) -> str | None:
+    print("\n============================================================")
+    print(f"当前账号：{before_active or '未知'}")
+    if provider.name == "magpie":
+        print("现在请打开 Magpie 界面点击切换到新账号。")
+        print("脚本正在自动检测切换结果（切完会自动恢复全部终端；也可按回车立即恢复，按 Ctrl+C 取消）。")
+    else:
+        print("当前为无 Magpie 独立模式：请在完成官方重新登录后按回车，全部终端将自动原位恢复（按 Ctrl+C 取消）。")
+    print("============================================================")
+
+    last_poll = 0.0
+    stdin_is_tty = sys.stdin.isatty()
+    while True:
+        if stdin_is_tty:
+            rlist, _, _ = select.select([sys.stdin], [], [], 0.25)
+            if rlist:
+                sys.stdin.readline()
+                try:
+                    return provider.get_active_account()
+                except Exception:
+                    return before_active
+        else:
+            time.sleep(0.25)
+
+        if provider.name == "magpie":
+            now = time.time()
+            if now - last_poll >= 1.2:
+                last_poll = now
+                try:
+                    cur = provider.get_active_account()
+                    if cur and cur != before_active:
+                        print(f"\n检测到 Magpie 已切换到新账号：{cur}")
+                        return cur
+                except Exception:
+                    pass
+
+
+def install_commands() -> int:
+    engine.BIN_DIR.mkdir(parents=True, exist_ok=True)
+    source = Path(__file__).resolve()
+    os.chmod(source, 0o755)
+    for name in ("agy-wrap", "codex-wrap", "claude-wrap", "agy-keep", "agy-switch"):
+        link_path = engine.BIN_DIR / name
+        if link_path.is_symlink() or link_path.exists():
+            if link_path.is_symlink() and link_path.resolve() == source:
+                print(f"已存在正确软链接：{link_path} -> {source}")
+                continue
+            link_path.unlink()
+        link_path.symlink_to(source)
+        print(f"已安装：{link_path} -> {source}")
+    print("\n安装完成！请确认 ~/.local/bin 已在 PATH 中。")
+    print("日常启动：agy-wrap / codex-wrap / claude-wrap")
+    print("控制台：agy-keep ui（或直接打开 ~/Applications/AgyKeep.app）")
+    return 0
+
+
+def uninstall_commands() -> int:
+    source = Path(__file__).resolve()
+    for name in ("agy-wrap", "codex-wrap", "claude-wrap", "agy-keep", "agy-switch"):
+        link_path = engine.BIN_DIR / name
+        if link_path.is_symlink():
+            if link_path.resolve() == source:
+                link_path.unlink()
+                print(f"已移除：{link_path}")
+            else:
+                print(f"跳过非本脚本创建的软链接：{link_path}")
+        elif link_path.exists():
+            print(f"跳过普通文件（未删除）：{link_path}")
+        else:
+            print(f"未安装：{link_path}")
+    return 0
+
+
+def print_help() -> None:
+    print(
+        f"agy-keep v{__version__} — Antigravity CLI 跨终端会话托管与无缝切号工具\n\n"
+        "常用命令：\n"
+        "  agy-wrap [原 agy 参数]     在任意终端前台托管 agy，支持切号自动暂停与原位恢复\n"
+        "  agy-keep                  默认模式：暂停全部终端 -> 等 Magpie 界面切号 -> 自动恢复\n"
+        "  agy-keep ui [--port 19527] [--lan]  启动本地 Web 控制台（默认 127.0.0.1:19527，带访问令牌）\n"
+        "  agy-keep --pick           在终端列出各账号剩余额度并按编号选择切号\n"
+        "  agy-keep <账号邮箱/别名>   命令行免交互直切到指定账号并恢复全部终端\n"
+        "  agy-keep list             查看当前受管终端与未受管的野生 agy 进程\n"
+        "  agy-keep snapshot         刷新并打印恢复命令快照（不暂停、不切号）\n"
+        "  agy-keep resume           手动唤醒所有处于暂停状态的 agy-wrap 终端\n"
+        "  agy-keep install          安装 agy-wrap / agy-keep / agy-switch 到 ~/.local/bin\n"
+        "  agy-keep uninstall        卸载 ~/.local/bin 下的软链接"
+    )
+
+
+def run_keep(argv: list[str]) -> int:
+    engine.ensure_state_dirs()
+
+    if any(arg in ("-h", "--help") for arg in argv):
+        print_help()
+        return 0
+    if "--version" in argv or "-V" in argv:
+        print(f"agy-keep {__version__}")
+        return 0
+
+    cmd = argv[0] if argv else ""
+    if cmd in ("install", "--install"):
+        return install_commands()
+    if cmd in ("uninstall", "--uninstall"):
+        return uninstall_commands()
+    if cmd in ("list", "--list", "-l"):
+        return print_status_list()
+    if cmd in ("snapshot", "--snapshot"):
+        instances = engine.load_live_instances(cleanup_stale=True, refresh_cid=True)
+        path = engine.write_snapshot(instances)
+        print(f"已写入快照：{path}\n")
+        print(path.read_text(encoding="utf-8"))
+        return 0
+    if cmd in ("resume", "--resume"):
+        instances = engine.wake_all_instances(reason="manual_resume")
+        print(f"已向 {len(instances)} 个受管终端发送恢复信号。")
+        return 0
+    if cmd in ("ui", "--ui"):
+        port: int | None = None
+        open_browser = "--no-open" not in argv
+        lan = "--lan" in argv
+        if "--port" in argv:
+            idx = argv.index("--port")
+            if idx + 1 < len(argv) and argv[idx + 1].isdigit():
+                port = int(argv[idx + 1])
+        return serve_ui(port=port, open_browser=open_browser, lan=lan)
+
+    provider = get_provider()
+    pick_mode = "--pick" in argv or "-p" in argv
+    gui_mode = "--gui" in argv
+    positional = [a for a in argv if not a.startswith("-")]
+    target_account: str | None = positional[0] if positional else None
+
+    if not pick_mode and not target_account:
+        gui_mode = True
+
+    try:
+        accounts = provider.list_accounts()
+        before_active = provider.get_active_account()
+    except Exception as exc:
+        print(f"警告：无法读取账号状态（{exc}）。")
+        accounts = []
+        before_active = None
+
+    if pick_mode:
+        if not provider.supports_direct_switch or not accounts:
+            print("当前后端不支持交互式选号直切，请使用默认模式（agy-keep）。")
+            return 1
+        target_account = pick_account_interactively(accounts)
+        if not target_account:
+            return 0
+
+    instances = engine.load_live_instances(cleanup_stale=True)
+    base_gen = int(engine.read_switch_state().get("generation") or 0)
+    print(f"准备切号：当前检测到 {len(instances)} 个受管 agy-wrap 终端（后端：{provider.display_name}）。")
+
+    paused_any = False
+    try:
+        if instances:
+            base_gen, instances = engine.pause_all_instances()
+            paused_any = True
+            print(f"已暂停 {len(instances)} 个受管终端，恢复命令已备份至：{engine.SNAPSHOT_FILE}")
+            for idx, inst in enumerate(instances, start=1):
+                print(f"  [{idx}] {inst.get('resume_command')}")
+
+        warned_unmanaged = False
+        while True:
+            remaining = engine.list_live_agy_processes()
+            if not remaining:
+                break
+            if not warned_unmanaged:
+                warned_unmanaged = True
+                print("\n检测到本机仍有未通过 agy-wrap 启动的 agy 进程，请先手动退出它们后再继续：")
+                for p in remaining:
+                    print(f"  - PID={p['pid']} TTY={p['tty']} 命令={p['args']}")
+                print("（退出后脚本会自动继续；按 Ctrl+C 取消并恢复已暂停终端）...")
+            time.sleep(0.5)
+
+        if warned_unmanaged:
+            print("所有 agy 进程已退出，继续切号流程。")
+
+        engine.write_switch_state("switching", base_gen, reason="switching_account")
+        if gui_mode:
+            after_active = wait_for_gui_account_change(provider, before_active)
+            print(f"切号阶段结束（当前账号：{after_active or '未知'}），正在恢复全部受管终端...")
+        else:
+            assert target_account is not None
+            print(f"正在切换到账号：{target_account} ...")
+            ok, msg = provider.switch_account(target_account)
+            if not ok:
+                print(msg)
+                print("正在自动恢复已暂停的终端...")
+                return 1
+            print(f"{msg}，正在恢复全部受管终端...")
+        return 0
+    except KeyboardInterrupt:
+        print("\n已取消切号，正在自动恢复所有已暂停的终端...")
+        return 130
+    finally:
+        if paused_any:
+            engine.wake_all_instances(base_gen + 1, reason="switch_complete")
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv if argv is None else argv
+    prog = Path(raw_argv[0]).name
+    args = list(raw_argv[1:])
+
+    if prog in ("agy-wrap", "codex-wrap", "claude-wrap"):
+        ag = prog.split("-", 1)[0]
+        if args and args[0] == "--wrap-help":
+            print(f"用法：{prog} [原 {ag} 的所有参数]\n说明：前台托管 {ag}，配合 agy-keep 实现按 CLI 分池无损暂停与原位恢复。")
+            return 0
+        return engine.run_wrap_loop(args, agent=ag)
+
+    if prog in ("agy-keep", "agy-switch"):
+        return run_keep(args)
+
+    if args and args[0] in ("wrap", "run"):
+        return engine.run_wrap_loop(args[1:])
+    if args and args[0] in ("agy-wrap", "codex-wrap", "claude-wrap"):
+        return engine.run_wrap_loop(args[1:], agent=args[0].split("-", 1)[0])
+    return run_keep(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- macOS Squircle Clip Path (432x432 centered at 256,256) -->
+    <clipPath id="squircle-clip">
+      <path d="M 256 40 C 378 40 422 40 447 65 C 472 90 472 134 472 256 C 472 378 472 422 447 447 C 422 472 378 472 256 472 C 134 472 90 472 65 447 C 40 422 40 378 40 256 C 40 134 40 90 65 65 C 90 40 134 40 256 40 Z"/>
+    </clipPath>
+
+    <!-- Warm Bright Blue to Indigo Base Gradient -->
+    <linearGradient id="bg-base" x1="64" y1="40" x2="448" y2="472" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="32%" stop-color="#2563EB"/>
+      <stop offset="76%" stop-color="#312E81"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+
+    <!-- Liquid Glass Top-Left Specular Dome -->
+    <radialGradient id="glass-dome" cx="156" cy="108" r="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BAE6FD" stop-opacity="0.52"/>
+      <stop offset="45%" stop-color="#60A5FA" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#1E3A8A" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Liquid Glass Bottom-Right Caustic Bounce -->
+    <radialGradient id="glass-caustic" cx="372" cy="416" r="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#6366F1" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#312E81" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Liquid Glass Top Highlight Sheen -->
+    <linearGradient id="glass-sheen" x1="256" y1="40" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="48%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Liquid Glass Inner Rim Gradient -->
+    <linearGradient id="glass-rim" x1="128" y1="40" x2="384" y2="472" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.62"/>
+      <stop offset="42%" stop-color="#93C5FD" stop-opacity="0.18"/>
+      <stop offset="78%" stop-color="#6366F1" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#7DD3FC" stop-opacity="0.38"/>
+    </linearGradient>
+
+    <!-- Primary Glyph Gradient (Left Terminal Prompt >) -->
+    <linearGradient id="glyph-primary" x1="136" y1="152" x2="234" y2="312" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
+    </linearGradient>
+
+    <!-- Secondary Glyph Gradient (Right Relay Chevron <) -->
+    <linearGradient id="glyph-relay" x1="278" y1="200" x2="376" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F0F9FF"/>
+      <stop offset="100%" stop-color="#BAE6FD"/>
+    </linearGradient>
+
+    <!-- Neon Keep-Alive Cursor Gradient (_) -->
+    <linearGradient id="glyph-cursor" x1="136" y1="360" x2="234" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+
+    <!-- Outer Squircle Drop Shadow -->
+    <filter id="icon-shadow" x="16" y="24" width="480" height="480" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#0F172A" flood-opacity="0.28"/>
+    </filter>
+
+    <!-- Floating Glyph Shadow -->
+    <filter id="glyph-shadow" x="96" y="116" width="320" height="296" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- Squircle Container with Shadow -->
+  <g filter="url(#icon-shadow)">
+    <g clip-path="url(#squircle-clip)">
+      <!-- Base Warm Blue / Indigo Surface -->
+      <rect x="40" y="40" width="432" height="432" fill="url(#bg-base)"/>
+      <!-- Liquid Glass Optical Layers -->
+      <rect x="40" y="40" width="432" height="432" fill="url(#glass-dome)"/>
+      <rect x="40" y="40" width="432" height="432" fill="url(#glass-caustic)"/>
+      <path d="M 40 40 H 472 V 210 C 384 248 128 248 40 210 Z" fill="url(#glass-sheen)"/>
+    </g>
+
+    <!-- Crisp Liquid Glass Inner Rim -->
+    <path d="M 256 42 C 377 42 420.5 42 445.5 66.5 C 470 91.5 470 135 470 256 C 470 377 470 420.5 445.5 445.5 C 420.5 470 377 470 256 470 C 135 470 91.5 470 66.5 445.5 C 42 420.5 42 377 42 256 C 42 135 42 91.5 66.5 66.5 C 91.5 42 135 42 256 42 Z"
+          stroke="url(#glass-rim)" stroke-width="3" fill="none"/>
+  </g>
+
+  <!-- Terminal Relay Monogram: >_ fused with bidirectional relay chevron (A/K geometry) -->
+  <g filter="url(#glyph-shadow)" stroke-width="34" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Left Terminal Prompt (>) -->
+    <path d="M 136 152 L 234 232 L 136 312" stroke="url(#glyph-primary)"/>
+    <!-- Right Bidirectional Relay Chevron (<) -->
+    <path d="M 376 200 L 278 280 L 376 360" stroke="url(#glyph-relay)"/>
+    <!-- Keep-Alive Terminal Cursor (_) -->
+    <path d="M 136 360 L 234 360" stroke="url(#glyph-cursor)"/>
+  </g>
+</svg>

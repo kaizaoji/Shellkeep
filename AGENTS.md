@@ -1,0 +1,72 @@
+# agy-keep 项目规范
+
+> 本文件是项目规范唯一来源；`CLAUDE.md` 只含一行 `@AGENTS.md`。全局规范见 `~/.ai-rules/AGENTS.md`。
+
+## 项目定位
+Antigravity CLI（`agy`）跨终端会话托管与无缝切号工具：多个 `agy` 终端一键暂停 → 切号 / 升级 → 各自原位恢复对话。
+- 版本：`core/__init__.py` 的 `__version__`（当前 0.1.0）
+- 依赖：仅 Python 3.11+ 标准库；菜单栏 App 仅用系统框架（AppKit / WebKit）。不引入第三方依赖。
+- 不是 git 仓库（未经用户批准不要 `git init` / 提交）。
+
+## 目录结构
+| 路径 | 职责 |
+|---|---|
+| `agy_keep.py` | 入口，按调用名分发：`agy-wrap`（托管 agy）、`agy-keep` / `agy-switch`（切号、list、snapshot、resume、ui、install） |
+| `core/engine.py` | 托管引擎：SIGUSR1 暂停、SIGUSR2 恢复；`lsof` 读 `presence/<uuid>.lock` 取对话 ID；`switch.state.json` 版本号协调 |
+| `core/config.py` | `ui_config.json`：恢复预设、切号策略、账号备注、单终端覆写、Web 访问设置、配置导入导出（不含凭据） |
+| `core/server.py` | 本地 Web 控制台 / HTTP API（默认 `127.0.0.1:19527`，请求头 `X-AgyKeep-Token` 鉴权） |
+| `core/providers/` | 账号后端：`magpie.py`（多账号 + 额度 + 直切）、`native.py`（官方 `agy usage`，切号走暂停后手动重登） |
+| `web/index.html` / `web/popover.html` | 控制台页面 / 菜单栏弹窗页面 |
+| `macos-menubar/` | Swift 菜单栏 App（WKWebView 加载 popover，自动拉起 `agy-keep ui`），`build_app.sh` 构建 |
+| `tests/test_agy_keep.py` | 单元 + HTTP API + wrap 暂停恢复端到端测试 |
+| `brand/` | **正式品牌图标包**（寄居蟹，2026-12-07 定稿）：logo、App 图标 icns、网页图标、菜单栏模板图标；`build_brand.py` 统一生成，说明见 `brand/README.md` |
+| `design-proposals/`、`docs/` | 设计方案（历次 Logo 提案 v2/v3、对比页）与操作指南；只作存档，正式图标以 `brand/` 为准 |
+
+## 常用命令
+```bash
+python3 -m unittest discover -s tests -v   # 运行测试（改代码后必须通过）
+./install.sh                               # 软链接 agy-wrap / agy-keep / agy-switch 到 ~/.local/bin
+agy-keep ui --no-open                      # 启动本地控制台
+bash macos-menubar/build_app.sh            # 构建菜单栏 App（会先删除旧的 AgyKeep.app 包）
+python3 brand/build_brand.py               # 重新生成全套品牌图标（覆盖固定文件名，不堆积副本）
+```
+项目未配置 lint / 类型检查工具，不自行新增。
+
+## 运行时路径
+- 状态目录：`~/.local/state/agy-switch/`（可用 `AGY_KEEP_STATE_DIR` 覆盖），目录 0700、文件 0600，只存会话 ID 与恢复命令，不存凭据和聊天内容。
+- 命令安装位置：`~/.local/bin`（可用 `AGY_KEEP_BIN_DIR` 覆盖）。
+- 测试必须把 `engine.STATE_ROOT` 等指向临时目录，不得读写真实状态目录。
+
+## 品牌图标约定
+- 改图只改 `brand/build_brand.py` 或 `brand/` 下手绘的像素 SVG，然后重跑脚本；不要手工修改生成出的 PNG/ICO/ICNS。
+- 16/32px 网页图标和 18/36px 菜单栏图标必须按像素网格绘制；Chrome 无头模式直接渲染小尺寸会输出空图，脚本已改成先大后小，并检查空图。
+- `web/index.html`、`web/popover.html` 里的 favicon 和页脚 Logo 是 base64 内联（本地服务不提供静态文件），改图后要重新内联。
+- 界面内（控制台、弹窗）用蓝色版 `brand/logo/symbol-ui.svg` 加 `.brand-mark-tile` 玻璃方块；珊瑚红只用于界面外（App 图标、标签页、菜单栏）。像素小图只给浏览器标签页用。
+- `macos-menubar/build_app.sh` 从 `brand/` 复制 `AppIcon.icns` 与 `MenubarTemplate*.png` 进 App 包。
+
+## 安全约定
+- 默认只监听回环地址；局域网模式需显式开启（`--lan` 或 `web_access.mode=lan`）。
+- 局域网模式下，非本机来源的请求一律拒绝高危接口（`LOCAL_ONLY_PATHS`：打开终端、升级 agy），只能在本机操作。`/api/status` 返回 `client_is_local`，页面据此给 `body` 加 `remote-client`，隐藏带 `.local-only` 的按钮。
+- 定位终端（`/api/terminal/focus`）的 tty 一律经 `normalize_tty_path` 校验成 `/dev/ttyXXX`，不是 tty 名就拒绝，避免拼进 AppleScript。
+- 含 `--dangerously-skip-permissions` 的预设强制标成高风险；野生进程策略强制为 `block`。
+- 不代理或转发模型请求，不修改 `agy` 二进制，不高频轮询额度（手动刷新有 30 秒冷却）。
+
+## AI 操作红线
+- AI 不得自己执行切号 / 登录 / 换号：包括 `agy-keep <账号>`、`agy-keep --pick`、`POST /api/switch`、`magpie accounts switch`。测试一律用 `DummyProvider`。
+- 不得对真实受管终端发送暂停 / 恢复信号，也不得执行 `agy update`，除非用户明确要求。
+- `build_app.sh --install` 会覆盖 `~/Applications/AgyKeep.app`，执行前先确认。
+
+## 界面与接口约定
+- 切号 / 升级的进度是真实分步进度：前端生成 `progress_id` 随请求发出，请求进行中轮询 `GET /api/progress`；服务端在每步开始 / 结束时调 `_progress_mark`，结束时 `_progress_end` 把没跑完的步骤标为失败 / 跳过。新增步骤要同步改前后端的步骤列表。
+- 菜单栏数字与控制台顶部胶囊同一口径：只算当前工具（`active_agent`）的未纳管进程，其他工具的只进悬停提示。
+- 日志里的邮箱按「显示账号」开关脱敏（`maskEmailsInText`），复制和导出 TXT 同样遵守。
+- `magpie accounts --json` 只返回 Magpie 缓存的上次读数；要真正重读额度得调 `magpie quota refresh <agy-cli|codex|claude> [账号]`（约 10 秒）。「刷新全部」对当前工具调它，单账号「刷新」走 `POST /api/accounts/refresh-quota`（只接受列表里已有的账号，每个账号 30 秒冷却）。
+- Magpie 账号登录过期（返回里带 `lapsed`，但不影响读额度）时：服务端转成 `sign_in_expired` / `quota_read_at` / `relogin_command`，三处账号卡片显示「登录已过期」和额度停在的时间；未过期但额度超过 2 小时没更新时提示「可能不是最新」。
+- 菜单栏 App 的窗口只加载一次页面，⌘R 只刷新数据。`/api/status` 带 `ui_version`（页面文件修改时间），两个页面发现它变了就自动重载（切号/升级中或正在输入时跳过）。
+- 切号被拦截时：控制台弹窗标题变红并列出挡住的窗口，菜单栏弹窗出现常驻红色提示；两处都有「定位」按钮。
+
+## 已知待处理问题（2026-12-08 复核）
+- 菜单栏弹窗切号时只显示「正在执行…」，还没接 `/api/progress` 的分步进度。
+- 重新安装菜单栏 App 后，菜单栏图标可能被系统隐藏（新签名被当成新 App），需要到「系统设置 → 菜单栏」打开。
+- `~/.local/bin/agy-native` 是指向 magpie 项目的链接，不属于本项目，不要动。
+- 2026-12-06 记录的 AppleScript 转义、切号前多查一次账号、导入合并覆盖默认预设、wrap 强制退出无 kill 兜底、TUN 地址排第一、局域网仍显示高危按钮，均已在 2026-12-08 前修复并有测试或代码核对。

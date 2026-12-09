@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# macOS & build artifacts
+.DS_Store
+macos-menubar/AgyKeep.app/
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo

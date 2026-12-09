@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-labelledby="t"><title id="t">agy-keep 浏览器图标（小尺寸简化版）</title>
+  <rect x="0" y="0" width="64" height="64" rx="14" fill="#CFE6DE"/>
+  <g fill="#FF6B4A">
+    <rect x="8" y="32" width="34" height="22" rx="11"/>
+    <rect x="13" y="18" width="5" height="18" rx="2.5"/>
+    <rect x="23" y="15" width="5" height="20" rx="2.5"/>
+    <circle cx="15.5" cy="18" r="6"/>
+    <circle cx="25.5" cy="15" r="6"/>
+    <circle cx="8" cy="34" r="7"/>
+  </g>
+  <rect x="31" y="9" width="27" height="38" rx="8" fill="#22304A"/>
+  <rect x="42" y="22" width="6" height="11" rx="2" fill="#FF6B4A"/>
+  <circle cx="14.5" cy="18" r="2.6" fill="#22304A"/>
+  <circle cx="24.5" cy="15" r="2.6" fill="#22304A"/>
+</svg>

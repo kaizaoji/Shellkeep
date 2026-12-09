@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-labelledby="title">
+  <title id="title">agy-keep macOS App Icon</title>
+  <defs>
+    <!-- Restrained deep twilight-cobalt plate gradient -->
+    <linearGradient id="plate-bg" x1="120" y1="100" x2="904" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="52%" stop-color="#152B63"/>
+      <stop offset="100%" stop-color="#0B1733"/>
+    </linearGradient>
+    <!-- Subtle top-left glass optical rim -->
+    <linearGradient id="plate-rim" x1="160" y1="100" x2="864" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DBEAFE" stop-opacity="0.48"/>
+      <stop offset="45%" stop-color="#60A5FA" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#93C5FD" stop-opacity="0.06"/>
+    </linearGradient>
+    <!-- Upper-left milled light rail (local 1024 coords) -->
+    <linearGradient id="rail-top" x1="278" y1="278" x2="611" y2="611" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DBEAFE"/>
+    </linearGradient>
+    <!-- Lower-right paired rail -->
+    <linearGradient id="rail-bottom" x1="413" y1="413" x2="746" y2="746" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DBEAFE"/>
+      <stop offset="100%" stop-color="#60A5FA"/>
+    </linearGradient>
+    <!-- Center levitating ice-cyan prism core -->
+    <linearGradient id="core-cyan" x1="432" y1="422" x2="592" y2="602" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="48%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+  </defs>
+
+  <!-- macOS Icon Plate: x=100 y=100 w=824 h=824 rx=186 -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#plate-bg)"/>
+  <!-- Filled vector inner optical rim (4px thickness, no stroke) -->
+  <path fill="url(#plate-rim)" fill-rule="evenodd" d="M 286 100 H 738 A 186 186 0 0 1 924 286 V 738 A 186 186 0 0 1 738 924 H 286 A 186 186 0 0 1 100 738 V 286 A 186 186 0 0 1 286 100 Z M 286 104 A 182 182 0 0 0 104 286 V 738 A 182 182 0 0 0 286 920 H 738 A 182 182 0 0 0 920 738 V 286 A 182 182 0 0 0 738 104 Z"/>
+
+  <!-- Baked 1024-canvas symbol: 468x468 (56.8% of 824 plate), centered at (512, 512) -->
+  <g id="symbol">
+    <!-- Upper-left switch rail -->
+    <path fill="url(#rail-top)" d="M 278 404 A 126 126 0 0 1 404 278 H 611 L 521 368 H 404 A 36 36 0 0 0 368 404 V 521 L 278 611 Z"/>
+    <!-- Lower-right switch rail -->
+    <path fill="url(#rail-bottom)" d="M 746 620 A 126 126 0 0 1 620 746 H 413 L 503 656 H 620 A 36 36 0 0 0 656 620 V 503 L 746 413 Z"/>
+    <!-- Center levitating session anchor core -->
+    <path fill="url(#core-cyan)" d="M 492.91 432.09 A 27 27 0 0 1 531.09 432.09 L 591.91 492.91 A 27 27 0 0 1 591.91 531.09 L 531.09 591.91 A 27 27 0 0 1 492.91 591.91 L 432.09 531.09 A 27 27 0 0 1 432.09 492.91 Z"/>
+  </g>
+</svg>

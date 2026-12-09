@@ -1,0 +1,1812 @@
+"""agy-keep 本地回环/内网 HTTP API 与 Web 控制台服务（默认端口 19527，零外部依赖）。"""
+
+from __future__ import annotations
+
+import hmac
+from http import HTTPStatus
+import ipaddress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import fcntl
+import gzip
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import secrets
+import select
+import shlex
+import socket
+import struct
+import subprocess
+import termios
+import threading
+import time
+from typing import Any
+import webbrowser
+
+from . import __version__, config as ui_config, engine
+from .adapters import AGENT_ORDER, get_adapter, normalize_agent_id
+from .providers import get_provider
+from .providers.native import (
+    AGY_KEYCHAIN_ACCOUNT,
+    AGY_KEYCHAIN_SERVICE,
+    NativeProvider,
+    _read_keychain_secret,
+)
+
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+def web_ui_version() -> str:
+    """页面文件的修改时间戳。菜单栏 App 的窗口只加载一次页面，之后只刷新数据；
+    页面据此发现服务端已有新代码并自动重新加载，否则升级后要重启 App 才看得到。"""
+    stamps = []
+    for name in ("index.html", "popover.html"):
+        try:
+            stamps.append((WEB_DIR / name).stat().st_mtime_ns)
+        except OSError:
+            stamps.append(0)
+    return "-".join(str(x) for x in stamps)
+REFRESH_COOLDOWN_SEC = 30.0
+
+# 局域网模式下走明文 HTTP，令牌可能被同网段截获；会在本机执行命令或操作 Keychain 的高危接口只允许本机来源调用
+LOCAL_ONLY_PATHS = frozenset(
+    {
+        "/api/terminal/launch",
+        "/api/terminal/focus",
+        "/api/upgrade",
+        "/api/accounts/add",
+        "/api/accounts/standalone/begin-login",
+        "/api/accounts/standalone/save",
+        "/api/accounts/standalone/cancel-login",
+        "/api/accounts/standalone/delete",
+    }
+)
+
+_LAN_IPS_CACHE: tuple[float, list[str]] = (0.0, [])
+
+
+def is_loopback_client(client_ip: str) -> bool:
+    """判断请求来源是否为本机回环地址（兼容 IPv4 映射的 IPv6 形式，如 ::ffff:127.0.0.1）。"""
+    try:
+        addr = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return addr.is_loopback
+
+
+_TTY_NAME_RE = re.compile(r"^(?:/dev/)?(tty[A-Za-z0-9]{1,16})$")
+
+
+def normalize_tty_path(raw: str) -> str:
+    """统一成 AppleScript 认的 /dev/ttysNNN；ps 给的野生进程是 ttys001 这种短名。
+    只放行 tty 名，其余一律返回空串，避免任意字符串拼进 AppleScript。"""
+    match = _TTY_NAME_RE.match(str(raw or "").strip())
+    return f"/dev/{match.group(1)}" if match else ""
+
+
+def is_blocked_for_client(path: str, client_ip: str) -> bool:
+    """非本机来源访问高危接口时返回 True。"""
+    return path in LOCAL_ONLY_PATHS and not is_loopback_client(client_ip)
+
+
+def detect_lan_ips() -> list[str]:
+    """尽力获取本机非回环 IPv4 局域网地址（60s 内存缓存，避免 5s 轮询反复阻塞 DNS/UDP）。"""
+    global _LAN_IPS_CACHE
+    now = time.time()
+    if now - _LAN_IPS_CACHE[0] < 60.0 and _LAN_IPS_CACHE[1]:
+        return list(_LAN_IPS_CACHE[1])
+    ips: list[str] = []
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))
+            ip = sock.getsockname()[0]
+            if ip and not ip.startswith("127.") and ip not in ips:
+                ips.append(ip)
+        finally:
+            sock.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and ip not in ips:
+                ips.append(ip)
+    except OSError:
+        pass
+    # 过滤 198.18/198.19 虚拟 TUN/代理网卡地址，优先排布真实局域网 IP
+    real_ips = [ip for ip in ips if not ip.startswith(("198.18.", "198.19.", "169.254."))]
+    res = (real_ips or ips)[:3]
+    _LAN_IPS_CACHE = (now, res)
+    return res
+
+
+def read_agy_version() -> str:
+    try:
+        agy_bin = engine.resolve_agy_binary()
+        proc = subprocess.run(
+            [agy_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        out = (proc.stdout or proc.stderr).strip()
+        return out.splitlines()[0] if out else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _get_account_meta(meta: dict[str, Any], user: str, ag: str = "agy") -> dict[str, Any]:
+    """按 CLI 命名空间读取账号元信息（f'{ag}:{user}'），仅 agy 向后兼容旧版无前缀键，杜绝跨 CLI 串号。"""
+    norm_ag = normalize_agent_id(ag)
+    scoped = meta.get(f"{norm_ag}:{user}")
+    if isinstance(scoped, dict):
+        return scoped
+    if norm_ag == "agy":
+        legacy = meta.get(user)
+        if isinstance(legacy, dict):
+            return legacy
+    return {}
+
+
+def _window_pool_key(win: dict[str, Any]) -> str:
+    name = str(win.get("pool") or win.get("name") or "").lower()
+    if "gemini" in name:
+        return "gemini"
+    if "claude" in name or "gpt" in name:
+        return "claude-gpt"
+    return "default"
+
+
+def _account_effective_remaining(account: dict[str, Any], dimension: str = "combined") -> float | None:
+    """按模型池计算账号可用余量：
+    - 同一模型池内取 min（如单池 5h=100%、7d=0% 视为该池已耗尽）；
+    - 多模型池（如 Antigravity 的 Gemini 与 Claude/GPT）：
+      * 指定子池维度时仅看对应池；
+      * 综合池（combined）取各池可用余量的最大值，避免 Claude/GPT 0% 误杀 Gemini 仍有 84% 的账号。
+    """
+    windows = account.get("windows") or []
+    pools: dict[str, list[float]] = {}
+    for w in windows:
+        rem = w.get("remaining")
+        if not isinstance(rem, (int, float)):
+            continue
+        pk = _window_pool_key(w)
+        pools.setdefault(pk, []).append(float(rem))
+    if not pools:
+        return None
+    pool_mins = {pk: min(vals) for pk, vals in pools.items()}
+    if dimension == "gemini-5h" and "gemini" in pool_mins:
+        return pool_mins["gemini"]
+    if dimension == "claude-5h" and "claude-gpt" in pool_mins:
+        return pool_mins["claude-gpt"]
+    return max(pool_mins.values())
+
+
+def _account_min_remaining(account: dict[str, Any]) -> float | None:
+    return _account_effective_remaining(account, "combined")
+
+
+def _account_score(account: dict[str, Any], dimension: str) -> float:
+    windows = account.get("windows") or []
+    if not windows:
+        return 0.0
+    matched: list[float] = []
+    for win in windows:
+        rem = win.get("remaining")
+        if not isinstance(rem, (int, float)):
+            continue
+        name = str(win.get("name") or win.get("pool") or "").lower()
+        if dimension == "gemini-5h" and ("gemini" in name and "5" in name):
+            matched.append(float(rem))
+        elif dimension == "claude-5h" and (("claude" in name or "gpt" in name) and "5" in name):
+            matched.append(float(rem))
+        elif dimension == "combined":
+            matched.append(float(rem))
+    if not matched:
+        matched = [float(w["remaining"]) for w in windows if isinstance(w.get("remaining"), (int, float))]
+    return (sum(matched) / len(matched)) if matched else 0.0
+
+
+class AgyKeepStateService:
+    """封装本地控制台的全部真实状态查询、配置持久化、互斥切号与结构化日志。"""
+
+    def __init__(
+        self,
+        preferred_provider: str | None = None,
+        bound_port: int = 19527,
+        bound_host: str = "127.0.0.1",
+        token_box: list[str] | None = None,
+    ) -> None:
+        self.preferred_provider = preferred_provider
+        self.bound_port = bound_port
+        self.bound_host = bound_host
+        self._token_box = token_box if token_box is not None else [secrets.token_urlsafe(24)]
+        self._op_lock = threading.Lock()
+        self._busy = False
+        self._logs: list[dict[str, Any]] = []
+        self._cached_accounts_by_agent: dict[str, list[dict[str, Any]]] | None = None
+        self._cached_errors_by_agent: dict[str, str] = {ag: "" for ag in AGENT_ORDER}
+        self._cached_accounts_at: float = 0.0
+        self._accounts_gen: int = 0
+        self._accounts_refreshing: bool = False
+        self._accounts_lock = threading.Lock()
+        self._cached_instances: list[dict[str, Any]] | None = None
+        self._cached_unmanaged: list[dict[str, Any]] | None = None
+        self._cached_procs_at: float = 0.0
+        self._procs_gen: int = 0
+        self._procs_refreshing: bool = False
+        self._procs_lock = threading.Lock()
+        self._logs_lock = threading.Lock()
+        # 切号 / 升级的真实分步进度，前端在请求进行中轮询 /api/progress 读取
+        self._progress_lock = threading.Lock()
+        self._progress: dict[str, Any] = {"active": False, "id": "", "steps": []}
+        self._last_manual_refresh_at: float = 0.0
+        self._quota_refresh_at: dict[str, float] = {}
+        self._auto_switch_lock = threading.Lock()
+        self._last_auto_switch_at: dict[str, float] = {}
+        self._agy_version: str = read_agy_version()
+        self._login_lock = threading.Lock()
+        self._login_proc: subprocess.Popen[bytes] | None = None
+        self._login_master_fd: int | None = None
+        self._login_session_seq: int = 0
+        # 后台预热账号配额与进程快照，确保首次打开 Web / macOS App 毫秒级响应
+        self._trigger_accounts_refresh_async()
+        self._trigger_procs_refresh_async()
+
+    @property
+    def current_token(self) -> str:
+        return self._token_box[0]
+
+    def rotate_token(self) -> str:
+        new_tok = secrets.token_urlsafe(24)
+        self._token_box[0] = new_tok
+        ui_config.update_ui_config_atomic(lambda cfg: cfg["web_access"].__setitem__("token", new_tok))
+        self._add_log("account", "ok", "已更换本地访问 Key", "旧的浏览器访问链接已立即失效。")
+        return new_tok
+
+    def _progress_begin(self, progress_id: str, kind: str, labels: list[str]) -> None:
+        with self._progress_lock:
+            self._progress = {
+                "active": True,
+                "id": progress_id[:64],
+                "kind": kind,
+                "ok": None,
+                "steps": [{"label": label, "status": "pending", "detail": ""} for label in labels],
+            }
+
+    def _progress_mark(self, index: int, status: str, detail: str = "") -> None:
+        """status：running / ok / error / skipped；标记某步开始或结束时调用。"""
+        with self._progress_lock:
+            steps = self._progress.get("steps") or []
+            if 0 <= index < len(steps):
+                steps[index]["status"] = status
+                steps[index]["detail"] = detail
+
+    def _progress_end(self, ok: bool) -> None:
+        with self._progress_lock:
+            if not self._progress.get("active"):
+                return
+            for step in self._progress.get("steps") or []:
+                # 中途 return 的操作：正在跑的那步算失败，后面没跑到的算跳过
+                if step["status"] == "running":
+                    step["status"] = "ok" if ok else "error"
+                elif step["status"] == "pending" and not ok:
+                    step["status"] = "skipped"
+            self._progress["active"] = False
+            self._progress["ok"] = ok
+
+    def get_progress(self) -> dict[str, Any]:
+        with self._progress_lock:
+            return json.loads(json.dumps(self._progress))
+
+    def _add_log(
+        self,
+        category: str,
+        level: str,
+        title: str,
+        summary: str,
+        duration_ms: int | None = None,
+        steps: list[dict[str, Any]] | None = None,
+    ) -> None:
+        entry = {
+            "id": f"log-{time.time_ns()}",
+            "time": time.strftime("%H:%M:%S"),
+            "category": category,
+            "level": level,
+            "title": title,
+            "summary": summary,
+            "duration_ms": duration_ms,
+            "steps": steps or [],
+        }
+        with self._logs_lock:
+            self._logs.append(entry)
+            if len(self._logs) > 60:
+                self._logs = self._logs[-60:]
+
+    def _select_recommended_account(
+        self,
+        accounts: list[dict[str, Any]],
+        cfg: dict[str, Any],
+        ag: str = "agy",
+    ) -> str | None:
+        policy = cfg.get("switch_policy") or {}
+        strategy = str(policy.get("strategy") or "max-remaining")
+        dimension = str(policy.get("dimension") or "combined")
+        meta = cfg.get("account_meta") or {}
+
+        active_acc = next((a for a in accounts if a.get("active")), None)
+        active_min = _account_effective_remaining(active_acc, dimension) if active_acc else None
+        active_score = _account_score(active_acc, dimension) if active_acc else 0.0
+
+        candidates: list[dict[str, Any]] = []
+        for idx, acc in enumerate(accounts):
+            user = str(acc.get("user") or "")
+            if not user or acc.get("active") or not acc.get("on", True):
+                continue
+            # 排除已过期/报错账号以及当前维度下所有模型池均已耗尽（0%）的账号
+            if acc.get("error") or acc.get("sign_in_expired"):
+                continue
+            min_rem = _account_effective_remaining(acc, dimension)
+            if min_rem is not None and min_rem <= 0.0:
+                continue
+            m = _get_account_meta(meta, user, ag)
+            if m.get("enabled") is False:
+                continue
+            candidates.append(
+                {
+                    "user": user,
+                    "idx": idx,
+                    "priority": bool(m.get("priority", False)),
+                    "score": _account_score(acc, dimension),
+                    "min_rem": min_rem if min_rem is not None else 100.0,
+                }
+            )
+        if not candidates:
+            return None
+        if strategy == "priority-first":
+            candidates.sort(key=lambda c: (c["priority"], c["min_rem"], c["score"]), reverse=True)
+        elif strategy == "round-robin":
+            active_idx = next((i for i, a in enumerate(accounts) if a.get("active")), -1)
+            candidates.sort(key=lambda c: (c["idx"] - active_idx) % max(len(accounts), 1))
+        else:
+            candidates.sort(key=lambda c: (c["min_rem"], c["score"]), reverse=True)
+            # 若当前激活账号本身健康且分数已优于或等于最佳候选，不误导推荐切到更差账号
+            if (
+                active_acc
+                and not active_acc.get("error")
+                and not active_acc.get("sign_in_expired")
+                and (active_min is None or active_min > 0.0)
+            ):
+                best = candidates[0]
+                if best["score"] <= active_score and best["min_rem"] <= (active_min or 0.0):
+                    return None
+        return candidates[0]["user"]
+
+    def _resolve_provider(self, cfg: dict[str, Any]):
+        pm = self.preferred_provider or str(cfg.get("provider_mode") or "auto")
+        return get_provider(None if pm == "auto" else pm)
+
+    def _invalidate_accounts_cache(self, drop_data: bool = False) -> None:
+        with self._accounts_lock:
+            self._accounts_gen += 1
+            if drop_data:
+                self._cached_accounts_by_agent = None
+            self._cached_accounts_at = 0.0
+
+    def _refresh_accounts_after_local_change(self, agent: str = "agy") -> None:
+        """独立账号槽位增删后调用：只标记过期的话，下一次 /api/status 仍返回旧列表，刚加的账号看不到。
+        独立模式下槽位是本地数据，先不联网重读这一端的列表写进缓存；额度（要联网跑 agy usage）留给后台刷新。"""
+        cfg = ui_config.load_ui_config()
+        provider = self._resolve_provider(cfg)
+        self._invalidate_accounts_cache()
+        if getattr(provider, "name", "") == "native":
+            ag = normalize_agent_id(agent)
+            try:
+                local_list = provider.list_accounts(ag, query_usage=False)
+            except Exception:
+                local_list = None
+            if local_list is not None:
+                with self._accounts_lock:
+                    if self._cached_accounts_by_agent is None:
+                        self._cached_accounts_by_agent = {key: [] for key in AGENT_ORDER}
+                    self._cached_accounts_by_agent[ag] = local_list
+        self._trigger_accounts_refresh_async()
+
+    def _invalidate_procs_cache(self) -> None:
+        with self._procs_lock:
+            self._procs_gen += 1
+            self._cached_procs_at = 0.0
+
+    def _refresh_accounts_sync(self, cfg: dict[str, Any] | None = None, expected_gen: int | None = None) -> None:
+        c = cfg if cfg is not None else ui_config.load_ui_config()
+        provider = self._resolve_provider(c)
+        accounts_by_agent: dict[str, list[dict[str, Any]]] = {ag: [] for ag in AGENT_ORDER}
+        errors_by_agent: dict[str, str] = {ag: "" for ag in AGENT_ORDER}
+        try:
+            if hasattr(provider, "list_all_accounts"):
+                accounts_by_agent, errors_by_agent = provider.list_all_accounts()
+            else:
+                accounts_by_agent["agy"] = provider.list_accounts()
+        except Exception as exc:
+            errors_by_agent["agy"] = str(exc)
+        with self._accounts_lock:
+            if expected_gen is not None and self._accounts_gen != expected_gen:
+                return
+            self._cached_accounts_by_agent = accounts_by_agent
+            self._cached_errors_by_agent = errors_by_agent
+            self._cached_accounts_at = time.time()
+        self._maybe_auto_switch(accounts_by_agent, errors_by_agent, c, async_run=True)
+
+    def _maybe_auto_switch(
+        self,
+        accounts_by_agent: dict[str, list[dict[str, Any]]],
+        errors_by_agent: dict[str, str],
+        cfg: dict[str, Any],
+        *,
+        async_run: bool = True,
+    ) -> list[tuple[str, str]]:
+        """低额度自动切号检查：
+        - 仅在用户显式开启 switch_policy.auto_switch_enabled 且阈值 > 0 时触发；
+        - 带防风控冷却（默认 300s）与防乒乓保护（目标号可用余量必须高于阈值）；
+        - 复用完整 switch_account 流程：自动暂停受管终端 → 切号 → 原位恢复；遇野生进程自动拦截跳过。
+        """
+        policy = cfg.get("switch_policy") or {}
+        if not policy.get("auto_switch_enabled"):
+            return []
+        threshold = int(policy.get("low_quota_threshold") or 0)
+        if threshold <= 0:
+            return []
+        cooldown = max(60, int(policy.get("auto_switch_cooldown_sec") or 300))
+        dimension = str(policy.get("dimension") or "combined")
+        provider = self._resolve_provider(cfg)
+        if not provider.supports_direct_switch or not provider.supports_multi_quota:
+            return []
+        if self._busy:
+            return []
+
+        triggered: list[tuple[str, str]] = []
+        now = time.time()
+        for ag in AGENT_ORDER:
+            if errors_by_agent.get(ag):
+                continue
+            with self._auto_switch_lock:
+                last_at = self._last_auto_switch_at.get(ag, 0.0)
+                if now - last_at < cooldown:
+                    continue
+            enr = self._enrich_accounts(accounts_by_agent.get(ag) or [], cfg, ag)
+            active_acc = next((a for a in enr if a.get("active")), None)
+            if not active_acc:
+                continue
+            active_rem = _account_effective_remaining(active_acc, dimension)
+            need_switch = bool(active_acc.get("sign_in_expired")) or (
+                active_rem is not None and active_rem <= float(threshold)
+            )
+            if not need_switch:
+                continue
+            best = self._select_recommended_account(enr, cfg, ag=ag)
+            if not best:
+                continue
+            best_acc = next((a for a in enr if a.get("user") == best), None)
+            best_rem = _account_effective_remaining(best_acc, dimension) if best_acc else None
+            # 防乒乓：目标备选号本身也低于阈值时不自动切
+            if best_rem is not None and best_rem <= float(threshold):
+                continue
+            with self._auto_switch_lock:
+                if now - self._last_auto_switch_at.get(ag, 0.0) < cooldown:
+                    continue
+                self._last_auto_switch_at[ag] = now
+            triggered.append((ag, best))
+            reason = (
+                "当前账号登录已过期"
+                if active_acc.get("sign_in_expired")
+                else f"当前账号余量 {int(round(active_rem or 0))}% ≤ 阈值 {threshold}%"
+            )
+            self._add_log(
+                "switch",
+                "info",
+                f"触发低额度自动切号（{get_adapter(ag).short_label}）",
+                f"{reason}，自动切换至 {best}（冷却 {cooldown}s）",
+            )
+            if async_run:
+                threading.Thread(
+                    target=self.switch_account,
+                    kwargs={"target": best, "auto_best": False, "agent": ag},
+                    daemon=True,
+                ).start()
+            else:
+                self.switch_account(target=best, auto_best=False, agent=ag)
+            # 单次检查最多触发一个 CLI 的切换，避免多端并发抢锁
+            break
+        return triggered
+
+    def _trigger_accounts_refresh_async(self) -> None:
+        with self._accounts_lock:
+            if self._accounts_refreshing:
+                return
+            self._accounts_refreshing = True
+            my_gen = self._accounts_gen
+
+        def _worker() -> None:
+            try:
+                self._refresh_accounts_sync(expected_gen=my_gen)
+            finally:
+                with self._accounts_lock:
+                    self._accounts_refreshing = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_procs_sync(self, expected_gen: int | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        instances = engine.load_live_instances(cleanup_stale=True, refresh_cid=True, agent=None)
+        unmanaged = engine.get_unmanaged_processes(instances, agent=None)
+        with self._procs_lock:
+            if expected_gen is None or self._procs_gen == expected_gen:
+                self._cached_instances = instances
+                self._cached_unmanaged = unmanaged
+                self._cached_procs_at = time.time()
+        return instances, unmanaged
+
+    def _trigger_procs_refresh_async(self) -> None:
+        with self._procs_lock:
+            if self._procs_refreshing:
+                return
+            self._procs_refreshing = True
+            my_gen = self._procs_gen
+
+        def _worker() -> None:
+            try:
+                self._refresh_procs_sync(expected_gen=my_gen)
+            finally:
+                with self._procs_lock:
+                    self._procs_refreshing = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _enrich_accounts(self, raw_list: list[dict[str, Any]], cfg: dict[str, Any], ag: str) -> list[dict[str, Any]]:
+        meta = cfg.get("account_meta") or {}
+        norm_ag = normalize_agent_id(ag)
+        enriched: list[dict[str, Any]] = []
+        for acc in raw_list or []:
+            user = str(acc.get("user") or "")
+            item_ag = normalize_agent_id(acc.get("cli_agent") or norm_ag)
+            m = _get_account_meta(meta, user, item_ag)
+            item = dict(acc)
+            item["cli_agent"] = item_ag
+            item["alias"] = str(m.get("alias") or "")
+            raw_tier = str(m.get("tier") or "")
+            # 非 AGY 账号绝不复用历史上错存的 Google AI 套餐标签
+            if item_ag != "agy" and raw_tier.lower().startswith("google ai"):
+                raw_tier = ""
+            item["tier"] = str(raw_tier or acc.get("plan") or "")
+            item["enabled"] = m.get("enabled", True) is not False
+            item["priority"] = bool(m.get("priority", False))
+            # Magpie 登录过期时仍返回最后一次读到的额度（lapsed 为英文说明）；
+            # 转成布尔 + 读取时间给页面，避免把几小时前的旧额度当实时数据展示
+            item["sign_in_expired"] = bool(acc.get("lapsed"))
+            item["quota_read_at"] = str(acc.get("readAt") or acc.get("asOf") or "")
+            if item["sign_in_expired"] and acc.get("source") != "native":
+                item["relogin_command"] = f"magpie accounts add {get_adapter(item_ag).magpie_agent}"
+            enriched.append(item)
+        return enriched
+
+    def get_status(
+        self,
+        force_accounts: bool = False,
+        force_procs: bool = False,
+        agent: str = "agy",
+    ) -> dict[str, Any]:
+        req_agent = normalize_agent_id(agent)
+        cfg = ui_config.load_ui_config()
+        provider = self._resolve_provider(cfg)
+        now = time.time()
+
+        # 手动刷新施加 30s 冷却保护，防止高频探额
+        cooldown_left = 0
+        if force_accounts:
+            elapsed = now - self._last_manual_refresh_at
+            if self._cached_accounts_by_agent is not None and elapsed < REFRESH_COOLDOWN_SEC:
+                cooldown_left = int(REFRESH_COOLDOWN_SEC - elapsed) + 1
+                force_accounts = False
+            else:
+                self._last_manual_refresh_at = now
+                cooldown_left = int(REFRESH_COOLDOWN_SEC)
+
+        if force_accounts:
+            if hasattr(provider, "refresh_quota"):
+                provider.refresh_quota(req_agent)
+            self._refresh_accounts_sync(cfg)
+        elif self._cached_accounts_by_agent is None or (now - self._cached_accounts_at >= 45.0):
+            # Stale-While-Revalidate：不阻塞 HTTP 请求，后台异步并发刷新三端配额
+            self._trigger_accounts_refresh_async()
+
+        cached_map = self._cached_accounts_by_agent
+        errors_map = dict(self._cached_errors_by_agent or {})
+
+        # 进程快照 3s SWR 缓存：多端共享同一份内存结果
+        if force_accounts or force_procs:
+            instances, unmanaged = self._refresh_procs_sync()
+        elif self._cached_instances is None or self._cached_unmanaged is None:
+            instances = engine.load_live_instances(cleanup_stale=False, refresh_cid=False, agent=None)
+            unmanaged = []
+            self._trigger_procs_refresh_async()
+        else:
+            instances = self._cached_instances
+            unmanaged = self._cached_unmanaged
+            if now - self._cached_procs_at >= 3.0:
+                self._trigger_procs_refresh_async()
+
+        enriched_instances: list[dict[str, Any]] = []
+        any_skip_perms = False
+        for inst in instances:
+            ag = normalize_agent_id(inst.get("agent") or "agy")
+            adapter = get_adapter(ag)
+            cid = inst.get("last_conversation_id")
+            cwd = inst.get("cwd") or ""
+            ov = ui_config.get_override_for_session(cfg, cid, cwd)
+            preset, is_override = ui_config.resolve_effective_preset(cfg, cid, cwd)
+            eff_argv = engine.apply_preset_to_argv(inst.get("argv") or [], cid, preset, agent=ag)
+            eff_cmd = adapter.format_resume_command(eff_argv)
+            if (
+                "--dangerously-skip-permissions" in eff_argv
+                or "--dangerously-bypass-approvals-and-sandbox" in eff_argv
+            ):
+                any_skip_perms = True
+
+            enriched = dict(inst)
+            enriched["agent"] = ag
+            enriched["agent_label"] = adapter.short_label
+            enriched["project"] = Path(cwd).name if cwd else "workspace"
+            enriched["app"] = inst.get("app") or engine.detect_terminal_app(inst.get("wrap_pid"))
+            enriched["note"] = str(ov.get("note") or "")
+            enriched["override_preset_id"] = str(ov.get("override_preset_id") or "follow-default")
+            enriched["effective_preset_id"] = preset["id"]
+            enriched["effective_preset_name"] = preset["name"]
+            enriched["effective_risk"] = preset["risk"]
+            enriched["is_override"] = is_override
+            enriched["resume_command"] = eff_cmd
+            enriched["activity"] = (
+                adapter.detect_activity(cid) if inst.get("state") == "running" else inst.get("state")
+            )
+            enriched_instances.append(enriched)
+
+        agents_summary: dict[str, Any] = {}
+        for ag in AGENT_ORDER:
+            adapter = get_adapter(ag)
+            raw_list = (cached_map or {}).get(ag)
+            if raw_list is None and provider.name == "native":
+                slots = [
+                    s
+                    for s in (cfg.get("standalone_slots") or [])
+                    if normalize_agent_id(s.get("cli_agent") or "agy") == ag
+                ]
+                active_map = cfg.get("standalone_active_users") or {}
+                active_u = str(
+                    (active_map.get(ag) if isinstance(active_map, dict) else "")
+                    or (cfg.get("standalone_active_user") if ag == "agy" else "")
+                    or (slots[0]["user"] if slots else "")
+                )
+                raw_list = [
+                    {
+                        "agent": f"{ag}-native",
+                        "cli_agent": ag,
+                        "user": str(s.get("user") or ""),
+                        "active": str(s.get("user") or "") == active_u,
+                        "on": True,
+                        "windows": s.get("cached_windows") or [],
+                        "has_keychain_slot": bool(s.get("has_keychain_slot", False)),
+                        "source": "native",
+                    }
+                    for s in slots
+                ]
+            enr_list = self._enrich_accounts(raw_list or [], cfg, ag)
+            ag_err = errors_map.get(ag) or ""
+            ag_best = (
+                self._select_recommended_account(enr_list, cfg, ag=ag)
+                if provider.supports_multi_quota and not ag_err
+                else None
+            )
+            active_acc = next((a for a in enr_list if a.get("active")), None)
+            min_rem = None
+            if active_acc:
+                rems = [
+                    float(w["remaining"])
+                    for w in (active_acc.get("windows") or [])
+                    if isinstance(w.get("remaining"), (int, float))
+                ]
+                if rems:
+                    min_rem = int(round(min(rems)))
+            agents_summary[ag] = {
+                **adapter.to_meta_dict(),
+                "accounts": enr_list,
+                "best_account": ag_best,
+                "active_user": str(active_acc.get("user") or "") if active_acc else "",
+                "active_alias": str(active_acc.get("alias") or "") if active_acc else "",
+                "min_remaining": min_rem,
+                "managed_count": sum(1 for i in enriched_instances if i["agent"] == ag),
+                "unmanaged_count": sum(1 for u in unmanaged if normalize_agent_id(u.get("agent") or "agy") == ag),
+                "switch_state": engine.read_switch_state(ag),
+                "error": ag_err,
+            }
+
+        cur_ag_data = agents_summary[req_agent]
+        enriched_accounts = cur_ag_data["accounts"]
+        best_account = cur_ag_data["best_account"]
+
+        wa = cfg["web_access"]
+        lan_ips = detect_lan_ips() if wa.get("mode") == "lan" else []
+        local_url = f"http://127.0.0.1:{self.bound_port}/#token={self.current_token}"
+        lan_urls = [f"http://{ip}:{self.bound_port}/#token={self.current_token}" for ip in lan_ips]
+
+        return {
+            "version": __version__,
+            "agy_version": self._agy_version,
+            "active_agent": req_agent,
+            "agents": agents_summary,
+            "busy": self._busy,
+            "refresh_cooldown_left": cooldown_left,
+            "any_skip_perms_active": any_skip_perms,
+            "provider": {
+                "name": provider.name,
+                "display_name": provider.display_name,
+                "supports_direct_switch": provider.supports_direct_switch,
+                "supports_multi_quota": provider.supports_multi_quota,
+                "error": cur_ag_data["error"],
+            },
+            "accounts": enriched_accounts,
+            "best_account": best_account,
+            "instances": enriched_instances,
+            "unmanaged": unmanaged,
+            "switch_state": engine.read_switch_state(req_agent),
+            "snapshot_path": str(engine.SNAPSHOT_FILE),
+            "config": {
+                "theme": cfg.get("theme", "light"),
+                "provider_mode": cfg.get("provider_mode", "auto"),
+                "default_preset_id": cfg["default_preset_id"],
+                "switch_policy": cfg["switch_policy"],
+            },
+            "presets": ui_config.get_all_presets(cfg),
+            "web_access": {
+                "mode": wa["mode"],
+                "port": wa["port"],
+                "active_port": self.bound_port,
+                "active_host": self.bound_host,
+                "local_url": local_url,
+                "lan_urls": lan_urls,
+                "restart_required": (wa["port"] != self.bound_port)
+                or (wa["mode"] == "lan" and self.bound_host == "127.0.0.1")
+                or (wa["mode"] == "local" and self.bound_host == "0.0.0.0"),
+            },
+            "logs": list(reversed(self._logs)),
+        }
+
+    def update_config(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        changes: list[str] = []
+        invalidate_accounts = False
+
+        def _mutator(cfg: dict[str, Any]) -> None:
+            nonlocal invalidate_accounts
+            if isinstance(body.get("theme"), str) and body["theme"] in ("light", "dark"):
+                cfg["theme"] = body["theme"]
+                changes.append(f"界面主题 → {'冰川浅蓝' if body['theme'] == 'dark' else '纯净浅灰'}")
+
+            if isinstance(body.get("provider_mode"), str) and body["provider_mode"] in ("auto", "magpie", "native"):
+                cfg["provider_mode"] = body["provider_mode"]
+                self.preferred_provider = None if body["provider_mode"] == "auto" else body["provider_mode"]
+                invalidate_accounts = True
+                changes.append(f"切换引擎 → {body['provider_mode']}")
+
+            if isinstance(body.get("default_preset_id"), str):
+                cfg["default_preset_id"] = body["default_preset_id"]
+                preset = ui_config.find_preset(cfg["default_preset_id"], cfg)
+                changes.append(f"默认恢复命令 → {preset['name']}")
+
+            if isinstance(body.get("switch_policy"), dict):
+                sp = body["switch_policy"]
+                for key in ("strategy", "dimension", "low_quota_threshold"):
+                    if key in sp:
+                        cfg["switch_policy"][key] = sp[key]
+                if "auto_switch_enabled" in sp:
+                    cfg["switch_policy"]["auto_switch_enabled"] = bool(sp["auto_switch_enabled"])
+                if "auto_switch_cooldown_sec" in sp:
+                    try:
+                        cfg["switch_policy"]["auto_switch_cooldown_sec"] = max(60, min(3600, int(sp["auto_switch_cooldown_sec"])))
+                    except (TypeError, ValueError):
+                        pass
+                cfg["switch_policy"]["wild_policy"] = "block"
+                changes.append("已更新智能切号策略")
+
+            if isinstance(body.get("add_preset"), dict):
+                norm = ui_config._normalize_preset(body["add_preset"])
+                cfg["custom_presets"] = [p for p in cfg["custom_presets"] if p["id"] != norm["id"]]
+                cfg["custom_presets"].append(norm)
+                changes.append(f"新增预设「{norm['name']}」")
+
+            if isinstance(body.get("delete_preset_id"), str):
+                pid = body["delete_preset_id"]
+                cfg["custom_presets"] = [p for p in cfg["custom_presets"] if p["id"] != pid]
+                if cfg["default_preset_id"] == pid:
+                    cfg["default_preset_id"] = "preserve-original"
+                changes.append(f"删除自定义预设 {pid}")
+
+            if isinstance(body.get("account_meta_patch"), dict):
+                patch = body["account_meta_patch"]
+                user = str(patch.get("user") or "")
+                if user:
+                    patch_ag = normalize_agent_id(patch.get("agent") or "agy")
+                    meta_key = f"{patch_ag}:{user}"
+                    cur = cfg["account_meta"].setdefault(meta_key, {})
+                    # 迁移旧版 agy 无前缀键中的已有字段
+                    if patch_ag == "agy" and isinstance(cfg["account_meta"].get(user), dict):
+                        for k_old, v_old in cfg["account_meta"][user].items():
+                            cur.setdefault(k_old, v_old)
+                    for field in ("alias", "tier", "enabled", "priority"):
+                        if field in patch:
+                            cur[field] = patch[field]
+                    changes.append(f"更新账号备注/状态 {user} ({patch_ag})")
+
+            if isinstance(body.get("session_override_patch"), dict):
+                patch = body["session_override_patch"]
+                cid = patch.get("conversation_id")
+                cwd = patch.get("cwd")
+                key = str(cid) if cid else (f"cwd:{cwd}" if cwd else "")
+                if key:
+                    cur = cfg["conversation_overrides"].setdefault(key, {})
+                    if "note" in patch:
+                        cur["note"] = str(patch["note"] or "").strip()[:40]
+                    if "override_preset_id" in patch:
+                        cur["override_preset_id"] = str(patch["override_preset_id"] or "follow-default")
+                    changes.append(f"更新终端配置 ({key[:12]})")
+
+        saved = ui_config.update_ui_config_atomic(_mutator)
+        if invalidate_accounts:
+            self._invalidate_accounts_cache(drop_data=True)
+        summary = "；".join(changes) if changes else "配置已保存"
+        self._add_log("config", "info", "更新本地配置", summary)
+        return 200, {"ok": True, "message": summary, "config": ui_config.sanitize_config_for_response(saved)}
+
+    def update_web_access(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if body.get("rotate_key"):
+            new_tok = self.rotate_token()
+            return 200, {
+                "ok": True,
+                "new_token": new_tok,
+                "local_url": f"http://127.0.0.1:{self.bound_port}/#token={new_tok}",
+                "message": "已生成新的访问 Key，当前页面将自动切换至新令牌。",
+            }
+        new_port: int | None = None
+        if "port" in body:
+            try:
+                p = int(body["port"])
+                if not (1024 <= p <= 65535):
+                    return 400, {"ok": False, "error": "端口必须在 1024 ~ 65535 之间。"}
+                new_port = p
+            except (TypeError, ValueError):
+                return 400, {"ok": False, "error": "端口号格式无效。"}
+        new_mode = body.get("mode") if body.get("mode") in ("off", "local", "lan") else None
+
+        def _mut_wa(cfg: dict[str, Any]) -> None:
+            if new_mode is not None:
+                cfg["web_access"]["mode"] = new_mode
+            if new_port is not None:
+                cfg["web_access"]["port"] = new_port
+
+        saved = ui_config.update_ui_config_atomic(_mut_wa)
+        wa = saved["web_access"]
+        self._add_log("config", "info", "更新浏览器访问设置", f"模式={wa['mode']}，端口={wa['port']}（重启 agy-keep ui 后端口生效）")
+        return 200, {
+            "ok": True,
+            "web_access": wa,
+            "message": f"已保存（模式：{wa['mode']}，端口：{wa['port']}）。若修改了端口或局域网绑定，重启 agy-keep ui 后生效。",
+        }
+
+    def pause_instances(self, wrap_pid: int | None = None, agent: str | None = None) -> tuple[int, dict[str, Any]]:
+        if not self._op_lock.acquire(blocking=False):
+            return 409, {"ok": False, "error": "当前已有切号或暂停操作正在进行，请稍候。"}
+        self._busy = True
+        t0 = time.time()
+        try:
+            if wrap_pid:
+                inst = engine.pause_single_instance(int(wrap_pid))
+                ms = int((time.time() - t0) * 1000)
+                if not inst:
+                    return 404, {"ok": False, "error": f"未找到受管终端 PID={wrap_pid}"}
+                self._add_log("terminal", "info", "暂停单个终端", f"已暂停 wrap_pid={wrap_pid}", duration_ms=ms)
+                return 200, {"ok": True, "message": f"已暂停终端 {wrap_pid}。"}
+
+            _, instances = engine.pause_all_instances(agent=agent)
+            ms = int((time.time() - t0) * 1000)
+            scope_lbl = get_adapter(agent).short_label if agent else "全部"
+            self._add_log("terminal", "info", f"暂停{scope_lbl}受管终端", f"已暂停 {len(instances)} 个终端并写入恢复快照。", duration_ms=ms)
+            return 200, {"ok": True, "paused_count": len(instances), "message": f"已暂停 {len(instances)} 个{scope_lbl}受管终端并备份恢复快照。"}
+        finally:
+            self._invalidate_procs_cache()
+            self._busy = False
+            self._op_lock.release()
+
+    def resume_instances(self, wrap_pid: int | None = None, agent: str | None = None) -> tuple[int, dict[str, Any]]:
+        if not self._op_lock.acquire(blocking=False):
+            return 409, {"ok": False, "error": "当前有操作正在进行，请稍候。"}
+        self._busy = True
+        t0 = time.time()
+        try:
+            if wrap_pid:
+                ok = engine.wake_single_instance(int(wrap_pid))
+                ms = int((time.time() - t0) * 1000)
+                if not ok:
+                    return 404, {"ok": False, "error": f"未找到受管终端 PID={wrap_pid}"}
+                self._add_log("terminal", "ok", "恢复单个终端", f"已唤醒 wrap_pid={wrap_pid}", duration_ms=ms)
+                return 200, {"ok": True, "message": f"已唤醒终端 {wrap_pid} 原位恢复。"}
+
+            instances = engine.wake_all_instances(reason="ui_resume", agent=agent)
+            ms = int((time.time() - t0) * 1000)
+            scope_lbl = get_adapter(agent).short_label if agent else "全部"
+            self._add_log("terminal", "ok", f"恢复{scope_lbl}受管终端", f"已向 {len(instances)} 个终端发送恢复信号。", duration_ms=ms)
+            return 200, {"ok": True, "resumed_count": len(instances), "message": f"已向 {len(instances)} 个{scope_lbl}受管终端发送恢复信号。"}
+        finally:
+            self._invalidate_procs_cache()
+            self._busy = False
+            self._op_lock.release()
+
+    def snapshot(self) -> tuple[int, dict[str, Any]]:
+        instances = engine.load_live_instances(cleanup_stale=True, refresh_cid=True, agent=None)
+        path = engine.write_snapshot(instances)
+        content = path.read_text(encoding="utf-8")
+        self._add_log("terminal", "info", "刷新恢复快照", f"已写入 {len(instances)} 个终端恢复命令至 {path}")
+        return 200, {"ok": True, "path": str(path), "content": content}
+
+    def switch_account(
+        self,
+        target: str | None = None,
+        auto_best: bool = False,
+        agent: str = "agy",
+        progress_id: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        """按 CLI 分池隔离切号：切换 codex/claude/agy 时仅暂停并校验该 CLI 自身进程，互不干扰其他 CLI 终端。"""
+        ag = normalize_agent_id(agent)
+        adapter = get_adapter(ag)
+        if not self._op_lock.acquire(blocking=False):
+            return 409, {"ok": False, "error": "已有切号操作正在执行中，请勿重复点击。"}
+        self._busy = True
+        succeeded = False
+        lbl = adapter.short_label
+        self._progress_begin(progress_id, "switch", [
+            f"预检 {lbl} 野生进程", f"暂停并捕获 {lbl} 会话", "切换账号凭据", f"原位恢复 {lbl} 终端",
+        ])
+        self._progress_mark(0, "running")
+        paused_any = False
+        base_gen = int(engine.read_switch_state(ag).get("generation") or 0)
+        t0 = time.time()
+        steps: list[dict[str, Any]] = []
+        try:
+            cfg = ui_config.load_ui_config()
+            provider = self._resolve_provider(cfg)
+            if not provider.supports_direct_switch:
+                return 400, {
+                    "ok": False,
+                    "error": "当前为无 Magpie 独立模式：请先点「仅暂停全部终端」，完成官方登录后再点「全部恢复」。",
+                }
+
+            if auto_best or not target:
+                accounts = provider.list_accounts(ag)
+                target = self._select_recommended_account(accounts, cfg)
+                if not target:
+                    return 400, {"ok": False, "error": f"未找到可切换的其他 {adapter.short_label} 启用账号。"}
+
+            # 1. 仅针对当前 CLI 预检野生进程（分池隔离）
+            instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
+            unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
+            if unmanaged:
+                steps.append({"label": f"1. 预检 {adapter.short_label} 野生进程", "status": "error", "detail": f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程，已强制拦截"})
+                self._add_log("switch", "warn", f"{adapter.short_label} 切号预检拦截", f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程", steps=steps)
+                return 409, {
+                    "ok": False,
+                    "error": f"检测到 {len(unmanaged)} 个未通过 {adapter.wrap_cmd} 启动的 {adapter.bin_name} 进程，请先手动退出后再切号（其他 CLI 终端不受影响）。",
+                    "unmanaged": unmanaged,
+                }
+            steps.append({"label": f"1. 预检 {adapter.short_label} 野生进程", "status": "ok", "detail": f"0 野生，{len(instances)} 个受管终端"})
+            self._progress_mark(0, "ok", f"{len(instances)} 个受管终端")
+            self._progress_mark(1, "running")
+
+            # 2. 仅暂停当前 CLI 受管终端并备份快照
+            if instances:
+                base_gen, instances = engine.pause_all_instances(agent=ag)
+                paused_any = True
+                steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"已暂停 {len(instances)} 个 {adapter.short_label} 终端并写入快照"})
+            else:
+                steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"无运行中 {adapter.short_label} 受管终端"})
+
+            remaining = engine.list_live_processes(ag)
+            if remaining:
+                steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程存活"})
+                self._add_log("switch", "warn", f"{adapter.short_label} 切号中止并回滚", f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程未退出", steps=steps)
+                return 409, {"ok": False, "error": f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程未完全退出，已自动恢复受管终端。", "unmanaged": remaining}
+
+            self._progress_mark(1, "ok", f"已暂停 {len(instances)} 个终端")
+            # 3. 执行切号
+            self._progress_mark(2, "running")
+            engine.write_switch_state("switching", base_gen, reason=f"ui_switch:{ag}:{target}", agent=ag)
+            ok, msg = provider.switch_account(target, agent=ag)
+            if not ok:
+                steps.append({"label": "3. 切换账号凭据", "status": "error", "detail": msg})
+                self._add_log("switch", "error", f"{adapter.short_label} 切换至 {target} 失败", msg, duration_ms=int((time.time() - t0) * 1000), steps=steps)
+                return 500, {"ok": False, "error": msg}
+            steps.append({"label": "3. 切换账号凭据", "status": "ok", "detail": msg})
+            self._progress_mark(2, "ok")
+
+            # 4. 唤醒恢复当前 CLI 终端
+            self._progress_mark(3, "running")
+            if paused_any:
+                engine.wake_all_instances(base_gen + 1, reason="ui_switch_complete", agent=ag)
+                paused_any = False
+            self._progress_mark(3, "ok", f"已恢复 {len(instances)} 个终端")
+            succeeded = True
+            steps.append({"label": "4. 原位恢复全部终端", "status": "ok", "detail": f"已按当前恢复预设唤醒 {len(instances)} 个 {adapter.short_label} 终端"})
+            # 乐观更新内存缓存中的 active 标记，避免切号后页面在后台刷新完成前短暂空白
+            with self._accounts_lock:
+                if self._cached_accounts_by_agent and ag in self._cached_accounts_by_agent:
+                    for item in self._cached_accounts_by_agent[ag]:
+                        item["active"] = str(item.get("user") or "") == target
+            self._invalidate_accounts_cache(drop_data=False)
+            self._trigger_accounts_refresh_async()
+            ms = int((time.time() - t0) * 1000)
+            self._add_log("switch", "ok", f"{adapter.short_label} 切号成功 → {target}", f"已无损恢复 {len(instances)} 个终端", duration_ms=ms, steps=steps)
+            return 200, {"ok": True, "agent": ag, "target": target, "message": f"已将 {adapter.short_label} 切换到 {target} 并原位恢复 {len(instances)} 个终端。", "steps": steps}
+        finally:
+            if paused_any:
+                engine.wake_all_instances(base_gen + 1, reason="ui_switch_rollback", agent=ag)
+                # 失败回滚也把终端唤醒了，进度上要写明，免得用户以为终端还停着
+                self._progress_mark(3, "ok", "操作未完成，已自动恢复全部终端")
+            self._progress_end(succeeded)
+            self._invalidate_procs_cache()
+            self._busy = False
+            self._op_lock.release()
+
+    def upgrade_agy(self, progress_id: str = "") -> tuple[int, dict[str, Any]]:
+        """无损升级 agy：预检 → 暂停全部终端 → agy update → 校验版本 → 自动原位恢复。"""
+        if not self._op_lock.acquire(blocking=False):
+            return 409, {"ok": False, "error": "当前有操作正在进行，请稍候。"}
+        self._busy = True
+        succeeded = False
+        self._progress_begin(progress_id, "upgrade", ["预检野生进程", "暂停全部终端", "执行 agy update", "原位恢复全部终端"])
+        self._progress_mark(0, "running")
+        paused_any = False
+        base_gen = int(engine.read_switch_state("agy").get("generation") or 0)
+        t0 = time.time()
+        steps: list[dict[str, Any]] = []
+        try:
+            instances = engine.load_live_instances(cleanup_stale=True, agent="agy")
+            unmanaged = engine.get_unmanaged_agy_processes(instances)
+            if unmanaged:
+                return 409, {"ok": False, "error": f"升级前检测到 {len(unmanaged)} 个未受管 agy 进程，请先手动退出。", "unmanaged": unmanaged}
+            steps.append({"label": "1. 预检野生进程", "status": "ok", "detail": "0 野生进程"})
+            self._progress_mark(0, "ok")
+            self._progress_mark(1, "running")
+
+            before_ver = read_agy_version()
+            if instances:
+                base_gen, instances = engine.pause_all_instances(agent="agy")
+                paused_any = True
+            remaining_live = engine.list_live_agy_processes()
+            if remaining_live:
+                return 409, {"ok": False, "error": f"暂停后仍检测到 {len(remaining_live)} 个活跃 agy 进程，已中止升级并自动恢复终端。"}
+            steps.append({"label": "2. 暂停全部终端", "status": "ok", "detail": f"已暂停 {len(instances)} 个 agy 终端，确认 0 活跃 agy"})
+
+            self._progress_mark(1, "ok", f"已暂停 {len(instances)} 个终端")
+            self._progress_mark(2, "running")
+            agy_bin = engine.resolve_agy_binary()
+            proc = subprocess.run([agy_bin, "update"], capture_output=True, text=True, timeout=120, check=False)
+            after_ver = read_agy_version()
+            self._agy_version = after_ver
+            out_line = ((proc.stdout or proc.stderr).strip().splitlines() or ["完成"])[-1][:140]
+            if proc.returncode != 0:
+                steps.append({"label": "3. 执行 agy update", "status": "error", "detail": out_line})
+                self._add_log("terminal", "error", "升级 agy 失败", out_line, duration_ms=int((time.time() - t0) * 1000), steps=steps)
+                return 500, {"ok": False, "error": f"agy update 失败：{out_line}"}
+            steps.append({"label": "3. 执行 agy update", "status": "ok", "detail": f"{before_ver} → {after_ver}"})
+            self._progress_mark(2, "ok", f"{before_ver} → {after_ver}")
+
+            self._progress_mark(3, "running")
+            if paused_any:
+                engine.wake_all_instances(base_gen + 1, reason="ui_upgrade_complete", agent="agy")
+                paused_any = False
+            self._progress_mark(3, "ok")
+            succeeded = True
+            steps.append({"label": "4. 原位恢复全部终端", "status": "ok", "detail": f"已唤醒 {len(instances)} 个 agy 终端"})
+            ms = int((time.time() - t0) * 1000)
+            self._add_log("terminal", "ok", "无损升级 agy 完成", f"{before_ver} → {after_ver}", duration_ms=ms, steps=steps)
+            return 200, {"ok": True, "message": f"升级完成（{before_ver} → {after_ver}），已自动恢复 {len(instances)} 个 agy 终端。", "steps": steps}
+        finally:
+            if paused_any:
+                engine.wake_all_instances(base_gen + 1, reason="ui_upgrade_rollback", agent="agy")
+                # 失败回滚也把终端唤醒了，进度上要写明，免得用户以为终端还停着
+                self._progress_mark(3, "ok", "操作未完成，已自动恢复全部终端")
+            self._progress_end(succeeded)
+            self._invalidate_procs_cache()
+            self._busy = False
+            self._op_lock.release()
+
+    def launch_terminal(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        cwd = str(body.get("cwd") or str(Path.home())).strip()
+        cwd_path = Path(cwd).expanduser()
+        if not cwd_path.is_dir():
+            return 400, {"ok": False, "error": f"目录不存在：{cwd}"}
+
+        app = str(body.get("app") or "Terminal")
+        ag = normalize_agent_id(body.get("agent") or "agy")
+        adapter = get_adapter(ag)
+        preset_id = str(body.get("preset_id") or "")
+        note = str(body.get("note") or "").strip()
+        cfg = ui_config.load_ui_config()
+        preset = ui_config.find_preset(preset_id or cfg["default_preset_id"], cfg)
+        if ag == "agy":
+            flags = [str(f) for f in (preset.get("flags") or [])]
+        elif preset.get("preserve_original"):
+            flags = []
+        else:
+            mapped_full = adapter.apply_preset_to_argv([], None, preset)
+            # 新建全新终端时剔除 resume / --last / --continue 续会话参数，仅保留权限/沙箱参数
+            flags = []
+            for tok in mapped_full:
+                if tok in ("resume", "--last", "--continue", "-c"):
+                    continue
+                flags.append(str(tok))
+        cmd_str = f"cd {shlex.quote(str(cwd_path))} && {adapter.wrap_cmd}" + (
+            (" " + " ".join(shlex.quote(f) for f in flags)) if flags else ""
+        )
+
+        if note:
+            note_trimmed = note[:40]
+            key = f"cwd:{cwd_path}"
+            ui_config.update_ui_config_atomic(
+                lambda c: c["conversation_overrides"].setdefault(key, {}).__setitem__("note", note_trimmed)
+            )
+
+        launched = False
+        safe_cmd = cmd_str.replace("\r", " ").replace("\n", " ").replace("\\", "\\\\").replace('"', '\\"')
+        if app == "Terminal":
+            script = f'tell application "Terminal"\nactivate\ndo script "{safe_cmd}"\nend tell'
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=6, check=False)
+            launched = r.returncode == 0
+        elif app == "iTerm2" and Path("/Applications/iTerm.app").exists():
+            script = (
+                'tell application "iTerm"\nactivate\n'
+                'create window with default profile\n'
+                f'tell current session of current window to write text "{safe_cmd}"\nend tell'
+            )
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=6, check=False)
+            launched = r.returncode == 0
+
+        self._invalidate_procs_cache()
+        self._add_log("terminal", "ok" if launched else "info", "拉起受管终端", f"{app} · {cwd_path.name}")
+        return 200, {
+            "ok": True,
+            "launched": launched,
+            "command": cmd_str,
+            "message": f"已在 {app} 中拉起受管终端。" if launched else f"{app} 请手动粘贴执行以下启动命令（已可一键复制）：",
+        }
+
+    def focus_terminal(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """根据终端宿主与 TTY 精准前置对应 macOS 终端窗口/标签页（仅本机回环可用）。"""
+        app = str(body.get("app") or "Terminal").strip()
+        tty = str(body.get("tty") or "").strip()
+        project = str(body.get("project") or "").strip()
+        safe_tty = normalize_tty_path(tty)
+        focused = False
+        detail = ""
+
+        if app == "Terminal" and safe_tty:
+            script = (
+                'tell application "Terminal"\n'
+                '  repeat with w in windows\n'
+                '    repeat with t in tabs of w\n'
+                f'      if tty of t is "{safe_tty}" then\n'
+                '        set selected of t to true\n'
+                '        set index of w to 1\n'
+                '        activate\n'
+                '        return "OK"\n'
+                '      end if\n'
+                '    end repeat\n'
+                '  end repeat\n'
+                '  return "NOT_FOUND"\n'
+                'end tell'
+            )
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=5, check=False)
+            # 找不到这个 tty 时不再把整个 Terminal 调到前面（会打断用户），只回「没找到」，只有返回 OK 才算真的定位到
+            focused = r.returncode == 0 and r.stdout.strip() == "OK"
+            detail = f"已切到 Terminal · {safe_tty}" if focused else f"Terminal 里没找到 {safe_tty}，可能已关闭"
+        elif app == "iTerm2" and safe_tty:
+            script = (
+                'tell application "iTerm"\n'
+                '  repeat with w in windows\n'
+                '    repeat with tb in tabs of w\n'
+                '      repeat with s in sessions of tb\n'
+                f'        if tty of s is "{safe_tty}" then\n'
+                '          select tb\n'
+                '          select w\n'
+                '          activate\n'
+                '          return "OK"\n'
+                '        end if\n'
+                '      end repeat\n'
+                '    end repeat\n'
+                '  end repeat\n'
+                '  return "NOT_FOUND"\n'
+                'end tell'
+            )
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=5, check=False)
+            focused = r.returncode == 0 and r.stdout.strip() == "OK"
+            detail = f"已切到 iTerm2 · {safe_tty}" if focused else f"iTerm2 里没找到 {safe_tty}，可能已关闭"
+        else:
+            # 仅允许白名单内的终端宿主应用，防止任意字符串注入 AppleScript
+            app_candidates = {
+                "ighostvt": ["Ghostty", "ighostvt"],
+                "Ghostty": ["Ghostty"],
+                "agux": ["Agux", "Agux Test"],
+                "Agux": ["Agux", "Agux Test"],
+                "Terminal": ["Terminal"],
+                "iTerm2": ["iTerm"],
+                "Warp": ["Warp"],
+                "Cursor": ["Cursor"],
+                "VSCode": ["Visual Studio Code"],
+            }.get(app, [])
+            for candidate in app_candidates:
+                r = subprocess.run(
+                    ["osascript", "-e", f'tell application "{candidate}" to activate'],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                    check=False,
+                )
+                if r.returncode == 0:
+                    focused = True
+                    detail = f"已前置 {candidate}（{project or safe_tty}）"
+                    break
+
+        return 200, {
+            "ok": True,
+            "focused": focused,
+            "message": detail or f"已复制定位路径（{app} · {safe_tty or project}）",
+        }
+
+    def _cleanup_login_proc(self) -> None:
+        """安全终止用于独立模式 OAuth 的临时 agy PTY 子进程，防止残留覆盖 Keychain。"""
+        with self._login_lock:
+            proc = self._login_proc
+            fd = self._login_master_fd
+            self._login_proc = None
+            self._login_master_fd = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+            except Exception:
+                pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def save_standalone_account(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        user = str(body.get("user") or "").strip()
+        if not user:
+            return 400, {"ok": False, "error": "请输入要添加的 Google 邮箱。"}
+        alias = str(body.get("alias") or "").strip()
+        tier = str(body.get("tier") or "").strip()
+        auth_code = str(body.get("auth_code") or "").strip()
+        capture_kc = bool(body.get("capture_keychain", True))
+
+        if auth_code:
+            # 在互斥锁内将用户从浏览器复制的授权码送入等待中的官方 agy PTY，防止并发清理关闭 fd
+            with self._login_lock:
+                proc = self._login_proc
+                fd = self._login_master_fd
+                if proc is None or proc.poll() is not None or fd is None:
+                    return 400, {"ok": False, "error": "登录会话已结束或已超时，请重新点击「跳转浏览器登录并添加」。"}
+                try:
+                    os.write(fd, auth_code.encode("utf-8"))
+                    time.sleep(0.15)
+                    os.write(fd, b"\r")
+                except OSError as exc:
+                    return 500, {"ok": False, "error": f"向官方 agy 提交授权码失败：{exc}"}
+
+            # 轮询官方 Keychain 等待 agy 完成 OAuth 令牌换取（最长 15 秒）
+            deadline = time.time() + 15.0
+            got_secret = False
+            while time.time() < deadline:
+                kc_ok, kc_val = _read_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+                if kc_ok and kc_val:
+                    got_secret = True
+                    break
+                time.sleep(0.4)
+            if not got_secret:
+                return (
+                    400,
+                    {
+                        "ok": False,
+                        "error": "授权码未能完成换取（可能已过期、已使用或粘贴不完整），请重新复制授权码提交，或点击「取消并还原原号」。",
+                    },
+                )
+
+        # 结束临时 OAuth 登录进程，确保还原原账号后不会被该进程覆盖 Keychain
+        self._cleanup_login_proc()
+        ag = normalize_agent_id(body.get("agent") or "agy")
+        ok, msg, slot = NativeProvider().save_current_slot(
+            user=user,
+            alias=alias,
+            tier=tier,
+            capture_keychain=capture_kc,
+            agent=ag,
+        )
+        if not ok:
+            return 400, {"ok": False, "error": msg}
+        self._refresh_accounts_after_local_change(ag)
+        # 若此前为添加新账号暂停了受管终端，保存成功后自动唤醒恢复
+        if body.get("resume_terminals"):
+            engine.wake_all_instances(reason="standalone_add_complete", agent=ag)
+        self._add_log("account", "ok", f"添加独立账号槽位 {user}", msg)
+        return 200, {"ok": True, "message": msg, "slot": slot}
+
+    def begin_standalone_login(self) -> tuple[int, dict[str, Any]]:
+        """添加新账号无需退出或暂停正在运行的 agy 终端：
+        安全暂存原号 -> 清空当前 Keychain -> 在后台 PTY 运行官方 agy 并自动选择「1. Google OAuth」直接拉起浏览器授权。
+        """
+        self._cleanup_login_proc()
+        ok, msg = NativeProvider().begin_add_new_account()
+        if not ok:
+            return 500, {"ok": False, "error": msg}
+
+        agy_bin = engine.resolve_agy_binary()
+        master_fd, slave_fd = pty.openpty()
+        try:
+            # 1024 列宽防止官方 agy 输出的 Google OAuth URL 折行截断
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 1024, 0, 0))
+            proc = subprocess.Popen(
+                [agy_bin],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                close_fds=True,
+            )
+        except Exception as exc:
+            os.close(slave_fd)
+            os.close(master_fd)
+            NativeProvider().cancel_add_new_account()
+            return 500, {"ok": False, "error": f"启动官方 agy 失败：{exc}"}
+        os.close(slave_fd)
+
+        browser_ready = threading.Event()
+        oauth_url_box = [""]
+        ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+        with self._login_lock:
+            self._login_session_seq += 1
+            session_seq = self._login_session_seq
+            self._login_proc = proc
+            self._login_master_fd = master_fd
+
+        def _pty_oauth_worker() -> None:
+            buf = b""
+            sent_enter = False
+            started = time.time()
+            try:
+                while time.time() - started < 300.0:
+                    if proc.poll() is not None:
+                        break
+                    try:
+                        rlist, _, _ = select.select([master_fd], [], [], 0.35)
+                    except (OSError, ValueError):
+                        break
+                    if not rlist:
+                        continue
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf = (buf + chunk)[-32768:]
+                    txt = ansi_re.sub("", buf.decode("utf-8", errors="ignore"))
+                    if not sent_enter and "Google OAuth" in txt:
+                        time.sleep(0.25)
+                        try:
+                            os.write(master_fd, b"\r")
+                            sent_enter = True
+                        except OSError:
+                            break
+                    if sent_enter and not oauth_url_box[0] and "accounts.google.com/o/oauth2/auth" in txt:
+                        m = re.search(r"(https://accounts\.google\.com/o/oauth2/auth[^\s\r\n]+)", txt)
+                        if m:
+                            oauth_url_box[0] = m.group(1).strip()
+                    if sent_enter and (
+                        oauth_url_box[0]
+                        and ("authorization code" in txt.lower() or "redirected" in txt.lower())
+                        or "Your browser should open" in txt
+                        and oauth_url_box[0]
+                    ):
+                        browser_ready.set()
+            finally:
+                # 若超时仍未保存/取消，自动清理并无损还原原账号
+                with self._login_lock:
+                    still_mine = self._login_session_seq == session_seq and self._login_proc is proc
+                if still_mine:
+                    self._cleanup_login_proc()
+                    NativeProvider().cancel_add_new_account()
+
+        threading.Thread(target=_pty_oauth_worker, daemon=True).start()
+        launched = browser_ready.wait(timeout=8.5)
+        oauth_url = oauth_url_box[0]
+        self._add_log(
+            "account",
+            "ok" if launched else "info",
+            "开始添加独立新账号（零中断）",
+            "已暂存原账号并拉起浏览器 Google OAuth，等待粘贴授权码"
+            if launched
+            else "已暂存原账号并启动官方 agy OAuth 流程",
+        )
+        return 200, {
+            "ok": True,
+            "launched": launched,
+            "oauth_url": oauth_url,
+            "message": "已打开登录页，请将页面显示的授权码粘贴到下方（若浏览器未弹出，可复制链接手动打开）。",
+        }
+
+    def cancel_standalone_login(self) -> tuple[int, dict[str, Any]]:
+        """取消添加新账号：终止临时 OAuth 进程并无损还原原账号凭据。"""
+        self._cleanup_login_proc()
+        ok, msg = NativeProvider().cancel_add_new_account()
+        self._refresh_accounts_after_local_change()
+        self._add_log("account", "info", "取消添加独立新账号", msg)
+        return (200 if ok else 500), {"ok": ok, "message": msg}
+
+    def refresh_account_quota(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """单个账号的「刷新额度」：让 Magpie 立即重读这个账号，再更新列表缓存。"""
+        user = str(body.get("user") or "").strip()
+        ag = normalize_agent_id(body.get("agent") or "agy")
+        cfg = ui_config.load_ui_config()
+        provider = self._resolve_provider(cfg)
+        if not hasattr(provider, "refresh_quota"):
+            return 400, {"ok": False, "error": "独立模式请用「刷新全部」更新额度"}
+        # 只接受列表里已有的账号，不把任意输入拼进命令
+        known = {str(a.get("user") or "") for a in (self._cached_accounts_by_agent or {}).get(ag, [])}
+        if not user or user not in known:
+            return 400, {"ok": False, "error": "没有找到这个账号，请先刷新列表"}
+        key = f"{ag}:{user}"
+        now = time.time()
+        last = self._quota_refresh_at.get(key, 0.0)
+        if now - last < REFRESH_COOLDOWN_SEC:
+            wait = int(REFRESH_COOLDOWN_SEC - (now - last)) + 1
+            return 429, {"ok": False, "error": f"刚刷新过，请 {wait} 秒后再试", "cooldown_left": wait}
+        prev_at = self._quota_refresh_at.get(key)
+        self._quota_refresh_at[key] = now
+        ok, msg = provider.refresh_quota(ag, user)
+        if not ok:
+            if prev_at is None:
+                self._quota_refresh_at.pop(key, None)
+            else:
+                self._quota_refresh_at[key] = prev_at
+        self._invalidate_accounts_cache()
+        self._refresh_accounts_sync(cfg)
+        return (200 if ok else 502), ({"ok": True, "message": msg} if ok else {"ok": False, "error": msg})
+
+    def delete_standalone_account(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        user = str(body.get("user") or "").strip()
+        ag = normalize_agent_id(body.get("agent") or "agy")
+        if not user:
+            return 400, {"ok": False, "error": "缺少账号标识"}
+        ok, msg = NativeProvider().delete_slot(user, agent=ag)
+        self._refresh_accounts_after_local_change(ag)
+        self._add_log("account", "info", f"移除 {ag.upper()} 独立账号槽位 {user}", msg)
+        return (200 if ok else 400), {"ok": ok, "message": msg}
+
+    def launch_add_account(self, mode: str = "magpie", agent: str = "agy") -> tuple[int, dict[str, Any]]:
+        """在 macOS 终端中一键拉起官方账号授权命令（支持 agy-cli / codex / claude，不接管任何凭据）。"""
+        ag = normalize_agent_id(agent)
+        adapter = get_adapter(ag)
+        cmd_str = f"magpie accounts add {adapter.magpie_agent}" if mode == "magpie" else adapter.bin_name
+        escaped = cmd_str.replace("\\", "\\\\").replace('"', '\\"')
+        script = f'tell application "Terminal"\nactivate\ndo script "{escaped}"\nend tell'
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=6, check=False)
+        launched = r.returncode == 0
+        self._add_log("account", "ok" if launched else "info", "发起账号授权", f"执行 {cmd_str}")
+        return 200, {
+            "ok": True,
+            "launched": launched,
+            "command": cmd_str,
+            "message": f"已在 Terminal 中启动 `{cmd_str}`，完成浏览器授权后点击「立即同步」即可。"
+            if launched
+            else f"请在终端运行 `{cmd_str}` 完成授权。",
+        }
+
+
+def create_http_server(
+    host: str = "127.0.0.1",
+    port: int = 19527,
+    token: str | None = None,
+    preferred_provider: str | None = None,
+    allow_lan: bool = False,
+) -> tuple[ThreadingHTTPServer, str, AgyKeepStateService]:
+    """创建本地 HTTP 服务：默认严格限制回环地址，仅显式 allow_lan=True 时允许 0.0.0.0。"""
+    if host not in ("127.0.0.1", "localhost", "::1") and not (allow_lan and host == "0.0.0.0"):
+        raise ValueError("安全限制：默认仅允许监听本机回环地址（127.0.0.1 / localhost），局域网模式需显式开启。")
+
+    cfg = ui_config.load_ui_config()
+    auth_token = token or cfg["web_access"].get("token") or secrets.token_urlsafe(24)
+    token_box = [auth_token]
+    service = AgyKeepStateService(
+        preferred_provider=preferred_provider,
+        bound_port=port,
+        bound_host=host,
+        token_box=token_box,
+    )
+    index_path = WEB_DIR / "index.html"
+    popover_path = WEB_DIR / "popover.html"
+    static_cache: dict[Path, tuple[int, bytes, bytes]] = {}
+
+    def _load_static_cached(file_path: Path) -> tuple[bytes, bytes]:
+        mtime_ns = file_path.stat().st_mtime_ns
+        cached = static_cache.get(file_path)
+        if cached is not None and cached[0] == mtime_ns:
+            return cached[1], cached[2]
+        raw = file_path.read_bytes()
+        gz = gzip.compress(raw, compresslevel=5)
+        static_cache[file_path] = (mtime_ns, raw, gz)
+        return raw, gz
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, status: int, data: dict[str, Any]) -> None:
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_auth(self) -> bool:
+            provided = self.headers.get("X-AgyKeep-Token", "")
+            if not provided or not hmac.compare_digest(provided, token_box[0]):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "未授权访问（缺少或已失效的本地访问 Key）。"})
+                return False
+            return True
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(min(length, 262144))
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                return data if isinstance(data, dict) else {}
+            except json.JSONDecodeError:
+                return {}
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/index.html", "/popover"):
+                target_file = popover_path if path == "/popover" else index_path
+                if not target_file.exists():
+                    self._send_json(500, {"ok": False, "error": f"缺少 {target_file.name}"})
+                    return
+                raw_body, gz_body = _load_static_cached(target_file)
+                use_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+                body = gz_body if use_gzip else raw_body
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path == "/api/status":
+                if not self._check_auth():
+                    return
+                force = "force=1" in self.path
+                force_procs = "force_procs=1" in self.path
+                ag_param = "agy"
+                if "agent=" in self.path:
+                    m_ag = re.search(r"agent=([a-zA-Z0-9_-]+)", self.path)
+                    if m_ag:
+                        ag_param = m_ag.group(1)
+                status_payload = service.get_status(force_accounts=force, force_procs=force_procs, agent=ag_param)
+                # 页面据此隐藏局域网访问时用不了的按钮（打开终端、升级 agy），不用点了才报错
+                status_payload["client_is_local"] = is_loopback_client(str(self.client_address[0]))
+                status_payload["ui_version"] = web_ui_version()
+                self._send_json(200, status_payload)
+                return
+
+            if path == "/api/progress":
+                if not self._check_auth():
+                    return
+                self._send_json(200, service.get_progress())
+                return
+
+            if path == "/api/migration/export":
+                if not self._check_auth():
+                    return
+                self._send_json(200, {"ok": True, "payload": ui_config.export_light_config()})
+                return
+
+            self._send_json(404, {"ok": False, "error": "接口不存在"})
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if not path.startswith("/api/"):
+                self._send_json(404, {"ok": False, "error": "接口不存在"})
+                return
+            if not self._check_auth():
+                return
+            if is_blocked_for_client(path, str(self.client_address[0])):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"ok": False, "error": "为安全起见，「打开终端」和「升级 agy」只能在这台电脑本机上操作，局域网设备无法使用。"},
+                )
+                return
+
+            body = self._read_json_body()
+            if path == "/api/config":
+                code, res = service.update_config(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/web-access":
+                code, res = service.update_web_access(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/switch":
+                code, res = service.switch_account(
+                    target=body.get("target"),
+                    auto_best=bool(body.get("auto_best")),
+                    agent=str(body.get("agent") or "agy"),
+                    progress_id=str(body.get("progress_id") or ""),
+                )
+                self._send_json(code, res)
+                return
+            if path == "/api/pause":
+                code, res = service.pause_instances(
+                    wrap_pid=body.get("wrap_pid"),
+                    agent=body.get("agent"),
+                )
+                self._send_json(code, res)
+                return
+            if path == "/api/resume":
+                code, res = service.resume_instances(
+                    wrap_pid=body.get("wrap_pid"),
+                    agent=body.get("agent"),
+                )
+                self._send_json(code, res)
+                return
+            if path == "/api/snapshot":
+                code, res = service.snapshot()
+                self._send_json(code, res)
+                return
+            if path == "/api/upgrade":
+                code, res = service.upgrade_agy(progress_id=str(body.get("progress_id") or ""))
+                self._send_json(code, res)
+                return
+            if path == "/api/terminal/launch":
+                code, res = service.launch_terminal(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/terminal/focus":
+                code, res = service.focus_terminal(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/accounts/add":
+                code, res = service.launch_add_account(
+                    mode=str(body.get("mode") or "magpie"),
+                    agent=str(body.get("agent") or "agy"),
+                )
+                self._send_json(code, res)
+                return
+            if path == "/api/accounts/standalone/save":
+                code, res = service.save_standalone_account(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/accounts/standalone/begin-login":
+                code, res = service.begin_standalone_login()
+                self._send_json(code, res)
+                return
+            if path == "/api/accounts/standalone/cancel-login":
+                code, res = service.cancel_standalone_login()
+                self._send_json(code, res)
+                return
+            if path == "/api/accounts/refresh-quota":
+                code, res = service.refresh_account_quota(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/accounts/standalone/delete":
+                code, res = service.delete_standalone_account(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/migration/export":
+                selected = body.get("selected_accounts")
+                if selected is not None and not isinstance(selected, list):
+                    selected = None
+                self._send_json(200, {"ok": True, "payload": ui_config.export_light_config(selected_accounts=selected)})
+                return
+            if path == "/api/migration/import":
+                try:
+                    selected = body.get("selected_accounts")
+                    if selected is not None and not isinstance(selected, list):
+                        selected = None
+                    saved = ui_config.import_light_config(
+                        body.get("payload") or body,
+                        merge_mode=str(body.get("merge_mode") or "merge"),
+                        selected_accounts=selected,
+                    )
+                    service._add_log("config", "ok", "导入配置包成功", "已合并默认预设、策略与所选账号备注")
+                    self._send_json(
+                        200,
+                        {"ok": True, "message": "配置包导入成功。", "config": ui_config.sanitize_config_for_response(saved)},
+                    )
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            self._send_json(404, {"ok": False, "error": "接口不存在"})
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    service.bound_port = server.server_address[1]
+    return server, auth_token, service
+
+
+def serve_ui(
+    port: int | None = None,
+    open_browser: bool = True,
+    preferred_provider: str | None = None,
+    lan: bool = False,
+) -> int:
+    cfg = ui_config.load_ui_config()
+    wa = cfg["web_access"]
+    use_lan = lan or (wa.get("mode") == "lan")
+    host = "0.0.0.0" if use_lan else "127.0.0.1"
+    target_port = port if port is not None else int(wa.get("port") or 19527)
+
+    try:
+        server, auth_token, _ = create_http_server(
+            host=host,
+            port=target_port,
+            preferred_provider=preferred_provider,
+            allow_lan=use_lan,
+        )
+    except OSError:
+        # 若默认端口被占用，自动回退随机端口并提示
+        server, auth_token, _ = create_http_server(
+            host=host,
+            port=0,
+            preferred_provider=preferred_provider,
+            allow_lan=use_lan,
+        )
+
+    actual_port = server.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/#token={auth_token}"
+    print(f"agy-keep 本地控制台已启动（监听 {host}:{actual_port}）：\n  {url}")
+    if use_lan:
+        for ip in detect_lan_ips():
+            print(f"  局域网：http://{ip}:{actual_port}/#token={auth_token}")
+    print("按 Ctrl+C 停止控制台服务。")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止 agy-keep 本地控制台。")
+    finally:
+        server.server_close()
+    return 0

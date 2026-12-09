@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Apple 连续曲率 Squircle 裁切路径 -->
+    <clipPath id="squircle-clip">
+      <path d="M 164.16 32.00 L 347.84 32.00 C 406.08 32.00 430.05 38.94 451.55 60.45 C 473.06 81.95 480.00 105.92 480.00 164.16 L 480.00 347.84 C 480.00 406.08 473.06 430.05 451.55 451.55 C 430.05 473.06 406.08 480.00 347.84 480.00 L 164.16 480.00 C 105.92 480.00 81.95 473.06 60.45 451.55 C 38.94 430.05 32.00 406.08 32.00 347.84 L 32.00 164.16 C 32.00 105.92 38.94 81.95 60.45 60.45 C 81.95 38.94 105.92 32.00 164.16 32.00 Z"/>
+    </clipPath>
+
+    <!-- 图标外框悬空投影 -->
+    <filter id="tile-shadow" x="-15%" y="-12%" width="130%" height="136%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#041226" flood-opacity="0.32"/>
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#041226" flood-opacity="0.18"/>
+    </filter>
+
+    <!-- 前景玻璃主体悬浮投影 -->
+    <filter id="emblem-shadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="7" stdDeviation="10" flood-color="#03132B" flood-opacity="0.34"/>
+    </filter>
+
+    <!-- 中心反重力核心光晕 -->
+    <filter id="core-glow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="18"/>
+    </filter>
+
+    <!-- 深海蓝到冰川蓝主渐变 -->
+    <linearGradient id="ocean-glacier-bg" x1="12%" y1="92%" x2="88%" y2="8%">
+      <stop offset="0%" stop-color="#061731"/>
+      <stop offset="30%" stop-color="#0B3268"/>
+      <stop offset="64%" stop-color="#145CB8"/>
+      <stop offset="86%" stop-color="#3196ED"/>
+      <stop offset="100%" stop-color="#70D4FD"/>
+    </linearGradient>
+
+    <!-- 右上角冰川光学折射高光 -->
+    <radialGradient id="glacier-bloom" cx="78%" cy="18%" r="72%">
+      <stop offset="0%" stop-color="#C7ECFF" stop-opacity="0.46"/>
+      <stop offset="44%" stop-color="#38BDF8" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#0B3166" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 左上角柔和高光漫射 -->
+    <radialGradient id="top-glass-diffusion" cx="26%" cy="14%" r="60%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="48%" stop-color="#E0F2FE" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#E0F2FE" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 左下角深海暗角沉降 -->
+    <radialGradient id="abyss-depth" cx="18%" cy="88%" r="65%">
+      <stop offset="0%" stop-color="#020B1A" stop-opacity="0.48"/>
+      <stop offset="56%" stop-color="#051730" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#051730" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 中心光学透镜柔光 -->
+    <radialGradient id="center-caustic" cx="50%" cy="49%" r="42%">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.28"/>
+      <stop offset="56%" stop-color="#38BDF8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0F468C" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Liquid Glass 内缘折光高光边 -->
+    <linearGradient id="glass-rim" x1="15%" y1="4%" x2="85%" y2="96%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.76"/>
+      <stop offset="28%" stop-color="#E0F4FF" stop-opacity="0.38"/>
+      <stop offset="58%" stop-color="#7DD3FC" stop-opacity="0.14"/>
+      <stop offset="86%" stop-color="#38BDF8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#BAE6FD" stop-opacity="0.26"/>
+    </linearGradient>
+
+    <!-- 前景双弧与反重力飞翼：霜白至冰蓝玻璃渐变 -->
+    <linearGradient id="frosted-arc" x1="18%" y1="8%" x2="82%" y2="92%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#F0F9FF"/>
+      <stop offset="100%" stop-color="#C8ECFF"/>
+    </linearGradient>
+
+    <!-- 双轨接力节点珠光 -->
+    <radialGradient id="relay-orb" cx="34%" cy="28%" r="70%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#E0F4FF"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </radialGradient>
+
+    <!-- 反重力悬浮核心节点 -->
+    <radialGradient id="core-orb" cx="35%" cy="28%" r="70%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="46%" stop-color="#E2F5FF"/>
+      <stop offset="84%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </radialGradient>
+  </defs>
+
+  <g filter="url(#tile-shadow)">
+    <g clip-path="url(#squircle-clip)">
+      <!-- 深海蓝到冰川蓝底层与玻璃折射场 -->
+      <rect x="32" y="32" width="448" height="448" fill="url(#ocean-glacier-bg)"/>
+      <rect x="32" y="32" width="448" height="448" fill="url(#glacier-bloom)"/>
+      <rect x="32" y="32" width="448" height="448" fill="url(#top-glass-diffusion)"/>
+      <rect x="32" y="32" width="448" height="448" fill="url(#abyss-depth)"/>
+      <rect x="32" y="32" width="448" height="448" fill="url(#center-caustic)"/>
+
+      <!-- 极细微玻璃背景轨道导引环 -->
+      <circle cx="256" cy="256" r="124" fill="none" stroke="#BAE6FD" stroke-width="1.5" stroke-opacity="0.18"/>
+
+      <!-- 中心反重力微光晕 -->
+      <circle cx="256" cy="264" r="56" fill="#7DD3FC" fill-opacity="0.30" filter="url(#core-glow)"/>
+
+      <!-- Orbital Relay · 轨道接力环前景主体 -->
+      <g filter="url(#emblem-shadow)">
+        <!-- 双弧接力环 -->
+        <path d="M 135.68 286.00 A 124.00 124.00 0 0 1 286.00 135.68" fill="none" stroke="url(#frosted-arc)" stroke-width="26" stroke-linecap="round"/>
+        <path d="M 376.32 226.00 A 124.00 124.00 0 0 1 226.00 376.32" fill="none" stroke="url(#frosted-arc)" stroke-width="26" stroke-linecap="round"/>
+
+        <!-- 双轨接力节点 -->
+        <circle cx="343.68" cy="168.32" r="15" fill="url(#relay-orb)"/>
+        <circle cx="168.32" cy="343.68" r="15" fill="url(#relay-orb)"/>
+
+        <!-- 中心反重力向上核心翼 -->
+        <path d="M 201 268 L 256 190 L 311 268" fill="none" stroke="url(#frosted-arc)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+
+        <!-- 反重力悬浮核心节点 -->
+        <circle cx="256" cy="300" r="21" fill="url(#core-orb)"/>
+      </g>
+
+      <!-- Liquid Glass 内缘折光高光边 -->
+      <path d="M 164.78 33.50 L 347.22 33.50 C 405.08 33.50 428.88 40.39 450.25 61.75 C 471.61 83.12 478.50 106.92 478.50 164.78 L 478.50 347.22 C 478.50 405.08 471.61 428.88 450.25 450.25 C 428.88 471.61 405.08 478.50 347.22 478.50 L 164.78 478.50 C 106.92 478.50 83.12 471.61 61.75 450.25 C 40.39 428.88 33.50 405.08 33.50 347.22 L 33.50 164.78 C 33.50 106.92 40.39 83.12 61.75 61.75 C 83.12 40.39 106.92 33.50 164.78 33.50 Z" fill="none" stroke="url(#glass-rim)" stroke-width="2.8"/>
+    </g>
+  </g>
+</svg>

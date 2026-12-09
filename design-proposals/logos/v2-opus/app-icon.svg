@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-labelledby="t"><title id="t">agy-keep App 图标</title>
+<defs>
+  <linearGradient id="bg" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#2A2D36"/><stop offset="1" stop-color="#121318"/>
+  </linearGradient>
+  <linearGradient id="amber" x1="0" y1="48" x2="0" y2="208" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#FFC24A"/><stop offset="1" stop-color="#F09A0C"/>
+  </linearGradient>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+<rect x="101" y="101" width="822" height="822" rx="185" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="2"/>
+<g transform="translate(192 172) scale(2.5)">
+  <path fill="#F3ECDF" d="M64 72 A24 24 0 0 1 112 72 V184 A24 24 0 0 1 64 184 Z"/>
+  <path fill="url(#amber)" d="M144 72 A24 24 0 0 1 192 72 V208 L168 184 L144 208 Z"/>
+</g>
+</svg>

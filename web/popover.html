@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>agy-keep Popover</title>
+  <link rel="icon" type="image/png" sizes="16x16" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAY0lEQVR42mNgAIInn978JwczUKIZbgg2wafOWnAM4isZeGFgFAPQNYBokCIYjQujGADTgG4g0QYguwAmhu58dANRwgBZ8xA2ABsmORDpZgBGSsRnCNFJGVs6ICkvkGUApdkZAKQ30xWe3ZQOAAAAAElFTkSuQmCC" />
+  <link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAA2klEQVR42mNgQANPPr35T0vMgA/Q2nK8jqCX5VgdQW/LURxBioanzlooGFlOycCLKIxm5gIGci1HdgSxlmNzBAOxPoWxYYag88l1BAOxPqW7A9Atwhr8rjr0cwCuqKFLFIB8ii5PKPUTiiKSEyFdHYDNIpo7AFe2o4sD8Kb0EeEAUgoiXAUTRdmQVEuHnwMocQTdK6NRB1DDESQ3SKjpCIx2Ic5m2NRWoi1//OQe+Q1TYtqBxFRSow4gBz/+/NoBb9+A1g4YPF2zQdE5RTji9VZaWfz44+todPsALBTlY0sfif0AAAAASUVORK5CYII=" />
+<style>
+  :root {
+    --bg: #ececed;
+    --seg-bg: rgba(206, 208, 212, 0.56);
+    --seg-active: linear-gradient(180deg, #f6f9ff 0%, #dde7fe 100%);
+    --card-bg: linear-gradient(148deg, rgba(250, 252, 255, 0.94) 0%, rgba(238, 242, 252, 0.86) 100%);
+    --card-bg-active: linear-gradient(148deg, rgba(247, 250, 255, 0.98) 0%, rgba(231, 239, 255, 0.92) 100%);
+    --card-border: rgba(114, 146, 232, 0.44);
+    --card-border-active: #5780ee;
+    --blue: #3f6ee8;
+    --blue-deep: #2f59cb;
+    --blue-pill: linear-gradient(180deg, #eff4ff 0%, #dee7fe 100%);
+    --green: #389948;
+    --amber: #c77714;
+    --red: #cf4040;
+    --text: #17191f;
+    --text-2: #5c626e;
+    --muted: #828894;
+    --track: rgba(132, 137, 148, 0.24);
+    --code-bg: rgba(24, 32, 52, 0.06);
+  }
+  html[data-theme="dark"] {
+    --bg: #dbeafe;
+    --seg-bg: rgba(186, 214, 252, 0.68);
+    --seg-active: linear-gradient(180deg, #ffffff 0%, #e4f0ff 100%);
+    --card-bg: linear-gradient(148deg, rgba(240, 247, 255, 0.94) 0%, rgba(224, 238, 255, 0.88) 100%);
+    --card-bg-active: linear-gradient(148deg, rgba(248, 252, 255, 0.98) 0%, rgba(230, 242, 255, 0.94) 100%);
+    --card-border: rgba(96, 152, 245, 0.44);
+    --card-border-active: #2563eb;
+    --blue: #2563eb;
+    --blue-deep: #1d4ed8;
+    --blue-pill: linear-gradient(180deg, #eff6ff 0%, #d8e9ff 100%);
+    --green: #16a34a;
+    --amber: #b45309;
+    --red: #dc2626;
+    --text: #0f254a;
+    --text-2: #334e78;
+    --muted: #5b76a0;
+    --track: rgba(59, 130, 246, 0.20);
+    --code-bg: rgba(30, 64, 138, 0.08);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+    background: var(--bg); color: var(--text);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  .app {
+    display: flex; flex-direction: column; height: 100vh; padding: 12px 14px 10px; gap: 10px;
+  }
+
+  /* 顶部 3 格胶囊导航（还原参考图） */
+  .seg-nav {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+    padding: 4px; border-radius: 999px; background: var(--seg-bg);
+    border: 1px solid rgba(0, 0, 0, 0.06); flex-shrink: 0;
+  }
+  .seg-btn {
+    appearance: none; border: 1px solid transparent; background: transparent;
+    border-radius: 999px; padding: 6px 8px 5px; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; gap: 2px;
+    color: var(--text-2); font-size: 11px; font-weight: 500; font-family: inherit;
+    transition: all 0.18s ease;
+  }
+  .seg-btn.active {
+    background: var(--seg-active); color: var(--blue-deep); font-weight: 600;
+    border-color: rgba(255, 255, 255, 0.72);
+    box-shadow: 0 3px 10px rgba(63, 110, 232, 0.16);
+  }
+  html[data-theme="dark"] .seg-btn.active { border-color: rgba(255, 255, 255, 0.96); color: #1d4ed8; }
+  .ico { width: 15px; height: 15px; flex-shrink: 0; shape-rendering: geometricPrecision; }
+  .ico-xs { width: 13px; height: 13px; flex-shrink: 0; shape-rendering: geometricPrecision; }
+  .cli-bar { display: grid; grid-template-columns: 1.12fr 0.84fr 1.04fr; gap: 4px; padding: 3px; border-radius: 11px; background: var(--seg-bg); border: 1px solid rgba(0, 0, 0, 0.06); flex-shrink: 0; }
+  .cli-pill { appearance: none; border: none; background: transparent; color: var(--text-2); font-family: inherit; font-size: 11px; font-weight: 700; padding: 5px 4px; border-radius: 8px; cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; transition: all .14s; white-space: nowrap; }
+  .cli-pill-row { display: inline-flex; align-items: center; gap: 4px; line-height: 1.15; }
+  .cli-brand-logo { width: 13px; height: 13px; flex-shrink: 0; stroke: none !important; shape-rendering: geometricPrecision; }
+  .cli-pill.active { background: var(--seg-active); color: var(--blue-deep); box-shadow: 0 2px 5px rgba(30,58,138,.12); }
+  .cli-pill .pct { font-size: 9.5px; font-weight: 700; opacity: .88; font-variant-numeric: tabular-nums; }
+  .cli-tag { font-size: 9px; font-weight: 700; padding: 1px 5px; border-radius: 5px; margin-right: 4px; }
+  .cli-tag.agy { background: rgba(63,110,232,.13); color: #1d4ed8; }
+  .cli-tag.codex { background: rgba(16,185,129,.15); color: #047857; }
+  .cli-tag.claude { background: rgba(245,158,11,.17); color: #b45309; }
+  @media (max-resolution: 1.49dppx), (-webkit-max-device-pixel-ratio: 1.49) {
+    :root { --text-2: #334155; --muted: #4b5568; }
+    html[data-theme="dark"] { --text-2: #1e3a66; --muted: #3b5988; }
+    body { -webkit-font-smoothing: auto; }
+    .ico, .ico-xs { stroke-width: 2.2 !important; }
+    .ico { width: 16px; height: 16px; }
+    .ico-xs { width: 14px; height: 14px; }
+  }
+
+  .banner {
+    display: none; padding: 7px 10px; border-radius: 11px; font-size: 11.5px;
+    align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
+  }
+  .banner.show { display: flex; }
+  .banner.warn { background: rgba(207, 64, 64, 0.12); color: var(--red); border: 1px solid rgba(207, 64, 64, 0.28); }
+  .banner.info { background: rgba(63, 110, 232, 0.12); color: var(--blue-deep); border: 1px solid rgba(63, 110, 232, 0.28); }
+
+  /* 切号被拦截：常驻到用户点「知道了」，不像普通提示几秒就消失 */
+  .block-alert {
+    flex-shrink: 0; padding: 9px 11px; border-radius: 11px; font-size: 12px; line-height: 1.5;
+    background: rgba(207, 64, 64, 0.12); border: 1px solid rgba(207, 64, 64, 0.34); color: var(--text-primary);
+  }
+  .block-alert[hidden] { display: none; }
+  .block-alert .ba-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--red); font-weight: 800; font-size: 13px; }
+  .block-alert ul { margin: 4px 0 4px; padding-left: 16px; }
+  .block-alert .ba-locate {
+    margin-left: 4px; border: 1px solid rgba(63, 110, 232, 0.34); background: rgba(63, 110, 232, 0.10); color: var(--blue-deep);
+    border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .block-alert .ba-close {
+    border: 1px solid rgba(207, 64, 64, 0.34); background: transparent; color: var(--red);
+    border-radius: 999px; padding: 2px 9px; font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+
+  .body {
+    flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 9px;
+    padding-right: 2px; scrollbar-width: thin;
+  }
+  .body::-webkit-scrollbar { width: 4px; }
+  .body::-webkit-scrollbar-thumb { background: rgba(114, 146, 232, 0.34); border-radius: 999px; }
+
+  /* 账号卡片（高度还原参考图：柔蓝描边 + 左侧激活蓝条 + 分组细进度条） */
+  .acc-card {
+    position: relative; border-radius: 16px; padding: 12px 14px;
+    background: var(--card-bg); border: 1.25px solid var(--card-border);
+    box-shadow: 0 2px 8px rgba(30, 58, 138, 0.04);
+  }
+  .acc-card.active {
+    background: var(--card-bg-active); border-color: var(--card-border-active);
+    box-shadow: 0 4px 14px rgba(63, 110, 232, 0.12);
+  }
+  .acc-card.active::before {
+    content: ""; position: absolute; left: -1px; top: 50%; transform: translateY(-50%);
+    width: 3.5px; height: 34px; border-radius: 0 4px 4px 0; background: var(--blue);
+  }
+  .acc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
+  .acc-email { font-size: 13.5px; font-weight: 700; color: var(--text); cursor: pointer; word-break: break-all; }
+  .acc-sub { font-size: 11px; color: var(--muted); margin-top: 1px; }
+  .fresh-note { margin: 6px 0 2px; padding: 6px 9px; border-radius: 9px; font-size: 11px; line-height: 1.5; color: var(--muted); background: rgba(130, 136, 148, 0.12); }
+  .fresh-note.expired { color: var(--red); background: rgba(207, 64, 64, 0.12); }
+
+  .pill-btn {
+    appearance: none; border-radius: 999px; padding: 4px 10px; font-size: 11.5px; font-weight: 600;
+    font-family: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+    border: 1px solid rgba(87, 128, 238, 0.44); background: var(--blue-pill); color: var(--blue-deep);
+    white-space: nowrap; transition: all 0.15s ease;
+  }
+  .pill-btn:hover:not(:disabled) { filter: brightness(0.97); }
+  .pill-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .pill-btn.neutral { background: rgba(255, 255, 255, 0.65); border-color: rgba(130, 136, 148, 0.28); color: var(--text-2); }
+  html[data-theme="dark"] .pill-btn.neutral { background: rgba(244, 249, 255, 0.88); color: var(--text-2); }
+  .pill-btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .active-pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3.5px 10px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 600; background: var(--blue-pill); color: var(--blue-deep);
+    border: 1px solid rgba(87, 128, 238, 0.44);
+  }
+  .active-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--blue); }
+
+  .pool-title { font-size: 11px; font-weight: 700; color: var(--text-2); margin: 7px 0 4px; }
+  .q-row { margin-bottom: 5px; }
+  .q-line { display: grid; grid-template-columns: minmax(60px, auto) minmax(0, 1fr) 48px; align-items: center; gap: 6px; }
+  .q-lbl { font-size: 11px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .q-track { flex: 1; height: 6px; border-radius: 999px; background: var(--track); overflow: hidden; }
+  .q-fill { height: 100%; border-radius: 999px; background: var(--green); }
+  .q-fill.warn { background: var(--amber); }
+  .q-fill.low { background: var(--red); }
+  .q-pct { text-align: right; font-size: 11px; font-weight: 700; color: var(--green); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .q-pct.warn { color: var(--amber); }
+  .q-pct.low { color: var(--red); }
+  .q-reset { font-size: 10px; color: var(--muted); padding-left: 0; margin-top: 2px; }
+
+  /* 终端卡 */
+  .term-card {
+    border-radius: 13px; padding: 9px 11px; background: var(--card-bg);
+    border: 1px solid var(--card-border); display: flex; flex-direction: column; gap: 5px;
+  }
+  .term-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .term-name { font-size: 12.5px; font-weight: 700; display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
+  .dot.paused { background: var(--amber); }
+  .term-env { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+  .cmd-line {
+    font-family: "SF Mono", Menlo, monospace; font-size: 10.5px; background: var(--code-bg);
+    color: var(--text-2); padding: 4px 7px; border-radius: 7px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
+  }
+
+  .best-btn {
+    width: 100%; border-radius: 13px; padding: 8px 12px; cursor: pointer;
+    border: 1.25px solid rgba(87, 128, 238, 0.48); background: var(--blue-pill); color: var(--blue-deep);
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    font-size: 12px; font-weight: 600; font-family: inherit; flex-shrink: 0;
+  }
+  .best-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .best-sub { font-size: 11px; opacity: 0.85; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .action-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .action-tile {
+    border-radius: 13px; padding: 11px 12px; background: var(--card-bg); border: 1px solid var(--card-border);
+    cursor: pointer; text-align: left; color: var(--text); font-family: inherit;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .action-tile:hover { border-color: var(--blue); }
+  .action-tile strong { font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
+  .action-tile span { font-size: 11px; color: var(--muted); }
+
+  /* 底部极简栏（还原参考图左下品牌胶囊 + 右下快捷图标） */
+  .footer {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding-top: 6px; border-top: 1px solid rgba(15, 23, 42, 0.08); flex-shrink: 0;
+  }
+  html[data-theme="dark"] .footer { border-top-color: rgba(148, 163, 184, 0.14); }
+  .brand { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 700; color: var(--text-2); }
+  .brand-pill {
+    width: 30px; height: 17px; border-radius: 999px; background: #8e94a0;
+    display: inline-flex; align-items: center; justify-content: space-between; padding: 2px 3px;
+  }
+  .brand-pill .knob { width: 13px; height: 13px; border-radius: 50%; background: #fff; }
+  .foot-btns { display: flex; align-items: center; gap: 4px; }
+  .icon-btn {
+    width: 26px; height: 26px; border-radius: 50%; border: 1px solid transparent; background: transparent;
+    color: var(--text-2); display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+  .icon-btn:hover { background: rgba(130, 136, 148, 0.16); color: var(--blue); }
+  /* 界面内品牌标：玻璃小方块与按钮同质感，底色跟随主题变量 */
+  .brand-mark-tile { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 8px; background: var(--blue-pill); border: 1px solid rgba(87, 128, 238, 0.40); box-shadow: 0 1px 2px rgba(31, 64, 160, 0.12); flex: none; }
+  .brand-mark-tile img { display: block; width: 18px; height: 18px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <nav class="seg-nav">
+    <button class="seg-btn active" data-tab="accounts">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+      <span>账号</span>
+    </button>
+    <button class="seg-btn" data-tab="terminals">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+      <span id="tabTermLabel">终端 (0)</span>
+    </button>
+    <button class="seg-btn" data-tab="actions">
+      <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .66.39 1.26 1 1.51.31.13.65.2 1 .2H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>控制</span>
+    </button>
+  </nav>
+
+  <div class="cli-bar" id="cliBar" role="tablist" aria-label="CLI 切换">
+    <button type="button" class="cli-pill active" data-cli="agy">
+      <span class="cli-pill-row"><svg class="cli-brand-logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="#3f6ee8" d="M12 2.4 3.4 20.6h3.5l1.9-4.2h6.4l1.9 4.2h3.5L12 2.4zm0 6.2 2.1 4.7H9.9L12 8.6z"/><path fill="#60a5fa" d="M2.2 14.2c3.2-1.9 6.6-2.7 9.8-2.7 3.6 0 7.1 1 9.8 2.9-2.8-3.2-6.3-4.9-9.8-4.9-3.6 0-7.1 1.7-9.8 4.7z"/></svg><span>Antigravity</span></span>
+      <span class="pct" data-cli-pct="agy">-</span>
+    </button>
+    <button type="button" class="cli-pill" data-cli="codex">
+      <span class="cli-pill-row"><svg class="cli-brand-logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="#059669" d="M12 2.2a4.6 4.6 0 0 1 4.1 2.5 4.6 4.6 0 0 1 4.5 6.4 4.6 4.6 0 0 1-2.5 6.8 4.6 4.6 0 0 1-6.1 3.9 4.6 4.6 0 0 1-4.1-2.5 4.6 4.6 0 0 1-4.5-6.4 4.6 4.6 0 0 1 2.5-6.8A4.6 4.6 0 0 1 12 2.2zm0 5.4a4.4 4.4 0 1 0 0 8.8 4.4 4.4 0 0 0 0-8.8z"/></svg><span>Codex</span></span>
+      <span class="pct" data-cli-pct="codex">-</span>
+    </button>
+    <button type="button" class="cli-pill" data-cli="claude">
+      <span class="cli-pill-row"><svg class="cli-brand-logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="#d97706" d="M11 2h2v7.2l5.1-5.1 1.4 1.4-5.1 5.1H22v2h-7.6l5.1 5.1-1.4 1.4-5.1-5.1V22h-2v-7.6l-5.1 5.1-1.4-1.4 5.1-5.1H2v-2h7.6L4.5 5.9l1.4-1.4L11 9.6V2z"/></svg><span>Claude Code</span></span>
+      <span class="pct" data-cli-pct="claude">-</span>
+    </button>
+  </div>
+
+  <div class="banner warn" id="wildBanner"></div>
+  <div class="banner info" id="toastBanner"></div>
+  <div class="block-alert" id="switchBlockAlert" role="alert" hidden></div>
+
+  <div class="body" id="mainBody"></div>
+
+  <button class="best-btn" id="bestSwitchBtn" style="display:none;">
+    <span style="display:inline-flex; align-items:center; gap:5px; flex-shrink:0;">
+      <svg class="ico-xs" viewBox="0 0 24 24" fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.9"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+      <span>智能切号</span>
+    </span>
+    <span class="best-sub" id="bestSub"></span>
+  </button>
+
+  <footer class="footer">
+    <div class="brand">
+      <span class="brand-mark-tile" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
+      <span>agy-keep</span>
+    </div>
+    <div class="foot-btns">
+      <button class="icon-btn" id="btnToggleTheme" title="切换深浅色主题"></button>
+      <button class="icon-btn" id="btnToggleEmail" title="显示/隐藏账号"></button>
+      <button class="icon-btn" id="btnRefresh" title="立即刷新配额与状态">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+      </button>
+      <button class="icon-btn" id="btnOpenApp" title="打开原生桌面主窗口">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="18" x2="12" y2="21"/></svg>
+      </button>
+      <button class="icon-btn" id="btnOpenBrowser" title="在默认浏览器中打开控制台">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+      </button>
+      <button class="icon-btn" id="btnQuit" title="退出 AgyKeep">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+      </button>
+    </div>
+  </footer>
+</div>
+
+<script>
+  const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+  let TOKEN = hashParams.get('token') || sessionStorage.getItem('agy_keep_token') || '';
+  if (TOKEN) {
+    sessionStorage.setItem('agy_keep_token', TOKEN);
+    if (location.hash) history.replaceState(null, '', location.pathname);
+  }
+
+  let activeTab = 'accounts';
+  let activeAgent = 'agy';
+  let statusData = null;
+  let showEmails = localStorage.getItem('agy_keep_show_emails') === '1';
+
+  function syncTheme() {
+    const saved = localStorage.getItem('agy_keep_theme');
+    const dark = saved ? saved === 'dark' : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    const btn = document.getElementById('btnToggleTheme');
+    if (btn) {
+      btn.innerHTML = dark
+        ? '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>'
+        : '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
+      btn.title = dark ? '切换为浅色模式' : '切换为深色模式';
+    }
+  }
+  syncTheme();
+
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+  function maskEmail(e) {
+    const p = String(e || '').split('@');
+    if (p.length !== 2) return e;
+    return `${p[0].slice(0,1)}••••••@${p[1].slice(0,1)}••••••`;
+  }
+  function fmtEmail(e) { return showEmails ? e : maskEmail(e); }
+  // Magpie 登录过期时仍返回旧额度：标明读取时间，避免当成实时数据
+  function fmtAgo(iso) {
+    const t = new Date(iso).getTime();
+    if (!iso || isNaN(t)) return '';
+    const m = Math.max(0, Math.floor((Date.now() - t) / 60000));
+    if (m < 60) return `${m} 分钟前`;
+    if (m < 1440) return `${Math.floor(m / 60)} 小时前`;
+    return `${Math.floor(m / 1440)} 天前`;
+  }
+  function freshNoteHtml(acc) {
+    const readAt = acc.quota_read_at || '';
+    const ago = fmtAgo(readAt);
+    if (acc.sign_in_expired) {
+      return `<div class="fresh-note expired">Magpie 提示这个账号的登录已过期${ago ? `（额度更新于 ${esc(ago)}）` : ''}，建议在终端运行 ${esc(acc.relogin_command || 'magpie 重新登录')} 用这个账号重新登录。</div>`;
+    }
+    const t = new Date(readAt).getTime();
+    if (readAt && !isNaN(t) && Date.now() - t > 2 * 3600 * 1000) {
+      return `<div class="fresh-note">额度数据更新于 ${esc(ago)}，可能不是最新。</div>`;
+    }
+    return '';
+  }
+  function fmtReset(iso) {
+    if (!iso) return '重置时间未知';
+    const d = new Date(iso).getTime() - Date.now();
+    if (isNaN(d) || d <= 0) return '即将重置';
+    const m = Math.floor(d / 60000), h = Math.floor(m / 60), days = Math.floor(h / 24);
+    if (days > 0) return `${days}d ${h % 24}h 后重置`;
+    if (h > 0) return `${h}h ${m % 60}m 后重置`;
+    return `${m}m 后重置`;
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById('toastBanner');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove('show'), 2800);
+  }
+
+  async function api(path, method = 'GET', body = null) {
+    const opts = { method, headers: { 'X-AgyKeep-Token': TOKEN, 'Content-Type': 'application/json' } };
+    if (body !== null) opts.body = JSON.stringify(body);
+    const r = await fetch(path, opts);
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const err = new Error(d.error || `请求失败 (${r.status})`);
+      err.status = r.status;
+      err.data = d;
+      throw err;
+    }
+    return d;
+  }
+
+  function postNative(action, payload = {}) {
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.agyKeep) {
+      window.webkit.messageHandlers.agyKeep.postMessage({ action, ...payload });
+      return true;
+    }
+    return false;
+  }
+
+  function syncEyeBtn() {
+    document.getElementById('btnToggleEmail').innerHTML = showEmails
+      ? '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>'
+      : '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+  }
+
+  function groupWindows(acc) {
+    const map = new Map();
+    const ag = (acc && acc.cli_agent) || activeAgent || 'agy';
+    (acc.windows || []).forEach(w => {
+      const low = String(w.name || '').toLowerCase();
+      const k = w.pool || (low.includes('gemini') ? 'Gemini' : (low.includes('gpt') ? 'Claude & GPT' : (ag === 'codex' ? 'Codex 配额' : (ag === 'claude' ? 'Claude 配额' : '配额窗口'))));
+      if (!map.has(k)) map.set(k, []);
+      map.get(k).push(w);
+    });
+    return Array.from(map.entries());
+  }
+
+  function winLabel(w) {
+    const name = String(w.name || '').trim();
+    const parts = name.split('·').map(s => s.trim()).filter(Boolean);
+    const sp = s => (/7\s*d/i.test(s) ? '7d' : (/5\s*h/i.test(s) ? '5h' : s));
+    if (parts.length >= 2) {
+      const a = sp(parts[0]), b = sp(parts[1]);
+      return (a === '7d' || a === '5h') ? `${a}·${b}` : b;
+    }
+    return sp(name) || '窗口';
+  }
+
+  function render() {
+    syncEyeBtn();
+    const d = statusData;
+    const body = document.getElementById('mainBody');
+    const wildEl = document.getElementById('wildBanner');
+    const bestBtn = document.getElementById('bestSwitchBtn');
+
+    if (!d) {
+      body.innerHTML = '<div style="text-align:center;padding:30px;color:var(--muted);font-size:12px;">正在连接本机 agy-keep 引擎…</div>';
+      return;
+    }
+
+    document.getElementById('tabTermLabel').textContent = `终端 (${d.instances.length})`;
+    const agentsMap = d.agents || {};
+    const curWildList = (d.unmanaged || []).filter(u => (u.agent || 'agy') === activeAgent);
+    if (curWildList.length > 0) {
+      const agNm = activeAgent === 'codex' ? 'Codex' : (activeAgent === 'claude' ? 'Claude Code' : 'Antigravity');
+      wildEl.innerHTML = `<span>当前 ${agNm} 有 ${curWildList.length} 个未纳管进程</span><button class="pill-btn neutral" style="padding:2px 8px;font-size:10.5px;" id="wildCopyBtn">复制纳管命令</button>`;
+      wildEl.classList.add('show');
+      const wb = document.getElementById('wildCopyBtn');
+      if (wb) wb.onclick = () => copyStr(curWildList[0].adopt_command || `${activeAgent}-wrap`);
+    } else {
+      wildEl.classList.remove('show');
+    }
+
+    const canSwitch = d.provider && d.provider.supports_direct_switch && !d.busy;
+    ['agy', 'codex', 'claude'].forEach(k => {
+      const info = agentsMap[k];
+      const el = document.querySelector(`[data-cli-pct="${k}"]`);
+      if (el) {
+        const cnt = info && info.accounts ? info.accounts.length : 0;
+        const rem = info && typeof info.min_remaining === 'number' ? ` ${info.min_remaining}%` : '';
+        el.textContent = cnt ? `(${cnt}${rem})` : '(0)';
+      }
+    });
+    const curAgInfo = agentsMap[activeAgent] || { accounts: d.accounts || [], best_account: d.best_account, error: d.provider && d.provider.error };
+    const curAccounts = curAgInfo.accounts || [];
+    const curBest = curAgInfo.best_account || null;
+
+    if (activeTab === 'accounts') {
+      document.getElementById('cliBar').style.display = 'grid';
+      if (!curAccounts.length) {
+        const errMsg = curAgInfo.error || `当前未检测到 ${activeAgent.toUpperCase()} 账号，可打开桌面主窗添加。`;
+        body.innerHTML = `<div style="text-align:center;padding:28px 14px;color:var(--muted);font-size:12px;">${esc(errMsg)}</div>`;
+      } else {
+        body.innerHTML = curAccounts.map(acc => {
+          const isAct = !!acc.active;
+          const groups = groupWindows(acc);
+          const groupsHtml = groups.map(([pool, wins]) => {
+            const rows = wins.map(w => {
+              const rem = typeof w.remaining === 'number' ? Math.max(0, Math.min(100, Math.round(w.remaining))) : 0;
+              const used = typeof w.used === 'number' ? Math.max(0, Math.min(100, Math.round(w.used))) : (100 - rem);
+              const cls = rem <= 15 ? 'low' : (rem <= 45 ? 'warn' : '');
+              const lbl = winLabel(w);
+              const resetTxt = w.resetsAt ? fmtReset(w.resetsAt) : (used === 0 ? '尚未使用' : '等待刷新');
+              return `<div class="q-row">
+                <div class="q-line">
+                  <span class="q-lbl">${esc(lbl)}</span>
+                  <div class="q-track"><div class="q-fill ${cls}" style="width:${rem > 0 ? Math.max(rem, 3) : 0}%"></div></div>
+                  <span class="q-pct ${cls}">剩 ${rem}%</span>
+                </div>
+                <div class="q-reset">${esc(rem === 0 ? `已耗尽 · ${resetTxt}` : `已用 ${used}% · ${resetTxt}`)}</div>
+              </div>`;
+            }).join('');
+            return `<div class="pool-title">${esc(pool)}</div>${rows}`;
+          }).join('');
+
+          const btn = isAct
+            ? '<span class="active-pill">当前</span>'
+            : (d.provider.supports_direct_switch
+                ? `<button class="pill-btn" data-switch="${esc(acc.user)}" ${canSwitch ? '' : 'disabled'}>切换</button>`
+                : '<span class="acc-sub">需重登</span>');
+          const ag = acc.cli_agent || activeAgent || 'agy';
+          let rawTier = String(acc.tier || '').trim();
+          if (ag !== 'agy' && rawTier.toLowerCase().startsWith('google ai')) rawTier = '';
+          if (!rawTier) rawTier = String(acc.plan || '').trim();
+          const lowT = rawTier.toLowerCase();
+          const fmtTier = lowT === 'plus' ? 'ChatGPT Plus'
+            : (lowT === 'pro' ? (ag === 'claude' ? 'Claude Pro' : (ag === 'codex' ? 'ChatGPT Pro' : 'Google AI Pro'))
+            : (lowT === 'max' || (lowT === 'ultra' && ag === 'claude') ? 'Claude Max'
+            : (lowT === 'ultra' ? 'Google AI Ultra' : rawTier)));
+          const tierSub = fmtTier ? ` · ${fmtTier}` : '';
+          return `<article class="acc-card ${isAct ? 'active' : ''}">
+            <div class="acc-head">
+              <div style="min-width:0; flex:1;">
+                <div class="acc-email" data-flip-email="1" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(acc.alias || fmtEmail(acc.user))}">${esc(acc.alias || fmtEmail(acc.user))}</div>
+                <div class="acc-sub">${esc((acc.alias ? fmtEmail(acc.user) : (acc.source === 'native' ? '独立槽位' : 'Magpie')) + tierSub)}</div>
+              </div>
+              ${btn}
+            </div>
+            ${freshNoteHtml(acc)}
+            ${groupsHtml || '<div class="acc-sub">无额度窗口数据</div>'}
+          </article>`;
+        }).join('');
+      }
+
+      if (curBest && d.provider.supports_direct_switch) {
+        bestBtn.style.display = 'flex';
+        bestBtn.disabled = d.busy;
+        const bObj = curAccounts.find(a => a.user === curBest);
+        document.getElementById('bestSub').textContent = `[${activeAgent.toUpperCase()}] 推荐 ${bObj && bObj.alias ? bObj.alias : fmtEmail(curBest)}`;
+      } else {
+        bestBtn.style.display = 'none';
+      }
+    } else if (activeTab === 'terminals') {
+      document.getElementById('cliBar').style.display = 'none';
+      bestBtn.style.display = 'none';
+      body.innerHTML = d.instances.length
+        ? d.instances.map(inst => {
+            const paused = inst.state === 'paused';
+            const ag = inst.agent || 'agy';
+            const agLbl = inst.agent_label || ag.toUpperCase();
+            return `<div class="term-card">
+              <div class="term-top">
+                <div class="term-name"><span class="dot ${paused ? 'paused' : ''}"></span><span class="cli-tag ${esc(ag)}">${esc(agLbl)}</span><span>${esc(inst.project)}</span></div>
+                <span class="term-env">${esc(inst.app || 'Terminal')} · ${esc(inst.tty || '')}</span>
+              </div>
+              <div class="cmd-line" data-copy="${esc(inst.resume_command)}" title="点击复制恢复命令">${esc(inst.resume_command)}</div>
+            </div>`;
+          }).join('')
+        : '<div style="text-align:center;padding:30px;color:var(--muted);font-size:12px;">当前无受管终端（agy-wrap / codex-wrap / claude-wrap）</div>';
+    } else {
+      document.getElementById('cliBar').style.display = 'none';
+      bestBtn.style.display = 'none';
+      body.innerHTML = `<div class="action-grid">
+        <button class="action-tile" id="actPause"><strong>暂停全部终端</strong><span>优雅退出 agy 并记住全部会话 ID</span></button>
+        <button class="action-tile" id="actResume"><strong>恢复全部终端</strong><span>按当前默认预设原位恢复对话</span></button>
+        <button class="action-tile" id="actSnap"><strong>复制恢复快照</strong><span>复制全部终端恢复命令兜底</span></button>
+        <button class="action-tile" id="actUpgrade"><strong>无损升级 agy</strong><span>暂停 → agy update → 原位全恢复</span></button>
+      </div>`;
+      document.getElementById('actPause').onclick = () => runPost('/api/pause');
+      document.getElementById('actResume').onclick = () => runPost('/api/resume');
+      document.getElementById('actUpgrade').onclick = () => runPost('/api/upgrade');
+      document.getElementById('actSnap').onclick = async () => {
+        try { const r = await api('/api/snapshot', 'POST'); copyStr(r.content); } catch (e) { showToast(e.message); }
+      };
+    }
+  }
+
+  function copyStr(text) {
+    if (!postNative('copy', { text })) {
+      navigator.clipboard && navigator.clipboard.writeText(text).catch(() => {});
+    }
+    showToast('已复制到剪贴板');
+  }
+
+  let postBusy = false;
+  // 把挡住切号的终端窗口切到最前面；定位不到时复制 cd 路径，方便手动找
+  async function focusBlocker(w) {
+    if (!w) return;
+    const project = w.project || (w.cwd ? w.cwd.split('/').filter(Boolean).pop() : '') || '';
+    try {
+      const r = await api('/api/terminal/focus', 'POST', { app: w.app || 'Terminal', tty: w.tty || '', cwd: w.cwd || '', project });
+      if (!r.focused && w.cwd) {
+        copyStr(`cd ${w.cwd}`);
+        showToast(`${r.message || '没能切到窗口'}，已复制 cd 路径`);
+      } else {
+        showToast(r.message || '已定位');
+      }
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  function hideSwitchBlock() {
+    const el = document.getElementById('switchBlockAlert');
+    el.hidden = true;
+    el.innerHTML = '';
+  }
+
+  // 切号被野生进程拦下时，写清楚「没有切换」和是哪几个窗口挡住，直到用户手动关闭
+  function showSwitchBlock(blockers) {
+    const el = document.getElementById('switchBlockAlert');
+    const items = blockers.map((w, idx) => {
+      const project = w.project || (w.cwd ? w.cwd.split('/').filter(Boolean).pop() : '') || '未知项目';
+      return `<li><strong>${esc(project)}</strong> · ${esc(w.app || '终端')} 窗口（${esc(w.tty || '-')}）
+        <button type="button" class="ba-locate" data-block-idx="${idx}">定位</button></li>`;
+    }).join('');
+    el.innerHTML = `
+      <div class="ba-head"><span>切号被拦截，账号没有切换</span><button type="button" class="ba-close" id="switchBlockClose">知道了</button></div>
+      <div>下面 ${blockers.length} 个窗口里的程序不是用 wrap 命令打开的：</div>
+      <ul>${items}</ul>
+      <div>在这些窗口里退出程序，改用 wrap 命令重新打开，再切号一次。</div>`;
+    el.hidden = false;
+    document.getElementById('switchBlockClose').addEventListener('click', hideSwitchBlock);
+    el.querySelectorAll('[data-block-idx]').forEach(btn => {
+      btn.addEventListener('click', () => focusBlocker(blockers[Number(btn.dataset.blockIdx)]));
+    });
+    showToast('切号被拦截，账号没有切换');
+  }
+
+  async function runPost(path, body = {}) {
+    if (postBusy) return;
+    postBusy = true;
+    showToast('正在执行…');
+    try {
+      const r = await api(path, 'POST', body);
+      if (path === '/api/switch') hideSwitchBlock();
+      showToast(r.message || '执行成功');
+      postNative('refreshBadge');
+    } catch (e) {
+      const blockers = e.data && Array.isArray(e.data.unmanaged) ? e.data.unmanaged : [];
+      if (path === '/api/switch' && e.status === 409 && blockers.length) {
+        showSwitchBlock(blockers);
+      } else {
+        showToast(e.message);
+      }
+    } finally {
+      postBusy = false;
+      await load(false);
+    }
+  }
+
+  let loadedUiVersion = '';
+  async function load(force = false) {
+    try {
+      const bodyEl = document.getElementById('mainBody');
+      const prevScroll = bodyEl ? bodyEl.scrollTop : 0;
+      statusData = await api(force ? `/api/status?force=1&agent=${encodeURIComponent(activeAgent || 'agy')}` : '/api/status');
+      // 服务端页面更新后自动重载（菜单栏弹窗只加载一次页面）；切号进行中不打断
+      if (statusData && statusData.ui_version) {
+        if (!loadedUiVersion) loadedUiVersion = statusData.ui_version;
+        else if (statusData.ui_version !== loadedUiVersion && !statusData.busy) { location.reload(); return; }
+      }
+      if (statusData && statusData.config && statusData.config.theme) {
+        localStorage.setItem('agy_keep_theme', statusData.config.theme);
+        syncTheme();
+      }
+      render();
+      if (bodyEl) bodyEl.scrollTop = prevScroll;
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+  window.fetchStatus = load;
+
+  document.querySelectorAll('.seg-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      activeTab = btn.dataset.tab;
+      document.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+      render();
+    });
+  });
+
+  document.getElementById('cliBar').addEventListener('click', e => {
+    const btn = e.target.closest('[data-cli]');
+    if (!btn) return;
+    activeAgent = btn.dataset.cli;
+    document.querySelectorAll('#cliBar .cli-pill').forEach(b => b.classList.toggle('active', b === btn));
+    render();
+  });
+
+  document.getElementById('mainBody').addEventListener('click', e => {
+    const sw = e.target.closest('[data-switch]');
+    if (sw) { runPost('/api/switch', { target: sw.dataset.switch, agent: activeAgent }); return; }
+    const cp = e.target.closest('[data-copy]');
+    if (cp) { copyStr(cp.dataset.copy); return; }
+    if (e.target.closest('[data-flip-email]')) {
+      showEmails = !showEmails;
+      localStorage.setItem('agy_keep_show_emails', showEmails ? '1' : '0');
+      render();
+    }
+  });
+
+  document.getElementById('bestSwitchBtn').addEventListener('click', () => runPost('/api/switch', { auto_best: true, agent: activeAgent }));
+  document.getElementById('btnToggleTheme').addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+    const next = cur === 'dark' ? 'light' : 'dark';
+    localStorage.setItem('agy_keep_theme', next);
+    syncTheme();
+    api('/api/config', 'POST', { theme: next }).catch(() => {});
+  });
+  document.getElementById('btnToggleEmail').addEventListener('click', () => {
+    showEmails = !showEmails;
+    localStorage.setItem('agy_keep_show_emails', showEmails ? '1' : '0');
+    render();
+  });
+  document.getElementById('btnRefresh').addEventListener('click', () => load(true));
+  document.getElementById('btnOpenApp').addEventListener('click', () => {
+    if (!postNative('openAppWindow')) window.open(`/#token=${TOKEN}`, '_blank');
+  });
+  document.getElementById('btnOpenBrowser').addEventListener('click', () => {
+    if (!postNative('openBrowser')) window.open(`/#token=${TOKEN}`, '_blank');
+  });
+  document.getElementById('btnQuit').addEventListener('click', () => postNative('quit'));
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') postNative('closePopover');
+  });
+
+  load(false);
+  setInterval(() => { if (!document.hidden) load(false); }, 5000);
+</script>
+</body>
+</html>
