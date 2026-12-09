@@ -107,7 +107,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "low_quota_threshold": 10,
         "auto_switch_enabled": False,
         "auto_switch_cooldown_sec": 300,
-        "quota_auto_refresh_minutes": 15,
+        "quota_auto_refresh_minutes": 30,
         "wild_policy": "block",
     },
     "account_meta": {},
@@ -239,7 +239,7 @@ def _safe_threshold(val: Any, default: int = 10) -> int:
     return max(0, min(90, num))
 
 
-def _safe_quota_refresh_minutes(val: Any, default: int = 15) -> int:
+def _safe_quota_refresh_minutes(val: Any, default: int = 30) -> int:
     if val is None or isinstance(val, bool):
         return default
     try:
@@ -248,7 +248,7 @@ def _safe_quota_refresh_minutes(val: Any, default: int = 15) -> int:
         return default
     if num <= 0:
         return 0
-    return max(5, min(120, num))
+    return max(15, min(240, num))
 
 
 def save_ui_config(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -266,7 +266,7 @@ def save_ui_config(cfg: dict[str, Any]) -> dict[str, Any]:
                 "low_quota_threshold": _safe_threshold(sp.get("low_quota_threshold"), 10),
                 "auto_switch_enabled": bool(sp.get("auto_switch_enabled", False)),
                 "auto_switch_cooldown_sec": max(60, min(3600, int(sp.get("auto_switch_cooldown_sec") or 300))),
-                "quota_auto_refresh_minutes": _safe_quota_refresh_minutes(sp.get("quota_auto_refresh_minutes"), 15),
+                "quota_auto_refresh_minutes": _safe_quota_refresh_minutes(sp.get("quota_auto_refresh_minutes"), 30),
                 "wild_policy": "block",
             },
             "account_meta": cfg.get("account_meta") or {},

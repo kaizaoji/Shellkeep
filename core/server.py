@@ -270,8 +270,9 @@ class AgyKeepStateService:
         self._auto_switch_lock = threading.Lock()
         self._last_auto_switch_at: dict[str, float] = {}
         self._auto_quota_lock = threading.Lock()
-        self._auto_quota_last_at: dict[str, float] = {}
-        self._auto_quota_running: set[str] = set()
+        self._auto_quota_user_last_at: dict[str, float] = {}
+        self._auto_quota_next_allowed_at: float = 0.0
+        self._auto_quota_running: bool = False
         self._agy_version: str = read_agy_version()
         self._login_lock = threading.Lock()
         self._login_proc: subprocess.Popen[bytes] | None = None
@@ -847,7 +848,7 @@ class AgyKeepStateService:
                         pass
                 if "quota_auto_refresh_minutes" in sp:
                     cfg["switch_policy"]["quota_auto_refresh_minutes"] = ui_config._safe_quota_refresh_minutes(
-                        sp["quota_auto_refresh_minutes"], 15
+                        sp["quota_auto_refresh_minutes"], 30
                     )
                 cfg["switch_policy"]["wild_policy"] = "block"
                 changes.append("已更新智能切号策略")
@@ -1245,40 +1246,68 @@ class AgyKeepStateService:
         provider: Any,
         enriched_accounts: list[dict[str, Any]],
     ) -> None:
-        """按用户设定的低频周期（默认 15 分钟，最低 5 分钟）在后台自动刷新当前平台额度，严格防重复并发。"""
+        """防封号错峰自动刷新：默认 30 分钟（最低 15 分钟），全局串行每次仅刷新 1 个最久未更新账号，账号间随机间隔 45~90 秒并带抖动。"""
         if self._busy or provider.name != "magpie" or not enriched_accounts:
             return
         sp = cfg.get("switch_policy") or {}
         interval_min = int(sp.get("quota_auto_refresh_minutes") or 0)
         if interval_min <= 0:
             return
-        interval_sec = max(300.0, interval_min * 60.0)
         now = time.time()
+        # 刚执行过手动刷新后 60 秒内不触发自动刷新，避免叠加请求
+        if (now - self._last_manual_refresh_at) < 60.0:
+            return
 
-        # 若当前活跃账号的额度读数本身还在周期内（例如刚手动刷新过），跳过避免重复刷新
-        active_acc = next((a for a in enriched_accounts if a.get("active")), None) or enriched_accounts[0]
-        read_at_raw = active_acc.get("quota_read_at")
-        if isinstance(read_at_raw, str) and read_at_raw:
-            try:
-                from datetime import datetime
-                ts = datetime.fromisoformat(read_at_raw.replace("Z", "+00:00")).timestamp()
-                if (now - ts) < interval_sec * 0.9:
-                    return
-            except Exception:
-                pass
+        import random
+        from datetime import datetime
+
+        base_interval = max(900.0, interval_min * 60.0)
+
+        def _parse_read_ts(acc: dict[str, Any]) -> float:
+            raw = acc.get("quota_read_at")
+            if isinstance(raw, str) and raw:
+                try:
+                    return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+                except Exception:
+                    return 0.0
+            return 0.0
+
+        # 仅挑选启用且未过期的账号，优先活跃账号，其次最久未更新的单个账号
+        candidates: list[tuple[int, float, str]] = []
+        for acc in enriched_accounts:
+            user = str(acc.get("user") or "").strip()
+            if not user or not acc.get("enabled", True) or acc.get("sign_in_expired"):
+                continue
+            read_ts = _parse_read_ts(acc)
+            user_key = f"{agent}:{user}"
+            last_auto = self._auto_quota_user_last_at.get(user_key, 0.0)
+            latest_ts = max(read_ts, last_auto)
+            # 距上次更新未满周期则跳过（避免重复刷新）
+            if latest_ts > 0 and (now - latest_ts) < base_interval:
+                continue
+            priority_rank = 0 if acc.get("active") else 1
+            candidates.append((priority_rank, latest_ts, user))
+
+        if not candidates:
+            return
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        target_user = candidates[0][2]
+        target_key = f"{agent}:{target_user}"
 
         with self._auto_quota_lock:
-            if agent in self._auto_quota_running:
+            if self._auto_quota_running or now < self._auto_quota_next_allowed_at:
                 return
-            last_at = self._auto_quota_last_at.get(agent, 0.0)
-            if (now - last_at) < interval_sec:
-                return
-            self._auto_quota_last_at[agent] = now
-            self._auto_quota_running.add(agent)
+            self._auto_quota_running = True
+            # 每次自动刷新单个账号后，强制全局错峰冷却 45~90 秒，绝不同步并发刷多个账号
+            stagger_sec = random.uniform(45.0, 90.0)
+            # 单账号加 0~10% 正向随机抖动，避免机械整点周期
+            jitter_sec = random.uniform(0.0, base_interval * 0.10)
+            self._auto_quota_user_last_at[target_key] = now + jitter_sec
+            self._auto_quota_next_allowed_at = now + stagger_sec
 
         def _bg() -> None:
             try:
-                ok, _msg = provider.refresh_quota(agent=agent)
+                ok, _msg = provider.refresh_quota(agent=agent, user=target_user)
                 if ok:
                     self._invalidate_accounts_cache(drop_data=False)
                     self._trigger_accounts_refresh_async()
@@ -1286,7 +1315,7 @@ class AgyKeepStateService:
                 pass
             finally:
                 with self._auto_quota_lock:
-                    self._auto_quota_running.discard(agent)
+                    self._auto_quota_running = False
 
         threading.Thread(target=_bg, daemon=True).start()
 
