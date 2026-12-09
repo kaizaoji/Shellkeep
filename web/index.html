@@ -429,7 +429,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      height: 19px;
+      height: 22px;
       padding: 0 2px;
       flex-shrink: 0;
       user-select: none;
@@ -493,10 +493,81 @@
     }
 
     .mac-title-center {
-      font-size: 11px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
       font-weight: 600;
       color: var(--text-muted);
       letter-spacing: 0.015em;
+    }
+
+    .mac-title-logo {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      border-radius: 5px;
+      background: var(--blue-pill-bg);
+      border: 1px solid var(--blue-pill-border);
+      box-shadow: 0 1px 2px rgba(31, 64, 160, 0.12);
+      flex: none;
+    }
+
+    .mac-title-logo img {
+      display: block;
+      width: 13px;
+      height: 13px;
+    }
+
+    .wild-filter-tabs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+      flex-shrink: 0;
+    }
+
+    .wild-filter-tab {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      background: rgba(255, 255, 255, 0.72);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s var(--ease);
+    }
+
+    .wild-filter-tab:hover {
+      border-color: rgba(63, 110, 232, 0.45);
+      color: var(--text-primary);
+    }
+
+    .wild-filter-tab.active {
+      background: var(--blue-pill-bg);
+      border-color: var(--blue);
+      color: var(--blue-deep);
+    }
+
+    .wild-filter-count {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.07);
+      color: inherit;
+    }
+
+    .wild-filter-tab.active .wild-filter-count {
+      background: rgba(63, 110, 232, 0.16);
     }
 
     .mig-acc-picker {
@@ -4297,7 +4368,10 @@
           <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><line x1="5" y1="2" x2="5" y2="8"></line><line x1="2" y1="5" x2="8" y2="5"></line></svg>
         </button>
       </div>
-      <span class="mac-title-center" id="macTitleCenter">agy-keep · Local Console</span>
+      <span class="mac-title-center" id="macTitleCenter">
+        <span class="mac-title-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
+        <span id="macTitleText">ShellKeep · 多平台 AI 终端会话托管</span>
+      </span>
       <span style="width:52px;" aria-hidden="true"></span>
     </div>
 
@@ -5235,23 +5309,21 @@
 
   <!-- 弹窗：受管终端与野生进程安全拦截排障 -->
   <div class="modal-backdrop" id="wildProcessModal" role="dialog" aria-modal="true">
-    <div class="modal-card" style="max-width:560px; max-height:82vh; display:flex; flex-direction:column;">
+    <div class="modal-card" style="max-width:740px; width:min(740px, 92vw); max-height:86vh; display:flex; flex-direction:column; overflow:hidden;">
       <div class="modal-head" style="flex-shrink:0;">
         <span class="modal-title inline-icon-text" id="wildModalTitle">
           <svg class="ui-icon md" style="color:var(--blue);" viewBox="0 0 24 24" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>
-          <span>野生进程预检与纳管状态</span>
+          <span>未纳管终端预检与接管</span>
         </span>
         <button type="button" class="icon-btn" id="closeWildModal" aria-label="关闭"><svg class="ui-icon md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>
       </div>
       <!-- 切号 / 升级被拦截时显示：让用户一眼知道「没有执行」以及是哪个窗口挡住 -->
       <div class="wild-block-alert" id="wildBlockAlert" hidden></div>
-      <div style="font-size:12px; color:var(--text-secondary); line-height:1.55; margin-bottom:10px; flex-shrink:0;">
-        <strong>安全策略已锁定为强制拦截：</strong>切号前若检测到未经 <code>agy-wrap</code> / <code>codex-wrap</code> / <code>claude-wrap</code> 启动的野生 CLI 进程，将按 CLI 分池强制拦截并列出真实 PID/TTY，防止旧凭据并发写入或会话损坏。
+      <div style="font-size:12px; color:var(--text-secondary); line-height:1.5; margin-bottom:10px; flex-shrink:0;">
+        <strong>用途说明：</strong>切号时会暂停受管终端并替换凭据；未纳管进程无法被暂停，因此按平台分池拦截，防止旧凭据并发写入导致会话损坏。退出后用下方命令重开即可纳管。
       </div>
-      <div id="wildProcessListHost" style="display:flex; flex-direction:column; gap:8px; margin-bottom:10px; overflow-y:auto; max-height:46vh; padding-right:2px; min-height:0;"></div>
-      <div style="font-size:11px; color:var(--text-muted); background:rgba(63,110,232,0.06); padding:8px 10px; border-radius:10px; line-height:1.5; flex-shrink:0;">
-        <strong>纳管方法：</strong>退出野生终端后，复制上方对应卡片的纳管命令（<code>agy-wrap</code> / <code>codex-wrap</code> / <code>claude-wrap</code>）在原项目目录重新拉起即可纳入受管池。
-      </div>
+      <div class="wild-filter-tabs" id="wildFilterTabs" role="tablist" aria-label="按平台筛选未纳管窗口"></div>
+      <div id="wildProcessListHost" class="glass-scroll" style="display:flex; flex-direction:column; gap:7px; margin-bottom:10px; overflow-y:auto; flex:1; padding-right:2px; min-height:0;"></div>
       <div class="modal-foot" style="justify-content:space-between; flex-shrink:0;">
         <button type="button" class="pill-btn neutral sm" id="recheckWildBtn"><svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg><span>重新检测</span></button>
         <button type="button" class="pill-btn primary sm" id="doneWildModalBtn">我知道了</button>
@@ -7440,7 +7512,8 @@
       });
       const appName = state.appName || "ShellKeep";
       const verStr = state.version ? ` v${state.version}` : "";
-      document.getElementById("macTitleCenter").textContent = `${appName}${verStr} · 多平台 AI 终端会话托管`;
+      const titleTextEl = document.getElementById("macTitleText") || document.getElementById("macTitleCenter");
+      if (titleTextEl) titleTextEl.textContent = `${appName}${verStr} · 多平台 AI 终端会话托管`;
       const brandEl = document.getElementById("footerBrandName");
       if (brandEl) brandEl.textContent = appName;
       const aboutNameEl = document.getElementById("aboutAppName");
@@ -8556,47 +8629,79 @@
       return cleaned.length > 86 ? cleaned.slice(0, 86) + "…" : cleaned;
     }
 
+    let wildModalFilter = "all";
+
     function renderWildProcessModal() {
       const host = document.getElementById("wildProcessListHost");
-      if (!state.unmanaged.length) {
+      const tabsEl = document.getElementById("wildFilterTabs");
+      const allWild = state.unmanaged || [];
+
+      if (!allWild.length) {
+        if (tabsEl) { tabsEl.innerHTML = ""; tabsEl.style.display = "none"; }
         host.innerHTML = `
           <div class="locked-policy-box">
-            <span class="inline-icon-text">${icon("checkCircle", "sm")}<span>当前检测到 0 个野生 CLI 进程，可安全执行切号</span></span>
+            <span class="inline-icon-text">${icon("checkCircle", "sm")}<span>当前检测到 0 个未纳管 CLI 进程，可安全执行切号</span></span>
             <span class="badge badge-safe">${state.instances.length} 受管</span>
           </div>
         `;
-      } else {
-        host.innerHTML = state.unmanaged.map(w => {
-          const wAg = w.agent || "agy";
-          const wAgLbl = w.agent_label || (wAg === "codex" ? "Codex" : (wAg === "claude" ? "Claude" : "AGY"));
-          const adoptCmd = w.adopt_command || (wAg === "codex" ? "codex-wrap" : (wAg === "claude" ? "claude-wrap" : "agy-wrap"));
-          const shortArgs = summarizeWildArgs(w.args || w.comm || wAg);
-          const projectName = w.project || (w.cwd ? w.cwd.split("/").filter(Boolean).pop() : "") || "未知项目";
-          const appName = w.app || "Terminal";
-          const shortPath = w.cwd ? w.cwd.replace(/^\/Users\/[^/]+/, "~") : "";
-          return `
-          <div class="wild-proc-item" style="flex-direction:column; align-items:stretch; gap:7px;">
-            <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:8px;">
-              <div style="min-width:0; flex:1;">
-                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                  <span class="cli-badge ${escapeHtml(wAg)}">${escapeHtml(wAgLbl)}</span>
-                  <span style="font-size:13px; font-weight:800; color:var(--text-primary);">${escapeHtml(projectName)}</span>
-                  <span class="badge badge-balanced" style="font-size:10px; padding:1px 6px;">${escapeHtml(appName)}</span>
-                  <span style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono);">PID ${escapeHtml(w.pid)} · ${escapeHtml(w.tty || "-")}</span>
-                </div>
-                ${shortPath ? `<div style="font-size:11px; margin-top:2px; color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(w.cwd)}">目录：<code>${escapeHtml(shortPath)}</code></div>` : ""}
-                <div style="font-size:11px; margin-top:2px; opacity:0.82; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(shortArgs)}">原命令：<code>${escapeHtml(shortArgs)}</code></div>
-              </div>
-              <span class="badge badge-danger" style="flex-shrink:0;">拦截切号</span>
-            </div>
-            <div style="display:flex; align-items:center; gap:6px; min-width:0;">
-              <div class="cmd-box" style="flex:1; min-width:0; font-size:11px; padding:5px 8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(adoptCmd)}">${escapeHtml(adoptCmd)}</div>
-              <button type="button" class="pill-btn neutral xs" style="flex-shrink:0;" data-focus-wild="${escapeHtml(w.pid)}" title="把这个终端窗口切到最前面">${icon("externalLink", "xs")}<span>定位</span></button>
-              <button type="button" class="pill-btn neutral xs" style="flex-shrink:0;" data-copy-cmd="${escapeHtml(adoptCmd)}" title="在该终端 /exit 退出后粘贴此命令即可恢复对话并纳管">${icon("copy", "xs")}<span>复制纳管命令</span></button>
-            </div>
-          </div>`;
-        }).join("");
+        return;
       }
+
+      // 统计各平台数量并生成标签页
+      const counts = {};
+      const order = [];
+      allWild.forEach(w => {
+        const ag = w.agent || "agy";
+        if (!(ag in counts)) { counts[ag] = 0; order.push(ag); }
+        counts[ag] += 1;
+      });
+      if (wildModalFilter !== "all" && !counts[wildModalFilter]) {
+        wildModalFilter = "all";
+      }
+
+      if (tabsEl) {
+        tabsEl.style.display = "flex";
+        const labelMap = { agy: "Antigravity", codex: "Codex", claude: "Claude Code" };
+        const tabs = [
+          `<button type="button" class="wild-filter-tab ${wildModalFilter === "all" ? "active" : ""}" data-wild-tab="all" role="tab">
+            <span>全部</span><span class="wild-filter-count">${allWild.length}</span>
+          </button>`
+        ].concat(order.map(ag => `
+          <button type="button" class="wild-filter-tab ${wildModalFilter === ag ? "active" : ""}" data-wild-tab="${escapeHtml(ag)}" role="tab">
+            <span class="cli-badge ${escapeHtml(ag)}" style="padding:0 5px; font-size:10px;">${escapeHtml(labelMap[ag] || ag.toUpperCase())}</span>
+            <span class="wild-filter-count">${counts[ag]}</span>
+          </button>
+        `));
+        tabsEl.innerHTML = tabs.join("");
+      }
+
+      const filtered = wildModalFilter === "all" ? allWild : allWild.filter(w => (w.agent || "agy") === wildModalFilter);
+      host.innerHTML = filtered.map(w => {
+        const wAg = w.agent || "agy";
+        const wAgLbl = w.agent_label || (wAg === "codex" ? "Codex" : (wAg === "claude" ? "Claude" : "AGY"));
+        const adoptCmd = w.adopt_command || (wAg === "codex" ? "codex-wrap" : (wAg === "claude" ? "claude-wrap" : "agy-wrap"));
+        const projectName = w.project || (w.cwd ? w.cwd.split("/").filter(Boolean).pop() : "") || "未知项目";
+        const appName = w.app || "Terminal";
+        const shortPath = w.cwd ? w.cwd.replace(/^\/Users\/[^/]+/, "~") : "";
+        return `
+        <div class="wild-proc-item" style="flex-direction:column; align-items:stretch; gap:5px; padding:8px 11px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; flex:1;">
+              <span class="cli-badge ${escapeHtml(wAg)}">${escapeHtml(wAgLbl)}</span>
+              <span style="font-size:12.5px; font-weight:800; color:var(--text-primary);">${escapeHtml(projectName)}</span>
+              <span class="badge badge-balanced" style="font-size:10px; padding:1px 6px;">${escapeHtml(appName)}</span>
+              <span style="font-size:10.5px; color:var(--text-muted); font-family:var(--font-mono);">PID ${escapeHtml(w.pid)} · ${escapeHtml(w.tty || "-")}</span>
+              ${shortPath ? `<span style="font-size:10.5px; color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:260px;" title="${escapeHtml(w.cwd)}">${escapeHtml(shortPath)}</span>` : ""}
+            </div>
+            <span class="badge badge-danger" style="flex-shrink:0; font-size:10px;">拦截切号</span>
+          </div>
+          <div style="display:flex; align-items:center; gap:6px; min-width:0;">
+            <div class="cmd-box" style="flex:1; min-width:0; font-size:11px; padding:4px 8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(adoptCmd)}">${escapeHtml(adoptCmd)}</div>
+            <button type="button" class="pill-btn neutral xs" style="flex-shrink:0;" data-focus-wild="${escapeHtml(w.pid)}" title="把这个终端窗口切到最前面">${icon("externalLink", "xs")}<span>定位</span></button>
+            <button type="button" class="pill-btn neutral xs" style="flex-shrink:0;" data-copy-cmd="${escapeHtml(adoptCmd)}" title="在该终端 /exit 退出后粘贴此命令即可恢复对话并纳管">${icon("copy", "xs")}<span>复制纳管命令</span></button>
+          </div>
+        </div>`;
+      }).join("");
     }
 
     const WILD_MODAL_DEFAULT_TITLE = document.getElementById("wildModalTitle").innerHTML;
@@ -8620,7 +8725,10 @@
         });
     }
 
-    function openWildProcessModal(blockInfo = null) {
+    function openWildProcessModal(blockInfo = null, preferredAgent = null) {
+      const targetAg = preferredAgent || state.activeAgent || "all";
+      const hasTarget = (state.unmanaged || []).some(w => (w.agent || "agy") === targetAg);
+      wildModalFilter = hasTarget ? targetAg : "all";
       renderWildProcessModal();
       const titleEl = document.getElementById("wildModalTitle");
       const alertEl = document.getElementById("wildBlockAlert");
@@ -8652,7 +8760,16 @@
     }
 
     const termWildBadgeEl = document.getElementById("termWildBadge");
-    if (termWildBadgeEl) termWildBadgeEl.addEventListener("click", () => openWildProcessModal());
+    if (termWildBadgeEl) termWildBadgeEl.addEventListener("click", () => openWildProcessModal(null, state.activeAgent));
+    const wildFilterTabsEl = document.getElementById("wildFilterTabs");
+    if (wildFilterTabsEl) {
+      wildFilterTabsEl.addEventListener("click", e => {
+        const btn = e.target.closest("[data-wild-tab]");
+        if (!btn) return;
+        wildModalFilter = btn.dataset.wildTab || "all";
+        renderWildProcessModal();
+      });
+    }
     document.getElementById("closeWildModal").addEventListener("click", () => document.getElementById("wildProcessModal").classList.remove("open"));
     document.getElementById("doneWildModalBtn").addEventListener("click", () => document.getElementById("wildProcessModal").classList.remove("open"));
     document.getElementById("wildProcessModal").addEventListener("click", e => {
