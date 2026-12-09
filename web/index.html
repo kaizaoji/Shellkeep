@@ -6959,6 +6959,9 @@
               </div>
               <div class="term-right-group">
                 ${statusBadgeHtml}
+                <button type="button" class="term-toggle-pill local-only" data-focus-term="${escapeHtml(pidStr)}" title="把这个终端窗口切到最前面（找不到时自动复制 cd 路径）" aria-label="定位此终端">
+                  ${icon("externalLink", "xs")}<span>定位</span>
+                </button>
                 <button type="button" class="term-toggle-pill" data-restart-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="无损重启此终端（先暂停再原位恢复，载入最新账号与验证状态）" aria-label="重启此终端">
                   ${icon("refresh", "xs")}<span>重启</span>
                 </button>
