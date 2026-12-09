@@ -1007,6 +1007,69 @@ class AgyKeepStateService:
             self._busy = False
             self._op_lock.release()
 
+    def restart_instances(
+        self,
+        wrap_pids: list[int] | None = None,
+        agent: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """无损重启受管终端（先暂停 SIGUSR1 落盘会话 → 再唤醒 SIGUSR2 原位重拉），支持默认全部或勾选部分重启。"""
+        if not self._op_lock.acquire(blocking=False):
+            return 409, {"ok": False, "error": "当前有切号或终端操作正在进行，请稍候。"}
+        self._busy = True
+        t0 = time.time()
+        try:
+            clean_pids: list[int] = []
+            for p in (wrap_pids or []):
+                try:
+                    n = int(p)
+                    if n > 1 and n not in clean_pids:
+                        clean_pids.append(n)
+                except (TypeError, ValueError):
+                    continue
+
+            if clean_pids:
+                restarted = 0
+                for pid in clean_pids:
+                    inst = engine.pause_single_instance(pid)
+                    if inst:
+                        if engine.wake_single_instance(pid):
+                            restarted += 1
+                ms = int((time.time() - t0) * 1000)
+                self._add_log(
+                    "terminal",
+                    "ok" if restarted else "warn",
+                    f"重启所选受管终端 ({restarted}/{len(clean_pids)})",
+                    f"已完成暂停并原位恢复 {restarted} 个终端（载入最新凭据与认证状态）。",
+                    duration_ms=ms,
+                )
+                return 200, {
+                    "ok": restarted > 0,
+                    "restarted_count": restarted,
+                    "message": f"已无损重启 {restarted} 个受管终端（上下文已原位保留）。",
+                }
+
+            _, paused_list = engine.pause_all_instances(agent=agent)
+            woke_list = engine.wake_all_instances(reason="ui_restart", agent=agent)
+            ms = int((time.time() - t0) * 1000)
+            scope_lbl = get_adapter(agent).short_label if agent else "全部"
+            cnt = len(woke_list) or len(paused_list)
+            self._add_log(
+                "terminal",
+                "ok",
+                f"重启{scope_lbl}受管终端",
+                f"已先暂停再原位恢复 {cnt} 个终端（载入最新凭据与认证状态）。",
+                duration_ms=ms,
+            )
+            return 200, {
+                "ok": True,
+                "restarted_count": cnt,
+                "message": f"已无损重启 {cnt} 个{scope_lbl}受管终端（上下文已原位保留）。",
+            }
+        finally:
+            self._invalidate_procs_cache()
+            self._busy = False
+            self._op_lock.release()
+
     def snapshot(self) -> tuple[int, dict[str, Any]]:
         instances = engine.load_live_instances(cleanup_stale=True, refresh_cid=True, agent=None)
         path = engine.write_snapshot(instances)
@@ -2045,6 +2108,14 @@ def create_http_server(
                 code, res = service.resume_instances(
                     wrap_pid=body.get("wrap_pid"),
                     agent=body.get("agent"),
+                )
+                self._send_json(code, res)
+                return
+            if path == "/api/terminals/restart":
+                raw_pids = body.get("wrap_pids")
+                code, res = service.restart_instances(
+                    wrap_pids=raw_pids if isinstance(raw_pids, list) else None,
+                    agent=str(body.get("agent")) if body.get("agent") else None,
                 )
                 self._send_json(code, res)
                 return

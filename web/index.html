@@ -4561,7 +4561,8 @@
               </div>
               <div class="term-seg-group" role="group" aria-label="批量控制">
                 <button type="button" class="term-seg-btn" id="pauseAllBtn" title="暂停全部受管终端"><svg class="ui-icon xs" viewBox="0 0 24 24" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg><span>暂停</span></button>
-                <button type="button" class="term-seg-btn primary" id="resumeAllBtn" title="一键恢复全部受管终端"><svg class="ui-icon xs" viewBox="0 0 24 24" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg><span>恢复</span></button>
+                <button type="button" class="term-seg-btn accent" id="restartAllBtn" title="先暂停再原位恢复（默认全部；勾选下方终端后仅重启所选，适合切号或完成 Google 验证后重载凭据）"><svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg><span id="restartAllBtnLabel">重启</span></button>
+                <button type="button" class="term-seg-btn primary" id="resumeAllBtn" title="唤醒已暂停的受管终端"><svg class="ui-icon xs" viewBox="0 0 24 24" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg><span>恢复</span></button>
               </div>
             </div>
           </div>
@@ -5080,7 +5081,7 @@
             </div>
             <div class="privacy-banner" style="margin-top:auto;">
               <svg class="ui-icon lg" style="color:var(--green); margin-top:1px;" viewBox="0 0 24 24" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>
-              <div>凭据完全由本机官方 Magpie / macOS Keychain 管理；agy-keep 不保存明文令牌，不中转任何 API 流量。</div>
+              <div>凭据完全由本机官方 Magpie / macOS Keychain 管理；ShellKeep 不保存明文令牌，不中转任何 API 流量。<strong>新 AGY 账号首次切入时若终端提示 Google 资格验证，浏览器完成验证后点工作台右侧「重启」即可生效，无需手动退终端。</strong></div>
             </div>
           </div>
         </div>
@@ -6521,9 +6522,15 @@
       }
 
       const activeRem = getAccountRemainingPct(activeAcc);
-      const rec = state.bestAccount
-        ? state.accounts.find(a => a.user === state.bestAccount)
-        : state.accounts.find(a => !a.active && a.enabled);
+      const recCandidate = state.bestAccount
+        ? state.accounts.find(a => a.user === state.bestAccount && !a.active && a.enabled && !a.sign_in_expired)
+        : null;
+      const recRem = recCandidate ? getAccountRemainingPct(recCandidate) : null;
+      // 严禁推荐切换至 0% 账号
+      const rec = (recCandidate && (recRem === null || recRem > 0)) ? recCandidate : null;
+      const unqueriedNewAcc = !rec
+        ? state.accounts.find(a => !a.active && a.enabled && !a.sign_in_expired && (!Array.isArray(a.windows) || a.windows.length === 0))
+        : null;
 
       const textEl = document.getElementById("lowQuotaBannerText");
       const btnEl = document.getElementById("lowQuotaSwitchBtn");
@@ -6531,15 +6538,21 @@
       const dimLabel = findOptionLabel(DIMENSION_OPTIONS, state.switchPolicy.dimension || "combined");
 
       if (rec && state.provider.supports_direct_switch) {
-        const recRem = getAccountRemainingPct(rec);
         const recLabel = rec.alias || displayEmail(rec.user);
         textEl.innerHTML = `${icon("alertTriangle", "md", "color:var(--amber);")}<span>当前账号（<strong>${escapeHtml(activeLabel)}</strong>）${escapeHtml(dimLabel)}余量偏低（剩 ${activeRem}%），推荐切换至 <strong>${escapeHtml(recLabel)}</strong>${recRem !== null ? `（剩 ${recRem}%）` : ""}</span>`;
         btnEl.style.display = "inline-flex";
         btnEl.dataset.targetAcc = rec.user;
         btnEl.disabled = state.busy || state.isWorkflowRunning;
         btnEl.innerHTML = `${icon("zap", "xs")}<span>立即切换</span>`;
+      } else if (unqueriedNewAcc && state.provider.supports_direct_switch) {
+        const newLabel = unqueriedNewAcc.alias || displayEmail(unqueriedNewAcc.user);
+        textEl.innerHTML = `${icon("alertTriangle", "md", "color:var(--amber);")}<span>当前账号（<strong>${escapeHtml(activeLabel)}</strong>）余量仅剩 ${activeRem}%；检测到新账号 <strong>${escapeHtml(newLabel)}</strong> 尚未读取额度，可直接切换或先刷新额度（新 AGY 账号首次使用若提示 Google 资格验证，验证后点右侧「重启」即可生效）。</span>`;
+        btnEl.style.display = "inline-flex";
+        btnEl.dataset.targetAcc = unqueriedNewAcc.user;
+        btnEl.disabled = state.busy || state.isWorkflowRunning;
+        btnEl.innerHTML = `${icon("zap", "xs")}<span>切至新账号</span>`;
       } else {
-        textEl.innerHTML = `${icon("alertTriangle", "md", "color:var(--amber);")}<span>当前账号（<strong>${escapeHtml(activeLabel)}</strong>）${escapeHtml(dimLabel)}余量仅剩 ${activeRem}%，建议切换备用账号。</span>`;
+        textEl.innerHTML = `${icon("alertTriangle", "md", "color:var(--amber);")}<span>当前账号（<strong>${escapeHtml(activeLabel)}</strong>）${escapeHtml(dimLabel)}余量仅剩 ${activeRem}%，其余已启用账号暂无可用额度。</span>`;
         btnEl.style.display = "none";
       }
       banner.classList.add("show");
@@ -6932,10 +6945,12 @@
         const termShown = isTermPrivacyShown(pidStr);
         const shownProj = displayTermProject(inst);
         const shownCmd = displayTermCommand(cmd, pidStr);
+        const termChecked = selectedTermPids.has(pidStr) ? "checked" : "";
         return `
           <div class="terminal-card ${isPaused ? "paused" : ""} ${isDangerEff ? "danger-override" : ""}">
             <div class="term-head">
               <div class="term-meta">
+                <input type="checkbox" data-term-select="${escapeHtml(pidStr)}" ${termChecked} style="accent-color:var(--blue); cursor:pointer; flex:none;" title="勾选后可点击顶部「重启所选」单独重启此终端" aria-label="勾选终端 ${escapeHtml(shownProj)}" />
                 <span class="status-dot ${dotCls}" title="${isPaused ? "已暂停" : (isGenerating ? "正在生成输出" : "空闲运行中")}"></span>
                 <span class="cli-badge ${escapeHtml(termAg)}">${escapeHtml(termAgLbl)}</span>
                 <span class="term-project email-toggle" data-toggle-term-privacy="${escapeHtml(pidStr)}" title="${termShown ? escapeHtml((inst.cwd || inst.project || "") + "（点击重新打码）") : "已隐私打码（点击显示完整项目名与会话 ID）"}">${escapeHtml(shownProj)}</span>
@@ -6944,6 +6959,9 @@
               </div>
               <div class="term-right-group">
                 ${statusBadgeHtml}
+                <button type="button" class="term-toggle-pill" data-restart-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="无损重启此终端（先暂停再原位恢复，载入最新账号与验证状态）" aria-label="重启此终端">
+                  ${icon("refresh", "xs")}<span>重启</span>
+                </button>
                 <button type="button" class="term-toggle-pill ${isPaused ? "is-paused" : ""}" data-toggle-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="${isPaused ? "立即唤醒并恢复此终端" : "单独暂停此终端（不影响其他终端）"}" aria-label="${isPaused ? "恢复此终端" : "暂停此终端"}">
                   ${isPaused ? icon("play", "xs") : icon("pause", "xs")}<span>${isPaused ? "恢复" : "暂停"}</span>
                 </button>
@@ -6993,6 +7011,7 @@
         : "";
 
       termList.innerHTML = managedHtml + unmanagedHtml;
+      updateRestartBtnLabel();
     }
 
     function enterTermNoteEdit(wrapPidStr) {
@@ -8031,6 +8050,33 @@
       }
     }
 
+    const selectedTermPids = new Set();
+
+    function updateRestartBtnLabel() {
+      const lbl = document.getElementById("restartAllBtnLabel");
+      if (!lbl) return;
+      const liveSet = new Set((state.instances || []).map(i => String(i.wrap_pid)));
+      Array.from(selectedTermPids).forEach(p => { if (!liveSet.has(p)) selectedTermPids.delete(p); });
+      const n = selectedTermPids.size;
+      lbl.textContent = n > 0 ? `重启 (${n})` : "重启";
+    }
+
+    async function restartTerminals(wrapPids = null) {
+      try {
+        const pids = Array.isArray(wrapPids) && wrapPids.length ? wrapPids.map(Number) : [];
+        const ag = state.activeAgent || "agy";
+        showToast(pids.length ? `正在无损重启所选 ${pids.length} 个受管终端…` : `正在无损重启全部 ${ag.toUpperCase()} 受管终端…`);
+        const body = pids.length ? { wrap_pids: pids } : { agent: ag };
+        const res = await apiFetch("/api/terminals/restart", "POST", body);
+        if (pids.length) pids.forEach(p => selectedTermPids.delete(String(p)));
+        updateRestartBtnLabel();
+        showToast(res.message || "已完成无损重启");
+        await fetchStatus(false, true, true);
+      } catch (err) {
+        showToast(err.message || "重启失败");
+      }
+    }
+
     async function pauseTerminals(wrapPid = null) {
       try {
         showToast(wrapPid ? `正在暂停终端 PID ${wrapPid}…` : "正在暂停全部受管终端…");
@@ -8104,7 +8150,19 @@
     });
     document.getElementById("upgradeAgyBtn").addEventListener("click", runUpgradeAgyWorkflow);
     document.getElementById("pauseAllBtn").addEventListener("click", () => pauseTerminals(null));
+    document.getElementById("restartAllBtn").addEventListener("click", () => {
+      const pids = Array.from(selectedTermPids);
+      restartTerminals(pids.length ? pids : null);
+    });
     document.getElementById("resumeAllBtn").addEventListener("click", () => resumeTerminals(null));
+    document.getElementById("terminalList").addEventListener("change", (e) => {
+      const cb = e.target.closest("[data-term-select]");
+      if (!cb) return;
+      const pid = String(cb.dataset.termSelect || "");
+      if (cb.checked) selectedTermPids.add(pid);
+      else selectedTermPids.delete(pid);
+      updateRestartBtnLabel();
+    });
 
     // 导航与快捷跳转
     document.querySelectorAll(".seg-btn").forEach(btn => {
@@ -9740,7 +9798,12 @@
         return;
       }
 
-      // 4. 单终端暂停 / 恢复
+      // 4. 单终端暂停 / 恢复 / 重启
+      const restartTermBtn = e.target.closest("[data-restart-term]");
+      if (restartTermBtn) {
+        restartTerminals([restartTermBtn.dataset.restartTerm]);
+        return;
+      }
       const toggleTermBtn = e.target.closest("[data-toggle-term]");
       if (toggleTermBtn) {
         const inst = state.instances.find(i => String(i.wrap_pid) === String(toggleTermBtn.dataset.toggleTerm));
