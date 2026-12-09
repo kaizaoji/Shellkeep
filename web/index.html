@@ -5444,7 +5444,7 @@
   <div class="toast" id="toast"></div>
 
   <script>
-    // ========= 0. 鉴权初始化（读取 #token=... 存入 sessionStorage 并清理 URL hash） =========
+    // ========= 0. 鉴权初始化（读取 #token=... 存入 sessionStorage/localStorage 并保留地址栏 hash） =========
     const TOKEN_STORAGE_KEY = "agy_keep_token";
     let authToken = "";
     (function initAuthToken() {
@@ -5453,10 +5453,15 @@
       const fromHash = params.get("token");
       if (fromHash) {
         authToken = fromHash;
-        sessionStorage.setItem(TOKEN_STORAGE_KEY, fromHash);
-        history.replaceState(null, "", window.location.pathname + window.location.search);
+        try { sessionStorage.setItem(TOKEN_STORAGE_KEY, fromHash); } catch {}
+        try { localStorage.setItem(TOKEN_STORAGE_KEY, fromHash); } catch {}
       } else {
-        authToken = sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
+        let saved = "";
+        try { saved = sessionStorage.getItem(TOKEN_STORAGE_KEY) || localStorage.getItem(TOKEN_STORAGE_KEY) || ""; } catch {}
+        authToken = saved;
+        if (authToken && !window.location.hash) {
+          try { history.replaceState(null, "", window.location.pathname + window.location.search + "#token=" + encodeURIComponent(authToken)); } catch {}
+        }
       }
     })();
 
@@ -8552,7 +8557,9 @@
       try {
         const res = await apiFetch("/api/web-access", "POST", { mode: nextMode });
         showToast(res.message || "已更新浏览器访问模式");
+        if (res.rebound) await new Promise(r => setTimeout(r, 420));
         await fetchStatus(false);
+        renderSettingsModal();
       } catch (err) {
         showToast(err.message || "保存失败");
       }
@@ -8563,10 +8570,13 @@
         const res = await apiFetch("/api/web-access", "POST", { rotate_key: true });
         if (res.new_token) {
           authToken = res.new_token;
-          sessionStorage.setItem(TOKEN_STORAGE_KEY, authToken);
+          try { sessionStorage.setItem(TOKEN_STORAGE_KEY, authToken); } catch {}
+          try { localStorage.setItem(TOKEN_STORAGE_KEY, authToken); } catch {}
+          try { history.replaceState(null, "", window.location.pathname + window.location.search + "#token=" + encodeURIComponent(authToken)); } catch {}
         }
         showToast(res.message || "已生成新的访问 Key，当前页面已自动切换至新令牌");
         await fetchStatus(false);
+        renderSettingsModal();
       } catch (err) {
         showToast(err.message || "换新 Key 失败");
       }
@@ -8581,7 +8591,16 @@
       try {
         const res = await apiFetch("/api/web-access", "POST", { port: raw });
         showToast(res.message || `端口已保存为 ${raw}`);
+        if (res.rebound) {
+          await new Promise(r => setTimeout(r, 450));
+          const targetUrl = `${window.location.protocol}//${window.location.hostname}:${raw}/#token=${encodeURIComponent(authToken)}`;
+          if (String(window.location.port) !== String(raw)) {
+            window.location.href = targetUrl;
+            return;
+          }
+        }
         await fetchStatus(false);
+        renderSettingsModal();
       } catch (err) {
         showToast(err.message || "保存端口失败");
       }

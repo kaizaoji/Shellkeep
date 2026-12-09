@@ -257,6 +257,7 @@ class AgyKeepStateService:
         self._login_proc: subprocess.Popen[bytes] | None = None
         self._login_master_fd: int | None = None
         self._login_session_seq: int = 0
+        self._rebind_callback: Any = None
         # 后台预热账号配额与进程快照，确保首次打开 Web / macOS App 毫秒级响应
         self._trigger_accounts_refresh_async()
         self._trigger_procs_refresh_async()
@@ -902,11 +903,27 @@ class AgyKeepStateService:
 
         saved = ui_config.update_ui_config_atomic(_mut_wa)
         wa = saved["web_access"]
-        self._add_log("config", "info", "更新浏览器访问设置", f"模式={wa['mode']}，端口={wa['port']}（重启 agy-keep ui 后端口生效）")
+        want_host = "0.0.0.0" if wa["mode"] == "lan" else "127.0.0.1"
+        want_port = int(wa.get("port") or 19527)
+        need_rebind = (want_host != self.bound_host) or (want_port != self.bound_port)
+        rebound = False
+        if need_rebind and callable(self._rebind_callback):
+            cb = self._rebind_callback
+            threading.Timer(0.12, cb, args=(want_host, want_port)).start()
+            rebound = True
+        if rebound:
+            self._add_log("config", "ok", "更新浏览器访问设置", f"模式={wa['mode']}，已自动重新监听 {want_host}:{want_port}")
+            msg = f"已立即生效：监听 {want_host}:{want_port}（模式：{wa['mode']}）"
+        else:
+            self._add_log("config", "info", "更新浏览器访问设置", f"模式={wa['mode']}，端口={wa['port']}")
+            msg = f"已保存（模式：{wa['mode']}，端口：{wa['port']}）。"
+            if need_rebind:
+                msg += "若修改了端口或局域网绑定，重启 agy-keep ui 后生效。"
         return 200, {
             "ok": True,
             "web_access": wa,
-            "message": f"已保存（模式：{wa['mode']}，端口：{wa['port']}）。若修改了端口或局域网绑定，重启 agy-keep ui 后生效。",
+            "rebound": rebound,
+            "message": msg,
         }
 
     def pause_instances(self, wrap_pid: int | None = None, agent: str | None = None) -> tuple[int, dict[str, Any]]:
@@ -1533,26 +1550,37 @@ class AgyKeepStateService:
         }
 
 
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def create_http_server(
     host: str = "127.0.0.1",
     port: int = 19527,
     token: str | None = None,
     preferred_provider: str | None = None,
     allow_lan: bool = False,
+    service: AgyKeepStateService | None = None,
 ) -> tuple[ThreadingHTTPServer, str, AgyKeepStateService]:
     """创建本地 HTTP 服务：默认严格限制回环地址，仅显式 allow_lan=True 时允许 0.0.0.0。"""
     if host not in ("127.0.0.1", "localhost", "::1") and not (allow_lan and host == "0.0.0.0"):
         raise ValueError("安全限制：默认仅允许监听本机回环地址（127.0.0.1 / localhost），局域网模式需显式开启。")
 
     cfg = ui_config.load_ui_config()
-    auth_token = token or cfg["web_access"].get("token") or secrets.token_urlsafe(24)
-    token_box = [auth_token]
-    service = AgyKeepStateService(
-        preferred_provider=preferred_provider,
-        bound_port=port,
-        bound_host=host,
-        token_box=token_box,
-    )
+    if service is None:
+        auth_token = token or cfg["web_access"].get("token") or secrets.token_urlsafe(24)
+        token_box = [auth_token]
+        service = AgyKeepStateService(
+            preferred_provider=preferred_provider,
+            bound_port=port,
+            bound_host=host,
+            token_box=token_box,
+        )
+    else:
+        auth_token = service.current_token
+        service.bound_host = host
+        service.bound_port = port
     index_path = WEB_DIR / "index.html"
     popover_path = WEB_DIR / "popover.html"
     static_cache: dict[Path, tuple[int, bytes, bytes]] = {}
@@ -1783,8 +1811,9 @@ def create_http_server(
 
             self._send_json(404, {"ok": False, "error": "接口不存在"})
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = _ReusableThreadingHTTPServer((host, port), Handler)
     service.bound_port = server.server_address[1]
+    service.bound_host = host
     return server, auth_token, service
 
 
@@ -1800,35 +1829,66 @@ def serve_ui(
     host = "0.0.0.0" if use_lan else "127.0.0.1"
     target_port = port if port is not None else int(wa.get("port") or 19527)
 
-    try:
-        server, auth_token, _ = create_http_server(
-            host=host,
-            port=target_port,
-            preferred_provider=preferred_provider,
-            allow_lan=use_lan,
-        )
-    except OSError:
-        # 若默认端口被占用，自动回退随机端口并提示
-        server, auth_token, _ = create_http_server(
-            host=host,
-            port=0,
-            preferred_provider=preferred_provider,
-            allow_lan=use_lan,
-        )
+    service: AgyKeepStateService | None = None
+    first_start = True
+    pending_rebind: list[tuple[str, int] | None] = [None]
 
-    actual_port = server.server_address[1]
-    url = f"http://127.0.0.1:{actual_port}/#token={auth_token}"
-    print(f"agy-keep 本地控制台已启动（监听 {host}:{actual_port}）：\n  {url}")
-    if use_lan:
-        for ip in detect_lan_ips():
-            print(f"  局域网：http://{ip}:{actual_port}/#token={auth_token}")
-    print("按 Ctrl+C 停止控制台服务。")
-    if open_browser:
-        webbrowser.open(url)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\n已停止 agy-keep 本地控制台。")
-    finally:
-        server.server_close()
+    while True:
+        allow_lan_now = host == "0.0.0.0"
+        try:
+            server, auth_token, service = create_http_server(
+                host=host,
+                port=target_port,
+                preferred_provider=preferred_provider,
+                allow_lan=allow_lan_now,
+                service=service,
+            )
+        except OSError:
+            # 若默认端口被占用，自动回退随机端口并提示
+            server, auth_token, service = create_http_server(
+                host=host,
+                port=0,
+                preferred_provider=preferred_provider,
+                allow_lan=allow_lan_now,
+                service=service,
+            )
+
+        def _trigger_rebind(new_host: str, new_port: int, _srv: ThreadingHTTPServer = server) -> None:
+            pending_rebind[0] = (new_host, new_port)
+            try:
+                _srv.shutdown()
+            except Exception:
+                pass
+
+        service._rebind_callback = _trigger_rebind
+
+        actual_port = server.server_address[1]
+        url = f"http://127.0.0.1:{actual_port}/#token={auth_token}"
+        print(f"agy-keep 本地控制台已启动（监听 {host}:{actual_port}）：\n  {url}")
+        if allow_lan_now:
+            for ip in detect_lan_ips():
+                print(f"  局域网：http://{ip}:{actual_port}/#token={auth_token}")
+        if first_start:
+            print("按 Ctrl+C 停止控制台服务。")
+            if open_browser:
+                webbrowser.open(url)
+            first_start = False
+
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\n已停止 agy-keep 本地控制台。")
+            server.server_close()
+            break
+        finally:
+            try:
+                server.server_close()
+            except Exception:
+                pass
+
+        if pending_rebind[0] is not None:
+            host, target_port = pending_rebind[0]
+            pending_rebind[0] = None
+            continue
+        break
     return 0
