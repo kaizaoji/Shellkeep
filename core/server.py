@@ -1559,25 +1559,37 @@ class AgyKeepStateService:
         else:
             # 仅允许白名单内的终端宿主应用，防止任意字符串注入 AppleScript
             app_candidates = {
-                "ighostvt": ["Ghostty", "ighostvt"],
-                "Ghostty": ["Ghostty"],
-                "agux": ["Agux", "Agux Test"],
-                "Agux": ["Agux", "Agux Test"],
+                "ighostvt": ["iGhostVT", "Ghostty"],
+                "iGhostVT": ["iGhostVT"],
+                "Ghostty": ["Ghostty", "iGhostVT"],
+                "agux": ["Agux DEV", "Agux", "Agux Test"],
+                "Agux": ["Agux DEV", "Agux", "Agux Test"],
                 "Terminal": ["Terminal"],
-                "iTerm2": ["iTerm"],
+                "iTerm2": ["iTerm2", "iTerm"],
                 "Warp": ["Warp"],
                 "Cursor": ["Cursor"],
-                "VSCode": ["Visual Studio Code"],
+                "VSCode": ["Visual Studio Code", "Code"],
             }.get(app, [])
             for candidate in app_candidates:
-                r = subprocess.run(
-                    ["osascript", "-e", f'tell application "{candidate}" to activate'],
-                    capture_output=True,
-                    text=True,
-                    timeout=4,
-                    check=False,
+                # 仅前置已在运行的匹配进程，避免误拉起未运行的同名/相近应用（如误拉 Ghostty 代替 iGhostVT）
+                script = (
+                    'tell application "System Events"\n'
+                    f'  if exists (first application process whose name is "{candidate}") then\n'
+                    f'    set frontmost of (first application process whose name is "{candidate}") to true\n'
+                    '    return "OK"\n'
+                    '  end if\n'
+                    'end tell\n'
+                    'return "NOT_RUNNING"'
                 )
-                if r.returncode == 0:
+                r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=4, check=False)
+                if r.returncode == 0 and r.stdout.strip() == "OK":
+                    subprocess.run(
+                        ["osascript", "-e", f'tell application "{candidate}" to activate'],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
                     focused = True
                     detail = f"已前置 {candidate}（{project or safe_tty}）"
                     break
