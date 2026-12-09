@@ -1319,6 +1319,89 @@
       cursor: wait;
     }
 
+    /* 行内紧凑操作图标组（定位 / 重启 / 暂停恢复） */
+    .term-action-group {
+      display: inline-flex;
+      align-items: center;
+      height: 24px;
+      padding: 1px;
+      border-radius: 8px;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      background: rgba(255, 255, 255, 0.86);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+
+    html[data-theme="dark"] .term-action-group {
+      background: rgba(30, 41, 59, 0.72);
+      border-color: rgba(148, 163, 184, 0.22);
+    }
+
+    .term-act-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      width: 26px;
+      height: 20px;
+      padding: 0;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-secondary);
+      cursor: pointer;
+      position: relative;
+      transition: background 0.14s var(--ease), color 0.14s var(--ease), transform 0.16s var(--ease);
+    }
+
+    .term-act-btn + .term-act-btn::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 4px;
+      bottom: 4px;
+      width: 1px;
+      background: rgba(148, 163, 184, 0.24);
+    }
+
+    .term-act-btn:hover:not(:disabled) {
+      background: rgba(63, 110, 232, 0.11);
+      color: var(--blue-deep);
+    }
+
+    .term-act-btn.act-restart:hover:not(:disabled) svg {
+      transform: rotate(180deg);
+    }
+
+    .term-act-btn svg {
+      transition: transform 0.24s var(--ease);
+    }
+
+    .term-act-btn.act-pause:hover:not(:disabled) {
+      background: rgba(217, 119, 6, 0.12);
+      color: var(--amber);
+    }
+
+    .term-act-btn.act-resume {
+      background: rgba(56, 153, 72, 0.13);
+      color: var(--green);
+    }
+
+    .term-act-btn.act-resume:hover:not(:disabled) {
+      background: rgba(56, 153, 72, 0.22);
+      color: var(--green);
+    }
+
+    .term-act-btn:active:not(:disabled) {
+      transform: scale(0.92);
+    }
+
+    .term-act-btn:disabled {
+      opacity: 0.45;
+      cursor: wait;
+    }
+
     /* 受管终端顶部工具栏分组胶囊（参考 macOS 原生分段工具条） */
     .term-toolbar-groups {
       display: flex;
@@ -6959,15 +7042,17 @@
               </div>
               <div class="term-right-group">
                 ${statusBadgeHtml}
-                <button type="button" class="term-toggle-pill local-only" data-focus-term="${escapeHtml(pidStr)}" title="把这个终端窗口切到最前面（找不到时自动复制 cd 路径）" aria-label="定位此终端">
-                  ${icon("externalLink", "xs")}<span>定位</span>
-                </button>
-                <button type="button" class="term-toggle-pill" data-restart-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="无损重启此终端（先暂停再原位恢复，载入最新账号与验证状态）" aria-label="重启此终端">
-                  ${icon("refresh", "xs")}<span>重启</span>
-                </button>
-                <button type="button" class="term-toggle-pill ${isPaused ? "is-paused" : ""}" data-toggle-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="${isPaused ? "立即唤醒并恢复此终端" : "单独暂停此终端（不影响其他终端）"}" aria-label="${isPaused ? "恢复此终端" : "暂停此终端"}">
-                  ${isPaused ? icon("play", "xs") : icon("pause", "xs")}<span>${isPaused ? "恢复" : "暂停"}</span>
-                </button>
+                <div class="term-action-group" role="group" aria-label="终端操作">
+                  <button type="button" class="term-act-btn act-locate local-only" data-focus-term="${escapeHtml(pidStr)}" title="定位到该终端窗口（切至对应标签并置顶）" aria-label="定位此终端">
+                    ${icon("externalLink", "xs")}
+                  </button>
+                  <button type="button" class="term-act-btn act-restart" data-restart-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="无损重启此终端（先暂停再原位恢复，重载最新账号与认证）" aria-label="重启此终端">
+                    ${icon("refresh", "xs")}
+                  </button>
+                  <button type="button" class="term-act-btn ${isPaused ? "act-resume" : "act-pause"}" data-toggle-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="${isPaused ? "唤醒并恢复此终端" : "单独暂停此终端（不影响其他终端）"}" aria-label="${isPaused ? "恢复此终端" : "暂停此终端"}">
+                    ${isPaused ? icon("play", "xs") : icon("pause", "xs")}
+                  </button>
+                </div>
                 ${permSelectHtml}
               </div>
             </div>
