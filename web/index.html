@@ -7643,14 +7643,16 @@
     }
 
     function updateRefreshAllBtnUI() {
-      const busy = Boolean(state.refreshingAllAccounts);
+      const mp = state.manualRefreshProgress || { active: false, done: 0, total: 0 };
+      const busy = Boolean(state.refreshingAllAccounts || mp.active);
+      const progTxt = mp.active && mp.total > 0 ? `刷新中 ${mp.done}/${mp.total}…` : "刷新中…";
       const cd = state.refreshCooldown > 0;
       const btn = document.getElementById("refreshAllAccBtn");
       if (btn) {
         btn.disabled = busy || cd;
         btn.classList.toggle("quota-refreshing", busy);
         if (busy) {
-          btn.innerHTML = `${icon("refresh", "sm")}<span>刷新中…</span>`;
+          btn.innerHTML = `${icon("refresh", "sm")}<span>${progTxt}</span>`;
         } else if (cd) {
           btn.innerHTML = `${icon("refresh", "sm")}<span>冷却 ${state.refreshCooldown}s</span>`;
         } else {
@@ -7662,7 +7664,7 @@
         quickBtn.disabled = busy || cd;
         quickBtn.classList.toggle("quota-refreshing", busy);
         if (busy) {
-          quickBtn.innerHTML = `${icon("refresh", "xs")}<span>刷新中…</span>`;
+          quickBtn.innerHTML = `${icon("refresh", "xs")}<span>${progTxt}</span>`;
         } else if (cd) {
           quickBtn.innerHTML = `${icon("refresh", "xs")}<span>冷却 ${state.refreshCooldown}s</span>`;
         } else {
@@ -7674,8 +7676,8 @@
         dashBtn.disabled = busy || cd;
         dashBtn.classList.toggle("quota-refreshing", busy);
         dashBtn.title = busy
-          ? "正在重新读取全部账号额度…"
-          : (cd ? `防风控冷却中（${state.refreshCooldown}s 后可再次刷新）` : "重新读取当前池全部账号的模型额度（约 10 秒，30 秒冷却）");
+          ? `正在错峰逐个刷新额度（${mp.done || 0}/${mp.total || "?"}）…`
+          : (cd ? `防风控冷却中（${state.refreshCooldown}s 后可再次刷新）` : "逐个错峰刷新当前池全部账号额度（每账号随机间隔 3~6 秒，30 秒冷却）");
       }
     }
 
@@ -7720,6 +7722,13 @@
         const nextEtag = resp.headers.get("ETag") || "";
         if (nextEtag) lastStatusEtag = nextEtag;
         state.lastRefreshCooldownBlocked = Boolean(data.refresh_cooldown_blocked);
+        const prevMpActive = Boolean(state.manualRefreshProgress && state.manualRefreshProgress.active);
+        state.manualRefreshProgress = data.manual_refresh_progress || { active: false, done: 0, total: 0 };
+        if (prevMpActive && !state.manualRefreshProgress.active && state.manualRefreshProgress.total > 0) {
+          showToast(`全部 ${state.manualRefreshProgress.total} 个账号已错峰刷新完成`);
+          if (state.refreshCooldown <= 0) startRefreshCooldown(30);
+        }
+        updateRefreshAllBtnUI();
         if (mySeq !== statusFetchSeq) return; // 丢弃已被更新请求超越的旧轮询响应，防止删除/修改回弹
         setAuthError("");
         state.loaded = true;
@@ -8254,23 +8263,38 @@
       state.manageLayout = btn.dataset.manageLayout;
       renderManageAccounts();
     });
+    let staggeredRefreshPollTimer = null;
     async function triggerRefreshAllAccounts() {
-      if (state.refreshingAllAccounts) return;
+      const mp = state.manualRefreshProgress || {};
+      if (state.refreshingAllAccounts || mp.active) return;
       if (state.refreshCooldown > 0) {
         showToast(`防风控冷却中，请 ${state.refreshCooldown} 秒后再试`);
         return;
       }
-      // 现在会让 Magpie 真正重读全部账号，要十几秒，按钮要显示在忙
       state.refreshingAllAccounts = true;
       updateRefreshAllBtnUI();
       try {
-        await fetchStatus(true);
-        if (state.lastRefreshCooldownBlocked) {
-          showToast(`冷却中，请 ${state.refreshCooldown || 1} 秒后再刷新`);
+        const res = await apiFetch("/api/accounts/refresh-all", "POST", { agent: state.activeAgent || "agy" });
+        if (res.staggered) {
+          state.manualRefreshProgress = { active: true, agent: state.activeAgent || "agy", done: res.done || 0, total: res.total || 0 };
+          updateRefreshAllBtnUI();
+          showToast(res.message || `开始错峰刷新 ${res.total || ""} 个账号…`);
+          if (staggeredRefreshPollTimer) clearInterval(staggeredRefreshPollTimer);
+          staggeredRefreshPollTimer = setInterval(async () => {
+            await fetchStatus(false, true);
+            if (!state.manualRefreshProgress || !state.manualRefreshProgress.active) {
+              clearInterval(staggeredRefreshPollTimer);
+              staggeredRefreshPollTimer = null;
+            }
+          }, 2500);
         } else {
-          showToast("已重新读取全部账号额度（30 秒内不能重复刷新）");
+          await fetchStatus(false, true);
+          showToast(res.message || "已刷新当前账号额度");
         }
       } catch (err) {
+        if (err && err.data && err.data.cooldown_left) {
+          startRefreshCooldown(err.data.cooldown_left);
+        }
         showToast((err && err.message) || "刷新全部账号额度失败");
       } finally {
         state.refreshingAllAccounts = false;

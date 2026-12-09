@@ -273,6 +273,8 @@ class AgyKeepStateService:
         self._auto_quota_user_last_at: dict[str, float] = {}
         self._auto_quota_next_allowed_at: float = 0.0
         self._auto_quota_running: bool = False
+        self._manual_refresh_lock = threading.Lock()
+        self._manual_refresh_state: dict[str, Any] = {"active": False, "agent": "", "done": 0, "total": 0}
         self._agy_version: str = read_agy_version()
         self._login_lock = threading.Lock()
         self._login_proc: subprocess.Popen[bytes] | None = None
@@ -781,6 +783,7 @@ class AgyKeepStateService:
             "busy": self._busy,
             "refresh_cooldown_left": cooldown_left,
             "refresh_cooldown_blocked": cooldown_blocked,
+            "manual_refresh_progress": dict(self._manual_refresh_state),
             "any_skip_perms_active": any_skip_perms,
             "provider": {
                 "name": provider.name,
@@ -1718,6 +1721,82 @@ class AgyKeepStateService:
         self._add_log("account", "info", "取消添加独立新账号", msg)
         return (200 if ok else 500), {"ok": ok, "message": msg}
 
+    def start_staggered_refresh(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """手动「刷新全部」防风控逐个错峰刷新：每次仅刷 1 个账号，账号间随机间隔 3~6 秒，边刷边更新缓存。"""
+        ag = normalize_agent_id(body.get("agent") or "agy")
+        cfg = ui_config.load_ui_config()
+        provider = self._resolve_provider(cfg)
+
+        if not hasattr(provider, "refresh_quota") or provider.name != "magpie":
+            self._invalidate_accounts_cache()
+            self._refresh_accounts_sync(cfg)
+            return 200, {"ok": True, "staggered": False, "total": 0, "message": "已刷新当前账号额度"}
+
+        now = time.time()
+        with self._manual_refresh_lock:
+            if self._manual_refresh_state.get("active"):
+                st = dict(self._manual_refresh_state)
+                return 200, {
+                    "ok": True,
+                    "staggered": True,
+                    "already_running": True,
+                    "done": st["done"],
+                    "total": st["total"],
+                    "message": f"正在错峰刷新中（{st['done']}/{st['total']}）…",
+                }
+            elapsed = now - self._last_manual_refresh_at
+            if self._cached_accounts_by_agent is not None and elapsed < REFRESH_COOLDOWN_SEC:
+                wait = int(REFRESH_COOLDOWN_SEC - elapsed) + 1
+                return 429, {"ok": False, "error": f"冷却中，请 {wait} 秒后再刷新", "cooldown_left": wait}
+
+        cached_list = list((self._cached_accounts_by_agent or {}).get(ag) or [])
+        if not cached_list:
+            self._refresh_accounts_sync(cfg)
+            cached_list = list((self._cached_accounts_by_agent or {}).get(ag) or [])
+
+        # 活跃账号优先，其余依次排队；去重
+        ordered = sorted(cached_list, key=lambda a: (0 if a.get("active") else 1))
+        users: list[str] = []
+        for acc in ordered:
+            u = str(acc.get("user") or "").strip()
+            if u and u not in users:
+                users.append(u)
+
+        if not users:
+            return 200, {"ok": True, "staggered": False, "total": 0, "message": "当前平台暂无可刷新账号"}
+
+        with self._manual_refresh_lock:
+            self._last_manual_refresh_at = now
+            self._manual_refresh_state = {"active": True, "agent": ag, "done": 0, "total": len(users)}
+
+        def _worker() -> None:
+            import random
+            try:
+                for idx, user in enumerate(users):
+                    try:
+                        provider.refresh_quota(ag, user)
+                    except Exception:
+                        pass
+                    self._invalidate_accounts_cache(drop_data=False)
+                    self._refresh_accounts_sync(cfg)
+                    with self._manual_refresh_lock:
+                        self._manual_refresh_state["done"] = idx + 1
+                    if idx < len(users) - 1:
+                        time.sleep(random.uniform(3.0, 6.0))
+            finally:
+                with self._manual_refresh_lock:
+                    self._manual_refresh_state["active"] = False
+                    self._last_manual_refresh_at = time.time()
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return 200, {
+            "ok": True,
+            "staggered": True,
+            "done": 0,
+            "total": len(users),
+            "message": f"开始错峰刷新 {len(users)} 个账号（每账号间隔 3~6 秒，实时更新）…",
+        }
+
     def refresh_account_quota(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """单个账号的「刷新额度」：让 Magpie 立即重读这个账号，再更新列表缓存。"""
         user = str(body.get("user") or "").strip()
@@ -2014,6 +2093,10 @@ def create_http_server(
                 return
             if path == "/api/accounts/refresh-quota":
                 code, res = service.refresh_account_quota(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/accounts/refresh-all":
+                code, res = service.start_staggered_refresh(body)
                 self._send_json(code, res)
                 return
             if path == "/api/accounts/standalone/delete":
