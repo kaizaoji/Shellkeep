@@ -7701,10 +7701,11 @@
       isFetchingStatus = true;
       try {
         const qs = forceAccounts ? `?force=1&agent=${encodeURIComponent(state.activeAgent || "agy")}` : (forceProcs ? "?force_procs=1" : "");
+        if (forceAccounts || forceProcs || bypassBusy) lastStatusEtag = "";
         const useEtag = !forceAccounts && !forceProcs && !bypassBusy && Boolean(lastStatusEtag);
         const headers = { "X-AgyKeep-Token": authToken };
         if (useEtag) headers["If-None-Match"] = lastStatusEtag;
-        const resp = await fetch(`/api/status${qs}`, { method: "GET", headers });
+        const resp = await fetch(`/api/status${qs}`, { method: "GET", headers, cache: "no-store" });
         if (resp.status === 304) {
           setAuthError("");
           return;
@@ -7717,7 +7718,8 @@
           throw err;
         }
         const nextEtag = resp.headers.get("ETag") || "";
-        if (nextEtag && !forceAccounts && !forceProcs) lastStatusEtag = nextEtag;
+        if (nextEtag) lastStatusEtag = nextEtag;
+        state.lastRefreshCooldownBlocked = Boolean(data.refresh_cooldown_blocked);
         if (mySeq !== statusFetchSeq) return; // 丢弃已被更新请求超越的旧轮询响应，防止删除/修改回弹
         setAuthError("");
         state.loaded = true;
@@ -8263,7 +8265,11 @@
       updateRefreshAllBtnUI();
       try {
         await fetchStatus(true);
-        showToast("已重新读取全部账号额度（30 秒内不能重复刷新）");
+        if (state.lastRefreshCooldownBlocked) {
+          showToast(`冷却中，请 ${state.refreshCooldown || 1} 秒后再刷新`);
+        } else {
+          showToast("已重新读取全部账号额度（30 秒内不能重复刷新）");
+        }
       } catch (err) {
         showToast((err && err.message) || "刷新全部账号额度失败");
       } finally {
@@ -8740,11 +8746,36 @@
       batchBtn.innerHTML = `<span>一键纳管所选 (${checkedCount})</span>`;
     }
 
-    async function adoptUnmanagedPids(pids) {
+    let wildConfirmKey = "";
+    let wildConfirmTimer = null;
+
+    async function adoptUnmanagedPids(pids, triggerBtn = null) {
       const clean = (pids || []).map(p => Number(p)).filter(n => Number.isInteger(n) && n > 1);
       if (!clean.length) return;
-      const ok = window.confirm(`即将优雅结束所选 ${clean.length} 个未纳管进程，并在原项目目录以受管窗口自动恢复同一对话。继续吗？`);
-      if (!ok) return;
+      // WKWebView 中 window.confirm 会静默返回 false，改用按钮内两段点击确认
+      const key = clean.join(",");
+      if (wildConfirmKey !== key) {
+        wildConfirmKey = key;
+        if (wildConfirmTimer) clearTimeout(wildConfirmTimer);
+        if (triggerBtn) {
+          triggerBtn.dataset.origHtml = triggerBtn.dataset.origHtml || triggerBtn.innerHTML;
+          triggerBtn.classList.remove("primary");
+          triggerBtn.classList.add("amber-cta");
+          triggerBtn.innerHTML = `<span>再点确认纳管 (${clean.length})</span>`;
+        }
+        showToast(`将优雅结束原进程并在原目录原位恢复同对话，请再次点击确认`);
+        wildConfirmTimer = setTimeout(() => {
+          wildConfirmKey = "";
+          renderWildProcessModal();
+        }, 4500);
+        return;
+      }
+      wildConfirmKey = "";
+      if (wildConfirmTimer) { clearTimeout(wildConfirmTimer); wildConfirmTimer = null; }
+      if (triggerBtn) {
+        triggerBtn.disabled = true;
+        triggerBtn.innerHTML = `<span>纳管中…</span>`;
+      }
       showToast(`正在无缝纳管 ${clean.length} 个窗口…`);
       try {
         const res = await apiFetch("/api/unmanaged/adopt", "POST", { pids: clean });
@@ -8754,6 +8785,7 @@
         renderWildProcessModal();
       } catch (err) {
         showToast(err.message || "无缝纳管失败");
+        renderWildProcessModal();
       }
     }
 
@@ -8918,7 +8950,7 @@
       wildListHostEl.addEventListener("click", e => {
         const adoptBtn = e.target.closest("[data-adopt-wild]");
         if (adoptBtn) {
-          adoptUnmanagedPids([adoptBtn.dataset.adoptWild]);
+          adoptUnmanagedPids([adoptBtn.dataset.adoptWild], adoptBtn);
         }
       });
     }
@@ -8940,7 +8972,7 @@
         const allWild = state.unmanaged || [];
         const filtered = wildModalFilter === "all" ? allWild : allWild.filter(w => (w.agent || "agy") === wildModalFilter);
         const pids = filtered.map(w => String(w.pid)).filter(p => wildSelectedPids.has(p));
-        adoptUnmanagedPids(pids);
+        adoptUnmanagedPids(pids, wildBatchAdoptEl);
       });
     }
     document.getElementById("closeWildModal").addEventListener("click", () => document.getElementById("wildProcessModal").classList.remove("open"));

@@ -631,11 +631,13 @@ class AgyKeepStateService:
 
         # 手动刷新施加 30s 冷却保护，防止高频探额
         cooldown_left = 0
+        cooldown_blocked = False
         if force_accounts:
             elapsed = now - self._last_manual_refresh_at
             if self._cached_accounts_by_agent is not None and elapsed < REFRESH_COOLDOWN_SEC:
                 cooldown_left = int(REFRESH_COOLDOWN_SEC - elapsed) + 1
                 force_accounts = False
+                cooldown_blocked = True
             else:
                 self._last_manual_refresh_at = now
                 cooldown_left = int(REFRESH_COOLDOWN_SEC)
@@ -778,6 +780,7 @@ class AgyKeepStateService:
             "agents": agents_summary,
             "busy": self._busy,
             "refresh_cooldown_left": cooldown_left,
+            "refresh_cooldown_blocked": cooldown_blocked,
             "any_skip_perms_active": any_skip_perms,
             "provider": {
                 "name": provider.name,
