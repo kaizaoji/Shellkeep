@@ -1106,18 +1106,18 @@ class AgyKeepStateService:
         adapter = get_adapter(ag)
         if not self._op_lock.acquire(blocking=False):
             return 409, {"ok": False, "error": "已有切号操作正在执行中，请勿重复点击。"}
-        self._busy = True
         succeeded = False
-        lbl = adapter.short_label
-        self._progress_begin(progress_id, "switch", [
-            f"预检 {lbl} 野生进程", f"暂停并捕获 {lbl} 会话", "切换账号凭据", f"原位恢复 {lbl} 终端",
-        ])
-        self._progress_mark(0, "running")
         paused_any = False
         base_gen = int(engine.read_switch_state(ag).get("generation") or 0)
         t0 = time.time()
         steps: list[dict[str, Any]] = []
         try:
+            self._busy = True
+            lbl = adapter.short_label
+            self._progress_begin(progress_id, "switch", [
+                f"预检 {lbl} 野生进程", f"暂停并捕获 {lbl} 会话", "切换账号凭据", f"原位恢复 {lbl} 终端",
+            ])
+            self._progress_mark(0, "running")
             cfg = ui_config.load_ui_config()
             provider = self._resolve_provider(cfg)
             if not provider.supports_direct_switch:
@@ -1148,22 +1148,30 @@ class AgyKeepStateService:
             self._progress_mark(0, "ok", f"{len(instances)} 个受管终端")
             self._progress_mark(1, "running")
 
-            # 2. 仅暂停当前 CLI 受管终端并备份快照
+            # 2. 仅暂停当前 CLI 受管终端并备份快照（先置 paused_any 防止异常时已发 SIGUSR1 的终端无人唤醒）
             if instances:
-                base_gen, instances = engine.pause_all_instances(agent=ag)
                 paused_any = True
+                base_gen, instances = engine.pause_all_instances(agent=ag)
                 steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"已暂停 {len(instances)} 个 {adapter.short_label} 终端并写入快照"})
             else:
                 steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"无运行中 {adapter.short_label} 受管终端"})
 
             remaining = engine.list_live_processes(ag)
             if remaining and instances:
-                # 若残留进程本身是受管 wrap 的子进程（例如正在生成中响应 SIGTERM 较慢），由服务端协助兜底终止，避免误报成「未纳管野生进程」导致切号失败
-                managed_wrap_pids = {int(i["wrap_pid"]) for i in instances if i.get("wrap_pid")}
-                managed_child_pids = {int(i["child_pid"]) for i in instances if i.get("child_pid")}
+                # 仅对已进入 pausing/stop_failed 的受管 wrap 子进程执行兜底终止，避免误杀未处理 SIGUSR1 的 running wrap 导致会话丢失
+                pausing_wrap_pids = {
+                    int(i["wrap_pid"])
+                    for i in instances
+                    if i.get("wrap_pid") and i.get("state") in ("pausing", "stop_failed")
+                }
+                pausing_child_pids = {
+                    int(i["child_pid"])
+                    for i in instances
+                    if i.get("child_pid") and i.get("state") in ("pausing", "stop_failed")
+                }
                 stuck_managed = [
                     p for p in remaining
-                    if int(p.get("ppid") or 0) in managed_wrap_pids or int(p.get("pid") or 0) in managed_child_pids
+                    if int(p.get("ppid") or 0) in pausing_wrap_pids or int(p.get("pid") or 0) in pausing_child_pids
                 ]
                 if stuck_managed:
                     for p in stuck_managed:
@@ -1371,6 +1379,8 @@ class AgyKeepStateService:
         """防封号错峰自动刷新：默认 30 分钟（最低 15 分钟），全局串行每次仅刷新 1 个最久未更新账号，账号间随机间隔 45~90 秒并带抖动。"""
         if self._busy or provider.name != "magpie" or not enriched_accounts:
             return
+        if self._manual_refresh_state.get("active"):
+            return
         sp = cfg.get("switch_policy") or {}
         interval_min = int(sp.get("quota_auto_refresh_minutes") or 0)
         if interval_min <= 0:
@@ -1454,6 +1464,9 @@ class AgyKeepStateService:
                     self._trigger_accounts_refresh_async()
                     self._add_log("account", "ok" if is_reset_refresh else "info", title_prefix, f"账号 {target_user} 额度已更新，可参与备选切号", duration_ms=ms)
                 else:
+                    # 刷新失败时缩短退避至 5 分钟，避免到点重置账号苦等一整轮 30 分钟
+                    with self._auto_quota_lock:
+                        self._auto_quota_user_last_at[target_key] = time.time() - base_interval + 300.0
                     self._add_log("account", "warn", f"{title_prefix}失败", f"账号 {target_user}：{msg}", duration_ms=ms)
             except Exception as exc:
                 self._add_log("account", "warn", f"自动刷新 {agent.upper()} 额度异常", f"账号 {target_user}：{exc}")
@@ -2142,26 +2155,35 @@ class AgyKeepStateService:
             if self._cached_accounts_by_agent is not None and elapsed < REFRESH_COOLDOWN_SEC:
                 wait = int(REFRESH_COOLDOWN_SEC - elapsed) + 1
                 return 429, {"ok": False, "error": f"冷却中，请 {wait} 秒后再刷新", "cooldown_left": wait}
+            # 在同一把锁内先占坑，杜绝并发双击启动两个刷新线程
+            self._manual_refresh_state = {"active": True, "agent": ag, "done": 0, "total": 0}
 
-        cached_list = list((self._cached_accounts_by_agent or {}).get(ag) or [])
-        if not cached_list:
-            self._refresh_accounts_sync(cfg)
+        try:
             cached_list = list((self._cached_accounts_by_agent or {}).get(ag) or [])
+            if not cached_list:
+                self._refresh_accounts_sync(cfg)
+                cached_list = list((self._cached_accounts_by_agent or {}).get(ag) or [])
 
-        # 活跃账号优先，其余依次排队；去重
-        ordered = sorted(cached_list, key=lambda a: (0 if a.get("active") else 1))
-        users: list[str] = []
-        for acc in ordered:
-            u = str(acc.get("user") or "").strip()
-            if u and u not in users:
-                users.append(u)
+            # 活跃账号优先，其余依次排队；去重
+            ordered = sorted(cached_list, key=lambda a: (0 if a.get("active") else 1))
+            users: list[str] = []
+            for acc in ordered:
+                u = str(acc.get("user") or "").strip()
+                if u and u not in users:
+                    users.append(u)
 
-        if not users:
-            return 200, {"ok": True, "staggered": False, "total": 0, "message": "当前平台暂无可刷新账号"}
+            if not users:
+                with self._manual_refresh_lock:
+                    self._manual_refresh_state = {"active": False, "agent": "", "done": 0, "total": 0}
+                return 200, {"ok": True, "staggered": False, "total": 0, "message": "当前平台暂无可刷新账号"}
 
-        with self._manual_refresh_lock:
-            self._last_manual_refresh_at = now
-            self._manual_refresh_state = {"active": True, "agent": ag, "done": 0, "total": len(users)}
+            with self._manual_refresh_lock:
+                self._last_manual_refresh_at = now
+                self._manual_refresh_state = {"active": True, "agent": ag, "done": 0, "total": len(users)}
+        except Exception:
+            with self._manual_refresh_lock:
+                self._manual_refresh_state = {"active": False, "agent": "", "done": 0, "total": 0}
+            raise
 
         def _worker() -> None:
             import random

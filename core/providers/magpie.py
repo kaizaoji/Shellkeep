@@ -46,7 +46,8 @@ def _record_fresh_cards(ag: str, cards: list[dict[str, Any]]) -> None:
             new_ts = _parse_iso_ts(read_at)
             key = (ag, user)
             prev = _FRESH_QUOTA_CACHE.get(key)
-            if prev and _parse_iso_ts(prev.get("readAt")) > new_ts and new_ts > 0:
+            prev_ts = _parse_iso_ts(prev.get("readAt")) if prev else 0.0
+            if prev and prev_ts > 0 and (new_ts <= 0 or prev_ts > new_ts):
                 continue
             _FRESH_QUOTA_CACHE[key] = {
                 "readAt": read_at,
@@ -205,13 +206,17 @@ class MagpieProvider(AccountProvider):
         if not magpie_bin:
             return False, "未找到 magpie 命令"
         adapter = get_adapter(ag)
-        sw = subprocess.run(
-            [magpie_bin, "accounts", "switch", adapter.magpie_agent, target],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        try:
+            sw = subprocess.run(
+                [magpie_bin, "accounts", "switch", adapter.magpie_agent, target],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"Magpie 切换 {adapter.short_label} 超时（30 秒），请核对当前账号状态后重试"
         if sw.returncode != 0:
             err = (sw.stderr or sw.stdout).strip()
             return False, f"Magpie 切换 {adapter.short_label} 失败（退出码 {sw.returncode}）：{err}"

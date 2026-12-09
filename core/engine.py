@@ -817,6 +817,8 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                         force_stop_child(child)
                     return 0
                 if pause_requested:
+                    # 在暂停开始瞬间记录当前代数，防止切号先完成导致漏唤醒竞态
+                    paused_gen = int(read_switch_state(adapter.agent_id).get("generation") or 0)
                     detected = detect_conversation_id(
                         child.pid,
                         current_argv,
@@ -864,9 +866,8 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
             if not pause_requested:
                 return int(child.returncode or 0)
 
-            sw_state = read_switch_state(adapter.agent_id)
-            paused_gen = int(sw_state.get("generation") or 0)
-            update_instance("paused", None, last_conversation_id)
+            if child.poll() is not None:
+                update_instance("paused", None, last_conversation_id)
 
             cid_label = last_conversation_id or "新会话"
             set_terminal_title(f"{project_name} · {adapter.bin_name} (等待切号)")
