@@ -48,8 +48,8 @@ class AgyAdapter(AgentAdapter):
             return False
         if not (comm_name == "agy" or first_name == "agy"):
             return False
-        # 排除非交互探针与单次调用（agy usage / --version / -p / --print）
-        if len(parts) > 1 and parts[1] in ("usage", "--version", "-v", "update", "help"):
+        # 排除非交互探针与单次调用（agy usage / acp / auth / --version / -p / --print）
+        if len(parts) > 1 and parts[1] in ("usage", "acp", "auth", "login", "logout", "status", "config", "--version", "-v", "update", "help"):
             return False
         if "-p" in parts[1:] or "--print" in parts[1:]:
             return False

@@ -1087,6 +1087,36 @@ while not stop:
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_switch_unmanaged_filters_managed_tree_zombies_and_probes(self) -> None:
+        from unittest import mock
+        from core.adapters.agy import AgyAdapter
+
+        adapter = AgyAdapter()
+        self.assertFalse(adapter.matches_process("agy", "agy acp"))
+        self.assertFalse(adapter.matches_process("agy", "agy auth status"))
+        self.assertTrue(adapter.matches_process("agy", "agy --conversation 11111111-2222-3333-4444-555555555555"))
+
+        # 模拟 ps 输出：包含受管子进程、受管孙进程、僵尸进程 Z、以及 1 个真实未纳管进程
+        fake_ps = "\n".join([
+            "2001 1001 S+ ttys089 agy agy --conversation 11111111-2222-3333-4444-555555555555",
+            "2002 2001 S+ ttys089 agy agy --conversation 11111111-2222-3333-4444-555555555555",
+            "2003 1001 Z+ ttys089 agy agy",
+            "3001 9999 S+ ttys010 agy agy --conversation aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        ])
+        fake_proc = mock.Mock(returncode=0, stdout=fake_ps)
+        fake_instances = [{"wrap_pid": 1001, "child_pid": 2001, "agent": "agy"}]
+        with mock.patch("core.engine.subprocess.run", return_value=fake_proc), \
+             mock.patch("core.engine._detect_pid_cwd_cached", return_value="/tmp"), \
+             mock.patch("core.engine.detect_terminal_app", return_value="Terminal"):
+            live = engine.list_live_processes("agy")
+            # 僵尸进程 2003 必须被过滤，且 ppid 必须被解析
+            self.assertEqual([p["pid"] for p in live], [2001, 2002, 3001])
+            self.assertEqual(live[0]["ppid"], 1001)
+
+            unmanaged = engine.get_unmanaged_processes(fake_instances, agent="agy")
+            # 2001（受管子进程）和 2002（受管孙进程）均不得被误判为未纳管，仅剩 3001
+            self.assertEqual([u["pid"] for u in unmanaged], [3001])
+
 
 if __name__ == "__main__":
     unittest.main()

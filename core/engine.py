@@ -327,10 +327,10 @@ def format_resume_command(argv: list[str], agent: str = "agy") -> str:
 
 
 def list_live_processes(agent: str | None = "agy") -> list[dict[str, Any]]:
-    """扫描当前活跃的 CLI 进程；agent=None 时一次 ps 扫描全部三端（agy / codex / claude）。"""
+    """扫描当前活跃的 CLI 进程（含 ppid，自动过滤僵尸进程 Z）；agent=None 时一次 ps 扫描全部三端。"""
     try:
         proc = subprocess.run(
-            ["ps", "-axo", "pid=,tty=,comm=,args="],
+            ["ps", "-axo", "pid=,ppid=,stat=,tty=,comm=,args="],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -347,17 +347,20 @@ def list_live_processes(agent: str | None = "agy") -> list[dict[str, Any]]:
         stripped = line.strip()
         if not stripped:
             continue
-        parts = stripped.split(None, 3)
-        if len(parts) < 4:
+        parts = stripped.split(None, 5)
+        if len(parts) < 6:
             continue
         try:
             pid = int(parts[0])
+            ppid = int(parts[1])
         except ValueError:
             continue
-        tty, comm, args = parts[1], parts[2], parts[3]
+        stat, tty, comm, args = parts[2], parts[3], parts[4], parts[5]
+        if stat.startswith("Z"):
+            continue
         for adapter in target_adapters:
             if adapter.matches_process(comm, args):
-                found.append({"pid": pid, "tty": tty, "comm": comm, "args": args, "agent": adapter.agent_id})
+                found.append({"pid": pid, "ppid": ppid, "tty": tty, "comm": comm, "args": args, "agent": adapter.agent_id})
                 break
     return found
 
@@ -502,10 +505,12 @@ def get_unmanaged_processes(
     """检测未通过 wrap 启动的野生 CLI 进程（agent=None 扫描多端，指定 agent 仅扫描该 CLI）。"""
     if instances is None:
         instances = load_live_instances(cleanup_stale=True, agent=agent)
+    managed_wrap_pids = {int(inst["wrap_pid"]) for inst in instances if inst.get("wrap_pid")}
     managed_child_pids = {int(inst["child_pid"]) for inst in instances if inst.get("child_pid")}
+    managed_tree_pids = managed_wrap_pids | managed_child_pids
     unmanaged: list[dict[str, Any]] = []
     for p in list_live_processes(agent=agent):
-        if p["pid"] in managed_child_pids:
+        if p["pid"] in managed_child_pids or int(p.get("ppid") or 0) in managed_tree_pids:
             continue
         item = dict(p)
         ag = normalize_agent_id(p.get("agent") or agent or "agy")

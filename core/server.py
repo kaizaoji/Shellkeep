@@ -1127,8 +1127,9 @@ class AgyKeepStateService:
                 }
 
             if auto_best or not target:
-                accounts = provider.list_accounts(ag)
-                target = self._select_recommended_account(accounts, cfg)
+                raw_accounts = provider.list_accounts(ag)
+                enriched_accounts = self._enrich_accounts(raw_accounts, cfg, ag)
+                target = self._select_recommended_account(enriched_accounts, cfg, ag=ag)
                 if not target:
                     return 400, {"ok": False, "error": f"未找到可切换的其他 {adapter.short_label} 启用账号。"}
 
@@ -1182,7 +1183,13 @@ class AgyKeepStateService:
                                 os.kill(pid_i, signal.SIGKILL)
                             except OSError:
                                 pass
-                    time.sleep(0.25)
+                    # 等 wrap 收到子进程退出并落盘 state=="paused" 后再切号唤醒，杜绝唤醒竞态
+                    deadline_pause = time.time() + 2.5
+                    while time.time() < deadline_pause:
+                        refreshed_insts = engine.load_live_instances(cleanup_stale=True, agent=ag)
+                        if not any(i.get("state") in ("running", "pausing") for i in refreshed_insts):
+                            break
+                        time.sleep(0.12)
                     remaining = engine.list_live_processes(ag)
 
             if remaining:
