@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 from typing import Any
 
 from ..adapters import AGENT_ORDER, get_adapter, normalize_agent_id
@@ -15,6 +17,65 @@ from .base import AccountProvider
 
 
 HOME = Path.home()
+_FRESH_QUOTA_LOCK = threading.Lock()
+# 缓存 magpie quota refresh 返回的最新实时读数，按 readAt 单调时间戳防 magpie accounts --json 旧快照回弹
+_FRESH_QUOTA_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def _parse_iso_ts(raw: Any) -> float:
+    if not isinstance(raw, str) or not raw.strip():
+        return 0.0
+    try:
+        return datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _record_fresh_cards(ag: str, cards: list[dict[str, Any]]) -> None:
+    with _FRESH_QUOTA_LOCK:
+        for card in cards:
+            if not isinstance(card, dict) or card.get("error"):
+                continue
+            user = str(card.get("user") or card.get("account") or "").strip()
+            if not user:
+                continue
+            windows = card.get("windows")
+            if not isinstance(windows, list):
+                continue
+            read_at = str(card.get("readAt") or card.get("asOf") or "")
+            new_ts = _parse_iso_ts(read_at)
+            key = (ag, user)
+            prev = _FRESH_QUOTA_CACHE.get(key)
+            if prev and _parse_iso_ts(prev.get("readAt")) > new_ts and new_ts > 0:
+                continue
+            _FRESH_QUOTA_CACHE[key] = {
+                "readAt": read_at,
+                "asOf": str(card.get("asOf") or read_at),
+                "windows": windows,
+                "plan": card.get("plan"),
+                "lapsed": card.get("lapsed"),
+            }
+
+
+def _merge_fresh_quota(ag: str, item: dict[str, Any]) -> None:
+    user = str(item.get("user") or "").strip()
+    if not user:
+        return
+    with _FRESH_QUOTA_LOCK:
+        fresh = _FRESH_QUOTA_CACHE.get((ag, user))
+    if not fresh:
+        return
+    item_ts = _parse_iso_ts(item.get("readAt") or item.get("asOf"))
+    fresh_ts = _parse_iso_ts(fresh.get("readAt"))
+    if fresh_ts > item_ts:
+        item["windows"] = fresh["windows"]
+        item["readAt"] = fresh["readAt"]
+        if fresh.get("asOf"):
+            item["asOf"] = fresh["asOf"]
+        if fresh.get("plan") and not item.get("plan"):
+            item["plan"] = fresh["plan"]
+        if fresh.get("lapsed") is not None:
+            item["lapsed"] = fresh["lapsed"]
 
 
 def parse_magpie_accounts_json(raw_output: str) -> list[dict[str, Any]]:
@@ -79,6 +140,7 @@ class MagpieProvider(AccountProvider):
         for item in items:
             if isinstance(item, dict):
                 item["cli_agent"] = ag
+                _merge_fresh_quota(ag, item)
         return items
 
     def list_all_accounts(self) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
@@ -122,9 +184,10 @@ class MagpieProvider(AccountProvider):
         if proc.returncode != 0:
             return False, f"Magpie 读取 {adapter.short_label} 额度失败（退出码 {proc.returncode}）"
         try:
-            cards = json.loads(proc.stdout or "[]")
+            cards = parse_magpie_accounts_json(proc.stdout or "[]")
         except ValueError:
             return True, "已刷新"
+        _record_fresh_cards(ag, cards)
         errors = [str(c.get("error")) for c in cards if isinstance(c, dict) and c.get("error")]
         if errors:
             return False, f"部分账号额度读取失败：{errors[0][:120]}"
