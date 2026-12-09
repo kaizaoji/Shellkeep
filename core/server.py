@@ -1567,18 +1567,67 @@ class AgyKeepStateService:
             target_cwd = str(body.get("cwd") or "").strip()
             norm_target_cwd = str(Path(target_cwd).expanduser()) if target_cwd else ""
             matched_sid = ""
-            if cli_bin and (norm_target_cwd or project):
+            if cli_bin:
                 r_list = subprocess.run([cli_bin, "list"], capture_output=True, text=True, timeout=4, check=False)
+                rows: list[tuple[str, str, str]] = []
                 if r_list.returncode == 0:
-                    candidates_sid: list[tuple[int, str]] = []
                     for line in r_list.stdout.splitlines()[1:]:
                         parts = line.split(None, 5)
-                        if len(parts) < 6:
-                            continue
-                        sid, proc_name, _sz, _att, _lock, row_cwd = parts
-                        if not sid.isdigit():
-                            continue
-                        row_cwd_exp = str(Path(row_cwd.strip()).expanduser())
+                        if len(parts) >= 6 and parts[0].isdigit():
+                            rows.append((parts[0], parts[1], parts[5].strip()))
+
+                # 优先按 TTY → ighostvtd-io 直接子 Shell 启动顺序做 1:1 精准映射（区分同目录多标签）
+                if safe_tty and rows:
+                    ps_out = subprocess.run(
+                        ["ps", "-eo", "pid=,ppid=,tty=,etime=,comm="],
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                        check=False,
+                    )
+                    if ps_out.returncode == 0:
+                        def _etime_to_sec(et: str) -> int:
+                            days = 0
+                            rest = et.strip()
+                            if "-" in rest:
+                                d_s, rest = rest.split("-", 1)
+                                days = int(d_s) if d_s.isdigit() else 0
+                            nums = [int(x) for x in rest.split(":") if x.isdigit()]
+                            if len(nums) == 3:
+                                return days * 86400 + nums[0] * 3600 + nums[1] * 60 + nums[2]
+                            if len(nums) == 2:
+                                return days * 86400 + nums[0] * 60 + nums[1]
+                            return days * 86400 + (nums[0] if nums else 0)
+
+                        parsed_ps: list[tuple[int, int, str, int, str]] = []
+                        io_pids: set[int] = set()
+                        for pline in ps_out.stdout.splitlines():
+                            p = pline.split(None, 4)
+                            if len(p) < 5 or not p[0].isdigit() or not p[1].isdigit():
+                                continue
+                            pid_i, ppid_i, tty_s, et_s, comm_s = int(p[0]), int(p[1]), p[2], p[3], p[4].strip()
+                            parsed_ps.append((pid_i, ppid_i, tty_s, _etime_to_sec(et_s), comm_s))
+                            if Path(comm_s).name == "ighostvtd-io":
+                                io_pids.add(pid_i)
+                        children = [
+                            (et_sec, pid_i, f"/dev/{tty_s}")
+                            for pid_i, ppid_i, tty_s, et_sec, _ in parsed_ps
+                            if ppid_i in io_pids and tty_s not in ("??", "?")
+                        ]
+                        # 按运行时间从长到短（创建时间从早到晚）排序，与 SID 升序一一对应
+                        children.sort(key=lambda x: (-x[0], x[1]))
+                        sids_sorted = sorted([r[0] for r in rows], key=int)
+                        if len(children) == len(sids_sorted):
+                            for idx, (_et, _pid, c_tty) in enumerate(children):
+                                if c_tty == safe_tty:
+                                    matched_sid = sids_sorted[idx]
+                                    break
+
+                # 回退按目录 + 进程名匹配
+                if not matched_sid and rows and (norm_target_cwd or project):
+                    candidates_sid: list[tuple[int, str]] = []
+                    for sid, proc_name, row_cwd in rows:
+                        row_cwd_exp = str(Path(row_cwd).expanduser())
                         score = 0
                         if norm_target_cwd and row_cwd_exp == norm_target_cwd:
                             score += 10
