@@ -396,8 +396,9 @@ class NativeProvider(AccountProvider):
         tier: str = "",
         capture_keychain: bool = True,
         agent: str = "agy",
+        api_key: str = "",
     ) -> tuple[bool, str, dict[str, Any]]:
-        """将当前本机官方 CLI 登录态登记为独立槽位（凭据仅在 Keychain 内镜像，不落明文）。"""
+        """将当前本机官方 CLI 登录态或 API Key 登记为独立槽位（凭据仅存 macOS Keychain，绝不落明文）。"""
         ag = normalize_agent_id(agent)
         email = user.strip()
         if not email:
@@ -406,7 +407,30 @@ class NativeProvider(AccountProvider):
         has_kc = False
         kc_note = ""
         cred_fp = ""
-        if capture_keychain:
+        raw_api_key = (api_key or "").strip()
+        if raw_api_key:
+            cred_fp = hashlib.sha256(raw_api_key.encode("utf-8")).hexdigest()[:16]
+            cfg_check = ui_config.load_ui_config()
+            for s in cfg_check.get("standalone_slots") or []:
+                if (
+                    normalize_agent_id(s.get("cli_agent") or "agy") == ag
+                    and s.get("cred_fingerprint")
+                    and s.get("cred_fingerprint") == cred_fp
+                    and s.get("user") != email
+                ):
+                    return (
+                        False,
+                        f"该 {ag.upper()} API Key 与已有槽位「{s.get('user')}」完全相同！",
+                        {},
+                    )
+            w_ok, w_err = _write_keychain_secret(_slot_keychain_service(email, ag), email, raw_api_key)
+            if w_ok:
+                has_kc = True
+                if not any(normalize_agent_id(s.get("cli_agent") or "agy") == ag for s in (cfg_check.get("standalone_slots") or [])):
+                    _write_live_credential(ag, raw_api_key)
+            else:
+                kc_note = f"（Keychain 槽位写入未完成：{w_err}）"
+        elif capture_keychain:
             ok, secret_val = _read_live_credential(ag)
             if ok and secret_val:
                 cred_fp = hashlib.sha256(secret_val.encode("utf-8")).hexdigest()[:16]

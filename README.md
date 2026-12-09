@@ -1,42 +1,39 @@
-# agy-keep
+# ShellKeep
 
-**Keep your Antigravity CLI (`agy`) terminal sessions alive across account switches.**
+**换壳不换身 —— 多平台 AI CLI 跨终端会话托管与智能切号工具（完全兼容 `agy-keep` 命令）。**
 
-`agy-keep` 是一个轻量、零外部依赖（仅使用 Python 3.11+ 标准库）的跨终端会话托管与无缝切号工具。当你同时开着多个 `agy` 终端（macOS 自带终端、iTerm2、Ghostty/ighostvt、agux、tmux）时，无需逐个抄写 `conversation_id`、手动退出再粘贴恢复。
+**Keep your AI CLI terminal sessions alive across account switches.**
+
+`ShellKeep`（v0.2.0）是一个轻量、零外部依赖（仅使用 Python 3.11+ 标准库）的跨终端会话托管与无缝切号工具，现已支持 **Antigravity (`agy`)、Codex (`codex`)、Claude Code (`claude`)、GitHub Copilot、Kimi、DeepSeek** 六大平台。当你同时开着多个终端（macOS Terminal、iTerm2、Ghostty、Warp、tmux 等）时，切号或升级无需手动退出再抄写会话 ID 恢复。
 
 ## 核心特性
 
-- **跨终端通用**：不依赖 AppleScript 或特定终端 API，所有 macOS 终端天然兼容。
-- **同目录多开零串线**：退出前通过 `lsof` 精准读取每个 `agy` 进程锁定的 `presence/<uuid>.lock`，原位恢复各自对话并保留全部启动参数。
-- **双模式自动适配**：
-  - 检测到本机安装了 **Magpie** 时：自动展示全部账号的 5h / 7d 实时剩余额度、重置倒计时，并支持一键切号或 GUI 切换自动感知。
-  - 未安装 Magpie 时（独立模式）：支持跨终端一键暂停 → 官方重新登录 / 升级 `agy` → 全部终端自动原位恢复，并调用官方 `agy usage` 查看当前账号额度。
-- **内置本地 Web 控制台**：执行 `agy-keep ui` 启动仅监听 `127.0.0.1` 的本地仪表盘（带一次性随机访问令牌，防跨站访问）。
+- **多平台统一管理**：支持 Antigravity、Codex、Claude Code、GitHub Copilot、Kimi、DeepSeek；平台栏按账号自动显隐并支持单排折叠。
+- **跨终端自动纳管**：在 `~/.zshrc` / `~/.bashrc` 加入一行 `eval "$(agy-keep shell-init)"`，日常直接输入 `agy` / `codex` / `claude` 即自动托管（脚本与非交互命令自动透传）。
+- **同目录多开零串线**：切号前精准捕获每个受管终端的会话 ID 与启动参数，一键暂停 → 切号 → 原位恢复。
+- **低额度自动切号**：支持在策略中开启低于设定阈值（如 ≤ 5%）自动切号，内置 5 分钟防风控冷却、防乒乓校验与未纳管野生进程安全拦截。
+- **多种接入方式 & 双模式零耦合**：
+  - 安装 **Magpie** 时自动联动多账号池与 5h/7d 实时额度；
+  - 未安装 Magpie 时自动降级为独立模式，支持官方登录 / 本地导入 / 全品牌通用 API Key（仅加密存 macOS Keychain）。
+- **隐私打码保护**：账号邮箱、受管终端项目名与会话 ID 默认脱敏打码，支持一键全局切换与单条点击查看。
 
 ## 安全与合规边界
 
-- 不代理或转发任何模型请求，所有请求 100% 由官方 `agy` 直连；
-- 不修改或注入 `agy` 二进制；
-- 不高频轮询私有接口刷额度；
-- 状态文件与恢复快照仅存放在 `~/.local/state/agy-switch/`（目录 0700，文件 0600），不含任何凭据或聊天正文。
+- 不代理或转发任何模型请求，所有请求 100% 由官方 CLI 直连；
+- 不修改或注入任何官方 CLI 二进制；
+- 状态文件与恢复快照仅存放在 `~/.local/state/agy-switch/`（目录 0700，文件 0600），不含任何凭据或聊天正文；API Key 与独立槽位凭据仅加密存于本机 macOS Keychain。
 
 ## 快速上手
 
 ```bash
-# 1. 安装命令到 ~/.local/bin（agy-wrap、agy-keep、agy-switch）
+# 1. 安装命令到 ~/.local/bin（agy-wrap、codex-wrap、claude-wrap、agy-keep）
 ./install.sh
 
-# 2. 在任意终端以受管方式启动 agy
-agy-wrap --dangerously-skip-permissions
+# 2. （推荐）开启交互式终端自动纳管：写入 ~/.zshrc 或 ~/.bashrc
+eval "$(agy-keep shell-init)"
 
-# 3. 切号方式 A：默认 GUI 配合模式（暂停 -> Magpie 点新账号 -> 自动全恢复）
-agy-keep
-
-# 4. 切号方式 B：打开本地 Web 控制台一键可视化切号
+# 3. 启动本地 Web 控制台（默认监听 127.0.0.1:19527）
 agy-keep ui
-
-# 5. 切号方式 C：终端按剩余额度选号直切
-agy-keep --pick
 ```
 
 ## 运行测试

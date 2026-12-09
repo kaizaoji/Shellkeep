@@ -25,7 +25,7 @@ import time
 from typing import Any
 import webbrowser
 
-from . import __version__, config as ui_config, engine
+from . import APP_NAME, REPO_URL, __version__, config as ui_config, engine
 from .adapters import AGENT_ORDER, get_adapter, normalize_agent_id
 from .providers import get_provider
 from .providers.native import (
@@ -745,7 +745,9 @@ class AgyKeepStateService:
         lan_urls = [f"http://{ip}:{self.bound_port}/#token={self.current_token}" for ip in lan_ips]
 
         return {
+            "app_name": APP_NAME,
             "version": __version__,
+            "repo_url": REPO_URL,
             "agy_version": self._agy_version,
             "active_agent": req_agent,
             "agents": agents_summary,
@@ -1341,12 +1343,14 @@ class AgyKeepStateService:
         # 结束临时 OAuth 登录进程，确保还原原账号后不会被该进程覆盖 Keychain
         self._cleanup_login_proc()
         ag = normalize_agent_id(body.get("agent") or "agy")
+        api_key = str(body.get("api_key") or "").strip()
         ok, msg, slot = NativeProvider().save_current_slot(
             user=user,
             alias=alias,
             tier=tier,
             capture_keychain=capture_kc,
             agent=ag,
+            api_key=api_key,
         )
         if not ok:
             return 400, {"ok": False, "error": msg}

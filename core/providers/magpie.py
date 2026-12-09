@@ -56,10 +56,14 @@ class MagpieProvider(AccountProvider):
         return resolve_magpie_binary() is not None
 
     def list_accounts(self, agent: str = "agy") -> list[dict[str, Any]]:
+        ag = normalize_agent_id(agent)
+        # Kimi / DeepSeek 非 Magpie 原生订阅池，自动回退读取本地 Keychain 独立槽位
+        if ag in ("kimi", "deepseek"):
+            from .native import NativeProvider
+            return NativeProvider().list_accounts(ag, query_usage=False)
         magpie_bin = resolve_magpie_binary()
         if not magpie_bin:
             raise FileNotFoundError("未找到 magpie 命令")
-        ag = normalize_agent_id(agent)
         adapter = get_adapter(ag)
         proc = subprocess.run(
             [magpie_bin, "accounts", adapter.magpie_agent, "--json"],
@@ -98,10 +102,13 @@ class MagpieProvider(AccountProvider):
         """让 Magpie 立即重新读额度（magpie quota refresh）。
         `magpie accounts --json` 只返回 Magpie 缓存的上次读数，不调这个的话「刷新」拿到的一直是旧数据。
         不传 user 时刷新这一端全部账号。"""
+        ag = normalize_agent_id(agent)
+        if ag in ("kimi", "deepseek"):
+            return True, "已同步本地 Keychain 槽位"
         magpie_bin = resolve_magpie_binary()
         if not magpie_bin:
             return False, "未找到 magpie 命令"
-        adapter = get_adapter(normalize_agent_id(agent))
+        adapter = get_adapter(ag)
         cmd = [magpie_bin, "quota", "refresh", adapter.magpie_agent]
         if user:
             cmd.append(user)
@@ -124,10 +131,13 @@ class MagpieProvider(AccountProvider):
         return True, "已刷新"
 
     def switch_account(self, target: str, agent: str = "agy") -> tuple[bool, str]:
+        ag = normalize_agent_id(agent)
+        if ag in ("kimi", "deepseek"):
+            from .native import NativeProvider
+            return NativeProvider().switch_account(target, agent=ag)
         magpie_bin = resolve_magpie_binary()
         if not magpie_bin:
             return False, "未找到 magpie 命令"
-        ag = normalize_agent_id(agent)
         adapter = get_adapter(ag)
         sw = subprocess.run(
             [magpie_bin, "accounts", "switch", adapter.magpie_agent, target],

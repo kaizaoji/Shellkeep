@@ -10,11 +10,11 @@ from typing import Any
 
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
-AGENT_ORDER: tuple[str, ...] = ("agy", "codex", "claude")
+AGENT_ORDER: tuple[str, ...] = ("agy", "codex", "claude", "copilot", "kimi", "deepseek")
 
 
 def normalize_agent_id(raw: str | None) -> str:
-    """将各种别名统一归一化为 agy / codex / claude。"""
+    """将各种别名统一归一化为 agy / codex / claude / copilot / kimi / deepseek。"""
     val = str(raw or "agy").strip().lower()
     if val in ("agy", "agy-cli", "antigravity", "agy-native"):
         return "agy"
@@ -22,6 +22,12 @@ def normalize_agent_id(raw: str | None) -> str:
         return "codex"
     if val in ("claude", "claude-code", "anthropic"):
         return "claude"
+    if val in ("copilot", "github", "github-copilot", "gh-copilot"):
+        return "copilot"
+    if val in ("kimi", "moonshot", "kimi-cli"):
+        return "kimi"
+    if val in ("deepseek", "deepseek-cli"):
+        return "deepseek"
     return "agy"
 
 
@@ -84,11 +90,15 @@ class AgentAdapter:
 from .agy import AgyAdapter  # noqa: E402
 from .claude import ClaudeAdapter  # noqa: E402
 from .codex import CodexAdapter  # noqa: E402
+from .extra import CopilotAdapter, DeepSeekAdapter, KimiAdapter  # noqa: E402
 
 ADAPTERS: dict[str, AgentAdapter] = {
     "agy": AgyAdapter(),
     "codex": CodexAdapter(),
     "claude": ClaudeAdapter(),
+    "copilot": CopilotAdapter(),
+    "kimi": KimiAdapter(),
+    "deepseek": DeepSeekAdapter(),
 }
 
 

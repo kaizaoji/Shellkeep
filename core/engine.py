@@ -678,7 +678,15 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
     """多 CLI 通用主循环（agy-wrap / codex-wrap / claude-wrap）：前台托管子进程，支持按 CLI 分池暂停与原位自动恢复。"""
     ensure_state_dirs()
     adapter = get_adapter(agent)
-    cli_bin = resolve_agy_binary() if adapter.agent_id == "agy" else adapter.resolve_binary()
+    override_bin = (os.environ.get("AGY_KEEP_WRAP_BIN") or "").strip()
+    if override_bin:
+        resolved_override = shutil.which(override_bin) or override_bin
+        cli_bin = resolved_override
+    else:
+        cli_bin = resolve_agy_binary() if adapter.agent_id == "agy" else adapter.resolve_binary()
+    child_env = os.environ.copy()
+    child_env["AGY_KEEP_WRAPPED"] = "1"
+    child_env.pop("AGY_KEEP_WRAP_BIN", None)
     wrap_pid = os.getpid()
     instance_file = INSTANCES_DIR / f"{wrap_pid}.json"
     cwd = os.getcwd()
@@ -744,7 +752,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
             resume_signaled = False
             launch_ts = time.time()
             set_terminal_title(f"{project_name} · {adapter.bin_name}")
-            child = subprocess.Popen([cli_bin, *current_argv], cwd=cwd)
+            child = subprocess.Popen([cli_bin, *current_argv], cwd=cwd, env=child_env)
             update_instance("running", child.pid, last_conversation_id)
 
             while True:

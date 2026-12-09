@@ -1,3 +1,5 @@
-"""agy-keep 核心包：Antigravity CLI 跨终端会话托管与无缝切号引擎。"""
+"""ShellKeep（兼容 agy-keep）核心包：多平台 AI CLI 跨终端会话托管与智能切号引擎。"""
 
-__version__ = "0.1.0"
+APP_NAME = "ShellKeep"
+__version__ = "0.2.0"
+REPO_URL = "https://github.com/shellkeep/shellkeep"

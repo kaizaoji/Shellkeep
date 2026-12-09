@@ -184,6 +184,9 @@ def run_keep(argv: list[str]) -> int:
         return install_commands()
     if cmd in ("uninstall", "--uninstall"):
         return uninstall_commands()
+    if cmd in ("shell-init", "--shell-init"):
+        print(render_shell_init())
+        return 0
     if cmd in ("list", "--list", "-l"):
         return print_status_list()
     if cmd in ("snapshot", "--snapshot"):
@@ -280,6 +283,61 @@ def run_keep(argv: list[str]) -> int:
     finally:
         if paused_any:
             engine.wake_all_instances(base_gen + 1, reason="switch_complete")
+
+
+def render_shell_init() -> str:
+    """输出可写入 ~/.zshrc 或 ~/.bashrc 的交互式自动纳管函数（零外部依赖，兼容未安装部分工具的环境）。"""
+    return r'''# >>> agy-keep auto-wrap (eval "$(agy-keep shell-init)") >>>
+_agy_keep_should_wrap() {
+  [ -t 0 ] && [ -t 1 ] || return 1
+  [ -z "${AGY_KEEP_WRAPPED:-}" ] && [ -z "${AGY_KEEP_NO_WRAP:-}" ] || return 1
+  case "${1:-}" in
+    -h|--help|-V|-v|--version|usage|exec|-p|--print|login|logout|auth|app|app-server|update|upgrade|--gateway-check|--gateway-models|--agux-app-server)
+      return 1 ;;
+  esac
+  return 0
+}
+
+if command -v agy-wrap >/dev/null 2>&1 && command -v agy >/dev/null 2>&1; then
+  agy() {
+    if _agy_keep_should_wrap "$@"; then
+      command agy-wrap "$@"
+    else
+      command agy "$@"
+    fi
+  }
+fi
+
+if command -v codex-wrap >/dev/null 2>&1 && command -v codex >/dev/null 2>&1; then
+  codex() {
+    if _agy_keep_should_wrap "$@"; then
+      command codex-wrap "$@"
+    else
+      command codex "$@"
+    fi
+  }
+fi
+
+if command -v codex-wrap >/dev/null 2>&1 && command -v codex-magpie >/dev/null 2>&1; then
+  codex-magpie() {
+    if _agy_keep_should_wrap "$@"; then
+      AGY_KEEP_WRAP_BIN=codex-magpie command codex-wrap "$@"
+    else
+      command codex-magpie "$@"
+    fi
+  }
+fi
+
+if command -v claude-wrap >/dev/null 2>&1 && command -v claude >/dev/null 2>&1; then
+  claude() {
+    if _agy_keep_should_wrap "$@"; then
+      command claude-wrap "$@"
+    else
+      command claude "$@"
+    fi
+  }
+fi
+# <<< agy-keep auto-wrap <<<'''
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -824,6 +824,69 @@ class TestMultiCliAdaptersAndIsolation(unittest.TestCase):
         self.assertEqual(svc._maybe_auto_switch(accounts_map, errs, cfg_on, async_run=False), [])
         self.assertEqual(len(switched), 1)
 
+    def test_extra_brand_adapters_and_api_key_slots(self) -> None:
+        from unittest import mock
+        from core.adapters import AGENT_ORDER, get_adapter, normalize_agent_id
+        from core.providers.native import NativeProvider, _slot_keychain_service
+
+        for ag in ("copilot", "kimi", "deepseek"):
+            self.assertIn(ag, AGENT_ORDER)
+            self.assertEqual(normalize_agent_id(ag), ag)
+        self.assertEqual(normalize_agent_id("github"), "copilot")
+        self.assertEqual(normalize_agent_id("moonshot"), "kimi")
+        self.assertEqual(get_adapter("copilot").magpie_agent, "copilot")
+        self.assertEqual(get_adapter("kimi").display_name, "Kimi")
+        self.assertEqual(get_adapter("deepseek").display_name, "DeepSeek")
+
+        kc_store: dict[str, str] = {}
+        def fake_write(service: str, account: str, secret: str):
+            kc_store[f"{service}:{account}"] = secret
+            return True, ""
+
+        with mock.patch("core.providers.native._write_keychain_secret", side_effect=fake_write), \
+             mock.patch("core.providers.native._write_live_credential", return_value=(True, "")):
+            prov = NativeProvider()
+            ok, msg, slot = prov.save_current_slot(
+                user="work@kimi",
+                alias="主力 Kimi",
+                agent="kimi",
+                api_key="sk-kimi-test-123456",
+            )
+            self.assertTrue(ok, msg)
+            self.assertTrue(slot.get("has_keychain_slot"))
+            expected_key = f"{_slot_keychain_service('work@kimi', 'kimi')}:work@kimi"
+            self.assertEqual(kc_store.get(expected_key), "sk-kimi-test-123456")
+            # 重复录入同一 API Key 到不同槽位应被拦截
+            ok2, _, _ = prov.save_current_slot(
+                user="dup@kimi",
+                agent="kimi",
+                api_key="sk-kimi-test-123456",
+            )
+            self.assertFalse(ok2)
+
+    def test_open_source_fallback_without_magpie_and_shell_init(self) -> None:
+        import agy_keep
+        from unittest import mock
+        from core.providers import get_provider
+        from core.providers.native import NativeProvider
+
+        # 未安装 magpie 时自动降级到 NativeProvider，不报错
+        with mock.patch("core.providers.magpie.resolve_magpie_binary", return_value=None):
+            prov = get_provider("auto")
+            self.assertIsInstance(prov, NativeProvider)
+        # 未安装 agy 时 _query_current_usage 优雅返回空列表而非抛异常
+        with mock.patch("core.engine.resolve_agy_binary", side_effect=FileNotFoundError("agy not found")):
+            wins, msg = NativeProvider()._query_current_usage()
+            self.assertEqual(wins, [])
+            self.assertIn("无法读取", msg)
+        # shell-init 输出合法的 POSIX/zsh 包装片段，包含防递归与非交互放行
+        script = agy_keep.render_shell_init()
+        self.assertIn("AGY_KEEP_WRAPPED", script)
+        self.assertIn("AGY_KEEP_NO_WRAP", script)
+        self.assertIn("codex-wrap", script)
+        self.assertIn("claude-wrap", script)
+        self.assertIn("AGY_KEEP_WRAP_BIN=codex-magpie", script)
+
     def test_matches_process_filters_probes_and_non_interactive(self) -> None:
         from core.adapters import get_adapter
 
