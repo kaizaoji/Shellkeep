@@ -7043,13 +7043,13 @@
               <div class="term-right-group">
                 ${statusBadgeHtml}
                 <div class="term-action-group" role="group" aria-label="终端操作">
-                  <button type="button" class="term-act-btn act-locate local-only" data-focus-term="${escapeHtml(pidStr)}" title="定位到该终端窗口（切至对应标签并置顶）" aria-label="定位此终端">
+                  <button type="button" class="term-act-btn act-locate local-only" data-focus-term="${escapeHtml(pidStr)}" title="定位终端窗口" aria-label="定位此终端">
                     ${icon("externalLink", "xs")}
                   </button>
-                  <button type="button" class="term-act-btn act-restart" data-restart-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="无损重启此终端（先暂停再原位恢复，重载最新账号与认证）" aria-label="重启此终端">
+                  <button type="button" class="term-act-btn act-restart" data-restart-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="无损重启此终端" aria-label="重启此终端">
                     ${icon("refresh", "xs")}
                   </button>
-                  <button type="button" class="term-act-btn ${isPaused ? "act-resume" : "act-pause"}" data-toggle-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="${isPaused ? "唤醒并恢复此终端" : "单独暂停此终端（不影响其他终端）"}" aria-label="${isPaused ? "恢复此终端" : "暂停此终端"}">
+                  <button type="button" class="term-act-btn ${isPaused ? "act-resume" : "act-pause"}" data-toggle-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="${isPaused ? "恢复此终端" : "暂停此终端"}" aria-label="${isPaused ? "恢复此终端" : "暂停此终端"}">
                     ${isPaused ? icon("play", "xs") : icon("pause", "xs")}
                   </button>
                 </div>
