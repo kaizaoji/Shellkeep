@@ -4616,6 +4616,16 @@
           <div class="accounts-topbar-actions">
             <button type="button" class="pill-btn primary sm" id="toggleAddDrawerBtn"><svg class="ui-icon sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg><span>添加账号</span></button>
             <button type="button" class="pill-btn neutral sm" id="refreshAllAccBtn"><svg class="ui-icon sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg><span>刷新全部</span></button>
+            <label style="display:inline-flex; align-items:center; gap:5px; font-size:11.5px; color:var(--text-secondary); padding:3px 9px; border-radius:999px; border:1px solid rgba(148,163,184,0.28); background:rgba(255,255,255,0.72);" title="按周期自动刷新当前平台额度，内置防重复刷新保护">
+              <span>自动刷新</span>
+              <select id="quotaAutoRefreshSelect" style="border:none; background:transparent; font-size:11.5px; font-weight:700; color:var(--text-primary); outline:none; cursor:pointer;">
+                <option value="0">关闭</option>
+                <option value="5">5 分钟</option>
+                <option value="15" selected>15 分钟</option>
+                <option value="30">30 分钟</option>
+                <option value="60">60 分钟</option>
+              </select>
+            </label>
             <button type="button" class="pill-btn neutral sm" id="openMigrationBtn"><svg class="ui-icon sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg><span>导入 / 导出</span></button>
           </div>
         </div>
@@ -5323,6 +5333,15 @@
         <strong>用途说明：</strong>切号时会暂停受管终端并替换凭据；未纳管进程无法被暂停，因此按平台分池拦截，防止旧凭据并发写入导致会话损坏。退出后用下方命令重开即可纳管。
       </div>
       <div class="wild-filter-tabs" id="wildFilterTabs" role="tablist" aria-label="按平台筛选未纳管窗口"></div>
+      <div id="wildBatchBar" class="local-only" style="display:none; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; padding:6px 10px; border-radius:10px; background:rgba(63,110,232,0.06); border:1px solid rgba(63,110,232,0.16); flex-shrink:0;">
+        <label style="display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; color:var(--text-primary); cursor:pointer;">
+          <input type="checkbox" id="wildSelectAllCb" style="accent-color:var(--blue); cursor:pointer;" />
+          <span>全选当前列表</span>
+        </label>
+        <button type="button" class="pill-btn primary xs" id="wildBatchAdoptBtn" disabled>
+          <span>一键纳管所选 (0)</span>
+        </button>
+      </div>
       <div id="wildProcessListHost" class="glass-scroll" style="display:flex; flex-direction:column; gap:7px; margin-bottom:10px; overflow-y:auto; flex:1; padding-right:2px; min-height:0;"></div>
       <div class="modal-foot" style="justify-content:space-between; flex-shrink:0;">
         <button type="button" class="pill-btn neutral sm" id="recheckWildBtn"><svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg><span>重新检测</span></button>
@@ -7114,6 +7133,11 @@
       if (autoToggle) {
         autoToggle.checked = autoOn;
       }
+      const qRefreshSel = document.getElementById("quotaAutoRefreshSelect");
+      if (qRefreshSel) {
+        const curMin = Number(state.switchPolicy.quota_auto_refresh_minutes ?? 15);
+        qRefreshSel.value = String([0, 5, 15, 30, 60].includes(curMin) ? curMin : 15);
+      }
 
       document.getElementById("policyStrategySelectHost").innerHTML = renderGlassSelectHtml({
         selectKey: "policy-strategy",
@@ -8163,6 +8187,19 @@
     document.getElementById("dashAutoSwitchToggle").addEventListener("change", (e) => {
       setAutoSwitchEnabled(e.target.checked);
     });
+    const quotaAutoRefreshEl = document.getElementById("quotaAutoRefreshSelect");
+    if (quotaAutoRefreshEl) {
+      quotaAutoRefreshEl.addEventListener("change", async (e) => {
+        const mins = Number(e.target.value || 0);
+        try {
+          await apiFetch("/api/config", "POST", { switch_policy: { quota_auto_refresh_minutes: mins } });
+          showToast(mins > 0 ? `已设为每 ${mins} 分钟自动刷新当前平台额度` : "已关闭定时自动刷新额度");
+          await fetchStatus(false);
+        } catch (err) {
+          showToast(err.message || "保存自动刷新周期失败");
+        }
+      });
+    }
 
     // 账号管理页筛选/搜索/布局/刷新全部
     document.getElementById("manageFilterPills").addEventListener("click", (e) => {
@@ -8649,14 +8686,53 @@
     }
 
     let wildModalFilter = "all";
+    const wildSelectedPids = new Set();
+
+    function updateWildBatchBar(filtered) {
+      const bar = document.getElementById("wildBatchBar");
+      const selAll = document.getElementById("wildSelectAllCb");
+      const batchBtn = document.getElementById("wildBatchAdoptBtn");
+      if (!bar || !selAll || !batchBtn) return;
+      if (!filtered.length) {
+        bar.style.display = "none";
+        return;
+      }
+      bar.style.display = "flex";
+      const visiblePids = filtered.map(w => String(w.pid));
+      const checkedCount = visiblePids.filter(p => wildSelectedPids.has(p)).length;
+      selAll.checked = checkedCount > 0 && checkedCount === visiblePids.length;
+      selAll.indeterminate = checkedCount > 0 && checkedCount < visiblePids.length;
+      batchBtn.disabled = checkedCount === 0;
+      batchBtn.innerHTML = `<span>一键纳管所选 (${checkedCount})</span>`;
+    }
+
+    async function adoptUnmanagedPids(pids) {
+      const clean = (pids || []).map(p => Number(p)).filter(n => Number.isInteger(n) && n > 1);
+      if (!clean.length) return;
+      const ok = window.confirm(`即将优雅结束所选 ${clean.length} 个未纳管进程，并在原项目目录以受管窗口自动恢复同一对话。继续吗？`);
+      if (!ok) return;
+      showToast(`正在无缝纳管 ${clean.length} 个窗口…`);
+      try {
+        const res = await apiFetch("/api/unmanaged/adopt", "POST", { pids: clean });
+        clean.forEach(p => wildSelectedPids.delete(String(p)));
+        showToast(res.message || "纳管操作完成");
+        await fetchStatus(false, true, true);
+        renderWildProcessModal();
+      } catch (err) {
+        showToast(err.message || "无缝纳管失败");
+      }
+    }
 
     function renderWildProcessModal() {
       const host = document.getElementById("wildProcessListHost");
       const tabsEl = document.getElementById("wildFilterTabs");
       const allWild = state.unmanaged || [];
+      const liveSet = new Set(allWild.map(w => String(w.pid)));
+      Array.from(wildSelectedPids).forEach(p => { if (!liveSet.has(p)) wildSelectedPids.delete(p); });
 
       if (!allWild.length) {
         if (tabsEl) { tabsEl.innerHTML = ""; tabsEl.style.display = "none"; }
+        updateWildBatchBar([]);
         host.innerHTML = `
           <div class="locked-policy-box">
             <span class="inline-icon-text">${icon("checkCircle", "sm")}<span>当前检测到 0 个未纳管 CLI 进程，可安全执行切号</span></span>
@@ -8695,6 +8771,7 @@
       }
 
       const filtered = wildModalFilter === "all" ? allWild : allWild.filter(w => (w.agent || "agy") === wildModalFilter);
+      updateWildBatchBar(filtered);
       host.innerHTML = filtered.map(w => {
         const wAg = w.agent || "agy";
         const wAgLbl = w.agent_label || (wAg === "codex" ? "Codex" : (wAg === "claude" ? "Claude" : "AGY"));
@@ -8702,22 +8779,25 @@
         const projectName = w.project || (w.cwd ? w.cwd.split("/").filter(Boolean).pop() : "") || "未知项目";
         const appName = w.app || "Terminal";
         const shortPath = w.cwd ? w.cwd.replace(/^\/Users\/[^/]+/, "~") : "";
+        const checked = wildSelectedPids.has(String(w.pid)) ? "checked" : "";
         return `
         <div class="wild-proc-item" style="flex-direction:column; align-items:stretch; gap:5px; padding:8px 11px;">
           <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
             <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; flex:1;">
+              <input type="checkbox" class="local-only" data-wild-select="${escapeHtml(w.pid)}" ${checked} style="accent-color:var(--blue); cursor:pointer;" aria-label="勾选纳管 ${escapeHtml(projectName)}" />
               <span class="cli-badge ${escapeHtml(wAg)}">${escapeHtml(wAgLbl)}</span>
               <span style="font-size:12.5px; font-weight:800; color:var(--text-primary);">${escapeHtml(projectName)}</span>
               <span class="badge badge-balanced" style="font-size:10px; padding:1px 6px;">${escapeHtml(appName)}</span>
               <span style="font-size:10.5px; color:var(--text-muted); font-family:var(--font-mono);">PID ${escapeHtml(w.pid)} · ${escapeHtml(w.tty || "-")}</span>
-              ${shortPath ? `<span style="font-size:10.5px; color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:260px;" title="${escapeHtml(w.cwd)}">${escapeHtml(shortPath)}</span>` : ""}
+              ${shortPath ? `<span style="font-size:10.5px; color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:240px;" title="${escapeHtml(w.cwd)}">${escapeHtml(shortPath)}</span>` : ""}
             </div>
             <span class="badge badge-danger" style="flex-shrink:0; font-size:10px;">拦截切号</span>
           </div>
           <div style="display:flex; align-items:center; gap:6px; min-width:0;">
             <div class="cmd-box" style="flex:1; min-width:0; font-size:11px; padding:4px 8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(adoptCmd)}">${escapeHtml(adoptCmd)}</div>
+            <button type="button" class="pill-btn primary xs local-only" style="flex-shrink:0;" data-adopt-wild="${escapeHtml(w.pid)}" title="优雅结束原进程并在原项目目录以受管窗口恢复同一会话"><span>一键纳管</span></button>
             <button type="button" class="pill-btn neutral xs" style="flex-shrink:0;" data-focus-wild="${escapeHtml(w.pid)}" title="把这个终端窗口切到最前面">${icon("externalLink", "xs")}<span>定位</span></button>
-            <button type="button" class="pill-btn neutral xs" style="flex-shrink:0;" data-copy-cmd="${escapeHtml(adoptCmd)}" title="在该终端 /exit 退出后粘贴此命令即可恢复对话并纳管">${icon("copy", "xs")}<span>复制纳管命令</span></button>
+            <button type="button" class="pill-btn neutral xs" style="flex-shrink:0;" data-copy-cmd="${escapeHtml(adoptCmd)}" title="在该终端 /exit 退出后粘贴此命令即可恢复对话并纳管">${icon("copy", "xs")}<span>复制命令</span></button>
           </div>
         </div>`;
       }).join("");
@@ -8787,6 +8867,46 @@
         if (!btn) return;
         wildModalFilter = btn.dataset.wildTab || "all";
         renderWildProcessModal();
+      });
+    }
+    const wildListHostEl = document.getElementById("wildProcessListHost");
+    if (wildListHostEl) {
+      wildListHostEl.addEventListener("change", e => {
+        const cb = e.target.closest("[data-wild-select]");
+        if (!cb) return;
+        const pid = String(cb.dataset.wildSelect || "");
+        if (cb.checked) wildSelectedPids.add(pid);
+        else wildSelectedPids.delete(pid);
+        const allWild = state.unmanaged || [];
+        const filtered = wildModalFilter === "all" ? allWild : allWild.filter(w => (w.agent || "agy") === wildModalFilter);
+        updateWildBatchBar(filtered);
+      });
+      wildListHostEl.addEventListener("click", e => {
+        const adoptBtn = e.target.closest("[data-adopt-wild]");
+        if (adoptBtn) {
+          adoptUnmanagedPids([adoptBtn.dataset.adoptWild]);
+        }
+      });
+    }
+    const wildSelectAllEl = document.getElementById("wildSelectAllCb");
+    if (wildSelectAllEl) {
+      wildSelectAllEl.addEventListener("change", e => {
+        const allWild = state.unmanaged || [];
+        const filtered = wildModalFilter === "all" ? allWild : allWild.filter(w => (w.agent || "agy") === wildModalFilter);
+        filtered.forEach(w => {
+          if (e.target.checked) wildSelectedPids.add(String(w.pid));
+          else wildSelectedPids.delete(String(w.pid));
+        });
+        renderWildProcessModal();
+      });
+    }
+    const wildBatchAdoptEl = document.getElementById("wildBatchAdoptBtn");
+    if (wildBatchAdoptEl) {
+      wildBatchAdoptEl.addEventListener("click", () => {
+        const allWild = state.unmanaged || [];
+        const filtered = wildModalFilter === "all" ? allWild : allWild.filter(w => (w.agent || "agy") === wildModalFilter);
+        const pids = filtered.map(w => String(w.pid)).filter(p => wildSelectedPids.has(p));
+        adoptUnmanagedPids(pids);
       });
     }
     document.getElementById("closeWildModal").addEventListener("click", () => document.getElementById("wildProcessModal").classList.remove("open"));

@@ -107,6 +107,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "low_quota_threshold": 10,
         "auto_switch_enabled": False,
         "auto_switch_cooldown_sec": 300,
+        "quota_auto_refresh_minutes": 15,
         "wild_policy": "block",
     },
     "account_meta": {},
@@ -187,6 +188,8 @@ def load_ui_config() -> dict[str, Any]:
                 sp["auto_switch_cooldown_sec"] = max(60, min(3600, int(raw["switch_policy"]["auto_switch_cooldown_sec"])))
             except (TypeError, ValueError):
                 sp["auto_switch_cooldown_sec"] = 300
+        if "quota_auto_refresh_minutes" in raw["switch_policy"]:
+            sp["quota_auto_refresh_minutes"] = _safe_quota_refresh_minutes(raw["switch_policy"]["quota_auto_refresh_minutes"])
         # 野生进程策略强制锁定为 block，防止并发写 Keychain
         sp["wild_policy"] = "block"
 
@@ -236,6 +239,18 @@ def _safe_threshold(val: Any, default: int = 10) -> int:
     return max(0, min(90, num))
 
 
+def _safe_quota_refresh_minutes(val: Any, default: int = 15) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return default
+    if num <= 0:
+        return 0
+    return max(5, min(120, num))
+
+
 def save_ui_config(cfg: dict[str, Any]) -> dict[str, Any]:
     with _CONFIG_LOCK:
         engine.ensure_state_dirs()
@@ -251,6 +266,7 @@ def save_ui_config(cfg: dict[str, Any]) -> dict[str, Any]:
                 "low_quota_threshold": _safe_threshold(sp.get("low_quota_threshold"), 10),
                 "auto_switch_enabled": bool(sp.get("auto_switch_enabled", False)),
                 "auto_switch_cooldown_sec": max(60, min(3600, int(sp.get("auto_switch_cooldown_sec") or 300))),
+                "quota_auto_refresh_minutes": _safe_quota_refresh_minutes(sp.get("quota_auto_refresh_minutes"), 15),
                 "wild_policy": "block",
             },
             "account_meta": cfg.get("account_meta") or {},

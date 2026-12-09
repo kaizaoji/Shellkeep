@@ -142,6 +142,9 @@ class ClaudeAdapter(AgentAdapter):
             if arg in ("--continue", "-c"):
                 idx += 1
                 continue
+            if idx == 0 and arg == "resume":
+                idx += 1
+                continue
             cleaned.append(arg)
             idx += 1
         if conversation_id:

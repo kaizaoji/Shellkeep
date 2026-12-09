@@ -56,6 +56,7 @@ LOCAL_ONLY_PATHS = frozenset(
     {
         "/api/terminal/launch",
         "/api/terminal/focus",
+        "/api/unmanaged/adopt",
         "/api/upgrade",
         "/api/accounts/add",
         "/api/accounts/standalone/begin-login",
@@ -252,6 +253,9 @@ class AgyKeepStateService:
         self._quota_refresh_at: dict[str, float] = {}
         self._auto_switch_lock = threading.Lock()
         self._last_auto_switch_at: dict[str, float] = {}
+        self._auto_quota_lock = threading.Lock()
+        self._auto_quota_last_at: dict[str, float] = {}
+        self._auto_quota_running: set[str] = set()
         self._agy_version: str = read_agy_version()
         self._login_lock = threading.Lock()
         self._login_proc: subprocess.Popen[bytes] | None = None
@@ -739,6 +743,7 @@ class AgyKeepStateService:
         cur_ag_data = agents_summary[req_agent]
         enriched_accounts = cur_ag_data["accounts"]
         best_account = cur_ag_data["best_account"]
+        self._maybe_auto_refresh_quota(cfg, req_agent, provider, enriched_accounts)
 
         wa = cfg["web_access"]
         lan_ips = detect_lan_ips() if wa.get("mode") == "lan" else []
@@ -823,6 +828,10 @@ class AgyKeepStateService:
                         cfg["switch_policy"]["auto_switch_cooldown_sec"] = max(60, min(3600, int(sp["auto_switch_cooldown_sec"])))
                     except (TypeError, ValueError):
                         pass
+                if "quota_auto_refresh_minutes" in sp:
+                    cfg["switch_policy"]["quota_auto_refresh_minutes"] = ui_config._safe_quota_refresh_minutes(
+                        sp["quota_auto_refresh_minutes"], 15
+                    )
                 cfg["switch_policy"]["wild_policy"] = "block"
                 changes.append("已更新智能切号策略")
 
@@ -1210,6 +1219,158 @@ class AgyKeepStateService:
             "launched": launched,
             "command": cmd_str,
             "message": f"已在 {app} 中拉起受管终端。" if launched else f"{app} 请手动粘贴执行以下启动命令（已可一键复制）：",
+        }
+
+    def _maybe_auto_refresh_quota(
+        self,
+        cfg: dict[str, Any],
+        agent: str,
+        provider: Any,
+        enriched_accounts: list[dict[str, Any]],
+    ) -> None:
+        """按用户设定的低频周期（默认 15 分钟，最低 5 分钟）在后台自动刷新当前平台额度，严格防重复并发。"""
+        if self._busy or provider.name != "magpie" or not enriched_accounts:
+            return
+        sp = cfg.get("switch_policy") or {}
+        interval_min = int(sp.get("quota_auto_refresh_minutes") or 0)
+        if interval_min <= 0:
+            return
+        interval_sec = max(300.0, interval_min * 60.0)
+        now = time.time()
+
+        # 若当前活跃账号的额度读数本身还在周期内（例如刚手动刷新过），跳过避免重复刷新
+        active_acc = next((a for a in enriched_accounts if a.get("active")), None) or enriched_accounts[0]
+        read_at_raw = active_acc.get("quota_read_at")
+        if isinstance(read_at_raw, str) and read_at_raw:
+            try:
+                from datetime import datetime
+                ts = datetime.fromisoformat(read_at_raw.replace("Z", "+00:00")).timestamp()
+                if (now - ts) < interval_sec * 0.9:
+                    return
+            except Exception:
+                pass
+
+        with self._auto_quota_lock:
+            if agent in self._auto_quota_running:
+                return
+            last_at = self._auto_quota_last_at.get(agent, 0.0)
+            if (now - last_at) < interval_sec:
+                return
+            self._auto_quota_last_at[agent] = now
+            self._auto_quota_running.add(agent)
+
+        def _bg() -> None:
+            try:
+                ok, _msg = provider.refresh_quota(agent=agent)
+                if ok:
+                    self._invalidate_accounts_cache(drop_data=False)
+                    self._trigger_accounts_refresh_async()
+            except Exception:
+                pass
+            finally:
+                with self._auto_quota_lock:
+                    self._auto_quota_running.discard(agent)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def adopt_unmanaged(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """优雅结束指定的未纳管 CLI 进程并在原项目目录以受管 wrap 命令恢复同一会话（仅本机回环可用）。"""
+        raw_pids = body.get("pids")
+        if not isinstance(raw_pids, list) or not raw_pids:
+            return 400, {"ok": False, "error": "请至少选择一个未纳管窗口。"}
+        req_pids: list[int] = []
+        for item in raw_pids[:20]:
+            try:
+                p = int(item)
+                if p > 1 and p not in req_pids:
+                    req_pids.append(p)
+            except (TypeError, ValueError):
+                continue
+        if not req_pids:
+            return 400, {"ok": False, "error": "无效的进程 PID 列表。"}
+
+        preferred_app = str(body.get("app") or "").strip()
+        live_unmanaged = engine.get_unmanaged_processes()
+        live_by_pid = {int(w["pid"]): w for w in live_unmanaged if isinstance(w.get("pid"), int)}
+
+        adopted: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+
+        for pid in req_pids:
+            info = live_by_pid.get(pid)
+            if not info:
+                failed.append({"pid": pid, "reason": "进程已退出或不再位于未纳管列表中"})
+                continue
+
+            adopt_cmd = str(info.get("adopt_command") or "").strip()
+            cwd_str = str(info.get("cwd") or str(Path.home())).strip()
+            cwd_path = Path(cwd_str).expanduser()
+            if not cwd_path.is_dir():
+                cwd_path = Path.home()
+            project = str(info.get("project") or cwd_path.name)
+            orig_app = str(info.get("app") or "Terminal")
+            # 仅 Terminal / iTerm2 支持 AppleScript 无缝新开窗口，其余（如 agux / ighostvt）回落到 Terminal
+            target_app = preferred_app if preferred_app in ("Terminal", "iTerm2") else (
+                orig_app if orig_app in ("Terminal", "iTerm2") else "Terminal"
+            )
+            if target_app == "iTerm2" and not Path("/Applications/iTerm.app").exists():
+                target_app = "Terminal"
+
+            # 1) 优雅发送 SIGTERM，等待最多 3 秒让原 CLI 落盘会话
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                failed.append({"pid": pid, "project": project, "reason": "无权限结束该进程"})
+                continue
+
+            exited = False
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    exited = True
+                    break
+                except PermissionError:
+                    break
+                time.sleep(0.12)
+
+            if not exited:
+                failed.append({"pid": pid, "project": project, "reason": "原进程 3 秒内未退出，请先手动 /exit 后再试"})
+                continue
+
+            # 2) 在原目录拉起受管 wrap 恢复命令
+            cmd_str = f"cd {shlex.quote(str(cwd_path))} && {adopt_cmd}"
+            safe_cmd = cmd_str.replace("\r", " ").replace("\n", " ").replace("\\", "\\\\").replace('"', '\\"')
+            launched = False
+            if target_app == "iTerm2":
+                script = (
+                    'tell application "iTerm"\nactivate\n'
+                    'create window with default profile\n'
+                    f'tell current session of current window to write text "{safe_cmd}"\nend tell'
+                )
+                r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=6, check=False)
+                launched = r.returncode == 0
+            else:
+                script = f'tell application "Terminal"\nactivate\ndo script "{safe_cmd}"\nend tell'
+                r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=6, check=False)
+                launched = r.returncode == 0
+
+            if launched:
+                adopted.append({"pid": pid, "project": project, "app": target_app, "command": adopt_cmd})
+            else:
+                failed.append({"pid": pid, "project": project, "reason": f"原进程已退出，但拉起 {target_app} 失败，请手动执行：{adopt_cmd}"})
+
+        self._invalidate_procs_cache()
+        summary = f"成功纳管 {len(adopted)} 个窗口" + (f"，失败 {len(failed)} 个" if failed else "")
+        self._add_log("terminal", "ok" if adopted and not failed else "warn", "一键无缝纳管未受管终端", summary)
+        return 200, {
+            "ok": len(adopted) > 0,
+            "adopted": adopted,
+            "failed": failed,
+            "message": summary,
         }
 
     def focus_terminal(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -1755,6 +1916,10 @@ def create_http_server(
                 return
             if path == "/api/terminal/focus":
                 code, res = service.focus_terminal(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/unmanaged/adopt":
+                code, res = service.adopt_unmanaged(body)
                 self._send_json(code, res)
                 return
             if path == "/api/accounts/add":
