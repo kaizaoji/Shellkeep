@@ -16,6 +16,8 @@ import re
 import secrets
 import select
 import shlex
+import shutil
+import signal
 import socket
 import struct
 import subprocess
