@@ -57,6 +57,7 @@ LOCAL_ONLY_PATHS = frozenset(
         "/api/terminal/launch",
         "/api/terminal/focus",
         "/api/unmanaged/adopt",
+        "/api/shell-init/enable",
         "/api/upgrade",
         "/api/accounts/add",
         "/api/accounts/standalone/begin-login",
@@ -126,6 +127,21 @@ def detect_lan_ips() -> list[str]:
     res = (real_ips or ips)[:3]
     _LAN_IPS_CACHE = (now, res)
     return res
+
+
+def _detect_shell_init_enabled() -> bool:
+    """检测用户 ~/.zshrc 或 ~/.bashrc 是否已开启 agy-keep shell-init 自动纳管。"""
+    home = Path.home()
+    for rc_name in (".zshrc", ".bashrc", ".zprofile"):
+        rc_path = home / rc_name
+        try:
+            if rc_path.is_file():
+                text = rc_path.read_text(encoding="utf-8", errors="ignore")
+                if "agy-keep shell-init" in text or "shellkeep shell-init" in text:
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 def read_agy_version() -> str:
@@ -755,6 +771,7 @@ class AgyKeepStateService:
             "version": __version__,
             "repo_url": REPO_URL,
             "state_dir": str(engine.STATE_ROOT),
+            "shell_init_enabled": _detect_shell_init_enabled(),
             "agy_version": self._agy_version,
             "active_agent": req_agent,
             "agents": agents_summary,
@@ -1373,6 +1390,24 @@ class AgyKeepStateService:
             "message": summary,
         }
 
+    def enable_shell_init(self) -> tuple[int, dict[str, Any]]:
+        """幂等地向 ~/.zshrc 写入 eval "$(agy-keep shell-init)"，让新终端直接输 agy/codex/claude 自动纳管。"""
+        if _detect_shell_init_enabled():
+            return 200, {"ok": True, "enabled": True, "message": "已启用原生命令自动纳管（~/.zshrc 已配置）。"}
+        rc_path = Path.home() / ".zshrc"
+        snippet = '\n# ShellKeep 原生命令自动纳管（新终端直接输入 agy / codex / claude 即受管）\neval "$(agy-keep shell-init)"\n'
+        try:
+            with rc_path.open("a", encoding="utf-8") as f:
+                f.write(snippet)
+        except OSError as exc:
+            return 500, {"ok": False, "error": f"写入 ~/.zshrc 失败：{exc}"}
+        self._add_log("config", "ok", "启用原生命令自动纳管", "已写入 ~/.zshrc，新开终端直接输入 agy / codex / claude 即可受管")
+        return 200, {
+            "ok": True,
+            "enabled": True,
+            "message": "已写入 ~/.zshrc！新开终端直接输入 agy / codex / claude 即可自动受管。",
+        }
+
     def focus_terminal(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """根据终端宿主与 TTY 精准前置对应 macOS 终端窗口/标签页（仅本机回环可用）。"""
         app = str(body.get("app") or "Terminal").strip()
@@ -1920,6 +1955,10 @@ def create_http_server(
                 return
             if path == "/api/unmanaged/adopt":
                 code, res = service.adopt_unmanaged(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/shell-init/enable":
+                code, res = service.enable_shell_init()
                 self._send_json(code, res)
                 return
             if path == "/api/accounts/add":

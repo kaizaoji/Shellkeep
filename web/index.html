@@ -4738,8 +4738,9 @@
         </div>
       </div>
 
-      <div style="font-size:11.5px; color:var(--text-secondary); background:rgba(63,110,232,0.055); border:1px solid rgba(63,110,232,0.16); border-radius:11px; padding:8px 12px; line-height:1.55;">
-        <strong>说明：</strong>下方是 <code>agy-wrap</code> / <code>codex-wrap</code> / <code>claude-wrap</code> 守护外壳在切号或升级后<strong>内部自动重启子进程</strong>所使用的原生恢复命令（因此命令为原生 <code>agy</code> / <code>codex</code> / <code>claude</code>，而非 <code>*-wrap</code>）。日常新建受管会话请使用 <code>agy-wrap</code> / <code>codex-wrap</code> / <code>claude-wrap</code>，或通过 <code>eval "$(agy-keep shell-init)"</code> 自动托管。
+      <div id="shellInitBanner" style="display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:11.5px; color:var(--text-secondary); background:rgba(63,110,232,0.055); border:1px solid rgba(63,110,232,0.16); border-radius:11px; padding:8px 12px; line-height:1.55;">
+        <span id="shellInitBannerText"><strong>说明：</strong>下方为切号/升级后自动恢复所用的原生命令（<code>agy</code> / <code>codex</code> / <code>claude</code>）。</span>
+        <button type="button" class="pill-btn primary xs local-only" id="enableShellInitBtn" style="display:none; flex-shrink:0;">一键启用原生命令自动纳管</button>
       </div>
 
       <div class="preview-warning-banner" id="previewWarningBanner">
@@ -7439,8 +7440,16 @@
       }
 
       const activePort = String(state.webAccess.port || state.webAccess.active_port || 19527);
+      const useNativeCmd = Boolean(state.shellInitEnabled);
       grid.innerHTML = filtered.map(item => {
-        const resolvedCmd = item.cmd
+        let baseCmd = item.cmd;
+        if (useNativeCmd && item.cat === "wrap") {
+          baseCmd = baseCmd
+            .replace(/^agy-wrap\b/, "agy")
+            .replace(/^codex-wrap\b/, "codex")
+            .replace(/^claude-wrap\b/, "claude");
+        }
+        const resolvedCmd = baseCmd
           .replace(/\{会话ID\}/g, state.previewConvId || "<会话UUID>")
           .replace(/\{账号\}/g, state.previewAccUser || "<账号邮箱>")
           .replace(/\{端口\}/g, activePort);
@@ -7557,6 +7566,17 @@
       const repoCopyEl = document.getElementById("aboutRepoCopyBtn");
       if (repoCopyEl) repoCopyEl.dataset.copyCmd = repoUrl;
       const openWebBtn = document.getElementById("footerOpenWebBtn");
+      const siText = document.getElementById("shellInitBannerText");
+      const siBtn = document.getElementById("enableShellInitBtn");
+      if (siText && siBtn) {
+        if (state.shellInitEnabled) {
+          siText.innerHTML = '<strong>已开启原生命令自动纳管：</strong>新终端直接输入 <code>agy</code> / <code>codex</code> / <code>claude</code> 即自动受管（无需 <code>-wrap</code>）；仅接管老的未纳管窗口时自动保留 <code>-wrap</code>。';
+          siBtn.style.display = "none";
+        } else {
+          siText.innerHTML = '<strong>提示：</strong>尚未开启 <code>shell-init</code> 自动纳管，新机请点右侧按钮一键开启，开启后直接输入 <code>agy</code> / <code>codex</code> / <code>claude</code> 即可受管。';
+          siBtn.style.display = "";
+        }
+      }
       if (openWebBtn) {
         const wa = state.webAccess || {};
         const port = wa.active_port || wa.port || 19527;
@@ -7692,6 +7712,7 @@
         state.appName = data.app_name || "ShellKeep";
         state.version = data.version || "";
         state.repoUrl = data.repo_url || "https://github.com/shellkeep/shellkeep";
+        state.shellInitEnabled = Boolean(data.shell_init_enabled);
         state.agyVersion = data.agy_version || "unknown";
         state.busy = Boolean(data.busy);
         state.anySkipPermsActive = Boolean(data.any_skip_perms_active);
@@ -8197,6 +8218,19 @@
           await fetchStatus(false);
         } catch (err) {
           showToast(err.message || "保存自动刷新周期失败");
+        }
+      });
+    }
+
+    const enableShellInitBtnEl = document.getElementById("enableShellInitBtn");
+    if (enableShellInitBtnEl) {
+      enableShellInitBtnEl.addEventListener("click", async () => {
+        try {
+          const res = await apiFetch("/api/shell-init/enable", "POST", {});
+          showToast(res.message || "已启用原生命令自动纳管");
+          await fetchStatus(false);
+        } catch (err) {
+          showToast(err.message || "启用失败");
         }
       });
     }
