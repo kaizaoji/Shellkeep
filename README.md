@@ -6,6 +6,8 @@
 
 `ShellKeep`（v0.2.0）是一个轻量、零外部依赖（仅使用 Python 3.11+ 标准库）的跨终端会话托管与无缝切号工具，现已支持 **Antigravity (`agy`)、Codex (`codex`)、Claude Code (`claude`)、GitHub Copilot、Kimi、DeepSeek** 六大平台。当你同时开着多个终端（macOS Terminal、iTerm2、Ghostty、Warp、tmux 等）时，切号或升级无需手动退出再抄写会话 ID 恢复。
 
+> **运行前提**：当前面向 **macOS**（依赖 macOS Keychain 加密存储槽位与终端窗口定位）；**Magpie 为可选组件**，不安装亦可完整使用独立模式与 API Key 槽位。
+
 ## 核心特性
 
 - **多平台统一管理**：支持 Antigravity、Codex、Claude Code、GitHub Copilot、Kimi、DeepSeek；平台栏按账号自动显隐并支持单排折叠。

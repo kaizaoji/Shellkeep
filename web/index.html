@@ -4342,13 +4342,6 @@
           <span class="nav-count-dot" id="navLogCount">0</span>
         </button>
       </nav>
-
-      <div class="topbar-right">
-        <button type="button" class="status-pill clickable" id="topStatusPill" title="点击查看受管终端与野生进程拦截状态">
-          <span class="status-dot" id="topStatusDot"></span>
-          <span id="topStatusText">连接中…</span>
-        </button>
-      </div>
     </header>
 
     <!-- ============ 鉴权 / 连接异常提示条 ============ -->
@@ -4478,7 +4471,10 @@
           </div>
 
           <div class="section-head" style="margin-top: 1px; margin-bottom:0;">
-            <span class="section-title" id="terminalCountTitle">受管终端 (0/0)</span>
+            <div style="display:flex; align-items:center; gap:7px; min-width:0;">
+              <span class="section-title" id="terminalCountTitle">受管终端 (0/0)</span>
+              <button type="button" class="pill-btn amber-cta xs" id="termWildBadge" style="display:none; padding:2px 8px; font-size:10.5px;" title="点击查看当前未纳管窗口与接管命令"></button>
+            </div>
             <div class="term-toolbar-groups">
               <div class="term-seg-group" role="group" aria-label="终端工具">
                 <button type="button" class="term-seg-btn icon-only" id="refreshTermsBtn" title="立即重新扫描本机受管终端与野生 agy 进程" aria-label="刷新终端列表"><svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg></button>
@@ -5227,7 +5223,7 @@
         <button type="button" class="icon-btn" id="closeSnapshotModal" aria-label="关闭"><svg class="ui-icon md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>
       </div>
       <div style="font-size:11.5px; color:var(--text-secondary); margin-bottom:8px;">
-        路径：<code id="snapshotPathLabel">~/.local/state/agy-keep/last_snapshot.txt</code> · 仅保存会话 UUID、工作目录与恢复命令
+        路径：<code id="snapshotPathLabel">~/.local/state/agy-switch/last_snapshot.txt</code> · 仅保存会话 UUID、工作目录与恢复命令
       </div>
       <pre class="snapshot-pre glass-scroll" id="snapshotContentPre"></pre>
       <div class="modal-foot">
@@ -5640,7 +5636,7 @@
       instances: [],
       unmanaged: [],
       switchState: { state: "idle", generation: 0 },
-      snapshotPath: "~/.local/state/agy-keep/last_snapshot.txt",
+      snapshotPath: "~/.local/state/agy-switch/last_snapshot.txt",
       lastSnapshotContent: "",
       defaultPresetId: "preserve-original",
       switchPolicy: {
@@ -6197,8 +6193,18 @@
     }
 
     function updateNavBadges() {
-      document.getElementById("navAccountCount").textContent = String(state.accounts.length);
-      document.getElementById("navLogCount").textContent = String(state.logs.length);
+      const expiredCnt = state.accounts.filter(a => a && a.sign_in_expired).length;
+      const accDot = document.getElementById("navAccountCount");
+      if (accDot) {
+        accDot.textContent = expiredCnt > 0 ? `!${expiredCnt}` : String(state.accounts.length);
+        accDot.style.display = state.accounts.length > 0 ? "" : "none";
+      }
+      const errLogs = state.logs.filter(l => l && (l.level === "error" || l.level === "warn")).length;
+      const logDot = document.getElementById("navLogCount");
+      if (logDot) {
+        logDot.textContent = String(errLogs || state.logs.length);
+        logDot.style.display = state.logs.length > 0 ? "" : "none";
+      }
     }
 
     // ========= 6. 自定义浅色毛玻璃下拉组件 (.glass-select) =========
@@ -6404,6 +6410,8 @@
       document.querySelectorAll(".view-panel").forEach(panel => {
         panel.classList.toggle("active", panel.id === "view-" + actualView);
       });
+      renderActiveViewOnly();
+      applyLanguageDom();
     }
 
     // ========= 8. 渲染 ① 总览工作台 =========
@@ -6704,26 +6712,20 @@
       const newTermBtn = document.getElementById("openNewTermBtn");
       if (newTermBtn) newTermBtn.title = `新建并纳管 ${curWrapCmd} 终端`;
 
-      const topPill = document.getElementById("topStatusPill");
-      const topDot = document.getElementById("topStatusDot");
       const curAg = state.activeAgent || "agy";
       const curAgInfo = state.agents && state.agents[curAg];
       const curWildCount = curAgInfo && typeof curAgInfo.unmanaged_count === "number"
         ? curAgInfo.unmanaged_count
         : state.unmanaged.filter(u => (u.agent || "agy") === curAg).length;
-      topPill.classList.toggle("has-wild", curWildCount > 0);
-      topPill.classList.toggle("has-other-wild", curWildCount === 0 && wildCount > 0);
-      topDot.classList.remove("paused", "danger");
-      if (curWildCount > 0) {
-        topDot.classList.add("paused");
-        document.getElementById("topStatusText").textContent = `${state.instances.length} 受管 · 当前 ${curWildCount} 未纳管`;
-      } else if (wildCount > 0) {
-        document.getElementById("topStatusText").textContent = `${state.instances.length} 受管 · ${wildCount} 其他未纳管`;
-      } else if (pausedCount > 0) {
-        topDot.classList.add("paused");
-        document.getElementById("topStatusText").textContent = `${runningCount} 运行 · ${pausedCount} 暂停`;
-      } else {
-        document.getElementById("topStatusText").textContent = `${state.instances.length} 受管 · 0 未纳管`;
+      const wildBadge = document.getElementById("termWildBadge");
+      if (wildBadge) {
+        if (curWildCount > 0) {
+          wildBadge.style.display = "inline-flex";
+          wildBadge.textContent = `${curWildCount} 未纳管`;
+          wildBadge.title = `当前 ${curAgShort} 检测到 ${curWildCount} 个未纳管窗口，点击查看或复制接管命令`;
+        } else {
+          wildBadge.style.display = "none";
+        }
       }
 
       // 若正在行内编辑备注，跳过重绘终端列表，防止打断用户输入
@@ -7465,13 +7467,19 @@
       }
     }
 
+    function renderActiveViewOnly() {
+      const v = state.activeView || "dashboard";
+      if (v === "dashboard") renderDashboard();
+      else if (v === "accounts") renderManageAccounts();
+      else if (v === "presets") {
+        if (state.presetsSubTab === "commands") renderCommandLibrary();
+        else renderPresets();
+      } else if (v === "logs") renderLogs();
+    }
+
     function renderAll() {
       renderFooterEngine();
-      renderDashboard();
-      renderManageAccounts();
-      renderPresets();
-      renderCommandLibrary();
-      renderLogs();
+      renderActiveViewOnly();
       updateNavBadges();
       if (document.getElementById("wildProcessModal").classList.contains("open")) {
         renderWildProcessModal();
@@ -7551,13 +7559,30 @@
       return true;
     }
 
+    let lastStatusEtag = "";
     async function fetchStatus(forceAccounts = false, bypassBusy = false, forceProcs = false) {
       if (isFetchingStatus && !forceAccounts && !bypassBusy && !forceProcs) return;
       const mySeq = ++statusFetchSeq;
       isFetchingStatus = true;
       try {
         const qs = forceAccounts ? `?force=1&agent=${encodeURIComponent(state.activeAgent || "agy")}` : (forceProcs ? "?force_procs=1" : "");
-        const data = await apiFetch(`/api/status${qs}`);
+        const useEtag = !forceAccounts && !forceProcs && !bypassBusy && Boolean(lastStatusEtag);
+        const headers = { "X-AgyKeep-Token": authToken };
+        if (useEtag) headers["If-None-Match"] = lastStatusEtag;
+        const resp = await fetch(`/api/status${qs}`, { method: "GET", headers });
+        if (resp.status === 304) {
+          setAuthError("");
+          return;
+        }
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          const err = new Error(data.error || `请求失败 (${resp.status})`);
+          err.status = resp.status;
+          err.data = data;
+          throw err;
+        }
+        const nextEtag = resp.headers.get("ETag") || "";
+        if (nextEtag && !forceAccounts && !forceProcs) lastStatusEtag = nextEtag;
         if (mySeq !== statusFetchSeq) return; // 丢弃已被更新请求超越的旧轮询响应，防止删除/修改回弹
         setAuthError("");
         state.loaded = true;
@@ -8626,7 +8651,8 @@
       document.getElementById("wildProcessModal").classList.add("open");
     }
 
-    document.getElementById("topStatusPill").addEventListener("click", () => openWildProcessModal());
+    const termWildBadgeEl = document.getElementById("termWildBadge");
+    if (termWildBadgeEl) termWildBadgeEl.addEventListener("click", () => openWildProcessModal());
     document.getElementById("closeWildModal").addEventListener("click", () => document.getElementById("wildProcessModal").classList.remove("open"));
     document.getElementById("doneWildModalBtn").addEventListener("click", () => document.getElementById("wildProcessModal").classList.remove("open"));
     document.getElementById("wildProcessModal").addEventListener("click", e => {

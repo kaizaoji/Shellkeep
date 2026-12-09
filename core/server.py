@@ -629,7 +629,7 @@ class AgyKeepStateService:
         cached_map = self._cached_accounts_by_agent
         errors_map = dict(self._cached_errors_by_agent or {})
 
-        # 进程快照 3s SWR 缓存：多端共享同一份内存结果
+        # 进程快照 8s SWR 缓存：大幅降低后台 ps/lsof 空转 CPU，切号/暂停前仍走实时 force_procs
         if force_accounts or force_procs:
             instances, unmanaged = self._refresh_procs_sync()
         elif self._cached_instances is None or self._cached_unmanaged is None:
@@ -639,7 +639,7 @@ class AgyKeepStateService:
         else:
             instances = self._cached_instances
             unmanaged = self._cached_unmanaged
-            if now - self._cached_procs_at >= 3.0:
+            if now - self._cached_procs_at >= 8.0:
                 self._trigger_procs_refresh_async()
 
         enriched_instances: list[dict[str, Any]] = []
@@ -748,6 +748,7 @@ class AgyKeepStateService:
             "app_name": APP_NAME,
             "version": __version__,
             "repo_url": REPO_URL,
+            "state_dir": str(engine.STATE_ROOT),
             "agy_version": self._agy_version,
             "active_agent": req_agent,
             "agents": agents_summary,
@@ -1570,14 +1571,31 @@ def create_http_server(
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-        def _send_json(self, status: int, data: dict[str, Any]) -> None:
-            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        def _send_json(self, status: int, data: dict[str, Any], *, enable_etag: bool = False) -> None:
+            raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            etag = ""
+            if enable_etag and status == 200:
+                import hashlib
+                etag = '"' + hashlib.sha1(raw).hexdigest()[:16] + '"'
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    return
+            use_gzip = len(raw) >= 2048 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+            body = gzip.compress(raw, compresslevel=4) if use_gzip else raw
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
+            if etag:
+                self.send_header("ETag", etag)
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache" if etag else "no-store")
             self.end_headers()
-            self.wfile.write(raw)
+            self.wfile.write(body)
 
         def _check_auth(self) -> bool:
             provided = self.headers.get("X-AgyKeep-Token", "")
@@ -1632,7 +1650,7 @@ def create_http_server(
                 # 页面据此隐藏局域网访问时用不了的按钮（打开终端、升级 agy），不用点了才报错
                 status_payload["client_is_local"] = is_loopback_client(str(self.client_address[0]))
                 status_payload["ui_version"] = web_ui_version()
-                self._send_json(200, status_payload)
+                self._send_json(200, status_payload, enable_etag=(not force and not force_procs))
                 return
 
             if path == "/api/progress":

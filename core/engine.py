@@ -462,11 +462,44 @@ def _detect_pid_cwd_cached(pid: int | None, ttl: float = 30.0) -> str:
     return cwd
 
 
+_ADOPT_STRIP_FLAGS = frozenset({
+    "--append-system-prompt",
+    "--append-system-prompt-file",
+    "--system-prompt",
+    "--system-prompt-file",
+    "--settings",
+    "--setting-sources",
+})
+
+
+def _compact_adopt_argv(argv: list[str]) -> list[str]:
+    """剥离冗长的宿主注入参数（如几 KB 的 system prompt 或网关 config），保留干净可复用的接管参数。"""
+    cleaned: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in _ADOPT_STRIP_FLAGS:
+            idx += 2
+            continue
+        if any(arg.startswith(f"{f}=") for f in _ADOPT_STRIP_FLAGS):
+            idx += 1
+            continue
+        if arg == "-c" and idx + 1 < len(argv) and len(argv[idx + 1]) > 120:
+            idx += 2
+            continue
+        if len(arg) > 200:
+            idx += 1
+            continue
+        cleaned.append(arg)
+        idx += 1
+    return cleaned
+
+
 def get_unmanaged_processes(
     instances: list[dict[str, Any]] | None = None,
     agent: str | None = None,
 ) -> list[dict[str, Any]]:
-    """检测未通过 wrap 启动的野生 CLI 进程（agent=None 扫描三端，指定 agent 仅扫描该 CLI）。"""
+    """检测未通过 wrap 启动的野生 CLI 进程（agent=None 扫描多端，指定 agent 仅扫描该 CLI）。"""
     if instances is None:
         instances = load_live_instances(cleanup_stale=True, agent=agent)
     managed_child_pids = {int(inst["child_pid"]) for inst in instances if inst.get("child_pid")}
@@ -478,10 +511,11 @@ def get_unmanaged_processes(
         ag = normalize_agent_id(p.get("agent") or agent or "agy")
         adapter = get_adapter(ag)
         item["agent"] = ag
+        raw_args_str = str(p.get("args") or "")
         try:
-            raw_parts = shlex.split(p.get("args") or adapter.bin_name) if p.get("args") else [adapter.bin_name]
+            raw_parts = shlex.split(raw_args_str or adapter.bin_name) if raw_args_str else [adapter.bin_name]
         except ValueError:
-            raw_parts = (p.get("args") or adapter.bin_name).split()
+            raw_parts = (raw_args_str or adapter.bin_name).split()
         extra_args = raw_parts[1:] if len(raw_parts) > 1 else []
         cwd = _detect_pid_cwd_cached(p["pid"])
         cid = _detect_cid_cached(p["pid"], extra_args, agent=ag, cwd=cwd)
@@ -489,12 +523,20 @@ def get_unmanaged_processes(
         item["cwd"] = cwd
         item["project"] = Path(cwd).name if cwd else ""
         item["app"] = detect_terminal_app(p["pid"])
+        # 截断超长 args 摘要，防止数十 KB 的 system prompt 拖垮 /api/status 内存与网络传输
+        if len(raw_args_str) > 200:
+            item["args"] = raw_args_str[:197] + "..."
+        compact_extra = _compact_adopt_argv(extra_args)
         rebuilt = (
-            rebuild_resume_argv(extra_args, cid)
+            rebuild_resume_argv(compact_extra, cid)
             if ag == "agy"
-            else adapter.rebuild_resume_argv(extra_args, cid)
+            else adapter.rebuild_resume_argv(compact_extra, cid)
         )
-        item["adopt_command"] = " ".join([adapter.wrap_cmd, *(shlex.quote(a) for a in rebuilt)])
+        adopt_cmd = " ".join([adapter.wrap_cmd, *(shlex.quote(a) for a in rebuilt)])
+        if len(adopt_cmd) > 260:
+            minimal = adapter.rebuild_resume_argv([], cid) if ag != "agy" else rebuild_resume_argv([], cid)
+            adopt_cmd = " ".join([adapter.wrap_cmd, *(shlex.quote(a) for a in minimal)])
+        item["adopt_command"] = adopt_cmd
         unmanaged.append(item)
     return unmanaged
 
@@ -810,7 +852,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                         )
                         sys.stderr.flush()
                     break
-                time.sleep(0.15)
+                time.sleep(0.45)
 
             restore_terminal_attrs(saved_tty_attrs)
 
