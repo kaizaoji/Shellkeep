@@ -1394,8 +1394,10 @@ class AgyKeepStateService:
                     return 0.0
             return 0.0
 
-        # 仅挑选启用且未过期的账号，优先活跃账号，其次最久未更新的单个账号
-        candidates: list[tuple[int, float, str]] = []
+        # 仅挑选启用且未过期的账号：
+        # 1) 优先处理 5h/7d 已耗尽且刚过重置时间（resetsAt + 20s）的账号，及时将其拉回备选切号池；
+        # 2) 其次按周期挑 1 个最久未更新的活跃/备选账号。全局仍严格遵守 45~90s 错峰串行防风控。
+        candidates: list[tuple[int, float, str, bool]] = []
         for acc in enriched_accounts:
             user = str(acc.get("user") or "").strip()
             if not user or not acc.get("enabled", True) or acc.get("sign_in_expired"):
@@ -1404,16 +1406,30 @@ class AgyKeepStateService:
             user_key = f"{agent}:{user}"
             last_auto = self._auto_quota_user_last_at.get(user_key, 0.0)
             latest_ts = max(read_ts, last_auto)
-            # 距上次更新未满周期则跳过（避免重复刷新）
-            if latest_ts > 0 and (now - latest_ts) < base_interval:
+
+            reset_due = False
+            for win in (acc.get("windows") or []):
+                rem = win.get("remaining")
+                resets_raw = win.get("resetsAt") or win.get("resets_at")
+                if isinstance(rem, (int, float)) and rem <= 5.0 and isinstance(resets_raw, str) and resets_raw:
+                    try:
+                        resets_ts = datetime.fromisoformat(resets_raw.replace("Z", "+00:00")).timestamp()
+                        if now >= resets_ts + 20.0 and latest_ts < resets_ts:
+                            reset_due = True
+                            break
+                    except Exception:
+                        pass
+
+            if not reset_due and latest_ts > 0 and (now - latest_ts) < base_interval:
                 continue
-            priority_rank = 0 if acc.get("active") else 1
-            candidates.append((priority_rank, latest_ts, user))
+            priority_rank = -1 if reset_due else (0 if acc.get("active") else 1)
+            candidates.append((priority_rank, latest_ts, user, reset_due))
 
         if not candidates:
             return
         candidates.sort(key=lambda item: (item[0], item[1]))
         target_user = candidates[0][2]
+        is_reset_refresh = candidates[0][3]
         target_key = f"{agent}:{target_user}"
 
         with self._auto_quota_lock:
@@ -1432,12 +1448,13 @@ class AgyKeepStateService:
             try:
                 ok, msg = provider.refresh_quota(agent=agent, user=target_user)
                 ms = int((time.time() - t0) * 1000)
+                title_prefix = f"到点重置自动刷新 {agent.upper()} 额度" if is_reset_refresh else f"自动错峰刷新 {agent.upper()} 额度"
                 if ok:
                     self._invalidate_accounts_cache(drop_data=False)
                     self._trigger_accounts_refresh_async()
-                    self._add_log("account", "info", f"自动错峰刷新 {agent.upper()} 额度", f"账号 {target_user} 额度已更新", duration_ms=ms)
+                    self._add_log("account", "ok" if is_reset_refresh else "info", title_prefix, f"账号 {target_user} 额度已更新，可参与备选切号", duration_ms=ms)
                 else:
-                    self._add_log("account", "warn", f"自动刷新 {agent.upper()} 额度失败", f"账号 {target_user}：{msg}", duration_ms=ms)
+                    self._add_log("account", "warn", f"{title_prefix}失败", f"账号 {target_user}：{msg}", duration_ms=ms)
             except Exception as exc:
                 self._add_log("account", "warn", f"自动刷新 {agent.upper()} 额度异常", f"账号 {target_user}：{exc}")
             finally:

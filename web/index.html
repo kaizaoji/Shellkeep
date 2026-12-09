@@ -4705,10 +4705,10 @@
             </div>
             <div style="display:flex; align-items:center; gap:4px; flex-shrink:0;">
               <button type="button" class="pill-btn neutral xs" id="dashRefreshAllBtn" title="重新读取当前池全部账号的模型额度（约 10 秒，30 秒冷却）" aria-label="刷新全部模型额度"><svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg></button>
-              <button type="button" class="pill-btn neutral xs" id="dashToggleEmailsBtn" data-toggle-all-emails="1" title="一键显示或隐藏全部账号邮箱"></button>
+              <button type="button" class="pill-btn neutral xs" id="dashToggleEmailsBtn" data-toggle-all-emails="1" data-icon-only="1" title="显示账号邮箱" aria-label="显示或隐藏账号邮箱"></button>
               <div class="mini-seg" id="dashAccViewSeg" role="group" aria-label="账号池视图模式">
-                <button type="button" class="mini-seg-btn active" data-dash-mode="detailed">详细</button>
-                <button type="button" class="mini-seg-btn" data-dash-mode="compact">紧凑</button>
+                <button type="button" class="mini-seg-btn active" data-dash-mode="detailed" title="详细视图" aria-label="详细视图" style="padding:2px 6px;"><svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="1.5"></rect><rect x="3" y="14" width="18" height="6" rx="1.5"></rect></svg></button>
+                <button type="button" class="mini-seg-btn" data-dash-mode="compact" title="紧凑视图" aria-label="紧凑视图" style="padding:2px 6px;"><svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"></line><line x1="4" y1="12" x2="20" y2="12"></line><line x1="4" y1="18" x2="20" y2="18"></line></svg></button>
               </div>
               <button type="button" class="pill-btn neutral xs" id="dashManageAccBtn"><span>管理</span><svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"></path><path d="M7 7h10v10"></path></svg></button>
             </div>
@@ -6182,8 +6182,15 @@
       const html = state.showAllEmails
         ? `${icon("eyeOff", "xs")}<span>隐藏账号</span>`
         : `${icon("eye", "xs")}<span>显示账号</span>`;
+      const iconOnlyHtml = state.showAllEmails ? icon("eyeOff", "xs") : icon("eye", "xs");
+      const iconOnlyTitle = state.showAllEmails ? "隐藏账号邮箱" : "显示账号邮箱";
       document.querySelectorAll("[data-toggle-all-emails]").forEach(btn => {
-        btn.innerHTML = html;
+        if (btn.dataset.iconOnly === "1") {
+          btn.innerHTML = iconOnlyHtml;
+          btn.title = iconOnlyTitle;
+        } else {
+          btn.innerHTML = html;
+        }
       });
     }
 
