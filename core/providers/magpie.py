@@ -190,7 +190,10 @@ class MagpieProvider(AccountProvider):
         _record_fresh_cards(ag, cards)
         errors = [str(c.get("error")) for c in cards if isinstance(c, dict) and c.get("error")]
         if errors:
-            return False, f"部分账号额度读取失败：{errors[0][:120]}"
+            raw_err = errors[0]
+            if "not eligible for Antigravity" in raw_err or "Eligibility" in raw_err:
+                return False, "该新 AGY 账号尚未完成 Google 首次资格验证：切入后在终端打开验证链接完成认证，再点「重启」即可恢复额度读取。"
+            return False, f"部分账号额度读取失败：{raw_err[:160]}"
         return True, "已刷新"
 
     def switch_account(self, target: str, agent: str = "agy") -> tuple[bool, str]:

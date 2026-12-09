@@ -353,10 +353,19 @@ class AgyKeepStateService:
             "duration_ms": duration_ms,
             "steps": steps or [],
         }
+        if not hasattr(self, "_logs_lock") or not hasattr(self, "_logs"):
+            return
         with self._logs_lock:
             self._logs.append(entry)
-            if len(self._logs) > 60:
-                self._logs = self._logs[-60:]
+            if len(self._logs) > 200:
+                self._logs = self._logs[-200:]
+
+    def clear_logs(self) -> tuple[int, dict[str, Any]]:
+        if not hasattr(self, "_logs_lock") or not hasattr(self, "_logs"):
+            return
+        with self._logs_lock:
+            self._logs.clear()
+        return 200, {"ok": True, "message": "已清空运行日志"}
 
     def _select_recommended_account(
         self,
@@ -1383,13 +1392,18 @@ class AgyKeepStateService:
             self._auto_quota_next_allowed_at = now + stagger_sec
 
         def _bg() -> None:
+            t0 = time.time()
             try:
-                ok, _msg = provider.refresh_quota(agent=agent, user=target_user)
+                ok, msg = provider.refresh_quota(agent=agent, user=target_user)
+                ms = int((time.time() - t0) * 1000)
                 if ok:
                     self._invalidate_accounts_cache(drop_data=False)
                     self._trigger_accounts_refresh_async()
-            except Exception:
-                pass
+                    self._add_log("account", "info", f"自动错峰刷新 {agent.upper()} 额度", f"账号 {target_user} 额度已更新", duration_ms=ms)
+                else:
+                    self._add_log("account", "warn", f"自动刷新 {agent.upper()} 额度失败", f"账号 {target_user}：{msg}", duration_ms=ms)
+            except Exception as exc:
+                self._add_log("account", "warn", f"自动刷新 {agent.upper()} 额度异常", f"账号 {target_user}：{exc}")
             finally:
                 with self._auto_quota_lock:
                     self._auto_quota_running = False
@@ -1844,6 +1858,8 @@ class AgyKeepStateService:
                     detail = f"已前置 {candidate}（{project or safe_tty}）"
                     break
 
+        if focused:
+            self._add_log("terminal", "info", "定位终端窗口", detail)
         return 200, {
             "ok": True,
             "focused": focused,
@@ -2096,12 +2112,19 @@ class AgyKeepStateService:
 
         def _worker() -> None:
             import random
+            t_start = time.time()
+            ok_cnt = 0
+            fail_msgs: list[str] = []
             try:
                 for idx, user in enumerate(users):
                     try:
-                        provider.refresh_quota(ag, user)
-                    except Exception:
-                        pass
+                        ok_u, msg_u = provider.refresh_quota(ag, user)
+                        if ok_u:
+                            ok_cnt += 1
+                        else:
+                            fail_msgs.append(f"{user}：{msg_u}")
+                    except Exception as exc:
+                        fail_msgs.append(f"{user}：{exc}")
                     self._invalidate_accounts_cache(drop_data=False)
                     self._refresh_accounts_sync(cfg)
                     with self._manual_refresh_lock:
@@ -2109,6 +2132,23 @@ class AgyKeepStateService:
                     if idx < len(users) - 1:
                         time.sleep(random.uniform(3.0, 6.0))
             finally:
+                ms = int((time.time() - t_start) * 1000)
+                if fail_msgs:
+                    self._add_log(
+                        "account",
+                        "warn",
+                        f"{ag.upper()} 错峰刷新完成（成功 {ok_cnt}/{len(users)}）",
+                        "；".join(fail_msgs[:3]),
+                        duration_ms=ms,
+                    )
+                else:
+                    self._add_log(
+                        "account",
+                        "ok",
+                        f"{ag.upper()} 错峰刷新全部完成",
+                        f"已逐个刷新 {ok_cnt} 个账号的最新额度",
+                        duration_ms=ms,
+                    )
                 with self._manual_refresh_lock:
                     self._manual_refresh_state["active"] = False
                     self._last_manual_refresh_at = time.time()
@@ -2142,12 +2182,17 @@ class AgyKeepStateService:
             return 429, {"ok": False, "error": f"刚刷新过，请 {wait} 秒后再试", "cooldown_left": wait}
         prev_at = self._quota_refresh_at.get(key)
         self._quota_refresh_at[key] = now
+        t0 = time.time()
         ok, msg = provider.refresh_quota(ag, user)
+        ms = int((time.time() - t0) * 1000)
         if not ok:
             if prev_at is None:
                 self._quota_refresh_at.pop(key, None)
             else:
                 self._quota_refresh_at[key] = prev_at
+            self._add_log("account", "error", f"刷新 {ag.upper()} 账号额度失败", f"{user}：{msg}", duration_ms=ms)
+        else:
+            self._add_log("account", "ok", f"刷新 {ag.upper()} 账号额度", f"已更新 {user} 的实时额度", duration_ms=ms)
         self._invalidate_accounts_cache()
         self._refresh_accounts_sync(cfg)
         return (200 if ok else 502), ({"ok": True, "message": msg} if ok else {"ok": False, "error": msg})
@@ -2416,6 +2461,10 @@ def create_http_server(
                 return
             if path == "/api/app/download-update":
                 code, res = service.download_app_update(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/logs/clear":
+                code, res = service.clear_logs()
                 self._send_json(code, res)
                 return
             if path == "/api/accounts/add":

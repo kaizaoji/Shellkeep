@@ -4618,7 +4618,7 @@
             <circle cx="12" cy="12" r="9"></circle>
             <polyline points="12 7 12 12 15.5 14"></polyline>
           </svg>
-          <span>恢复日志</span>
+          <span>运行日志</span>
           <span class="nav-count-dot" id="navLogCount">0</span>
         </button>
       </nav>
@@ -4994,9 +4994,11 @@
           <button type="button" class="filter-pill" data-level="warn">告警</button>
         </div>
         <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+          <input type="search" class="search-input" id="logSearchInput" placeholder="搜索日志内容或账号…" style="width:170px;" />
           <button type="button" class="pill-btn neutral sm" id="logsToggleEmailsBtn" data-toggle-all-emails="1" title="一键显示或隐藏日志里的账号邮箱"></button>
           <button type="button" class="pill-btn neutral sm" id="copyLogsBtn"><svg class="ui-icon sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg><span>复制日志</span></button>
           <button type="button" class="pill-btn neutral sm" id="exportLogsBtn"><svg class="ui-icon sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg><span>导出 TXT</span></button>
+          <button type="button" class="pill-btn neutral sm" id="clearLogsBtn" title="清空当前全部运行日志"><span>清空</span></button>
         </div>
       </div>
 
@@ -7810,10 +7812,18 @@
 
     function renderLogs() {
       const container = document.getElementById("logCardsList");
+      const q = String(state.logSearch || "").trim().toLowerCase();
       const filtered = state.logs.filter(l => {
-        if (state.logFilter === "all") return true;
-        if (state.logFilter === "warn") return l.level === "warn" || l.level === "error";
-        return l.category === state.logFilter;
+        if (state.logFilter === "warn") {
+          if (l.level !== "warn" && l.level !== "error") return false;
+        } else if (state.logFilter !== "all" && l.category !== state.logFilter) {
+          return false;
+        }
+        if (q) {
+          const hay = `${l.title || ""} ${l.summary || ""} ${l.time || ""}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
       });
 
       if (!filtered.length) {
@@ -9917,6 +9927,28 @@
       document.querySelectorAll("#logLevelFilters .filter-pill").forEach(p => p.classList.toggle("active", p === btn));
       renderLogs();
     });
+
+    const logSearchEl = document.getElementById("logSearchInput");
+    if (logSearchEl) {
+      logSearchEl.addEventListener("input", (e) => {
+        state.logSearch = e.target.value || "";
+        renderLogs();
+      });
+    }
+    const clearLogsBtnEl = document.getElementById("clearLogsBtn");
+    if (clearLogsBtnEl) {
+      clearLogsBtnEl.addEventListener("click", async () => {
+        try {
+          const res = await apiFetch("/api/logs/clear", "POST", {});
+          state.logs = [];
+          renderLogs();
+          updateNavBadges();
+          showToast(res.message || "已清空运行日志");
+        } catch (err) {
+          showToast((err && err.message) || "清空日志失败");
+        }
+      });
+    }
 
     function serializeLogsText() {
       return state.logs.map(l => {
