@@ -7131,16 +7131,16 @@
                   const resetCompact = win.resetsAt ? formatResetIso(win.resetsAt, true) : "";
                   const fullTip = `${inferWindowLabel(win)}：剩 ${rem}%（已用 ${used}%）· ${resetFull}`;
                   return `
-                    <div class="quota-row" title="${escapeHtml(fullTip)}">
-                      <div class="quota-line" style="gap:7px;">
-                        <span class="quota-label" style="min-width:22px;">${escapeHtml(inferWindowLabel(win))}</span>
-                        <div class="quota-track-wrap">
-                          <div class="quota-track">
-                            <div class="quota-fill ${barState}" style="width:${fillWidth}%"></div>
-                          </div>
+                    <div class="quota-row" style="gap:4px;" title="${escapeHtml(fullTip)}">
+                      <div style="display:flex; align-items:baseline; justify-content:space-between; gap:8px;">
+                        <div style="display:flex; align-items:baseline; gap:5px; min-width:0;">
+                          <span class="quota-label" style="min-width:auto; font-weight:700; color:var(--text-primary);">${escapeHtml(inferWindowLabel(win))}</span>
+                          ${resetCompact ? `<span style="font-size:10.5px; color:${rem === 0 ? "var(--red)" : "var(--text-muted)"}; font-family:var(--font-mono); white-space:nowrap;">· ${escapeHtml(resetCompact)}</span>` : ""}
                         </div>
-                        <span class="quota-pct ${barState}" style="min-width:34px;">${rem}%</span>
-                        ${resetCompact ? `<span style="font-size:10px; color:${rem === 0 ? "var(--red)" : "var(--text-muted)"}; font-family:var(--font-mono); white-space:nowrap; flex-shrink:0;">${escapeHtml(resetCompact)}</span>` : ""}
+                        <span class="quota-pct ${barState}" style="min-width:auto; font-size:11.5px;">${rem}%</span>
+                      </div>
+                      <div class="quota-track" style="height:5.5px;">
+                        <div class="quota-fill ${barState}" style="width:${fillWidth}%"></div>
                       </div>
                     </div>
                   `;
