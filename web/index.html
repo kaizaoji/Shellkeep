@@ -5228,8 +5228,12 @@
               </div>
             </div>
 
-            <div class="strategy-foot-note">
-              <span style="font-size:11px; color:var(--text-muted);">安全保护：切号前自动检测未纳管野生进程（发现则拦截跳过）；自动切号内置 5 分钟冷却与防乒乓保护。</span>
+            <div class="strategy-foot-note" style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+              <label class="switch-wrap" title="切号完成后，仅对切号前正在「生成中」的 AGY 终端通过官方 -i 参数自动续跑并唤醒被中断的子智能体；闲置终端静默恢复不耗额度">
+                <input type="checkbox" class="switch-input" id="policyAutoContinueToggle" checked />
+                <span style="font-size:11.5px; font-weight:600; color:var(--text-primary);">切号后自动续跑中断任务与子智能体</span>
+              </label>
+              <span style="font-size:11px; color:var(--text-muted);">防风控：活跃号正常 10 分钟 / 低余量 5 分钟巡检，闲置号 15~30 分钟错峰，切号冷却 5 分钟。</span>
             </div>
           </div>
         </div>
@@ -7890,6 +7894,10 @@
       if (autoToggle) {
         autoToggle.checked = autoOn;
       }
+      const autoContinueToggle = document.getElementById("policyAutoContinueToggle");
+      if (autoContinueToggle) {
+        autoContinueToggle.checked = state.switchPolicy.auto_continue_interrupted !== false;
+      }
       const qRefreshHost = document.getElementById("quotaAutoRefreshSelectHost");
       if (qRefreshHost) {
         const curMin = Number(state.switchPolicy.quota_auto_refresh_minutes ?? 30);
@@ -9070,6 +9078,16 @@
     document.getElementById("policyAutoSwitchToggle").addEventListener("change", (e) => {
       setAutoSwitchEnabled(e.target.checked);
     });
+    const policyAutoContinueEl = document.getElementById("policyAutoContinueToggle");
+    if (policyAutoContinueEl) {
+      policyAutoContinueEl.addEventListener("change", (e) => {
+        const on = Boolean(e.target.checked);
+        patchConfig(
+          { switch_policy: { auto_continue_interrupted: on } },
+          on ? "已开启：切号后自动续跑「生成中」终端及子智能体" : "已关闭：切号后仅恢复会话历史，不自动发送续跑指令"
+        );
+      });
+    }
     document.getElementById("dashAutoSwitchToggle").addEventListener("change", (e) => {
       setAutoSwitchEnabled(e.target.checked);
     });

@@ -830,6 +830,11 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     )
                     if detected:
                         last_conversation_id = detected
+                    was_generating = (
+                        adapter.agent_id == "agy"
+                        and bool(last_conversation_id)
+                        and adapter.detect_activity(last_conversation_id, active_window_sec=12.0) == "generating"
+                    )
                     update_instance("pausing", child.pid, last_conversation_id)
 
                     try:
@@ -905,6 +910,14 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     effective_preset,
                     agent=adapter.agent_id,
                 )
+                auto_continue = bool((cfg.get("switch_policy") or {}).get("auto_continue_interrupted", True))
+                if adapter.agent_id == "agy" and was_generating and auto_continue and last_conversation_id:
+                    # 仅对切号前正在「生成中」的 AGY 终端注入一次性 -i 续跑提示，唤醒被重启中断的子智能体
+                    current_argv = [
+                        *current_argv,
+                        "-i",
+                        "账号已切换完成，请检查中断前正在执行的任务以及所有子智能体（subagents / swarm）状态，自动唤醒未完成的子智能体并继续完成之前未结束的任务。",
+                    ]
             except Exception:
                 current_argv = (
                     rebuild_resume_argv(current_argv, last_conversation_id)

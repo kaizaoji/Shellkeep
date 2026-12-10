@@ -924,6 +924,8 @@ class AgyKeepStateService:
                     cfg["switch_policy"]["quota_auto_refresh_minutes"] = ui_config._safe_quota_refresh_minutes(
                         sp["quota_auto_refresh_minutes"], 30
                     )
+                if "auto_continue_interrupted" in sp:
+                    cfg["switch_policy"]["auto_continue_interrupted"] = bool(sp["auto_continue_interrupted"])
                 cfg["switch_policy"]["wild_policy"] = "block"
                 changes.append("已更新智能切号策略")
 
@@ -1503,9 +1505,9 @@ class AgyKeepStateService:
 
         # 仅挑选启用且未过期的账号：
         # 1) 优先处理 5h/7d 已耗尽且刚过重置时间（resetsAt + 20s）的账号，及时将其拉回备选切号池；
-        # 2) 开启自动切号且存在活跃受管终端时，仅对「当前正在消耗额度的活跃账号」采用自适应节奏：
-        #    - 余量接近阈值（≤ max(25%, 阈值+15%)）：每 2 分钟检查一次；
-        #    - 余量充足：每 5 分钟检查一次；
+        # 2) 开启自动切号且存在活跃受管终端时，仅对「当前正在消耗额度的活跃账号」采用保守防封节奏：
+        #    - 余量接近阈值（≤ max(25%, 阈值+15%)）：每 5 分钟检查一次（≤12 次/小时，贴近官方 IDE 自身刷新频率）；
+        #    - 余量充足：每 10 分钟检查一次；
         #    其余闲置备选账号保持 15~30 分钟低频错峰，全局严格遵守 45~90s 串行防风控。
         candidates: list[tuple[int, float, str, bool, float, bool]] = []
         for acc in enriched_accounts:
@@ -1535,9 +1537,9 @@ class AgyKeepStateService:
             if acc.get("active") and auto_switch_on and threshold > 0 and has_live_terminals:
                 act_rem = _account_effective_remaining(acc, dimension)
                 if act_rem is not None and act_rem <= float(max(25, threshold + 15)):
-                    acc_interval = 120.0
-                else:
                     acc_interval = min(base_interval, 300.0)
+                else:
+                    acc_interval = min(base_interval, 600.0)
                 is_active_fast = acc_interval < base_interval
 
             if not reset_due and latest_ts > 0 and (now - latest_ts) < acc_interval:

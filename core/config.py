@@ -109,6 +109,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_switch_enabled": False,
         "auto_switch_cooldown_sec": 300,
         "quota_auto_refresh_minutes": 30,
+        "auto_continue_interrupted": True,
         "wild_policy": "block",
     },
     "account_meta": {},
@@ -194,6 +195,8 @@ def load_ui_config() -> dict[str, Any]:
                 sp["auto_switch_cooldown_sec"] = 300
         if "quota_auto_refresh_minutes" in raw["switch_policy"]:
             sp["quota_auto_refresh_minutes"] = _safe_quota_refresh_minutes(raw["switch_policy"]["quota_auto_refresh_minutes"])
+        if "auto_continue_interrupted" in raw["switch_policy"]:
+            sp["auto_continue_interrupted"] = bool(raw["switch_policy"]["auto_continue_interrupted"])
         # 野生进程策略强制锁定为 block，防止并发写 Keychain
         sp["wild_policy"] = "block"
 
@@ -272,6 +275,7 @@ def save_ui_config(cfg: dict[str, Any]) -> dict[str, Any]:
                 "auto_switch_enabled": bool(sp.get("auto_switch_enabled", False)),
                 "auto_switch_cooldown_sec": max(60, min(3600, int(sp.get("auto_switch_cooldown_sec") or 300))),
                 "quota_auto_refresh_minutes": _safe_quota_refresh_minutes(sp.get("quota_auto_refresh_minutes"), 30),
+                "auto_continue_interrupted": bool(sp.get("auto_continue_interrupted", True)),
                 "wild_policy": "block",
             },
             "account_meta": cfg.get("account_meta") or {},
@@ -412,6 +416,8 @@ def import_light_config(
                     cfg["switch_policy"]["auto_switch_cooldown_sec"] = max(60, min(3600, int(sp["auto_switch_cooldown_sec"])))
                 except (TypeError, ValueError):
                     pass
+            if "auto_continue_interrupted" in sp:
+                cfg["switch_policy"]["auto_continue_interrupted"] = bool(sp["auto_continue_interrupted"])
             cfg["switch_policy"]["wild_policy"] = "block"
         if isinstance(payload.get("custom_presets"), list):
             existing_ids = {p["id"] for p in cfg["custom_presets"]} | builtin_ids
