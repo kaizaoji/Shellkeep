@@ -274,7 +274,10 @@ final class AgyKeepBridge {
     }
 }
 
-// MARK: - 菜单栏快速 Popover 控制器（预加载 0ms 瞬开 + 令牌轮换自动感知）
+// 共享单一 WKProcessPool，避免 Popover 与主窗口重复拉起多份 WebKit 渲染/网络子进程
+private let sharedWebProcessPool = WKProcessPool()
+
+// MARK: - 菜单栏快速 Popover 控制器（按需懒加载极低内存 + 令牌轮换自动感知）
 final class PopoverViewController: NSViewController, WKScriptMessageHandler, WKNavigationDelegate {
     private let bridge: AgyKeepBridge
     private var webView: WKWebView!
@@ -305,6 +308,7 @@ final class PopoverViewController: NSViewController, WKScriptMessageHandler, WKN
 
     override func loadView() {
         let config = WKWebViewConfiguration()
+        config.processPool = sharedWebProcessPool
         config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeep")
         webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 416, height: 580), configuration: config)
         webView.navigationDelegate = self
@@ -432,8 +436,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
 
     private func setupWebView() {
         let config = WKWebViewConfiguration()
+        config.processPool = sharedWebProcessPool
         config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeepDesktop")
-        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.4"
+        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.5"
         let container = NSView(frame: window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1120, height: 780))
         container.autoresizingMask = [.width, .height]
 
@@ -616,12 +621,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         bridge.ensureServerRunning { [weak self] _ in
             self?.refreshBadge()
-            self?.popoverVC.preloadIfNeeded()
         }
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in
             self?.refreshBadge()
         }
+        timer.tolerance = 5.0
+        pollTimer = timer
     }
 
     func popoverDidClose(_ notification: Notification) {

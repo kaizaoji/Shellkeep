@@ -141,12 +141,18 @@ class AgyAdapter(AgentAdapter):
     def detect_activity(self, conversation_id: str | None, active_window_sec: float = 5.0) -> str:
         if not conversation_id:
             return "idle"
-        wal_path = AGY_CLI_HOME / "conversations" / f"{conversation_id}.db-wal"
-        try:
-            if wal_path.exists():
-                age = time.time() - wal_path.stat().st_mtime
-                if 0 <= age <= active_window_sec:
-                    return "generating"
-        except OSError:
-            pass
+        now = time.time()
+        candidates = (
+            AGY_CLI_HOME / "conversations" / f"{conversation_id}.db-wal",
+            AGY_CLI_HOME / "conversations" / f"{conversation_id}.db",
+            AGY_CLI_HOME / "brain" / conversation_id / ".system_generated" / "logs" / "transcript.jsonl",
+        )
+        for path in candidates:
+            try:
+                if path.exists():
+                    age = now - path.stat().st_mtime
+                    if 0 <= age <= active_window_sec:
+                        return "generating"
+            except OSError:
+                continue
         return "idle"

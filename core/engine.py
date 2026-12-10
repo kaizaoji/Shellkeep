@@ -839,7 +839,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     was_generating = (
                         adapter.agent_id == "agy"
                         and bool(last_conversation_id)
-                        and adapter.detect_activity(last_conversation_id, active_window_sec=30.0) == "generating"
+                        and adapter.detect_activity(last_conversation_id, active_window_sec=120.0) == "generating"
                     )
                     if was_generating:
                         pending_interrupted_continue = True
@@ -920,15 +920,15 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     agent=adapter.agent_id,
                 )
                 wake_reason = str(read_switch_state(adapter.agent_id).get("reason") or "")
-                is_switch_ok = wake_reason == "ui_switch_complete"
+                is_switch_ok = wake_reason in ("ui_switch_complete", "ui_wake")
                 still_pending = pending_interrupted_continue and (time.time() - pending_interrupted_at) <= 600.0
                 auto_continue = bool((cfg.get("switch_policy") or {}).get("auto_continue_interrupted", True))
                 if adapter.agent_id == "agy" and is_switch_ok and (was_generating or still_pending) and auto_continue and last_conversation_id:
-                    # 仅在切号真正成功（ui_switch_complete，绝不在失败回滚时触发）且中断前处于「生成中」时注入一次性 -i 续跑
+                    # 在切号成功或手动暂停恢复（绝不在失败回滚 ui_switch_rollback 时触发）且中断前处于「生成中」时注入一次性 -i 续跑
                     current_argv = [
                         *current_argv,
                         "-i",
-                        "账号已切换完成，请检查中断前正在执行的任务以及所有子智能体（subagents / swarm）状态，自动唤醒未完成的子智能体并继续完成之前未结束的任务。",
+                        "继续未完成任务：账号已切换并恢复会话，请检查中断前正在执行的任务及子智能体（subagents / swarm）状态，自动唤醒未完成的子智能体并继续推进之前未结束的工作。",
                     ]
                     pending_interrupted_continue = False
                     pending_interrupted_at = 0.0

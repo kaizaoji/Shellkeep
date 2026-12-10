@@ -1414,16 +1414,80 @@ class AgyKeepStateService:
                 if ag == "agy" and instances:
                     time.sleep(1.0)
                 ok, msg = provider.switch_account(target, agent=ag)
-                # 当 agy / Antigravity 刚暂停或桌面端正在收尾当前对话轮次时，Magpie 会短暂返回
-                # "in the middle of a turn; switch once it has finished"；自动退避重试最多 7 次（总计约 35s）
-                retry_waits = (2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
+                # 当 agy / Antigravity 刚暂停或后台短命探针/子进程尚未完全退出时，Magpie 会短暂返回
+                # "in the middle of a turn" 或 "quit agy (pid XXXX) first"；自动诊断并退避重试
+                managed_wrap_pids = {int(i["wrap_pid"]) for i in instances if i.get("wrap_pid")}
+                managed_child_pids = {int(i["child_pid"]) for i in instances if i.get("child_pid")}
+                retry_waits = (1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5)
                 for attempt, wait_s in enumerate(retry_waits, start=1):
-                    low_msg = str(msg or "").lower()
-                    if ok or ("middle of a turn" not in low_msg and "once it has finished" not in low_msg):
+                    if ok:
                         break
-                    self._progress_mark(2, "running", f"等待对话轮次结束后重试 ({attempt}/{len(retry_waits)})…")
-                    time.sleep(wait_s)
-                    ok, msg = provider.switch_account(target, agent=ag)
+                    low_msg = str(msg or "").lower()
+                    is_mid_turn = "middle of a turn" in low_msg or "once it has finished" in low_msg
+                    quit_match = re.search(r"quit\s+\S+\s+\(pid\s+(\d+)\)", low_msg)
+                    if is_mid_turn:
+                        self._progress_mark(2, "running", f"等待对话轮次结束后重试 ({attempt}/{len(retry_waits)})…")
+                        time.sleep(wait_s)
+                        ok, msg = provider.switch_account(target, agent=ag)
+                        continue
+                    if quit_match:
+                        blocker_pid = int(quit_match.group(1))
+                        ps_info = ""
+                        blocker_ppid = 0
+                        blocker_tty = ""
+                        try:
+                            pr = subprocess.run(
+                                ["ps", "-p", str(blocker_pid), "-o", "ppid=,tty=,args="],
+                                capture_output=True,
+                                text=True,
+                                timeout=2,
+                                check=False,
+                            )
+                            if pr.returncode == 0 and pr.stdout.strip():
+                                parts = pr.stdout.strip().split(None, 2)
+                                blocker_ppid = int(parts[0]) if len(parts) >= 1 and parts[0].isdigit() else 0
+                                blocker_tty = parts[1] if len(parts) >= 2 else ""
+                                ps_info = parts[2] if len(parts) >= 3 else ""
+                        except Exception:
+                            pass
+                        # 1) 进程已自然退出 → 立即重试
+                        if not engine.is_pid_alive(blocker_pid):
+                            self._progress_mark(2, "running", f"残留进程 PID {blocker_pid} 已退出，重试切号 ({attempt}/{len(retry_waits)})…")
+                            time.sleep(0.4)
+                            ok, msg = provider.switch_account(target, agent=ag)
+                            continue
+                        # 2) 是本次已暂停的受管 wrap 残留子进程 → 强制清理后重试
+                        if blocker_pid in managed_child_pids or blocker_ppid in managed_wrap_pids:
+                            self._progress_mark(2, "running", f"清理受管残留子进程 PID {blocker_pid} 后重试 ({attempt}/{len(retry_waits)})…")
+                            try:
+                                os.kill(blocker_pid, signal.SIGTERM)
+                            except OSError:
+                                pass
+                            time.sleep(1.0)
+                            if engine.is_pid_alive(blocker_pid):
+                                try:
+                                    os.kill(blocker_pid, signal.SIGKILL)
+                                except OSError:
+                                    pass
+                                time.sleep(0.3)
+                            ok, msg = provider.switch_account(target, agent=ag)
+                            continue
+                        # 3) 属于短命非交互调用（agy usage / -p / acp / 无 tty 后台子任务）→ 等待其结束后重试
+                        low_cmd = ps_info.lower()
+                        is_transient = (
+                            blocker_tty in ("", "??")
+                            or any(tok in low_cmd for tok in (" usage", " -p ", " --print", " acp", " --version", " auth "))
+                        )
+                        if is_transient and attempt <= 5:
+                            self._progress_mark(2, "running", f"等待后台短命进程 PID {blocker_pid} 结束后重试 ({attempt}/5)…")
+                            time.sleep(min(wait_s, 3.0))
+                            ok, msg = provider.switch_account(target, agent=ag)
+                            continue
+                        # 4) 长期未纳管交互进程：补充清晰定位信息，立刻结束无效等待
+                        if ps_info:
+                            msg = f"{msg}（阻塞进程 PID {blocker_pid} · TTY {blocker_tty or '后台'} · {ps_info[:100]}）"
+                        break
+                    break
                 if ok and provider.name == "magpie":
                     def _clear_sa_active(c: dict[str, Any]) -> None:
                         amap = c.setdefault("standalone_active_users", {})
@@ -2497,24 +2561,18 @@ class AgyKeepStateService:
                         break
                     buf = (buf + chunk)[-32768:]
                     txt = ansi_re.sub("", buf.decode("utf-8", errors="ignore"))
-                    if not sent_enter and "Google OAuth" in txt:
+                    if not sent_enter and any(k in txt for k in ("Google OAuth", "Sign in with Google", "Login with Google")):
                         time.sleep(0.25)
                         try:
                             os.write(master_fd, b"\r")
                             sent_enter = True
                         except OSError:
                             break
-                    if sent_enter and not oauth_url_box[0] and "accounts.google.com/o/oauth2/auth" in txt:
-                        m = re.search(r"(https://accounts\.google\.com/o/oauth2/auth[^\s\r\n]+)", txt)
+                    if not oauth_url_box[0] and "accounts.google.com/o/oauth2/" in txt:
+                        m = re.search(r"(https://accounts\.google\.com/o/oauth2/[^\s\r\n\"'<>]+)", txt)
                         if m:
                             oauth_url_box[0] = m.group(1).strip()
-                    if sent_enter and (
-                        oauth_url_box[0]
-                        and ("authorization code" in txt.lower() or "redirected" in txt.lower())
-                        or "Your browser should open" in txt
-                        and oauth_url_box[0]
-                    ):
-                        browser_ready.set()
+                            browser_ready.set()
             finally:
                 # 若超时仍未保存/取消，自动清理并无损还原原账号
                 with self._login_lock:
@@ -2524,19 +2582,35 @@ class AgyKeepStateService:
                     NativeProvider().cancel_add_new_account()
 
         threading.Thread(target=_pty_oauth_worker, daemon=True).start()
-        launched = browser_ready.wait(timeout=8.5)
+        launched = browser_ready.wait(timeout=14.0)
         oauth_url = oauth_url_box[0]
+        if oauth_url:
+            try:
+                if sys.platform == "darwin":
+                    subprocess.Popen(["open", oauth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    webbrowser.open(oauth_url)
+            except Exception:
+                pass
+        else:
+            self._cleanup_login_proc()
+            NativeProvider().cancel_add_new_account()
+            self._add_log("account", "warn", "未能获取 Google OAuth 登录链接", "agy 启动超时或未输出 OAuth URL，已自动还原原账号")
+            return 504, {
+                "ok": False,
+                "launched": False,
+                "oauth_url": "",
+                "error": "未能自动捕获官方 Google OAuth 登录链接（可能被 AGY 首次启动提示阻塞）。已自动还原原账号；请在终端执行 agy auth login 或使用「Magpie 联动授权」添加。",
+            }
         self._add_log(
             "account",
-            "ok" if launched else "info",
+            "ok",
             "开始添加独立新账号（零中断）",
-            "已暂存原账号并拉起浏览器 Google OAuth，等待粘贴授权码"
-            if launched
-            else "已暂存原账号并启动官方 agy OAuth 流程",
+            "已暂存原账号并拉起浏览器 Google OAuth，等待粘贴授权码",
         )
         return 200, {
             "ok": True,
-            "launched": launched,
+            "launched": True,
             "oauth_url": oauth_url,
             "message": "已打开登录页，请将页面显示的授权码粘贴到下方（若浏览器未弹出，可复制链接手动打开）。",
         }
