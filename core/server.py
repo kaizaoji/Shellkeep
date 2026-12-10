@@ -2866,9 +2866,18 @@ class AgyKeepStateService:
         provider = self._resolve_provider(cfg)
         if not hasattr(provider, "refresh_quota"):
             return 400, {"ok": False, "error": "独立模式请用「刷新全部」更新额度"}
-        # 只接受列表里已有的账号，不把任意输入拼进命令
-        known = {str(a.get("user") or "") for a in (self._cached_accounts_by_agent or {}).get(ag, [])}
-        if not user or user not in known:
+        # 只接受列表里已有的账号（含 Magpie 账号与本地独立槽位），不把任意输入拼进命令
+        magpie_known = {
+            str(a.get("user") or "")
+            for a in (self._cached_accounts_by_agent or {}).get(ag, [])
+            if a.get("source") != "native"
+        }
+        standalone_known = {
+            str(s.get("user") or "").strip()
+            for s in (cfg.get("standalone_slots") or [])
+            if normalize_agent_id(s.get("cli_agent") or "agy") == ag and str(s.get("user") or "").strip()
+        }
+        if not user or (user not in magpie_known and user not in standalone_known):
             return 400, {"ok": False, "error": "没有找到这个账号，请先刷新列表"}
         key = f"{ag}:{user}"
         now = time.time()
@@ -2879,7 +2888,15 @@ class AgyKeepStateService:
         prev_at = self._quota_refresh_at.get(key)
         self._quota_refresh_at[key] = now
         t0 = time.time()
-        ok, msg = provider.refresh_quota(ag, user)
+        # 若为本地独立槽位（不在 Magpie 中），走 NativeProvider 重读本机官方 `agy usage` 实时额度
+        if user in standalone_known and user not in magpie_known:
+            try:
+                NativeProvider().list_accounts(ag)
+                ok, msg = True, f"已刷新本地独立账号 {user} 的实时额度"
+            except Exception as exc:
+                ok, msg = False, f"读取本地账号实时额度失败：{exc}"
+        else:
+            ok, msg = provider.refresh_quota(ag, user)
         ms = int((time.time() - t0) * 1000)
         if not ok:
             if prev_at is None:
