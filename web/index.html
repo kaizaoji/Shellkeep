@@ -5645,6 +5645,15 @@
         <div class="update-ver-diff" id="updateModalVerDiff" style="display:none;"></div>
         <div class="update-modal-desc" id="updateModalDesc">正在连接 GitHub Releases 获取最新版本信息…</div>
         <div class="update-notes-pre glass-scroll" id="updateModalNotes" style="display:none;"></div>
+        <div id="updateDlProgressBox" style="display:none; width:100%; margin:10px 0 4px; text-align:left;">
+          <div style="display:flex; justify-content:space-between; align-items:center; font-size:11.5px; color:var(--text-secondary); margin-bottom:5px; font-variant-numeric:tabular-nums;">
+            <span id="updateDlStageText">正在下载更新包…</span>
+            <span id="updateDlSpeedText" style="font-family:var(--font-mono); color:var(--primary); font-weight:600;">0 KB/s</span>
+          </div>
+          <div style="width:100%; height:6px; border-radius:999px; background:rgba(15,23,42,0.08); overflow:hidden;">
+            <div id="updateDlBarFill" style="height:100%; width:0%; border-radius:999px; background:linear-gradient(90deg,#2563eb,#3b82f6); transition:width 0.18s ease;"></div>
+          </div>
+        </div>
         <div class="update-modal-foot" id="updateModalFoot">
           <button type="button" class="pill-btn neutral sm" id="updateModalCancelBtn">取消</button>
         </div>
@@ -10119,14 +10128,57 @@
           if (!url) return;
           actBtn.disabled = true;
           actBtn.textContent = "下载中…";
+          const dlBox = document.getElementById("updateDlProgressBox");
+          const dlStage = document.getElementById("updateDlStageText");
+          const dlSpeed = document.getElementById("updateDlSpeedText");
+          const dlFill = document.getElementById("updateDlBarFill");
+          const fmtBytes = (n) => {
+            const b = Number(n || 0);
+            if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+            if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+            return `${b} B`;
+          };
+          const fmtSpeed = (bps) => {
+            const v = Number(bps || 0);
+            if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(2)} MB/s`;
+            if (v >= 1024) return `${Math.round(v / 1024)} KB/s`;
+            return v > 0 ? `${Math.round(v)} B/s` : "连接中…";
+          };
+          if (dlBox) dlBox.style.display = "block";
+          if (dlStage) dlStage.textContent = "正在连接 GitHub 下载更新包…";
+          if (dlSpeed) dlSpeed.textContent = "连接中…";
+          if (dlFill) dlFill.style.width = "4%";
+          const pollTimer = setInterval(async () => {
+            try {
+              const p = await apiFetch("/api/app/update-progress", "GET");
+              if (!p) return;
+              if (dlFill) dlFill.style.width = `${Math.max(4, Math.min(100, Number(p.percent || 0)))}%`;
+              if (p.stage === "installing" || p.stage === "restarting") {
+                if (dlStage) dlStage.textContent = p.message || "正在静默替换并重启…";
+                if (dlSpeed) dlSpeed.textContent = "100%";
+              } else {
+                const szText = p.total_bytes > 0
+                  ? `${fmtBytes(p.downloaded_bytes)} / ${fmtBytes(p.total_bytes)} (${p.percent || 0}%)`
+                  : fmtBytes(p.downloaded_bytes);
+                if (dlStage) dlStage.textContent = `下载中 · ${szText}`;
+                if (dlSpeed) dlSpeed.textContent = fmtSpeed(p.speed_bps);
+              }
+            } catch (_) {}
+          }, 250);
           try {
-            const res = await apiFetch("/api/app/download-update", "POST", { download_url: url });
+            const res = await apiFetch("/api/app/download-update", "POST", {
+              download_url: url,
+              asset_size: lastUpdateCheckInfo.asset_size || 0,
+            });
             showToast(res.message || "已开始下载更新");
             closeUpdateCheckModal();
           } catch (err) {
             showToast((err && err.message) || "下载更新失败");
             actBtn.disabled = false;
             actBtn.textContent = lastUpdateCheckInfo.asset_url ? "下载更新" : "前往 GitHub 下载";
+          } finally {
+            clearInterval(pollTimer);
+            if (dlBox) dlBox.style.display = "none";
           }
         }
       });

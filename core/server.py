@@ -285,6 +285,16 @@ class AgyKeepStateService:
         # 切号 / 升级的真实分步进度，前端在请求进行中轮询 /api/progress 读取
         self._progress_lock = threading.Lock()
         self._progress: dict[str, Any] = {"active": False, "id": "", "steps": []}
+        self._update_dl_lock = threading.Lock()
+        self._update_dl_state: dict[str, Any] = {
+            "active": False,
+            "stage": "idle",
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "percent": 0,
+            "speed_bps": 0,
+            "message": "",
+        }
         self._last_manual_refresh_at: float = 0.0
         self._quota_refresh_at: dict[str, float] = {}
         self._auto_switch_lock = threading.Lock()
@@ -2165,6 +2175,7 @@ class AgyKeepStateService:
 
         asset_url = ""
         asset_name = ""
+        asset_size = 0
         for a in (rel.get("assets") or []):
             if not isinstance(a, dict):
                 continue
@@ -2173,6 +2184,10 @@ class AgyKeepStateService:
             if aurl and aname.lower().endswith((".dmg", ".zip", ".pkg")):
                 asset_url = aurl
                 asset_name = aname
+                try:
+                    asset_size = int(a.get("size") or 0)
+                except (TypeError, ValueError):
+                    asset_size = 0
                 if "shellkeep" in aname.lower() or "macos" in aname.lower():
                     break
 
@@ -2189,8 +2204,35 @@ class AgyKeepStateService:
             "release_url": release_url,
             "asset_url": asset_url,
             "asset_name": asset_name,
+            "asset_size": asset_size,
             "message": f"发现新版本 v{latest_clean}" if has_update else f"当前已是最新版本（v{__version__}）",
         }
+
+    def get_update_download_progress(self) -> dict[str, Any]:
+        with self._update_dl_lock:
+            return dict(self._update_dl_state)
+
+    def _set_update_dl_progress(
+        self,
+        *,
+        active: bool,
+        stage: str,
+        downloaded: int = 0,
+        total: int = 0,
+        speed_bps: float = 0.0,
+        message: str = "",
+    ) -> None:
+        pct = int(min(100, round(downloaded * 100.0 / total))) if total > 0 else 0
+        with self._update_dl_lock:
+            self._update_dl_state = {
+                "active": active,
+                "stage": stage,
+                "downloaded_bytes": max(0, int(downloaded)),
+                "total_bytes": max(0, int(total)),
+                "percent": pct,
+                "speed_bps": max(0, int(speed_bps)),
+                "message": message,
+            }
 
     def download_app_update(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """安全下载 GitHub Release 安装包至 ~/Downloads，macOS .dmg 自动静默替换当前 App 并重启。"""
@@ -2216,20 +2258,101 @@ class AgyKeepStateService:
             safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", fname)[:120]
             dest = Path.home() / "Downloads" / safe_name
             tmp_dest = dest.with_name(f".{safe_name}.{os.getpid()}.part")
-            req = urllib.request.Request(raw_url, headers={"User-Agent": f"{APP_NAME}/{__version__}"})
             try:
+                expected_total = max(0, int(body.get("asset_size") or 0))
+            except (TypeError, ValueError):
+                expected_total = 0
+            req = urllib.request.Request(raw_url, headers={"User-Agent": f"{APP_NAME}/{__version__}"})
+            self._set_update_dl_progress(
+                active=True,
+                stage="downloading",
+                downloaded=0,
+                total=expected_total,
+                speed_bps=0,
+                message="正在连接 GitHub 下载更新包…",
+            )
+            try:
+                t_start = time.time()
                 try:
                     with urllib.request.urlopen(req, timeout=60) as resp, tmp_dest.open("wb") as out:
-                        shutil.copyfileobj(resp, out)
+                        cl = resp.headers.get("Content-Length")
+                        if cl and cl.isdigit():
+                            expected_total = max(expected_total, int(cl))
+                        downloaded = 0
+                        last_t = t_start
+                        last_b = 0
+                        speed_ema = 0.0
+                        while True:
+                            chunk = resp.read(32768)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            downloaded += len(chunk)
+                            now_t = time.time()
+                            dt = now_t - last_t
+                            if dt >= 0.15 or (expected_total > 0 and downloaded >= expected_total):
+                                inst_bps = (downloaded - last_b) / max(dt, 0.01)
+                                speed_ema = inst_bps if speed_ema <= 0 else (speed_ema * 0.65 + inst_bps * 0.35)
+                                self._set_update_dl_progress(
+                                    active=True,
+                                    stage="downloading",
+                                    downloaded=downloaded,
+                                    total=expected_total,
+                                    speed_bps=speed_ema,
+                                    message="正在下载更新包…",
+                                )
+                                last_t = now_t
+                                last_b = downloaded
                 except Exception:
-                    dl_proc = subprocess.run(
-                        ["curl", "-fsSL", "--max-time", "90", "-A", f"{APP_NAME}/{__version__}", "-o", str(tmp_dest), raw_url],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
+                    stop_watch = threading.Event()
+                    def _watch_curl_part() -> None:
+                        prev_b = 0
+                        prev_t = time.time()
+                        ema = 0.0
+                        while not stop_watch.is_set():
+                            try:
+                                cur_b = tmp_dest.stat().st_size if tmp_dest.exists() else 0
+                            except OSError:
+                                cur_b = prev_b
+                            now_t = time.time()
+                            dt = max(now_t - prev_t, 0.05)
+                            inst = max(0, cur_b - prev_b) / dt
+                            ema = inst if ema <= 0 else (ema * 0.65 + inst * 0.35)
+                            self._set_update_dl_progress(
+                                active=True,
+                                stage="downloading",
+                                downloaded=cur_b,
+                                total=expected_total,
+                                speed_bps=ema,
+                                message="正在下载更新包…",
+                            )
+                            prev_b = cur_b
+                            prev_t = now_t
+                            stop_watch.wait(0.2)
+                    watcher = threading.Thread(target=_watch_curl_part, daemon=True)
+                    watcher.start()
+                    try:
+                        dl_proc = subprocess.run(
+                            ["curl", "-fsSL", "--max-time", "90", "-A", f"{APP_NAME}/{__version__}", "-o", str(tmp_dest), raw_url],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                    finally:
+                        stop_watch.set()
+                        watcher.join(timeout=0.5)
                     if dl_proc.returncode != 0 or not tmp_dest.exists():
                         raise RuntimeError((dl_proc.stderr or "curl 下载失败").strip())
+                final_size = tmp_dest.stat().st_size if tmp_dest.exists() else expected_total
+                elapsed = max(time.time() - t_start, 0.05)
+                self._set_update_dl_progress(
+                    active=True,
+                    stage="installing",
+                    downloaded=final_size,
+                    total=max(expected_total, final_size),
+                    speed_bps=final_size / elapsed,
+                    message="下载完成，正在挂载并替换应用…",
+                )
                 tmp_dest.replace(dest)
                 if dest.suffix.lower() == ".dmg" and sys.platform == "darwin":
                     # 原地静默挂载 DMG → 复制新包 → 清理重复旧副本 → 重启新版本 ShellKeep.app
@@ -2314,6 +2437,14 @@ class AgyKeepStateService:
                                 stderr=subprocess.DEVNULL,
                                 start_new_session=True,
                             )
+                            self._set_update_dl_progress(
+                                active=False,
+                                stage="restarting",
+                                downloaded=final_size,
+                                total=max(expected_total, final_size),
+                                speed_bps=0,
+                                message="已替换完成，ShellKeep 正在重启…",
+                            )
                             return 200, {
                                 "ok": True,
                                 "auto_restarting": True,
@@ -2338,6 +2469,7 @@ class AgyKeepStateService:
                     "message": f"已下载更新包至 ~/Downloads/{safe_name}，正在打开安装镜像。",
                 }
             except Exception as exc:
+                self._set_update_dl_progress(active=False, stage="error", message=f"下载失败：{exc}")
                 try:
                     tmp_dest.unlink(missing_ok=True)
                 except OSError:
@@ -3169,6 +3301,12 @@ def create_http_server(
                 if not self._check_auth():
                     return
                 self._send_json(200, service.get_progress())
+                return
+
+            if path == "/api/app/update-progress":
+                if not self._check_auth():
+                    return
+                self._send_json(200, service.get_update_download_progress())
                 return
 
             if path == "/api/app/check-update":
