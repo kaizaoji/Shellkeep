@@ -621,6 +621,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         bridge.ensureServerRunning { [weak self] _ in
             self?.refreshBadge()
+            if CommandLine.arguments.contains("--open-window") {
+                self?.openMainWindow()
+            }
         }
 
         let timer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in

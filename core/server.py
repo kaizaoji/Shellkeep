@@ -2136,18 +2136,20 @@ class AgyKeepStateService:
                             t_q = shlex.quote(str(target_app))
                             s_q = shlex.quote(str(staged_app))
                             m_q = shlex.quote(str(mnt_dir))
+                            my_pid = os.getpid()
                             updater_script = (
                                 "sleep 0.8; "
                                 "pkill -x ShellKeep 2>/dev/null || true; "
-                                "pkill -f 'shellkeep ui' 2>/dev/null || true; "
-                                "pkill -f 'agy-keep ui' 2>/dev/null || true; "
-                                "pkill -f 'agy_keep.py ui' 2>/dev/null || true; "
-                                "sleep 0.6; "
+                                f"kill {my_pid} 2>/dev/null || true; "
+                                "pkill -f '[s]hellkeep ui' 2>/dev/null || true; "
+                                "pkill -f '[a]gy-keep ui' 2>/dev/null || true; "
+                                "pkill -f '[a]gy_keep.py ui' 2>/dev/null || true; "
+                                "sleep 0.8; "
                                 f"rm -rf {t_q} {rm_dups_cmd}; "
                                 f"mv {s_q} {t_q}; "
                                 f"xattr -dr com.apple.quarantine {t_q} 2>/dev/null || true; "
                                 f"(hdiutil detach -force -quiet {m_q} 2>/dev/null || true; rmdir {m_q} 2>/dev/null || true) & "
-                                f"open -a {t_q}"
+                                f"open -a {t_q} --args --open-window"
                             )
                             self._add_log("config", "ok", "自动下载并安装 ShellKeep 更新", f"已替换为 {target_app} 并准备自动重启")
                             subprocess.Popen(
