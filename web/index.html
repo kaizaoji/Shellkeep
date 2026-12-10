@@ -9998,12 +9998,25 @@
       `;
     }
 
+    function _cmpSemver(a, b) {
+      const pa = String(a || "").replace(/^v/i, "").split(/[^0-9]+/).map(n => parseInt(n, 10) || 0);
+      const pb = String(b || "").replace(/^v/i, "").split(/[^0-9]+/).map(n => parseInt(n, 10) || 0);
+      for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
+        const diff = (pa[i] || 0) - (pb[i] || 0);
+        if (diff !== 0) return diff;
+      }
+      return 0;
+    }
+
     function syncFooterUpdateBadge(info) {
       const btn = document.getElementById("footerUpdateBadgeBtn");
       const lbl = document.getElementById("footerUpdateBadgeLabel");
       if (!btn || !lbl) return;
-      if (info && info.has_update && info.latest_version) {
-        lbl.textContent = `新版本 v${info.latest_version}`;
+      const curVer = state.version || (info && info.current_version) || "";
+      const latestVer = (info && info.latest_version) || "";
+      const isNewer = Boolean(info && info.has_update && latestVer && (!curVer || _cmpSemver(latestVer, curVer) > 0));
+      if (isNewer) {
+        lbl.textContent = `新版本 v${latestVer}`;
         btn.style.display = "inline-flex";
       } else {
         btn.style.display = "none";
