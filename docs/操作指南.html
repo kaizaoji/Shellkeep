@@ -494,7 +494,7 @@
       <div class="mini-card">
         <h4>文件与目录位置</h4>
         <p>
-          • 源文件：<code>/Users/macgpt/Desktop/DeskTop/Ai/skill/magpie/agy-keep.py</code><br/>
+          • 源文件：<code>&lt;项目目录&gt;/agy_keep.py</code><br/>
           • 入口软链接：<code>~/.local/bin/agy-wrap</code>、<code>~/.local/bin/agy-switch</code><br/>
           • 状态与快照：<code>~/.local/state/agy-switch/</code>（目录 0700，文件 0600）
         </p>
@@ -559,11 +559,11 @@ agy-keep ui</code></pre>
         <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span> 工作终端 1~4（原位保留不关闭）</div>
         <div class="term-body"><span class="t-dim">... 原 agy 对话界面 ...</span>
 
-<span class="t-amber">[agy-wrap] 已暂停等待切号（会话：c838a898-...）。</span>
+<span class="t-amber">[agy-wrap] 已暂停等待切号（会话：11111111-...）。</span>
 终端保持打开，Magpie 切完账号后将自动恢复...
 
 <span class="t-green">[agy-wrap] 切号完成，正在恢复：</span>
-agy --conversation c838a898-... --dangerously-skip-permissions
+agy --conversation 11111111-... --dangerously-skip-permissions
 
 <span class="t-blue">... 自动回到原对话界面（已切换为账号 2）...</span></div>
       </div>
@@ -641,7 +641,7 @@ agy-keep list</code></pre>
     <p>如果以后不需要使用，一条命令即可干净卸载（只删除软链接，不删除你的对话与脚本文件）：</p>
     <div class="code-wrap">
       <button class="copy-btn" data-copy>复制</button>
-      <pre><code class="language-bash">python3 /Users/macgpt/Desktop/DeskTop/Ai/skill/magpie/agy-keep.py --uninstall</code></pre>
+      <pre><code class="language-bash">python3 agy_keep.py uninstall</code></pre>
     </div>
   </section>
 

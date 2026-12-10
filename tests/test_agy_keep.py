@@ -77,12 +77,12 @@ class DummyProvider(AccountProvider):
 class TestCoreAndConfigLogic(unittest.TestCase):
     def test_lsof_presence_lock_priority(self) -> None:
         sample = (
-            "n/Users/macgpt/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.db\n"
-            "n/Users/macgpt/.gemini/antigravity-cli/presence/c838a898-5f75-4510-8354-133c0589fbdd.lock\n"
+            "n/Users/demo/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.db\n"
+            "n/Users/demo/.gemini/antigravity-cli/presence/22222222-2222-2222-2222-222222222222.lock\n"
         )
         self.assertEqual(
             engine.parse_conversation_id_from_lsof(sample),
-            "c838a898-5f75-4510-8354-133c0589fbdd",
+            "22222222-2222-2222-2222-222222222222",
         )
 
     def test_apply_preset_to_argv(self) -> None:

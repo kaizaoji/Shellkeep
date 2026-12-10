@@ -11,12 +11,13 @@
 ## 核心特性
 
 - **多平台统一管理**：支持 Antigravity、Codex、Claude Code、GitHub Copilot、Kimi、DeepSeek；平台栏按账号自动显隐并支持单排折叠。
-- **跨终端自动纳管**：在 `~/.zshrc` / `~/.bashrc` 加入一行 `eval "$(agy-keep shell-init)"`，日常直接输入 `agy` / `codex` / `claude` 即自动托管（脚本与非交互命令自动透传）。
-- **同目录多开零串线**：切号前精准捕获每个受管终端的会话 ID 与启动参数，一键暂停 → 切号 → 原位恢复。
-- **低额度自动切号**：支持在策略中开启低于设定阈值（如 ≤ 5%）自动切号，内置 5 分钟防风控冷却、防乒乓校验与未纳管野生进程安全拦截。
-- **多种接入方式 & 双模式零耦合**：
-  - 安装 **Magpie** 时自动联动多账号池与 5h/7d 实时额度；
+- **跨终端自动纳管**：在 `~/.zshrc` / `~/.bashrc` 加入一行 `eval "$(shellkeep shell-init)"`，日常直接输入 `agy` / `codex` / `claude` 即自动托管（脚本与非交互命令自动透传），切号/重启时托管引擎自动原地热重载。
+- **同目录多开零串线**：切号前精准捕获每个受管终端的会话 ID 与启动参数，一键暂停 → 切号 → 原位恢复；支持对切号前正在「生成中」的 AGY 终端自动注入一次性 `-i` 续跑并唤醒子智能体。
+- **低额度自动切号与防风控巡检**：支持低于设定阈值（如 ≤ 10% / ≤ 5%）自动切号，内置 5 分钟冷却、防乒乓校验、未纳管窗口拦截与 macOS 通知提醒、单账号串行错峰刷新。
+- **混合账号池 & 双模式零耦合**：
+  - 安装 **Magpie** 时自动合并 Magpie 与本地独立槽位为统一混合池，切号按账号来源自动路由；
   - 未安装 Magpie 时自动降级为独立模式，支持官方登录 / 本地导入 / 全品牌通用 API Key（仅加密存 macOS Keychain）。
+- **运行日志持久化与快捷恢复**：自动落盘最近 200 条运行日志（含关联会话 ID 与一键复制恢复命令），电脑重启后亦可快速找回全部对话。
 - **隐私打码保护**：账号邮箱、受管终端项目名与会话 ID 默认脱敏打码，支持一键全局切换与单条点击查看。
 
 ## 安全与合规边界
@@ -28,14 +29,17 @@
 ## 快速上手
 
 ```bash
-# 1. 安装命令到 ~/.local/bin（agy-wrap、codex-wrap、claude-wrap、agy-keep）
+# 1. 安装命令到 ~/.local/bin（shellkeep、agy-wrap、codex-wrap、claude-wrap 及兼容别名 agy-keep）
 ./install.sh
 
 # 2. （推荐）开启交互式终端自动纳管：写入 ~/.zshrc 或 ~/.bashrc
-eval "$(agy-keep shell-init)"
+eval "$(shellkeep shell-init)"
 
 # 3. 启动本地 Web 控制台（默认监听 127.0.0.1:19527）
-agy-keep ui
+shellkeep ui
+
+# 4. （可选）编译并安装原生 macOS 菜单栏应用到 ~/Applications/ShellKeep.app
+bash macos-menubar/build_app.sh --install
 ```
 
 ## 运行测试

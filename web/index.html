@@ -10749,7 +10749,7 @@
     });
     document.getElementById("exportLogsBtn").addEventListener("click", () => {
       const content = serializeLogsText();
-      const filename = `agy-keep-logs-${new Date().toISOString().slice(0, 10)}.txt`;
+      const filename = `shellkeep-logs-${new Date().toISOString().slice(0, 10)}.txt`;
       if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.agyKeepDesktop) {
         try {
           window.webkit.messageHandlers.agyKeepDesktop.postMessage({ action: "saveFile", filename, content });
