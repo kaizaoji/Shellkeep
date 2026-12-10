@@ -634,10 +634,14 @@ class AgyKeepStateService:
             if normalize_agent_id(s.get("cli_agent") or "agy") == ag
         ]
         active_map = cfg.get("standalone_active_users") or {}
-        standalone_active_u = str(
-            (active_map.get(ag) if isinstance(active_map, dict) else "")
-            or (cfg.get("standalone_active_user") if ag == "agy" else "")
-        )
+        # 混合池（Magpie 存在）下仅认明确切入的 standalone_active_users[ag]，绝不让历史遗留的 standalone_active_user 覆盖 Magpie 真实活跃账号
+        if provider_name == "magpie":
+            standalone_active_u = str(active_map.get(ag) or "") if isinstance(active_map, dict) else ""
+        else:
+            standalone_active_u = str(
+                (active_map.get(ag) if isinstance(active_map, dict) else "")
+                or (cfg.get("standalone_active_user") if ag == "agy" else "")
+            )
         added_standalone_active = False
         for s in slots:
             u = str(s.get("user") or "").strip()
