@@ -5484,6 +5484,7 @@
         <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
           <input type="search" class="search-input" id="logSearchInput" placeholder="搜索日志、项目或会话 ID…" style="width:188px;" />
           <button type="button" class="pill-btn neutral sm" id="logsToggleEmailsBtn" data-toggle-all-emails="1" title="一键显示或隐藏日志里的账号邮箱"></button>
+          <button type="button" class="pill-btn neutral sm" id="refreshLogsBtn" title="重新拉取最新运行日志与会话记录"><svg class="ui-icon sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg><span>刷新</span></button>
           <button type="button" class="pill-btn neutral sm" id="copyLogsBtn"><svg class="ui-icon sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg><span>复制日志</span></button>
           <button type="button" class="pill-btn neutral sm" id="exportLogsBtn"><svg class="ui-icon sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg><span>导出 TXT</span></button>
           <button type="button" class="pill-btn neutral sm" id="clearLogsBtn" title="清空当前全部运行日志"><span>清空</span></button>
@@ -10696,6 +10697,24 @@
       logSearchEl.addEventListener("input", (e) => {
         state.logSearch = e.target.value || "";
         renderLogs();
+      });
+    }
+    const refreshLogsBtnEl = document.getElementById("refreshLogsBtn");
+    if (refreshLogsBtnEl) {
+      refreshLogsBtnEl.addEventListener("click", async () => {
+        refreshLogsBtnEl.classList.add("quota-refreshing");
+        refreshLogsBtnEl.disabled = true;
+        try {
+          state.lastStatusEtag = "";
+          await fetchStatus({ silent: true });
+          renderLogs();
+          showToast(`已刷新运行日志（共 ${state.logs.length} 条）`);
+        } catch (err) {
+          showToast((err && err.message) || "刷新日志失败");
+        } finally {
+          refreshLogsBtnEl.classList.remove("quota-refreshing");
+          refreshLogsBtnEl.disabled = false;
+        }
       });
     }
     const clearLogsBtnEl = document.getElementById("clearLogsBtn");
