@@ -2385,28 +2385,91 @@
       color: var(--text-muted);
     }
 
-    /* 额度分组与细进度条 + 时间游标 */
+    /* 额度分组与细进度条 */
     .quota-group {
       margin-top: 8px;
+      padding: 8px 10px 9px;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.028);
+      border: 1px solid rgba(15, 23, 42, 0.055);
+    }
+
+    html[data-theme="dark"] .quota-group {
+      background: rgba(255, 255, 255, 0.035);
+      border-color: rgba(148, 163, 184, 0.12);
     }
 
     .quota-group:first-of-type {
-      margin-top: 2px;
+      margin-top: 8px;
     }
 
     .quota-group-title {
       font-size: 11.5px;
-      font-weight: 600;
-      color: #464c58;
-      margin-bottom: 5px;
+      font-weight: 700;
+      color: var(--text-primary);
+      letter-spacing: 0.01em;
+      margin-bottom: 7px;
+      line-height: 1.2;
     }
 
     .quota-row {
-      margin-bottom: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 9px;
     }
 
     .quota-row:last-child {
       margin-bottom: 0;
+    }
+
+    .quota-row-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      line-height: 1.2;
+    }
+
+    .quota-row-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .quota-win-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      color: var(--text-secondary);
+      background: rgba(15, 23, 42, 0.06);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    html[data-theme="dark"] .quota-win-pill {
+      background: rgba(255, 255, 255, 0.09);
+    }
+
+    .quota-reset-inline {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .quota-reset-inline.danger {
+      color: var(--red);
+      font-weight: 600;
     }
 
     .quota-line {
@@ -2444,22 +2507,25 @@
 
     .quota-track {
       width: 100%;
-      height: 6.5px;
+      height: 5px;
       border-radius: 999px;
-      background: var(--track-bg);
+      background: rgba(15, 23, 42, 0.08);
       overflow: hidden;
-      box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.06);
+    }
+
+    html[data-theme="dark"] .quota-track {
+      background: rgba(255, 255, 255, 0.1);
     }
 
     .quota-fill {
       height: 100%;
       border-radius: 999px;
-      background: linear-gradient(90deg, #43aa54 0%, #369446 100%);
+      background: linear-gradient(90deg, #34a853 0%, #2e9549 100%);
       transition: width 0.35s var(--ease);
     }
 
-    .quota-fill.warn { background: linear-gradient(90deg, #e09124 0%, #c97714 100%); }
-    .quota-fill.high { background: linear-gradient(90deg, #df5555 0%, #c93838 100%); }
+    .quota-fill.warn { background: linear-gradient(90deg, #e59624 0%, #d17c14 100%); }
+    .quota-fill.high { background: linear-gradient(90deg, #e05252 0%, #cc3737 100%); }
 
     .quota-pct {
       text-align: right;
@@ -2467,7 +2533,9 @@
       font-weight: 700;
       color: var(--green);
       font-variant-numeric: tabular-nums;
+      letter-spacing: -0.01em;
       white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .quota-pct.warn { color: var(--amber); }
@@ -7131,15 +7199,15 @@
                   const resetCompact = win.resetsAt ? formatResetIso(win.resetsAt, true) : "";
                   const fullTip = `${inferWindowLabel(win)}：剩 ${rem}%（已用 ${used}%）· ${resetFull}`;
                   return `
-                    <div class="quota-row" style="gap:4px;" title="${escapeHtml(fullTip)}">
-                      <div style="display:flex; align-items:baseline; justify-content:space-between; gap:8px;">
-                        <div style="display:flex; align-items:baseline; gap:5px; min-width:0;">
-                          <span class="quota-label" style="min-width:auto; font-weight:700; color:var(--text-primary);">${escapeHtml(inferWindowLabel(win))}</span>
-                          ${resetCompact ? `<span style="font-size:10.5px; color:${rem === 0 ? "var(--red)" : "var(--text-muted)"}; font-family:var(--font-mono); white-space:nowrap;">· ${escapeHtml(resetCompact)}</span>` : ""}
+                    <div class="quota-row" title="${escapeHtml(fullTip)}">
+                      <div class="quota-row-head">
+                        <div class="quota-row-meta">
+                          <span class="quota-win-pill">${escapeHtml(inferWindowLabel(win))}</span>
+                          ${resetCompact ? `<span class="quota-reset-inline${rem === 0 ? " danger" : ""}">${escapeHtml(resetCompact)}</span>` : ""}
                         </div>
-                        <span class="quota-pct ${barState}" style="min-width:auto; font-size:11.5px;">${rem}%</span>
+                        <span class="quota-pct ${barState}">${rem}%</span>
                       </div>
-                      <div class="quota-track" style="height:5.5px;">
+                      <div class="quota-track">
                         <div class="quota-fill ${barState}" style="width:${fillWidth}%"></div>
                       </div>
                     </div>
