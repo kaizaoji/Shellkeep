@@ -666,28 +666,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func configureButton(_ summary: StatusSummary) {
         guard let btn = statusItem.button else { return }
         let brandIcon = NSImage(named: "MenubarTemplate")
-        let img = brandIcon ?? NSImage(systemSymbolName: "bolt.horizontal.circle", accessibilityDescription: "agy-keep")
+        let img = brandIcon ?? NSImage(systemSymbolName: "bolt.horizontal.circle", accessibilityDescription: "ShellKeep")
         if let img {
             img.isTemplate = true
-            img.size = NSSize(width: 18, height: 18)
+            img.size = NSSize(width: 17, height: 17)
             btn.image = img
             btn.imagePosition = .imageLeading
+            btn.imageHugsTitle = false
+        }
+
+        let titleFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: titleFont,
+            .baselineOffset: 0.2,
+        ]
+        func setLabel(_ text: String) {
+            btn.attributedTitle = NSAttributedString(string: "  " + text, attributes: titleAttrs)
         }
 
         let otherTip = summary.otherUnmanaged > 0 ? " · 其他工具 \(summary.otherUnmanaged) 未纳管" : ""
         let multiTip = otherTip + (summary.multiAgentTooltip.isEmpty ? "" : " | \(summary.multiAgentTooltip)")
         if !summary.connected {
-            btn.title = " SK"
+            setLabel("SK")
             btn.toolTip = "ShellKeep · 正在连接本地服务"
         } else if summary.unmanaged > 0 {
             let pctStr = summary.bottleneckPct.map { " · 最低\($0)%" } ?? ""
-            btn.title = " \(summary.managed)·\(summary.unmanaged)!\(pctStr)"
+            setLabel("\(summary.managed)·\(summary.unmanaged)!\(pctStr)")
             btn.toolTip = "ShellKeep · \(summary.managed) 受管 · 当前 \(summary.unmanaged) 未纳管\(multiTip)"
         } else if let pct = summary.bottleneckPct {
-            btn.title = " \(summary.managed) · \(pct)%"
+            setLabel("\(summary.managed) · \(pct)%")
             btn.toolTip = "ShellKeep · \(summary.managed) 受管\(multiTip)"
         } else {
-            btn.title = " \(summary.managed)"
+            setLabel("\(summary.managed)")
             btn.toolTip = "ShellKeep · \(summary.managed) 受管\(multiTip)"
         }
     }

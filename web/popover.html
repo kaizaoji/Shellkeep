@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>agy-keep Popover</title>
+<title>ShellKeep Popover</title>
   <link rel="icon" type="image/png" sizes="16x16" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAY0lEQVR42mNgAIInn978JwczUKIZbgg2wafOWnAM4isZeGFgFAPQNYBokCIYjQujGADTgG4g0QYguwAmhu58dANRwgBZ8xA2ABsmORDpZgBGSsRnCNFJGVs6ICkvkGUApdkZAKQ30xWe3ZQOAAAAAElFTkSuQmCC" />
   <link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAA2klEQVR42mNgQANPPr35T0vMgA/Q2nK8jqCX5VgdQW/LURxBioanzlooGFlOycCLKIxm5gIGci1HdgSxlmNzBAOxPoWxYYag88l1BAOxPqW7A9Atwhr8rjr0cwCuqKFLFIB8ii5PKPUTiiKSEyFdHYDNIpo7AFe2o4sD8Kb0EeEAUgoiXAUTRdmQVEuHnwMocQTdK6NRB1DDESQ3SKjpCIx2Ic5m2NRWoi1//OQe+Q1TYtqBxFRSow4gBz/+/NoBb9+A1g4YPF2zQdE5RTji9VZaWfz44+todPsALBTlY0sfif0AAAAASUVORK5CYII=" />
 <style>
@@ -135,9 +135,10 @@
 
   /* 账号卡片（高度还原参考图：柔蓝描边 + 左侧激活蓝条 + 分组细进度条） */
   .acc-card {
-    position: relative; border-radius: 16px; padding: 12px 14px;
+    position: relative; border-radius: 15px; padding: 10px 12px;
     background: var(--card-bg); border: 1.25px solid var(--card-border);
     box-shadow: 0 2px 8px rgba(30, 58, 138, 0.04);
+    transition: all 0.18s ease;
   }
   .acc-card.active {
     background: var(--card-bg-active); border-color: var(--card-border-active);
@@ -145,11 +146,35 @@
   }
   .acc-card.active::before {
     content: ""; position: absolute; left: -1px; top: 50%; transform: translateY(-50%);
-    width: 3.5px; height: 34px; border-radius: 0 4px 4px 0; background: var(--blue);
+    width: 3.5px; height: 30px; border-radius: 0 4px 4px 0; background: var(--blue);
   }
-  .acc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
-  .acc-email { font-size: 13.5px; font-weight: 700; color: var(--text); cursor: pointer; word-break: break-all; }
-  .acc-sub { font-size: 11px; color: var(--muted); margin-top: 1px; }
+  .acc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .acc-email { font-size: 13px; font-weight: 700; color: var(--text); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .acc-meta-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 3px; }
+  .acc-sub { font-size: 10.5px; color: var(--muted); }
+  .src-pill { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600; white-space: nowrap; }
+  .src-pill.magpie { background: rgba(63, 110, 232, 0.11); color: var(--blue-deep); }
+  .src-pill.native { background: rgba(56, 153, 72, 0.12); color: var(--green); }
+  .tier-pill { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600; color: var(--text-2); background: rgba(15, 23, 42, 0.055); white-space: nowrap; }
+  html[data-theme="dark"] .tier-pill { background: rgba(255, 255, 255, 0.38); }
+  .acc-head-actions { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+  .fold-btn {
+    width: 22px; height: 22px; border-radius: 7px; border: 1px solid rgba(114, 146, 232, 0.28);
+    background: rgba(255, 255, 255, 0.65); color: var(--text-2); display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; padding: 0; transition: all 0.15s ease;
+  }
+  .fold-btn:hover { background: rgba(255, 255, 255, 0.96); color: var(--text); }
+  .collapse-sum {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px;
+    margin-top: 7px; padding-top: 6px; border-top: 1px dashed rgba(114, 146, 232, 0.22);
+    font-size: 11px; color: var(--text-2); cursor: pointer;
+  }
+  .sum-chip { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .sum-chip .sdot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
+  .sum-chip.warn { color: var(--amber); }
+  .sum-chip.warn .sdot { background: var(--amber); }
+  .sum-chip.low { color: var(--red); }
+  .sum-chip.low .sdot { background: var(--red); }
   .fresh-note { margin: 6px 0 2px; padding: 6px 9px; border-radius: 9px; font-size: 11px; line-height: 1.5; color: var(--muted); background: rgba(130, 136, 148, 0.12); }
   .fresh-note.expired { color: var(--red); background: rgba(207, 64, 64, 0.12); }
 
@@ -171,18 +196,34 @@
   }
   .active-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--blue); }
 
-  .pool-title { font-size: 11px; font-weight: 700; color: var(--text-2); margin: 7px 0 4px; }
-  .q-row { margin-bottom: 5px; }
-  .q-line { display: grid; grid-template-columns: minmax(60px, auto) minmax(0, 1fr) 48px; align-items: center; gap: 6px; }
-  .q-lbl { font-size: 11px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
-  .q-track { flex: 1; height: 6px; border-radius: 999px; background: var(--track); overflow: hidden; }
-  .q-fill { height: 100%; border-radius: 999px; background: var(--green); }
-  .q-fill.warn { background: var(--amber); }
-  .q-fill.low { background: var(--red); }
-  .q-pct { text-align: right; font-size: 11px; font-weight: 700; color: var(--green); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .q-group {
+    margin-top: 7px; padding: 6px 9px 7px; border-radius: 10px;
+    background: rgba(15, 23, 42, 0.028); border: 1px solid rgba(15, 23, 42, 0.055);
+  }
+  html[data-theme="dark"] .q-group {
+    background: rgba(255, 255, 255, 0.35); border-color: rgba(59, 130, 246, 0.16);
+  }
+  .pool-title { font-size: 11px; font-weight: 700; color: var(--text); margin-bottom: 5px; line-height: 1.2; }
+  .q-row { display: flex; flex-direction: column; gap: 3px; margin-bottom: 6px; }
+  .q-row:last-child { margin-bottom: 0; }
+  .q-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; line-height: 1.2; }
+  .q-meta { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+  .q-win-pill {
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 1px 5.5px; border-radius: 5px; font-size: 10px; font-weight: 700;
+    color: var(--text-2); background: rgba(15, 23, 42, 0.06); font-variant-numeric: tabular-nums; flex-shrink: 0;
+  }
+  html[data-theme="dark"] .q-win-pill { background: rgba(30, 64, 175, 0.12); }
+  .q-reset-inline { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .q-reset-inline.low { color: var(--red); font-weight: 600; }
+  .q-track { width: 100%; height: 5px; border-radius: 999px; background: rgba(15, 23, 42, 0.08); overflow: hidden; }
+  html[data-theme="dark"] .q-track { background: rgba(59, 130, 246, 0.18); }
+  .q-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #34a853 0%, #2e9549 100%); transition: width 0.3s ease; }
+  .q-fill.warn { background: linear-gradient(90deg, #e59624 0%, #d17c14 100%); }
+  .q-fill.low { background: linear-gradient(90deg, #e05252 0%, #cc3737 100%); }
+  .q-pct { text-align: right; font-size: 11px; font-weight: 700; color: var(--green); font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0; }
   .q-pct.warn { color: var(--amber); }
   .q-pct.low { color: var(--red); }
-  .q-reset { font-size: 10px; color: var(--muted); padding-left: 0; margin-top: 2px; }
 
   /* 终端卡 */
   .term-card {
@@ -291,7 +332,7 @@
   <footer class="footer">
     <div class="brand">
       <span class="brand-mark-tile" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
-      <span>agy-keep</span>
+      <span>ShellKeep</span>
     </div>
     <div class="foot-btns">
       <button class="icon-btn" id="btnToggleTheme" title="切换深浅色主题"></button>
@@ -305,7 +346,7 @@
       <button class="icon-btn" id="btnOpenBrowser" title="在默认浏览器中打开控制台">
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
       </button>
-      <button class="icon-btn" id="btnQuit" title="退出 AgyKeep">
+      <button class="icon-btn" id="btnQuit" title="退出 ShellKeep">
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
       </button>
     </div>
@@ -324,6 +365,8 @@
   let activeAgent = 'agy';
   let statusData = null;
   let showEmails = localStorage.getItem('agy_keep_show_emails') === '1';
+  const expandedAccs = new Set();
+  const collapsedAccs = new Set();
 
   function syncTheme() {
     const saved = localStorage.getItem('agy_keep_theme');
@@ -366,6 +409,18 @@
       return `<div class="fresh-note">额度数据更新于 ${esc(ago)}，可能不是最新。</div>`;
     }
     return '';
+  }
+  function fmtResetCompact(iso) {
+    if (!iso) return '';
+    const dt = new Date(iso);
+    const d = dt.getTime() - Date.now();
+    if (isNaN(d) || d <= 0) return '即将重置';
+    const now = new Date();
+    const pad2 = n => String(n).padStart(2, '0');
+    const hm = `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+    const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    return sameDay(dt, now) ? `今天 ${hm}` : (sameDay(dt, tomorrow) ? `明天 ${hm}` : `${dt.getMonth() + 1}/${dt.getDate()} ${hm}`);
   }
   function fmtReset(iso) {
     if (!iso) return '重置时间未知';
@@ -460,7 +515,7 @@
     const bestBtn = document.getElementById('bestSwitchBtn');
 
     if (!d) {
-      body.innerHTML = '<div style="text-align:center;padding:30px;color:var(--muted);font-size:12px;">正在连接本机 agy-keep 引擎…</div>';
+      body.innerHTML = '<div style="text-align:center;padding:30px;color:var(--muted);font-size:12px;">正在连接本机 ShellKeep 引擎…</div>';
       return;
     }
 
@@ -483,12 +538,24 @@
       const el = document.querySelector(`[data-cli-pct="${k}"]`);
       if (el) {
         const cnt = info && info.accounts ? info.accounts.length : 0;
-        const rem = info && typeof info.min_remaining === 'number' ? ` ${info.min_remaining}%` : '';
-        el.textContent = cnt ? `(${cnt}${rem})` : '(0)';
+        const rem = info && typeof info.min_remaining === 'number' ? ` · ${info.min_remaining}%` : '';
+        el.textContent = cnt ? `${cnt}${rem}` : '0';
       }
     });
     const curAgInfo = agentsMap[activeAgent] || { accounts: d.accounts || [], best_account: d.best_account, error: d.provider && d.provider.error };
-    const curAccounts = curAgInfo.accounts || [];
+    const curAccounts = (curAgInfo.accounts || []).slice().sort((a, b) => {
+      if (!!a.active !== !!b.active) return a.active ? -1 : 1;
+      const scoreOf = acc => {
+        const gs = groupWindows(acc);
+        if (!gs.length) return -1;
+        const mins = gs.map(([, ws]) => {
+          const vals = ws.map(w => typeof w.remaining === 'number' ? w.remaining : 0);
+          return vals.length ? Math.min(...vals) : 0;
+        });
+        return mins.reduce((s, v) => s + v, 0) / mins.length;
+      };
+      return scoreOf(b) - scoreOf(a);
+    });
     const curBest = curAgInfo.best_account || null;
 
     if (activeTab === 'accounts') {
@@ -499,6 +566,8 @@
       } else {
         body.innerHTML = curAccounts.map(acc => {
           const isAct = !!acc.active;
+          const accKey = `${activeAgent}:${acc.user}`;
+          const isExpanded = isAct ? !collapsedAccs.has(accKey) : expandedAccs.has(accKey);
           const groups = groupWindows(acc);
           const groupsHtml = groups.map(([pool, wins]) => {
             const rows = wins.map(w => {
@@ -506,24 +575,38 @@
               const used = typeof w.used === 'number' ? Math.max(0, Math.min(100, Math.round(w.used))) : (100 - rem);
               const cls = rem <= 15 ? 'low' : (rem <= 45 ? 'warn' : '');
               const lbl = winLabel(w);
-              const resetTxt = w.resetsAt ? fmtReset(w.resetsAt) : (used === 0 ? '尚未使用' : '等待刷新');
-              return `<div class="q-row">
-                <div class="q-line">
-                  <span class="q-lbl">${esc(lbl)}</span>
-                  <div class="q-track"><div class="q-fill ${cls}" style="width:${rem > 0 ? Math.max(rem, 3) : 0}%"></div></div>
-                  <span class="q-pct ${cls}">剩 ${rem}%</span>
+              const resetCompact = w.resetsAt ? fmtResetCompact(w.resetsAt) : '';
+              const fullTip = `${lbl}：剩 ${rem}%（已用 ${used}%）· ${w.resetsAt ? fmtReset(w.resetsAt) : (used === 0 ? '尚未使用' : '等待刷新')}`;
+              return `<div class="q-row" title="${esc(fullTip)}">
+                <div class="q-head">
+                  <div class="q-meta">
+                    <span class="q-win-pill">${esc(lbl)}</span>
+                    ${resetCompact ? `<span class="q-reset-inline ${rem === 0 ? 'low' : ''}">${esc(resetCompact)}</span>` : ''}
+                  </div>
+                  <span class="q-pct ${cls}">${rem}%</span>
                 </div>
-                <div class="q-reset">${esc(rem === 0 ? `已耗尽 · ${resetTxt}` : `已用 ${used}% · ${resetTxt}`)}</div>
+                <div class="q-track"><div class="q-fill ${cls}" style="width:${rem > 0 ? Math.max(rem, 3) : 0}%"></div></div>
               </div>`;
             }).join('');
-            return `<div class="pool-title">${esc(pool)}</div>${rows}`;
+            return `<div class="q-group"><div class="pool-title">${esc(pool)}</div>${rows}</div>`;
           }).join('');
+
+          const collapseSummaryHtml = groups.length
+            ? `<div class="collapse-sum" data-toggle-acc="${esc(accKey)}" title="点击展开查看完整额度明细">${groups.map(([pool, wins]) => {
+                const vals = wins.map(w => typeof w.remaining === 'number' ? Math.round(w.remaining) : 0);
+                const eff = vals.length ? Math.min(...vals) : 0;
+                const cls = eff <= 15 ? 'low' : (eff <= 45 ? 'warn' : '');
+                const shortPool = pool.replace(' 配额', '').replace('Claude & GPT', 'Claude/GPT');
+                return `<span class="sum-chip ${cls}"><span class="sdot"></span>${esc(shortPool)} ${eff}%</span>`;
+              }).join('')}</div>`
+            : `<div class="collapse-sum" data-toggle-acc="${esc(accKey)}"><span class="acc-sub">暂无额度窗口数据</span></div>`;
 
           const btn = isAct
             ? '<span class="active-pill">当前</span>'
             : (d.provider.supports_direct_switch
                 ? `<button class="pill-btn" data-switch="${esc(acc.user)}" ${canSwitch ? '' : 'disabled'}>切换</button>`
                 : '<span class="acc-sub">需重登</span>');
+          const foldBtn = `<button type="button" class="fold-btn" data-toggle-acc="${esc(accKey)}" title="${isExpanded ? '收起额度明细' : '展开额度明细'}"><svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="transform:rotate(${isExpanded ? '180deg' : '0deg'});transition:transform .15s;"><polyline points="6 9 12 15 18 9"/></svg></button>`;
           const ag = acc.cli_agent || activeAgent || 'agy';
           let rawTier = String(acc.tier || '').trim();
           if (ag !== 'agy' && rawTier.toLowerCase().startsWith('google ai')) rawTier = '';
@@ -533,17 +616,20 @@
             : (lowT === 'pro' ? (ag === 'claude' ? 'Claude Pro' : (ag === 'codex' ? 'ChatGPT Pro' : 'Google AI Pro'))
             : (lowT === 'max' || (lowT === 'ultra' && ag === 'claude') ? 'Claude Max'
             : (lowT === 'ultra' ? 'Google AI Ultra' : rawTier)));
-          const tierSub = fmtTier ? ` · ${fmtTier}` : '';
+          const isNative = acc.source === 'native' || String(acc.agent || '').endsWith('-native');
           return `<article class="acc-card ${isAct ? 'active' : ''}">
             <div class="acc-head">
               <div style="min-width:0; flex:1;">
-                <div class="acc-email" data-flip-email="1" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(acc.alias || fmtEmail(acc.user))}">${esc(acc.alias || fmtEmail(acc.user))}</div>
-                <div class="acc-sub">${esc((acc.alias ? fmtEmail(acc.user) : (acc.source === 'native' ? '独立槽位' : 'Magpie')) + tierSub)}</div>
+                <div class="acc-email" data-flip-email="1" title="${esc(acc.alias || fmtEmail(acc.user))}">${esc(acc.alias || fmtEmail(acc.user))}</div>
+                <div class="acc-meta-row">
+                  <span class="src-pill ${isNative ? 'native' : 'magpie'}">${isNative ? '本地' : 'Magpie'}</span>
+                  ${fmtTier ? `<span class="tier-pill">${esc(fmtTier)}</span>` : ''}
+                  ${acc.alias ? `<span class="acc-sub">${esc(fmtEmail(acc.user))}</span>` : ''}
+                </div>
               </div>
-              ${btn}
+              <div class="acc-head-actions">${btn}${foldBtn}</div>
             </div>
-            ${freshNoteHtml(acc)}
-            ${groupsHtml || '<div class="acc-sub">无额度窗口数据</div>'}
+            ${isExpanded ? `${freshNoteHtml(acc)}${groupsHtml || '<div class="acc-sub" style="margin-top:6px;">无额度窗口数据</div>'}` : collapseSummaryHtml}
           </article>`;
         }).join('');
       }
@@ -646,9 +732,29 @@
   async function runPost(path, body = {}) {
     if (postBusy) return;
     postBusy = true;
+    const trackProgress = path === '/api/switch' || path === '/api/upgrade';
+    const progressId = trackProgress ? `pop-${Date.now()}-${Math.random().toString(36).slice(2, 7)}` : '';
+    const reqBody = trackProgress ? { ...body, progress_id: progressId } : body;
+    let pollTimer = null;
     showToast('正在执行…');
+    if (trackProgress) {
+      pollTimer = setInterval(async () => {
+        try {
+          const p = await api('/api/progress');
+          if (p && p.id === progressId && Array.isArray(p.steps)) {
+            const running = p.steps.find(s => s.status === 'running');
+            const doneCnt = p.steps.filter(s => s.status === 'ok').length;
+            if (running) {
+              const el = document.getElementById('toastBanner');
+              el.textContent = `[${doneCnt + 1}/${p.steps.length}] ${running.label}${running.detail ? ' · ' + running.detail : ''}`;
+              el.classList.add('show');
+            }
+          }
+        } catch (_) {}
+      }, 650);
+    }
     try {
-      const r = await api(path, 'POST', body);
+      const r = await api(path, 'POST', reqBody);
       if (path === '/api/switch') hideSwitchBlock();
       showToast(r.message || '执行成功');
       postNative('refreshBadge');
@@ -660,6 +766,7 @@
         showToast(e.message);
       }
     } finally {
+      if (pollTimer) clearInterval(pollTimer);
       postBusy = false;
       await load(false);
     }
@@ -707,6 +814,20 @@
   document.getElementById('mainBody').addEventListener('click', e => {
     const sw = e.target.closest('[data-switch]');
     if (sw) { runPost('/api/switch', { target: sw.dataset.switch, agent: activeAgent }); return; }
+    const tog = e.target.closest('[data-toggle-acc]');
+    if (tog) {
+      const key = tog.dataset.toggleAcc;
+      const d = statusData;
+      const curList = (d && d.agents && d.agents[activeAgent] && d.agents[activeAgent].accounts) || (d && d.accounts) || [];
+      const acc = curList.find(a => `${activeAgent}:${a.user}` === key);
+      if (acc && acc.active) {
+        if (collapsedAccs.has(key)) collapsedAccs.delete(key); else collapsedAccs.add(key);
+      } else {
+        if (expandedAccs.has(key)) expandedAccs.delete(key); else expandedAccs.add(key);
+      }
+      render();
+      return;
+    }
     const cp = e.target.closest('[data-copy]');
     if (cp) { copyStr(cp.dataset.copy); return; }
     if (e.target.closest('[data-flip-email]')) {
