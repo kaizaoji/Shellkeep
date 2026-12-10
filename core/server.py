@@ -472,11 +472,14 @@ class AgyKeepStateService:
             m = _get_account_meta(meta, user, ag)
             if m.get("enabled") is False:
                 continue
+            bottleneck_rem = _account_bottleneck_remaining(acc, dimension)
             candidates.append(
                 {
                     "user": user,
                     "idx": idx,
                     "priority": bool(m.get("priority", False)),
+                    "all_healthy": (bottleneck_rem is None or bottleneck_rem > 0.0),
+                    "bottleneck": bottleneck_rem if bottleneck_rem is not None else 100.0,
                     "score": _account_score(acc, dimension),
                     "min_rem": min_rem if min_rem is not None else 100.0,
                 }
@@ -484,13 +487,20 @@ class AgyKeepStateService:
         if not candidates:
             return None
         if strategy == "priority-first":
-            candidates.sort(key=lambda c: (c["priority"], c["min_rem"], c["score"]), reverse=True)
+            candidates.sort(
+                key=lambda c: (c["priority"], c["all_healthy"], c["bottleneck"], c["min_rem"], c["score"]),
+                reverse=True,
+            )
         elif strategy == "round-robin":
             active_idx = next((i for i, a in enumerate(accounts) if a.get("active")), -1)
             candidates.sort(key=lambda c: (c["idx"] - active_idx) % max(len(accounts), 1))
         else:
-            candidates.sort(key=lambda c: (c["min_rem"], c["score"]), reverse=True)
-            # 若当前激活账号本身健康且分数已优于或等于最佳候选，不误导推荐切到更差账号
+            candidates.sort(
+                key=lambda c: (c["all_healthy"], c["bottleneck"], c["min_rem"], c["score"]),
+                reverse=True,
+            )
+            # 若当前激活账号本身健康且综合/瓶颈余量已优于或等于最佳候选，不误导推荐切到更差账号
+            active_bottleneck = _account_bottleneck_remaining(active_acc, dimension) if active_acc else None
             if (
                 active_acc
                 and not active_acc.get("error")
@@ -498,7 +508,16 @@ class AgyKeepStateService:
                 and (active_min is None or active_min > 0.0)
             ):
                 best = candidates[0]
-                if best["score"] <= active_score and best["min_rem"] <= (active_min or 0.0):
+                active_all_healthy = active_bottleneck is None or active_bottleneck > 0.0
+                if (
+                    (not best["all_healthy"] and active_all_healthy)
+                    or (
+                        best["all_healthy"] == active_all_healthy
+                        and best["bottleneck"] <= (active_bottleneck if active_bottleneck is not None else 0.0)
+                        and best["score"] <= active_score
+                        and best["min_rem"] <= (active_min or 0.0)
+                    )
+                ):
                     return None
         return candidates[0]["user"]
 
@@ -607,15 +626,25 @@ class AgyKeepStateService:
             if not best:
                 continue
             best_acc = next((a for a in enr if a.get("user") == best), None)
-            # 防乒乓：
-            # - 若当前号整体有效余量已 ≤ 阈值，只要目标号有效余量 > 阈值即可切；
-            # - 若当前号仅单一模型池（如 Gemini=0% 而 Claude/GPT=50%）触及阈值，则要求目标号全池最低余量 > 阈值，避免切入同样单池为 0% 的号来回乒乓。
+            # 防乒乓与防切入 0% 池：
+            # - 若当前号仅单一模型池触及阈值，或目标号瓶颈余量 ≤ 阈值，禁止切入同样存在 0% 池的账号；
+            # - 即使当前号全池耗尽，目标号也必须严格优于当前号且有效余量 > 阈值。
             active_eff = _account_effective_remaining(active_acc, dimension)
+            best_bottleneck = _account_bottleneck_remaining(best_acc, dimension) if best_acc else None
+            best_eff = _account_effective_remaining(best_acc, dimension) if best_acc else None
             if active_eff is not None and active_eff > float(threshold) and not active_acc.get("sign_in_expired"):
-                best_check = _account_bottleneck_remaining(best_acc, dimension) if best_acc else None
+                best_check = best_bottleneck
             else:
-                best_check = _account_effective_remaining(best_acc, dimension) if best_acc else None
+                best_check = best_eff
             if best_check is not None and best_check <= float(threshold):
+                continue
+            if (
+                not active_acc.get("sign_in_expired")
+                and best_bottleneck is not None
+                and active_rem is not None
+                and best_bottleneck <= active_rem
+                and (best_eff is None or active_eff is None or best_eff <= active_eff)
+            ):
                 continue
             with self._auto_switch_lock:
                 if now - self._last_auto_switch_at.get(ag, 0.0) < cooldown:
