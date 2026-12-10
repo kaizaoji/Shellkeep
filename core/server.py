@@ -1844,8 +1844,9 @@ class AgyKeepStateService:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw_body = resp.read().decode("utf-8", errors="ignore")
+                payload = json.loads(raw_body)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return 200, {
@@ -1859,7 +1860,40 @@ class AgyKeepStateService:
                 }
             return 502, {"ok": False, "error": f"连接 GitHub 检查更新失败（HTTP {exc.code}）"}
         except Exception as exc:
-            return 502, {"ok": False, "error": f"检查更新超时或网络不可用：{exc}"}
+            # macOS Python 框架未安装 certifi 时可能报 SSL 校验失败，回退至系统 curl（走 macOS Keychain 信任链）
+            curl_proc = subprocess.run(
+                [
+                    "curl", "-sS", "-L", "--max-time", "10",
+                    "-H", "Accept: application/vnd.github+json",
+                    "-H", f"User-Agent: {APP_NAME}/{__version__}",
+                    "-w", "\n%{http_code}",
+                    api_url,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if curl_proc.returncode != 0:
+                return 502, {"ok": False, "error": f"检查更新超时或网络不可用：{exc}"}
+            lines = (curl_proc.stdout or "").rsplit("\n", 1)
+            body_txt = lines[0] if lines else ""
+            code_txt = lines[1].strip() if len(lines) > 1 else ""
+            if code_txt == "404":
+                return 200, {
+                    "ok": True,
+                    "has_update": False,
+                    "current_version": __version__,
+                    "latest_version": __version__,
+                    "channel": "beta" if use_beta else "stable",
+                    "release_url": f"{REPO_URL.rstrip('/')}/releases",
+                    "message": "GitHub 仓库暂未发布 Release（推送代码并创建 Release 后即可自动在线检测）。",
+                }
+            if code_txt != "200":
+                return 502, {"ok": False, "error": f"连接 GitHub 检查更新失败（HTTP {code_txt or '?'}）"}
+            try:
+                payload = json.loads(body_txt)
+            except Exception as parse_exc:
+                return 502, {"ok": False, "error": f"解析 GitHub Release 数据失败：{parse_exc}"}
 
         rel: dict[str, Any] | None = None
         if isinstance(payload, list):
@@ -1940,15 +1974,28 @@ class AgyKeepStateService:
             tmp_dest = dest.with_name(f".{safe_name}.{os.getpid()}.part")
             req = urllib.request.Request(raw_url, headers={"User-Agent": f"{APP_NAME}/{__version__}"})
             try:
-                with urllib.request.urlopen(req, timeout=60) as resp, tmp_dest.open("wb") as out:
-                    shutil.copyfileobj(resp, out)
+                try:
+                    with urllib.request.urlopen(req, timeout=60) as resp, tmp_dest.open("wb") as out:
+                        shutil.copyfileobj(resp, out)
+                except Exception:
+                    dl_proc = subprocess.run(
+                        ["curl", "-fsSL", "--max-time", "90", "-A", f"{APP_NAME}/{__version__}", "-o", str(tmp_dest), raw_url],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if dl_proc.returncode != 0 or not tmp_dest.exists():
+                        raise RuntimeError((dl_proc.stderr or "curl 下载失败").strip())
                 tmp_dest.replace(dest)
-                subprocess.run(["open", "-R", str(dest)], capture_output=True, timeout=5, check=False)
+                if dest.suffix.lower() == ".dmg":
+                    subprocess.run(["open", str(dest)], capture_output=True, timeout=5, check=False)
+                else:
+                    subprocess.run(["open", "-R", str(dest)], capture_output=True, timeout=5, check=False)
                 self._add_log("config", "ok", "下载 ShellKeep 更新包", f"已下载至 ~/Downloads/{safe_name}")
                 return 200, {
                     "ok": True,
                     "downloaded_path": str(dest),
-                    "message": f"已下载更新包至 ~/Downloads/{safe_name}，已在访达中打开。",
+                    "message": f"已下载更新包至 ~/Downloads/{safe_name}，正在打开安装镜像。",
                 }
             except Exception as exc:
                 try:
@@ -2698,7 +2745,11 @@ def create_http_server(
             if path == "/api/app/check-update":
                 if not self._check_auth():
                     return
-                beta_q = query.get("beta", [None])[0]
+                from urllib.parse import parse_qs, urlparse
+
+                parsed_u = urlparse(self.path)
+                qs_u = parse_qs(parsed_u.query)
+                beta_q = qs_u.get("beta", [None])[0]
                 inc_beta = (beta_q == "1") if beta_q in ("0", "1") else None
                 code, res = service.check_app_update(include_beta=inc_beta)
                 self._send_json(code, res)
