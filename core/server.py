@@ -551,12 +551,18 @@ class AgyKeepStateService:
                 f"触发低额度自动切号（{get_adapter(ag).short_label}）",
                 f"{reason}，自动切换至 {best}（冷却 {cooldown}s）",
             )
-            def _run_auto_switch(target_u: str = best, target_ag: str = ag) -> None:
+            def _run_auto_switch(target_u: str = best, target_ag: str = ag, cd: int = cooldown) -> None:
                 code, res = self.switch_account(target=target_u, auto_best=False, agent=target_ag)
-                # 仅在因手动操作抢锁（409 且非未纳管拦截）时清空冷却；若被未纳管窗口拦截则保持冷却，避免每 30 秒刷屏日志
+                err_txt = str((res or {}).get("error") or "").lower() if isinstance(res, dict) else ""
+                # 1) 因手动操作抢锁（409 且非未纳管拦截）时清空冷却；
+                # 2) 因「in the middle of a turn」（Antigravity 正在生成中）失败时缩短为 30s 后自动重试，而不是白等 5 分钟；
+                # 3) 若被未纳管窗口拦截则保持完整冷却，避免刷屏日志。
                 if code == 409 and not (isinstance(res, dict) and res.get("unmanaged")):
                     with self._auto_switch_lock:
                         self._last_auto_switch_at.pop(target_ag, None)
+                elif code != 200 and ("middle of a turn" in err_txt or "once it has finished" in err_txt):
+                    with self._auto_switch_lock:
+                        self._last_auto_switch_at[target_ag] = time.time() - max(0, cd - 30)
 
             if async_run:
                 threading.Thread(target=_run_auto_switch, daemon=True).start()
@@ -1276,6 +1282,16 @@ class AgyKeepStateService:
                 ok, msg = NativeProvider().switch_account(target, agent=ag)
             else:
                 ok, msg = provider.switch_account(target, agent=ag)
+                # 当 agy / Antigravity 刚暂停或桌面端正在收尾当前对话轮次时，Magpie 会短暂返回
+                # "in the middle of a turn; switch once it has finished"；自动退避重试最多 5 次（总计约 20s）
+                retry_waits = (2.0, 3.0, 4.0, 5.0, 6.0)
+                for attempt, wait_s in enumerate(retry_waits, start=1):
+                    low_msg = str(msg or "").lower()
+                    if ok or ("middle of a turn" not in low_msg and "once it has finished" not in low_msg):
+                        break
+                    self._progress_mark(2, "running", f"等待对话轮次结束后重试 ({attempt}/{len(retry_waits)})…")
+                    time.sleep(wait_s)
+                    ok, msg = provider.switch_account(target, agent=ag)
                 if ok and provider.name == "magpie":
                     def _clear_sa_active(c: dict[str, Any]) -> None:
                         amap = c.setdefault("standalone_active_users", {})

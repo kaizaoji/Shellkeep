@@ -218,6 +218,14 @@ class MagpieProvider(AccountProvider):
         except subprocess.TimeoutExpired:
             return False, f"Magpie 切换 {adapter.short_label} 超时（30 秒），请核对当前账号状态后重试"
         if sw.returncode != 0:
-            err = (sw.stderr or sw.stdout).strip()
+            raw_err = (sw.stderr or sw.stdout or "").strip()
+            clean_lines = [
+                ln.strip()
+                for ln in raw_err.splitlines()
+                if ln.strip()
+                and "plugin: host starts with no proxy" not in ln
+                and "plugin: Please provide a form" not in ln
+            ]
+            err = "\n".join(clean_lines) or raw_err
             return False, f"Magpie 切换 {adapter.short_label} 失败（退出码 {sw.returncode}）：{err}"
         return True, f"已通过 Magpie 将 {adapter.short_label} 切换到 {target}"
