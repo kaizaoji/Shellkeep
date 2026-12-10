@@ -7125,24 +7125,23 @@
                   const used = typeof win.used === "number" ? Math.max(0, Math.min(100, Math.round(win.used))) : (100 - rem);
                   const fillWidth = rem > 0 ? Math.max(rem, 3.5) : 0;
                   const barState = getBarStateByRemaining(rem);
-                  const resetStr = win.resetsAt
+                  const resetFull = win.resetsAt
                     ? formatResetIso(win.resetsAt, false)
                     : (used === 0 ? "尚未使用" : "等待刷新");
-                  const usageMeta = rem === 0
-                    ? `已耗尽（已用 ${used}%）· ${resetStr}`
-                    : `已用 ${used}% · ${resetStr}`;
+                  const resetCompact = win.resetsAt ? formatResetIso(win.resetsAt, true) : "";
+                  const fullTip = `${inferWindowLabel(win)}：剩 ${rem}%（已用 ${used}%）· ${resetFull}`;
                   return `
-                    <div class="quota-row">
-                      <div class="quota-line">
-                        <span class="quota-label">${escapeHtml(inferWindowLabel(win))}</span>
+                    <div class="quota-row" title="${escapeHtml(fullTip)}">
+                      <div class="quota-line" style="gap:7px;">
+                        <span class="quota-label" style="min-width:22px;">${escapeHtml(inferWindowLabel(win))}</span>
                         <div class="quota-track-wrap">
                           <div class="quota-track">
                             <div class="quota-fill ${barState}" style="width:${fillWidth}%"></div>
                           </div>
                         </div>
-                        <span class="quota-pct ${barState}">剩 ${rem}%</span>
+                        <span class="quota-pct ${barState}" style="min-width:34px;">${rem}%</span>
+                        ${resetCompact ? `<span style="font-size:10px; color:${rem === 0 ? "var(--red)" : "var(--text-muted)"}; font-family:var(--font-mono); white-space:nowrap; flex-shrink:0;">${escapeHtml(resetCompact)}</span>` : ""}
                       </div>
-                      <div class="quota-reset" style="${rem === 0 ? "color:var(--red); font-weight:600;" : ""}">${escapeHtml(usageMeta)}</div>
                     </div>
                   `;
                 }).join("");
