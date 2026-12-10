@@ -457,18 +457,31 @@ class AgyKeepStateService:
         active_acc = next((a for a in accounts if a.get("active")), None)
         active_min = _account_effective_remaining(active_acc, dimension) if active_acc else None
         active_score = _account_score(active_acc, dimension) if active_acc else 0.0
+        active_pools = _account_pool_mins(active_acc) if active_acc else {}
+        active_gemini = active_pools.get("gemini")
 
         candidates: list[dict[str, Any]] = []
         for idx, acc in enumerate(accounts):
             user = str(acc.get("user") or "")
             if not user or acc.get("active") or not acc.get("on", True):
                 continue
-            # 排除已过期/报错账号以及当前维度下所有模型池均已耗尽（0%）的账号
+            # 排除已过期/报错账号以及当前维度下所有模型池均已耗尽（< 1%）的账号
             if acc.get("error") or acc.get("sign_in_expired"):
                 continue
             min_rem = _account_effective_remaining(acc, dimension)
             if min_rem is not None and min_rem < 1.0:
                 continue
+            # AGY 综合池下：若当前账号 Gemini 池仍可用（≥1%），不推荐切入 Gemini 为 0% 的账号，避免切完立刻撞 Gemini 限额
+            if (
+                ag == "agy"
+                and dimension == "combined"
+                and strategy != "round-robin"
+                and active_gemini is not None
+                and active_gemini >= 1.0
+            ):
+                cand_gemini = _account_pool_mins(acc).get("gemini")
+                if cand_gemini is not None and cand_gemini < 1.0:
+                    continue
             m = _get_account_meta(meta, user, ag)
             if m.get("enabled") is False:
                 continue
