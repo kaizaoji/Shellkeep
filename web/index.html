@@ -6838,13 +6838,13 @@
       return `${ag}:${acc && acc.user ? acc.user : ""}`;
     }
     function quotaRefreshBtnHtml(acc, withText = true) {
-      const isMagpie = state.provider.name === "magpie";
+      const isMagpie = state.provider.name === "magpie" && (!acc || acc.source !== "native");
       const ag = (acc && acc.cli_agent) || state.activeAgent || "agy";
       const canNativeRefresh = !isMagpie && ag === "agy" && Boolean(acc && acc.active);
       const disabledReason = (!isMagpie && !canNativeRefresh)
         ? (ag !== "agy"
-            ? "独立模式暂仅支持通过官方 agy usage 刷新 Antigravity 额度"
-            : "独立模式仅支持刷新当前激活账号，切换至此账号后会自动读取")
+            ? "本地独立槽位暂仅支持刷新当前激活的 Antigravity 账号"
+            : "本地独立槽位仅在切入激活后自动读取实时额度（不支持后台读取）")
         : "";
       const busy = Boolean(state.refreshingQuota && state.refreshingQuota[quotaRefreshKey(acc)]);
       const disabled = busy || Boolean(disabledReason);
