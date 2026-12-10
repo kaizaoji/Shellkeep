@@ -646,6 +646,23 @@ class AgyKeepStateService:
                 and (best_eff is None or active_eff is None or best_eff <= active_eff)
             ):
                 continue
+            def _quota_is_stale(acc_obj: dict[str, Any] | None, max_age_sec: float = 900.0) -> bool:
+                if not isinstance(acc_obj, dict):
+                    return False
+                raw_ts = str(acc_obj.get("quota_read_at") or acc_obj.get("readAt") or acc_obj.get("asOf") or "").strip()
+                if not raw_ts:
+                    return False
+                try:
+                    dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    return (time.time() - dt.timestamp()) > max_age_sec
+                except Exception:
+                    return False
+
+            need_live_verify = (
+                provider.name == "magpie"
+                and hasattr(provider, "refresh_quota")
+                and _quota_is_stale(best_acc, max_age_sec=900.0)
+            )
             with self._auto_switch_lock:
                 if now - self._last_auto_switch_at.get(ag, 0.0) < cooldown:
                     continue
@@ -660,9 +677,56 @@ class AgyKeepStateService:
                 "switch",
                 "info",
                 f"触发低额度自动切号（{get_adapter(ag).short_label}）",
-                f"{reason}，自动切换至 {best}（冷却 {cooldown}s）",
+                f"{reason}，准备{'先复核实时额度再' if need_live_verify else ''}切换至 {best}（冷却 {cooldown}s）",
             )
-            def _run_auto_switch(target_u: str = best, target_ag: str = ag, cd: int = cooldown) -> None:
+            def _run_auto_switch(
+                target_u: str = best,
+                target_ag: str = ag,
+                cd: int = cooldown,
+                verify_stale: bool = need_live_verify,
+                dim: str = dimension,
+                thr: int = threshold,
+                act_eff: float | None = active_eff,
+                act_expired: bool = bool(active_acc.get("sign_in_expired")),
+            ) -> None:
+                # 切号前防脏数据门禁：若目标候选账号额度读数超过 15 分钟未更新，必须先实时刷新复核一次，
+                # 严禁仅凭数小时前的 100% 旧缓存盲目切入实际已 0% 的账号！
+                if verify_stale:
+                    try:
+                        provider.refresh_quota(target_ag, user=target_u)
+                        fresh_cfg = ui_config.load_ui_config()
+                        fresh_raw = provider.list_accounts(target_ag)
+                        fresh_merged = self._merge_hybrid_accounts(fresh_raw, fresh_cfg, target_ag, provider.name)
+                        fresh_enr = self._enrich_accounts(fresh_merged, fresh_cfg, target_ag)
+                        with self._accounts_lock:
+                            if self._cached_accounts_by_agent is None:
+                                self._cached_accounts_by_agent = {k: [] for k in AGENT_ORDER}
+                            self._cached_accounts_by_agent[target_ag] = fresh_merged
+                            self._cached_accounts_at = time.time()
+                        target_fresh = next((a for a in fresh_enr if a.get("user") == target_u), None)
+                        t_bn = _account_bottleneck_remaining(target_fresh, dim) if target_fresh else None
+                        t_eff = _account_effective_remaining(target_fresh, dim) if target_fresh else None
+                        t_check = t_bn if (act_eff is not None and act_eff > float(thr) and not act_expired) else t_eff
+                        if (
+                            not target_fresh
+                            or target_fresh.get("error")
+                            or target_fresh.get("sign_in_expired")
+                            or (t_check is not None and t_check <= float(thr))
+                        ):
+                            real_pct = int(round(t_check or 0)) if t_check is not None else 0
+                            self._add_log(
+                                "switch",
+                                "warn",
+                                f"自动切号已取消（目标号实时额度不足）",
+                                f"实时复核 {target_u} 后余量为 {real_pct}% ≤ 阈值 {thr}%（旧缓存已过期），已拒绝切入并落盘最新额度",
+                            )
+                            # 缩短冷却至 30s 以便尽快评估下一个有效备选账号
+                            with self._auto_switch_lock:
+                                self._last_auto_switch_at[target_ag] = time.time() - max(0, cd - 30)
+                            return
+                    except Exception:
+                        pass
+
                 code, res = self.switch_account(target=target_u, auto_best=False, agent=target_ag)
                 err_txt = str((res or {}).get("error") or "").lower() if isinstance(res, dict) else ""
                 # 1) 因手动操作抢锁（409 且非未纳管拦截）时清空冷却；
