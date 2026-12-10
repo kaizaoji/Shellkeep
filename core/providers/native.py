@@ -233,12 +233,19 @@ def _read_live_credential(agent: str = "agy") -> tuple[bool, str]:
                 oauth_raw = AGY_OAUTH_TOKEN_FILE.read_text(encoding="utf-8").strip()
         except OSError:
             oauth_raw = ""
+        # 若 antigravity-oauth-token 存在，优先仅保存该文件（不混入运行中旧终端回写的 Keychain，避免切号时被旧 Keychain 覆盖）
+        if oauth_raw:
+            bundle = json.dumps(
+                {"__sk_agy_bundle_v1__": True, "oauth_file": oauth_raw, "keychain": ""},
+                ensure_ascii=False,
+            )
+            return True, bundle
         kc_ok, kc_val = _read_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
         kc_raw = kc_val if (kc_ok and kc_val) else ""
-        if not oauth_raw and not kc_raw:
+        if not kc_raw:
             return False, "未找到 AGY OAuth 凭据（antigravity-oauth-token 与 Keychain 均为空）"
         bundle = json.dumps(
-            {"__sk_agy_bundle_v1__": True, "oauth_file": oauth_raw, "keychain": kc_raw},
+            {"__sk_agy_bundle_v1__": True, "oauth_file": "", "keychain": kc_raw},
             ensure_ascii=False,
         )
         return True, bundle
@@ -272,14 +279,18 @@ def _write_live_credential(agent: str, secret_value: str) -> tuple[bool, str]:
                 f_ok, f_err = _atomic_write_secret_file(AGY_OAUTH_TOKEN_FILE, oauth_raw)
                 if not f_ok:
                     return False, f_err
-            elif AGY_OAUTH_TOKEN_FILE.exists():
+                # agy 启动优先读 macOS Keychain(gemini/antigravity)；当使用 antigravity-oauth-token 槽位时必须清空旧 Keychain，
+                # 防止旧终端残留的 Keychain 覆盖新账号登录态
+                _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+                return True, "ok"
+            if AGY_OAUTH_TOKEN_FILE.exists():
                 try:
                     AGY_OAUTH_TOKEN_FILE.unlink()
                 except OSError:
                     pass
             if kc_raw:
                 k_ok, k_err = _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, kc_raw)
-                if not k_ok and not oauth_raw:
+                if not k_ok:
                     return False, k_err
             else:
                 _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
