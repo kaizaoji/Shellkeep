@@ -608,6 +608,62 @@ class AgyKeepStateService:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _merge_hybrid_accounts(
+        self,
+        raw_list: list[dict[str, Any]] | None,
+        cfg: dict[str, Any],
+        ag: str,
+        provider_name: str,
+    ) -> list[dict[str, Any]]:
+        """合并 Magpie 账号与本地独立 Keychain 槽位为统一混合账号池（按邮箱去重，优先保留带实时额度的 Magpie 记录）。"""
+        merged: list[dict[str, Any]] = []
+        seen_users: set[str] = set()
+        for item in (raw_list or []):
+            u = str(item.get("user") or "").strip()
+            if not u or u in seen_users:
+                continue
+            seen_users.add(u)
+            entry = dict(item)
+            if not entry.get("source"):
+                entry["source"] = "native" if provider_name == "native" else "magpie"
+            merged.append(entry)
+
+        slots = [
+            s
+            for s in (cfg.get("standalone_slots") or [])
+            if normalize_agent_id(s.get("cli_agent") or "agy") == ag
+        ]
+        active_map = cfg.get("standalone_active_users") or {}
+        standalone_active_u = str(
+            (active_map.get(ag) if isinstance(active_map, dict) else "")
+            or (cfg.get("standalone_active_user") if ag == "agy" else "")
+        )
+        added_standalone_active = False
+        for s in slots:
+            u = str(s.get("user") or "").strip()
+            if not u or u in seen_users:
+                continue
+            seen_users.add(u)
+            is_act = (u == standalone_active_u) if standalone_active_u else (not merged and provider_name == "native")
+            if is_act:
+                added_standalone_active = True
+            merged.append(
+                {
+                    "agent": f"{ag}-native",
+                    "cli_agent": ag,
+                    "user": u,
+                    "active": is_act,
+                    "on": True,
+                    "windows": s.get("cached_windows") or [],
+                    "has_keychain_slot": bool(s.get("has_keychain_slot", False)),
+                    "source": "native",
+                }
+            )
+        if added_standalone_active:
+            for entry in merged:
+                entry["active"] = (entry.get("source") == "native" and str(entry.get("user") or "") == standalone_active_u)
+        return merged
+
     def _enrich_accounts(self, raw_list: list[dict[str, Any]], cfg: dict[str, Any], ag: str) -> list[dict[str, Any]]:
         meta = cfg.get("account_meta") or {}
         norm_ag = normalize_agent_id(ag)
@@ -721,32 +777,8 @@ class AgyKeepStateService:
         for ag in AGENT_ORDER:
             adapter = get_adapter(ag)
             raw_list = (cached_map or {}).get(ag)
-            if raw_list is None and provider.name == "native":
-                slots = [
-                    s
-                    for s in (cfg.get("standalone_slots") or [])
-                    if normalize_agent_id(s.get("cli_agent") or "agy") == ag
-                ]
-                active_map = cfg.get("standalone_active_users") or {}
-                active_u = str(
-                    (active_map.get(ag) if isinstance(active_map, dict) else "")
-                    or (cfg.get("standalone_active_user") if ag == "agy" else "")
-                    or (slots[0]["user"] if slots else "")
-                )
-                raw_list = [
-                    {
-                        "agent": f"{ag}-native",
-                        "cli_agent": ag,
-                        "user": str(s.get("user") or ""),
-                        "active": str(s.get("user") or "") == active_u,
-                        "on": True,
-                        "windows": s.get("cached_windows") or [],
-                        "has_keychain_slot": bool(s.get("has_keychain_slot", False)),
-                        "source": "native",
-                    }
-                    for s in slots
-                ]
-            enr_list = self._enrich_accounts(raw_list or [], cfg, ag)
+            hybrid_list = self._merge_hybrid_accounts(raw_list, cfg, ag, provider.name)
+            enr_list = self._enrich_accounts(hybrid_list, cfg, ag)
             ag_err = errors_map.get(ag) or ""
             ag_best = (
                 self._select_recommended_account(enr_list, cfg, ag=ag)
@@ -1133,7 +1165,8 @@ class AgyKeepStateService:
 
             if auto_best or not target:
                 raw_accounts = provider.list_accounts(ag)
-                enriched_accounts = self._enrich_accounts(raw_accounts, cfg, ag)
+                hybrid_accounts = self._merge_hybrid_accounts(raw_accounts, cfg, ag, provider.name)
+                enriched_accounts = self._enrich_accounts(hybrid_accounts, cfg, ag)
                 target = self._select_recommended_account(enriched_accounts, cfg, ag=ag)
                 if not target:
                     return 400, {"ok": False, "error": f"未找到可切换的其他 {adapter.short_label} 启用账号。"}
@@ -1211,10 +1244,36 @@ class AgyKeepStateService:
                 return 409, {"ok": False, "error": f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程未完全退出，已自动恢复受管终端。", "unmanaged": remaining}
 
             self._progress_mark(1, "ok", f"已暂停 {len(instances)} 个终端")
-            # 3. 执行切号
+            # 3. 执行切号（混合池按账号来源自动路由：独立槽位走 NativeProvider，其余走当前 provider）
             self._progress_mark(2, "running")
             engine.write_switch_state("switching", base_gen, reason=f"ui_switch:{ag}:{target}", agent=ag)
-            ok, msg = provider.switch_account(target, agent=ag)
+            magpie_known = {
+                str(a.get("user") or "").strip()
+                for a in ((self._cached_accounts_by_agent or {}).get(ag) or [])
+                if a.get("source") != "native"
+            }
+            standalone_known = {
+                str(s.get("user") or "").strip()
+                for s in (cfg.get("standalone_slots") or [])
+                if normalize_agent_id(s.get("cli_agent") or "agy") == ag
+            }
+            use_standalone_switch = (
+                provider.name == "magpie"
+                and target in standalone_known
+                and target not in magpie_known
+            )
+            if use_standalone_switch:
+                ok, msg = NativeProvider().switch_account(target, agent=ag)
+            else:
+                ok, msg = provider.switch_account(target, agent=ag)
+                if ok and provider.name == "magpie":
+                    def _clear_sa_active(c: dict[str, Any]) -> None:
+                        amap = c.setdefault("standalone_active_users", {})
+                        if isinstance(amap, dict):
+                            amap.pop(ag, None)
+                        if ag == "agy":
+                            c["standalone_active_user"] = ""
+                    ui_config.update_ui_config_atomic(_clear_sa_active)
             if not ok:
                 steps.append({"label": "3. 切换账号凭据", "status": "error", "detail": msg})
                 self._add_log("switch", "error", f"{adapter.short_label} 切换至 {target} 失败", msg, duration_ms=int((time.time() - t0) * 1000), steps=steps)

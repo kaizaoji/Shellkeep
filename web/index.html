@@ -5191,10 +5191,7 @@
       <div class="brand-group">
         <span class="brand-mark-tile" id="footerBrandTile" style="cursor:pointer;" title="关于 ShellKeep" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
         <span class="brand-name" id="footerBrandName" style="cursor:pointer;" title="关于 ShellKeep">ShellKeep</span>
-        <div class="engine-switch" role="group" aria-label="当前凭据引擎">
-          <button type="button" class="engine-opt active" data-engine="magpie">Magpie 联动</button>
-          <button type="button" class="engine-opt" data-engine="native">独立模式</button>
-        </div>
+        <span class="badge badge-balanced" id="footerEngineBadge" style="font-size:10.5px; padding:2px 8px;" title="已自动合并 Magpie 账号与本地独立 Keychain 槽位，切号时按账号来源自动路由">混合池 · Magpie + 独立槽位</span>
       </div>
 
       <div class="footer-actions">
@@ -8037,9 +8034,13 @@
 
     function renderFooterEngine() {
       const isMagpie = state.provider.name === "magpie";
-      document.querySelectorAll(".engine-opt").forEach(btn => {
-        btn.classList.toggle("active", (btn.dataset.engine === "magpie") === isMagpie);
-      });
+      const badgeEl = document.getElementById("footerEngineBadge");
+      if (badgeEl) {
+        badgeEl.textContent = isMagpie ? "混合池 · Magpie + 独立槽位" : "独立模式 · 本地 Keychain";
+        badgeEl.title = isMagpie
+          ? "已自动合并 Magpie 账号与本地独立 Keychain 槽位，切号时按账号来源自动路由"
+          : "未检测到 Magpie，纯独立模式通过 macOS Keychain 管理多账号槽位";
+      }
       const appName = state.appName || "ShellKeep";
       const verStr = state.version ? ` v${state.version}` : "";
       const titleTextEl = document.getElementById("macTitleText") || document.getElementById("macTitleCenter");
