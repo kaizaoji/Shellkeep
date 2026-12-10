@@ -5660,6 +5660,10 @@
       </div>
 
       <div class="footer-actions">
+        <button type="button" class="pill-btn primary xs" id="footerUpdateBadgeBtn" style="display:none; gap:5px; padding:4px 10px;" title="点击查看更新日志并一键自动升级">
+          <svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="16 12 12 8 8 12"></polyline><line x1="12" y1="16" x2="12" y2="8"></line></svg>
+          <span id="footerUpdateBadgeLabel">发现新版本</span>
+        </button>
         <a class="pill-btn neutral xs" id="footerOpenWebBtn" href="http://127.0.0.1:19527/" target="_blank" rel="noopener" title="在默认浏览器中打开 Web 控制台" style="text-decoration:none;">
           <svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
           <span id="footerOpenWebLabel">网页端 · :19527</span>
@@ -9994,6 +9998,44 @@
       `;
     }
 
+    function syncFooterUpdateBadge(info) {
+      const btn = document.getElementById("footerUpdateBadgeBtn");
+      const lbl = document.getElementById("footerUpdateBadgeLabel");
+      if (!btn || !lbl) return;
+      if (info && info.has_update && info.latest_version) {
+        lbl.textContent = `新版本 v${info.latest_version}`;
+        btn.style.display = "inline-flex";
+      } else {
+        btn.style.display = "none";
+      }
+    }
+
+    async function silentCheckAppUpdate() {
+      try {
+        const betaFlag = state.updateChannel === "beta" ? "1" : "0";
+        const res = await apiFetch(`/api/app/check-update?beta=${betaFlag}`, "GET");
+        if (res && res.ok) {
+          lastUpdateCheckInfo = res;
+          syncFooterUpdateBadge(res);
+        }
+      } catch (_) {}
+    }
+
+    const footerUpdateBadgeBtn = document.getElementById("footerUpdateBadgeBtn");
+    if (footerUpdateBadgeBtn) {
+      footerUpdateBadgeBtn.addEventListener("click", () => {
+        if (lastUpdateCheckInfo && lastUpdateCheckInfo.has_update) {
+          const modal = document.getElementById("updateCheckModal");
+          if (modal) {
+            renderUpdateModalState("available", lastUpdateCheckInfo);
+            modal.classList.add("open");
+            return;
+          }
+        }
+        runCheckUpdateModal();
+      });
+    }
+
     async function runCheckUpdateModal() {
       const modal = document.getElementById("updateCheckModal");
       if (!modal) return;
@@ -10005,6 +10047,7 @@
         const res = await apiFetch(`/api/app/check-update?beta=${betaFlag}`, "GET");
         if (mySeq !== updateCheckSeq) return;
         lastUpdateCheckInfo = res;
+        syncFooterUpdateBadge(res);
         if (res.has_update) {
           renderUpdateModalState("available", res);
         } else if (res.message && res.message.includes("暂未发布")) {
@@ -11729,6 +11772,8 @@
     syncTermPrivacyToggleButtons();
     applyLanguageDom();
     fetchStatus(false);
+    setTimeout(silentCheckAppUpdate, 2500);
+    setInterval(silentCheckAppUpdate, 2 * 60 * 60 * 1000);
     setInterval(() => {
       if (!document.hidden && !document.querySelector(".modal-backdrop.open")) fetchStatus(false);
     }, 10000);
