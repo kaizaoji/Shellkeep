@@ -40,7 +40,16 @@ STASH_KEYCHAIN_ACCOUNT = "previous"
 
 
 def detect_live_agy_email(timeout_sec: float = 4.0) -> str:
-    """通过官方 `agy login --status` 读取本机当前真实登录的 Google 邮箱（纯只读）。"""
+    """读取本机当前真实登录的 Google 邮箱（优先读 antigravity-oauth-token 的 id_token_email，其次 agy login --status）。"""
+    try:
+        if AGY_OAUTH_TOKEN_FILE.is_file():
+            obj = json.loads(AGY_OAUTH_TOKEN_FILE.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                em = str(obj.get("id_token_email") or obj.get("email") or "").strip()
+                if em and "@" in em:
+                    return em
+    except Exception:
+        pass
     try:
         agy_bin = engine.resolve_agy_binary()
         proc = subprocess.run(
