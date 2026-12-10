@@ -186,13 +186,7 @@ def _window_pool_key(win: dict[str, Any]) -> str:
     return "default"
 
 
-def _account_effective_remaining(account: dict[str, Any], dimension: str = "combined") -> float | None:
-    """按模型池计算账号可用余量：
-    - 同一模型池内取 min（如单池 5h=100%、7d=0% 视为该池已耗尽）；
-    - 多模型池（如 Antigravity 的 Gemini 与 Claude/GPT）：
-      * 指定子池维度时仅看对应池；
-      * 综合池（combined）取各池可用余量的最大值，避免 Claude/GPT 0% 误杀 Gemini 仍有 84% 的账号。
-    """
+def _account_pool_mins(account: dict[str, Any]) -> dict[str, float]:
     windows = account.get("windows") or []
     pools: dict[str, list[float]] = {}
     for w in windows:
@@ -201,14 +195,36 @@ def _account_effective_remaining(account: dict[str, Any], dimension: str = "comb
             continue
         pk = _window_pool_key(w)
         pools.setdefault(pk, []).append(float(rem))
-    if not pools:
+    return {pk: min(vals) for pk, vals in pools.items()}
+
+
+def _account_effective_remaining(account: dict[str, Any], dimension: str = "combined") -> float | None:
+    """按模型池计算账号可用余量：
+    - 同一模型池内取 min（如单池 5h=100%、7d=0% 视为该池已耗尽）；
+    - 多模型池（如 Antigravity 的 Gemini 与 Claude/GPT）：
+      * 指定子池维度时仅看对应池；
+      * 综合池（combined）取各池可用余量的最大值，避免 Claude/GPT 0% 误杀 Gemini 仍有 84% 的账号。
+    """
+    pool_mins = _account_pool_mins(account)
+    if not pool_mins:
         return None
-    pool_mins = {pk: min(vals) for pk, vals in pools.items()}
     if dimension == "gemini-5h" and "gemini" in pool_mins:
         return pool_mins["gemini"]
     if dimension == "claude-5h" and "claude-gpt" in pool_mins:
         return pool_mins["claude-gpt"]
     return max(pool_mins.values())
+
+
+def _account_bottleneck_remaining(account: dict[str, Any], dimension: str = "combined") -> float | None:
+    """用于低额度触发与巡检加密：综合池下任一模型池（Gemini 或 Claude/GPT）耗尽即视为瓶颈。"""
+    pool_mins = _account_pool_mins(account)
+    if not pool_mins:
+        return None
+    if dimension == "gemini-5h" and "gemini" in pool_mins:
+        return pool_mins["gemini"]
+    if dimension == "claude-5h" and "claude-gpt" in pool_mins:
+        return pool_mins["claude-gpt"]
+    return min(pool_mins.values())
 
 
 def _account_min_remaining(account: dict[str, Any]) -> float | None:
@@ -581,7 +597,7 @@ class AgyKeepStateService:
             active_acc = next((a for a in enr if a.get("active")), None)
             if not active_acc:
                 continue
-            active_rem = _account_effective_remaining(active_acc, dimension)
+            active_rem = _account_bottleneck_remaining(active_acc, dimension)
             need_switch = bool(active_acc.get("sign_in_expired")) or (
                 active_rem is not None and active_rem <= float(threshold)
             )
@@ -591,9 +607,15 @@ class AgyKeepStateService:
             if not best:
                 continue
             best_acc = next((a for a in enr if a.get("user") == best), None)
-            best_rem = _account_effective_remaining(best_acc, dimension) if best_acc else None
-            # 防乒乓：目标备选号本身也低于阈值时不自动切
-            if best_rem is not None and best_rem <= float(threshold):
+            # 防乒乓：
+            # - 若当前号整体有效余量已 ≤ 阈值，只要目标号有效余量 > 阈值即可切；
+            # - 若当前号仅单一模型池（如 Gemini=0% 而 Claude/GPT=50%）触及阈值，则要求目标号全池最低余量 > 阈值，避免切入同样单池为 0% 的号来回乒乓。
+            active_eff = _account_effective_remaining(active_acc, dimension)
+            if active_eff is not None and active_eff > float(threshold) and not active_acc.get("sign_in_expired"):
+                best_check = _account_bottleneck_remaining(best_acc, dimension) if best_acc else None
+            else:
+                best_check = _account_effective_remaining(best_acc, dimension) if best_acc else None
+            if best_check is not None and best_check <= float(threshold):
                 continue
             with self._auto_switch_lock:
                 if now - self._last_auto_switch_at.get(ag, 0.0) < cooldown:
@@ -1643,7 +1665,7 @@ class AgyKeepStateService:
             is_active_fast = False
             acc_interval = base_interval
             if acc.get("active") and auto_switch_on and threshold > 0 and has_live_terminals:
-                act_rem = _account_effective_remaining(acc, dimension)
+                act_rem = _account_bottleneck_remaining(acc, dimension)
                 if act_rem is not None and act_rem <= float(max(25, threshold + 15)):
                     acc_interval = min(base_interval, 300.0)
                 else:
