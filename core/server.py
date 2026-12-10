@@ -2632,8 +2632,10 @@ class AgyKeepStateService:
             master_fd, slave_fd = pty.openpty()
             # 1024 列宽防止官方 agy 输出的 Google OAuth URL 折行截断
             fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 1024, 0, 0))
+            # 使用官方 `agy login --no-browser` 子命令直接输出 Google OAuth 链接并等待粘贴授权码，
+            # 避免裸启交互式 agy 时被新版本启动提示或工作区信任菜单阻塞
             proc = subprocess.Popen(
-                [agy_bin],
+                [agy_bin, "login", "--no-browser"],
                 stdin=slave_fd,
                 stdout=slave_fd,
                 stderr=slave_fd,
