@@ -462,6 +462,12 @@ class NativeProvider(AccountProvider):
         live_windows, _ = self._query_current_usage() if ag == "agy" else ([], "")
         detected_tier = detect_current_account_tier() if (capture_keychain and ag == "agy") else ""
         final_tier = detected_tier or ("" if tier in ("", "auto") else tier.strip()[:40])
+        # 若存在暂存原账号（零中断后台添加新号），保存完槽位后将还原原账号，绝不能把新号误标成「当前活跃账号」
+        has_stashed_original = False
+        stashed_secret = ""
+        if ag == "agy":
+            ok_stash, stashed_secret = _read_keychain_secret(STASH_KEYCHAIN_SERVICE, STASH_KEYCHAIN_ACCOUNT)
+            has_stashed_original = bool(ok_stash and stashed_secret)
 
         slot_obj_box: list[dict[str, Any]] = []
 
@@ -489,11 +495,12 @@ class NativeProvider(AccountProvider):
             else:
                 slots.append(slot_obj)
             cfg["standalone_slots"] = slots
-            active_users = cfg.setdefault("standalone_active_users", {})
-            if not active_users.get(ag):
-                active_users[ag] = email
-            if ag == "agy" and not cfg.get("standalone_active_user"):
-                cfg["standalone_active_user"] = email
+            if not has_stashed_original:
+                active_users = cfg.setdefault("standalone_active_users", {})
+                if not active_users.get(ag):
+                    active_users[ag] = email
+                if ag == "agy" and not cfg.get("standalone_active_user"):
+                    cfg["standalone_active_user"] = email
             meta = cfg.setdefault("account_meta", {}).setdefault(email, {})
             if alias:
                 meta["alias"] = alias.strip()[:40]
@@ -503,12 +510,10 @@ class NativeProvider(AccountProvider):
 
         ui_config.update_ui_config_atomic(_commit)
 
-        if ag == "agy":
-            ok_stash, stashed = _read_keychain_secret(STASH_KEYCHAIN_SERVICE, STASH_KEYCHAIN_ACCOUNT)
-            if ok_stash and stashed:
-                r_ok, _ = _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, stashed)
-                if r_ok:
-                    _delete_keychain_secret(STASH_KEYCHAIN_SERVICE, STASH_KEYCHAIN_ACCOUNT)
+        if has_stashed_original and stashed_secret:
+            r_ok, _ = _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, stashed_secret)
+            if r_ok:
+                _delete_keychain_secret(STASH_KEYCHAIN_SERVICE, STASH_KEYCHAIN_ACCOUNT)
         tier_note = f" · 实测套餐：{detected_tier}" if detected_tier else ""
         return (
             True,
