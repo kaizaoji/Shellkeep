@@ -6993,6 +6993,34 @@
         return best5h >= 0 ? best5h : (getAccountRemainingPct(acc) ?? -1);
       }
 
+      function accountSourceBadgeHtml(acc, compact = false) {
+        const rawSrc = String((acc && (acc.source_label || acc.source)) || "").trim();
+        const isNative = rawSrc === "native" || String((acc && acc.agent) || "").endsWith("-native");
+        const isApiKey = rawSrc === "api_key";
+        let label = "Magpie";
+        let cls = "badge-balanced";
+        let tip = "第三方来源：Magpie";
+        if (isNative) {
+          label = "本地";
+          cls = "badge-safe";
+          tip = "ShellKeep 本地 Keychain 托管";
+        } else if (isApiKey) {
+          label = "API Key";
+          cls = "badge-adaptive";
+          tip = "本地 API Key 槽位";
+        } else if (rawSrc && rawSrc.toLowerCase() !== "magpie") {
+          // 预留扩展：后续接入其他第三方多号工具时自动展示来源名称
+          label = rawSrc;
+          cls = "badge-balanced";
+          tip = `第三方来源：${rawSrc}`;
+        }
+        const style = compact
+          ? "font-size:9.5px; padding:1px 5px; flex-shrink:0;"
+          : "font-size:10px; padding:1px 6px; flex-shrink:0;";
+        return `<span class="badge ${cls}" style="${style}" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
+      }
+      window.__accountSourceBadgeHtml = accountSourceBadgeHtml;
+
       function sortAccountsForDisplay(list) {
         return [...list].sort((a, b) => {
           const actA = a.active ? 1 : 0;
@@ -7069,6 +7097,7 @@
               <div class="compact-acc-main">
                 <div class="compact-acc-row1">
                   ${primaryHtml}
+                  ${accountSourceBadgeHtml(acc, true)}
                   ${tierShort ? `<span class="badge badge-neutral" style="font-size:10px; padding:1px 5px; flex-shrink:0;">${escapeHtml(tierShort)}</span>` : ""}
                   ${acc.priority ? `<span title="优先账号" style="color:var(--amber); display:inline-flex; flex-shrink:0;">${icon("starFilled", "xs")}</span>` : ""}
                   ${low ? `<span class="badge badge-danger" style="font-size:9.5px; padding:1px 5px; flex-shrink:0;">余量低</span>` : ""}
@@ -7160,6 +7189,7 @@
                     ${quotaFreshnessBadgeHtml(acc)}
                   </div>
                   <div class="account-tier">
+                    ${accountSourceBadgeHtml(acc, false)}
                     <span>${escapeHtml(formatPlanBadge(acc))}</span>
                     ${acc.enabled ? "" : '<span class="badge badge-neutral" style="font-size:10px;">未参与备选</span>'}
                   </div>
@@ -7708,7 +7738,9 @@
       const nextHtml = filtered.map(acc => {
         const isActive = Boolean(acc.active);
         const isNative = acc.source === "native" || String(acc.agent || "").endsWith("-native");
-        const sourceLabel = isNative ? "官方独立" : "Magpie";
+        const sourceBadgeHtml = typeof window.__accountSourceBadgeHtml === "function"
+          ? window.__accountSourceBadgeHtml(acc, false)
+          : `<span class="badge ${isNative ? "badge-safe" : "badge-balanced"}" style="font-size:10px; padding:1px 6px;">${isNative ? "本地" : "Magpie"}</span>`;
         const low = isAccountLowQuota(acc);
         const shownEmail = displayEmail(acc.user);
         const canSwitch = state.provider.supports_direct_switch && !state.busy && !state.isWorkflowRunning;
@@ -7727,7 +7759,7 @@
               <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
                 <span class="email-toggle" data-toggle-email="${escapeHtml(acc.user)}" style="font-size:13.5px; font-weight:700; color:var(--text-primary);" title="点击切换脱敏/完整邮箱">${escapeHtml(shownEmail)}</span>
                 ${isActive ? '<span class="active-pill" style="padding:1.5px 8px; font-size:10.5px;">当前</span>' : ""}
-                <span class="badge ${isNative ? "badge-adaptive" : "badge-balanced"}" style="font-size:10px; padding:1px 6px;">${sourceLabel}</span>
+                ${sourceBadgeHtml}
                 ${low ? '<span class="badge badge-danger" style="font-size:10px; padding:1px 6px;">余量低</span>' : ""}
                 ${quotaFreshnessBadgeHtml(acc)}
               </div>
