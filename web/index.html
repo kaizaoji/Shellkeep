@@ -9717,7 +9717,7 @@
         diffEl.style.display = "inline-flex";
         diffEl.innerHTML = `<span>v${escapeHtml(curVer)}</span><span>→</span><strong>v${escapeHtml(info.latest_version || "")}</strong>`;
         descEl.textContent = info.asset_name
-          ? `检测到安装包 ${info.asset_name}，点击下方可直接安全下载至「下载」目录。`
+          ? `检测到安装包 ${info.asset_name}，点击后将自动下载、替换当前应用并重启生效。`
           : "已发布新版本，点击下方可前往 GitHub Release 下载更新。";
         if (info.notes) {
           notesEl.textContent = info.notes;
@@ -9725,7 +9725,7 @@
         } else {
           notesEl.style.display = "none";
         }
-        const dlLabel = info.asset_url ? `下载更新` : "前往 GitHub 下载";
+        const dlLabel = info.asset_url ? `下载并自动更新` : "前往 GitHub 下载";
         footEl.innerHTML = `
           <button type="button" class="pill-btn neutral sm" data-upd-action="close">稍后</button>
           <button type="button" class="pill-btn primary sm local-only" id="updateModalDownloadBtn" data-upd-action="download">${escapeHtml(dlLabel)}</button>

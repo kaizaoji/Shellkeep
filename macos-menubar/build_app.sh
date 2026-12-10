@@ -74,10 +74,16 @@ echo "编译完成：${APP_BUNDLE}"
 
 for arg in "$@"; do
   if [[ "${arg}" == "--install" ]]; then
-    mkdir -p "${HOME}/Applications"
-    rm -rf "${HOME}/Applications/ShellKeep.app" "${HOME}/Applications/AgyKeep.app"
-    cp -R "${APP_BUNDLE}" "${HOME}/Applications/ShellKeep.app"
-    echo "已安装至：${HOME}/Applications/ShellKeep.app"
+    if [[ -w "/Applications" ]]; then
+      rm -rf "/Applications/ShellKeep.app" "${HOME}/Applications/ShellKeep.app" "${HOME}/Applications/AgyKeep.app"
+      cp -R "${APP_BUNDLE}" "/Applications/ShellKeep.app"
+      echo "已安装至：/Applications/ShellKeep.app（已自动清理旧重复副本）"
+    else
+      mkdir -p "${HOME}/Applications"
+      rm -rf "${HOME}/Applications/ShellKeep.app" "${HOME}/Applications/AgyKeep.app"
+      cp -R "${APP_BUNDLE}" "${HOME}/Applications/ShellKeep.app"
+      echo "已安装至：${HOME}/Applications/ShellKeep.app"
+    fi
   elif [[ "${arg}" == "--dmg" ]]; then
     VERSION="0.2.1"
     DIST_DIR="${PROJECT_ROOT}/dist"

@@ -1950,7 +1950,8 @@ class AgyKeepStateService:
         }
 
     def download_app_update(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """安全下载 GitHub Release 安装包至 ~/Downloads 并在访达中定位，或打开 Release 页面。"""
+        """安全下载 GitHub Release 安装包至 ~/Downloads，macOS .dmg 自动静默替换当前 App 并重启。"""
+        import tempfile
         import urllib.parse
         import urllib.request
 
@@ -1987,7 +1988,85 @@ class AgyKeepStateService:
                     if dl_proc.returncode != 0 or not tmp_dest.exists():
                         raise RuntimeError((dl_proc.stderr or "curl 下载失败").strip())
                 tmp_dest.replace(dest)
-                if dest.suffix.lower() == ".dmg":
+                if dest.suffix.lower() == ".dmg" and sys.platform == "darwin":
+                    # 原地静默挂载 DMG → 复制新包 → 清理重复旧副本 → 重启新版本 ShellKeep.app
+                    mnt_dir = Path(tempfile.mkdtemp(prefix="shellkeep-upd-mnt-"))
+                    att = subprocess.run(
+                        ["hdiutil", "attach", "-nobrowse", "-quiet", "-mountpoint", str(mnt_dir), str(dest)],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    src_app = mnt_dir / "ShellKeep.app"
+                    if att.returncode == 0 and src_app.is_dir():
+                        use_sys_apps = os.access("/Applications", os.W_OK)
+                        apps_dir = Path("/Applications") if use_sys_apps else (Path.home() / "Applications")
+                        apps_dir.mkdir(parents=True, exist_ok=True)
+                        target_app = apps_dir / "ShellKeep.app"
+                        staged_app = apps_dir / f".ShellKeep.app.new.{os.getpid()}"
+                        try:
+                            if staged_app.exists():
+                                shutil.rmtree(staged_app, ignore_errors=True)
+                            cp_res = subprocess.run(
+                                ["ditto", str(src_app), str(staged_app)],
+                                capture_output=True,
+                                text=True,
+                                timeout=60,
+                                check=False,
+                            )
+                        finally:
+                            subprocess.run(["hdiutil", "detach", "-quiet", str(mnt_dir)], capture_output=True, timeout=15, check=False)
+                            try:
+                                mnt_dir.rmdir()
+                            except OSError:
+                                pass
+
+                        if cp_res.returncode == 0 and staged_app.is_dir():
+                            dup_user_app = Path.home() / "Applications" / "ShellKeep.app"
+                            dup_legacy_app = Path.home() / "Applications" / "AgyKeep.app"
+                            dup_sys_app = Path("/Applications/ShellKeep.app")
+                            # 清理另一处 Applications 里的重复副本，避免系统里出现两个 ShellKeep.app
+                            rm_dups = [str(dup_legacy_app)]
+                            if target_app == dup_sys_app:
+                                rm_dups.append(str(dup_user_app))
+                            elif os.access("/Applications", os.W_OK) and dup_sys_app.exists():
+                                rm_dups.append(str(dup_sys_app))
+                            rm_dups_cmd = " ".join(shlex.quote(p) for p in rm_dups)
+                            t_q = shlex.quote(str(target_app))
+                            s_q = shlex.quote(str(staged_app))
+                            updater_script = (
+                                "sleep 0.8; "
+                                "pkill -x ShellKeep 2>/dev/null || true; "
+                                "pkill -f 'shellkeep ui' 2>/dev/null || true; "
+                                "pkill -f 'agy-keep ui' 2>/dev/null || true; "
+                                "sleep 0.6; "
+                                f"rm -rf {t_q} {rm_dups_cmd}; "
+                                f"mv {s_q} {t_q}; "
+                                f"xattr -dr com.apple.quarantine {t_q} 2>/dev/null || true; "
+                                f"open -a {t_q}"
+                            )
+                            self._add_log("config", "ok", "自动下载并安装 ShellKeep 更新", f"已替换为 {target_app} 并准备自动重启")
+                            subprocess.Popen(
+                                ["/bin/sh", "-c", updater_script],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                start_new_session=True,
+                            )
+                            return 200, {
+                                "ok": True,
+                                "auto_restarting": True,
+                                "downloaded_path": str(dest),
+                                "installed_path": str(target_app),
+                                "message": f"已下载并自动替换为最新版本（{target_app}），ShellKeep 正在重启…",
+                            }
+                        shutil.rmtree(staged_app, ignore_errors=True)
+                    else:
+                        try:
+                            mnt_dir.rmdir()
+                        except OSError:
+                            pass
+                    # 若静默挂载/替换失败则降级为直接打开 DMG 供手动拖拽
                     subprocess.run(["open", str(dest)], capture_output=True, timeout=5, check=False)
                 else:
                     subprocess.run(["open", "-R", str(dest)], capture_output=True, timeout=5, check=False)
