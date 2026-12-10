@@ -875,8 +875,9 @@ class AgyKeepStateService:
                     "agent": f"{ag}-native",
                     "cli_agent": ag,
                     "user": u,
-                    "active": is_act,
+                    "active": is_active_u if (is_active_u := is_act) else False,
                     "on": True,
+                    "plan": str(s.get("detected_tier") or ""),
                     "windows": s.get("cached_windows") or [],
                     "has_keychain_slot": bool(s.get("has_keychain_slot", False)),
                     "source": "native",
@@ -2940,7 +2941,7 @@ class AgyKeepStateService:
         prev_at = self._quota_refresh_at.get(key)
         self._quota_refresh_at[key] = now
         t0 = time.time()
-        # 若为本地独立槽位（不在 Magpie 中），仅当该槽位正是当前活跃账号时才读官方 usage，绝不拿别的活跃号数据串写
+        # 若为本地独立槽位（不在 Magpie 中），仅当该槽位正是当前活跃账号时才读官方 usage 与套餐，绝不拿别的活跃号数据串写
         if user in standalone_known and user not in magpie_known:
             active_map = cfg.get("standalone_active_users") or {}
             active_sa = str(active_map.get(ag) or "") if isinstance(active_map, dict) else ""
@@ -2951,8 +2952,17 @@ class AgyKeepStateService:
                     "error": f"本地独立槽位 {user} 当前未激活，无法直接读取其额度（避免与当前活跃号串数据）；切入该账号后将自动更新。",
                 }
             try:
-                NativeProvider().list_accounts(ag)
-                ok, msg = True, f"已刷新本地独立账号 {user} 的实时额度"
+                from .providers.native import detect_current_account_tier
+                np = NativeProvider()
+                np.list_accounts(ag)
+                detected_tier = detect_current_account_tier() if ag == "agy" else ""
+                if detected_tier:
+                    def _sync_slot_tier(c: dict[str, Any]) -> None:
+                        for s in c.get("standalone_slots") or []:
+                            if normalize_agent_id(s.get("cli_agent") or "agy") == ag and s.get("user") == user:
+                                s["detected_tier"] = detected_tier
+                    ui_config.update_ui_config_atomic(_sync_slot_tier)
+                ok, msg = True, f"已刷新本地独立账号 {user} 的实时额度" + (f"（套餐：{detected_tier}）" if detected_tier else "")
             except Exception as exc:
                 ok, msg = False, f"读取本地账号实时额度失败：{exc}"
         else:

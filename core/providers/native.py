@@ -440,6 +440,7 @@ class NativeProvider(AccountProvider):
             windows = live_windows if (is_active and live_windows) else prev_windows
             if is_active and live_windows and live_windows != prev_windows:
                 changed = True
+            prev_tier = str(slot.get("detected_tier") or "")
             result.append(
                 {
                     "agent": f"{ag}-native",
@@ -447,6 +448,7 @@ class NativeProvider(AccountProvider):
                     "user": user,
                     "active": is_active,
                     "on": True,
+                    "plan": prev_tier,
                     "windows": windows,
                     "usage_text": usage_text if is_active else "",
                     "has_keychain_slot": bool(slot.get("has_keychain_slot", False)),
@@ -553,9 +555,12 @@ class NativeProvider(AccountProvider):
                     {},
                 )
 
+        # 若刚刚通过 antigravity-oauth-token 登录，临时清理可能由旧终端回写的 Keychain，确保 usage/套餐识别读的是新账号
+        if ag == "agy" and capture_keychain and AGY_OAUTH_TOKEN_FILE.is_file():
+            _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
         live_windows, _ = self._query_current_usage() if ag == "agy" else ([], "")
         detected_tier = detect_current_account_tier() if (capture_keychain and ag == "agy") else ""
-        final_tier = detected_tier or ("" if tier in ("", "auto") else tier.strip()[:40])
+        explicit_tier = "" if tier in ("", "auto") else tier.strip()[:40]
         # 若存在暂存原账号（零中断后台添加新号），保存完槽位后将还原原账号，绝不能把新号误标成「当前活跃账号」
         stash_svc = STASH_KEYCHAIN_SERVICE if ag == "agy" else f"{STASH_KEYCHAIN_SERVICE}.{ag}"
         has_stashed_original = False
@@ -585,6 +590,7 @@ class NativeProvider(AccountProvider):
                 "user": email,
                 "has_keychain_slot": has_kc or bool(existing and existing.get("has_keychain_slot")),
                 "cred_fingerprint": cred_fp or (existing.get("cred_fingerprint") if existing else ""),
+                "detected_tier": detected_tier or (existing.get("detected_tier") if existing else ""),
                 "cached_windows": live_windows or (existing.get("cached_windows") if existing else []),
                 "updated_at": time.time(),
             }
@@ -607,11 +613,14 @@ class NativeProvider(AccountProvider):
                     active_users[ag] = email
                 if ag == "agy" and not cfg.get("standalone_active_user"):
                     cfg["standalone_active_user"] = email
-            meta = cfg.setdefault("account_meta", {}).setdefault(email, {})
+            meta_root = cfg.setdefault("account_meta", {})
+            scoped_key = f"{ag}:{email}"
+            meta = meta_root.setdefault(scoped_key, {}) if ag != "agy" else meta_root.setdefault(email, {})
             if alias:
                 meta["alias"] = alias.strip()[:40]
-            if final_tier:
-                meta["tier"] = final_tier
+            # 仅当用户手动选择了具体套餐时才写入手动覆写，否则保持为空以实时跟随 slot.detected_tier 自动同步升降级
+            if explicit_tier:
+                meta["tier"] = explicit_tier
             slot_obj_box.append(slot_obj)
 
         ui_config.update_ui_config_atomic(_commit)
