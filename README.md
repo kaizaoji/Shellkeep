@@ -117,7 +117,7 @@ Every switch, pause, resume, snapshot, and adoption event is persisted locally (
 
 ### Option 1: macOS DMG Installer (Recommended — Out of the Box)
 
-1. Download **`ShellKeep-v0.2.1-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or via [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
+1. Download **`ShellKeep-v0.2.2-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or via [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
 2. Open the DMG and drag `ShellKeep.app` into `Applications`.
 3. Launch `ShellKeep.app` — it bundles the zero-dependency Python runtime, automatically installs `~/.local/bin/shellkeep` (`agy-wrap` / `codex-wrap` / `claude-wrap`), and starts the local Web server (`http://127.0.0.1:19527`) powering both the native desktop app and browser Web console.
 
@@ -145,7 +145,7 @@ bash macos-menubar/build_app.sh
 # Build and install to ~/Applications/ShellKeep.app
 bash macos-menubar/build_app.sh --install
 
-# Build redistributable DMG (dist/ShellKeep-v0.2.1-macOS.dmg)
+# Build redistributable DMG (dist/ShellKeep-v0.2.2-macOS.dmg)
 bash macos-menubar/build_app.sh --dmg
 ```
 

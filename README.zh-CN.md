@@ -120,7 +120,7 @@
 
 ### 方式一：安装 macOS DMG 客户端（推荐，开箱即用）
 
-1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或访问官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.2.1-macOS.dmg`**；
+1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或访问官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.2.2-macOS.dmg`**；
 2. 双击打开 DMG，将 `ShellKeep.app` 拖入 `Applications` 文件夹并启动；
 3. **内置零依赖运行时**：首次打开会自动安装 `~/.local/bin/shellkeep`（及 `agy-wrap` / `codex-wrap` / `claude-wrap`）并在后台拉起本地服务（`127.0.0.1:19527`），同时提供 **顶部菜单栏弹窗 + 原生桌面窗口 + 浏览器 Web 控制台**。
 
@@ -148,7 +148,7 @@ bash macos-menubar/build_app.sh
 # 编译并安装到 ~/Applications/ShellKeep.app
 bash macos-menubar/build_app.sh --install
 
-# 编译并生成可分发 DMG 安装包（输出至 dist/ShellKeep-v0.2.1-macOS.dmg）
+# 编译并生成可分发 DMG 安装包（输出至 dist/ShellKeep-v0.2.2-macOS.dmg）
 bash macos-menubar/build_app.sh --dmg
 ```
 
