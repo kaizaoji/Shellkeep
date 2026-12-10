@@ -768,6 +768,10 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
     current_argv = list(argv)
     pending_interrupted_continue = False
     pending_interrupted_at = 0.0
+    try:
+        engine_mtime = Path(__file__).stat().st_mtime
+    except OSError:
+        engine_mtime = 0.0
     last_conversation_id = (
         extract_conversation_id_from_argv(current_argv)
         if adapter.agent_id == "agy"
@@ -943,6 +947,24 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                 f"{adapter.format_resume_command(current_argv)}\n"
             )
             sys.stderr.flush()
+            # 若磁盘上的托管引擎代码已更新，且当前不处于回滚记忆态，则用 os.execv 原地自重载，
+            # 保持原 PID、原终端标签页与会话参数不变，自动加载新版托管逻辑（覆盖 agy / codex / claude）。
+            try:
+                cur_mtime = Path(__file__).stat().st_mtime
+                entry_path = Path(sys.argv[0])
+                if (
+                    engine_mtime > 0.0
+                    and cur_mtime != engine_mtime
+                    and not pending_interrupted_continue
+                    and entry_path.exists()
+                    and entry_path.name.endswith("-wrap")
+                ):
+                    restore_terminal_attrs(saved_tty_attrs)
+                    sys.stderr.write(f"[{project_name} · {adapter.short_label}] 检测到 ShellKeep 托管引擎已更新，正在原地热重载…\n")
+                    sys.stderr.flush()
+                    os.execv(sys.executable, [sys.executable, str(entry_path), *current_argv])
+            except OSError:
+                pass
     finally:
         restore_terminal_attrs(saved_tty_attrs)
         try:
