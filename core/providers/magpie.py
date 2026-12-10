@@ -73,7 +73,7 @@ def _merge_fresh_quota(ag: str, item: dict[str, Any]) -> None:
         item["readAt"] = fresh["readAt"]
         if fresh.get("asOf"):
             item["asOf"] = fresh["asOf"]
-        if fresh.get("plan") and not item.get("plan"):
+        if fresh.get("plan"):
             item["plan"] = fresh["plan"]
         if fresh.get("lapsed") is not None:
             item["lapsed"] = fresh["lapsed"]

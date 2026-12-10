@@ -2064,7 +2064,7 @@
     }
     .manage-quota-item {
       display: grid;
-      grid-template-columns: 78px minmax(42px, 1fr) 34px 66px;
+      grid-template-columns: 88px minmax(48px, 1fr) 34px 66px;
       align-items: center;
       gap: 6px;
       min-width: 0;
@@ -3434,7 +3434,7 @@
       padding: 10px 13px;
       box-shadow: var(--card-shadow);
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 278px 204px;
+      grid-template-columns: minmax(0, 1fr) 174px 204px;
       gap: 14px;
       align-items: center;
       position: relative;
@@ -3476,7 +3476,7 @@
 
     .manage-account-list.grid-layout .manage-mid-controls {
       width: auto;
-      grid-template-columns: minmax(84px, 1fr) 120px auto;
+      grid-template-columns: minmax(96px, 1fr) auto;
     }
 
     .manage-account-list.grid-layout .manage-actions {
@@ -3489,10 +3489,10 @@
 
     .manage-mid-controls {
       display: grid;
-      grid-template-columns: 92px 118px 56px;
+      grid-template-columns: 112px 56px;
       align-items: center;
       gap: 6px;
-      width: 278px;
+      width: 174px;
     }
 
     .manage-mid-controls .inline-input {
@@ -3500,14 +3500,39 @@
       min-width: 0;
     }
 
-    .manage-mid-controls .glass-select {
-      width: 100%;
-      min-width: 0;
+    .tier-readonly-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1.5px 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      background: rgba(15, 23, 42, 0.055);
+      border: 1px solid rgba(15, 23, 42, 0.06);
+      white-space: nowrap;
     }
 
-    .manage-mid-controls .glass-select-trigger {
-      width: 100%;
-      min-width: 0;
+    html[data-theme="dark"] .tier-readonly-pill {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: rgba(148, 163, 184, 0.14);
+    }
+
+    .tier-inline-wrap {
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .tier-inline-wrap .glass-select {
+      width: auto;
+    }
+
+    .tier-inline-wrap .glass-select-trigger {
+      padding: 1.5px 7px;
+      min-height: 21px;
+      font-size: 10.5px;
+      border-radius: 999px;
+      gap: 4px;
     }
 
     .inline-input {
@@ -4744,7 +4769,7 @@
       }
       .manage-mid-controls {
         width: auto;
-        grid-template-columns: minmax(84px, 1fr) 120px auto;
+        grid-template-columns: minmax(96px, 1fr) auto;
       }
       .manage-actions {
         width: auto;
@@ -6038,6 +6063,8 @@
     // ========= 2. 常量与选项定义（严格对齐 core/config.py 与 core/server.py） =========
     const TIER_OPTIONS = [
       { value: "", label: "未标记套餐" },
+      { value: "Google AI Ultra (20x)", label: "Google AI Ultra (20x)" },
+      { value: "Google AI Ultra (5x)", label: "Google AI Ultra (5x)" },
       { value: "Google AI Ultra", label: "Google AI Ultra" },
       { value: "Google AI Pro", label: "Google AI Pro" },
       { value: "Google AI Free", label: "Google AI Free" }
@@ -6601,10 +6628,21 @@
       }
       if (a === "claude") {
         return [
-          { value: "", label: "自动 / 套餐" },
-          { value: "Claude Max", label: "Claude Max" },
+          { value: "", label: "未标记套餐" },
+          { value: "Claude Max 20x", label: "Claude Max 20x" },
+          { value: "Claude Max 5x", label: "Claude Max 5x" },
           { value: "Claude Pro", label: "Claude Pro" },
           { value: "Team", label: "Team" },
+          { value: "Free", label: "Free" }
+        ];
+      }
+      if (a !== "agy") {
+        return [
+          { value: "", label: "未标记套餐" },
+          { value: "Pro", label: "Pro" },
+          { value: "Ultra", label: "Ultra" },
+          { value: "Team", label: "Team" },
+          { value: "API Key", label: "API Key" },
           { value: "Free", label: "Free" }
         ];
       }
@@ -7878,13 +7916,17 @@
         const shownEmail = displayEmail(acc.user);
         const canSwitch = state.provider.supports_direct_switch && !state.busy && !state.isWorkflowRunning;
 
-        const tierGlassSelect = renderGlassSelectHtml({
-          selectKey: "acc-tier",
-          value: acc.tier || "",
-          options: getTierOptionsByAgent(state.activeAgent),
-          compact: true,
-          extraData: `data-acc-user="${escapeHtml(acc.user)}"`
-        });
+        const tierBadgeHtml = acc.tier_auto
+          ? (acc.tier
+              ? `<span class="tier-readonly-pill" title="套餐由渠道自动同步，升级或降级后刷新额度会自动更新">${escapeHtml(acc.tier)}</span>`
+              : "")
+          : `<span class="tier-inline-wrap" title="本地/手动账号暂不支持自动读取套餐，升级或降级后可点击调整">${renderGlassSelectHtml({
+              selectKey: "acc-tier",
+              value: acc.tier || "",
+              options: getTierOptionsByAgent(state.activeAgent),
+              compact: true,
+              extraData: `data-acc-user="${escapeHtml(acc.user)}"`
+            })}</span>`;
 
         return `
           <div class="manage-account-card ${isActive ? "active" : ""} ${acc.enabled ? "" : "disabled-rot"}">
@@ -7893,6 +7935,7 @@
                 <span class="email-toggle" data-toggle-email="${escapeHtml(acc.user)}" style="font-size:13.5px; font-weight:700; color:var(--text-primary);" title="点击切换脱敏/完整邮箱">${escapeHtml(shownEmail)}</span>
                 ${isActive ? '<span class="active-pill" style="padding:1.5px 8px; font-size:10.5px;">当前</span>' : ""}
                 ${sourceBadgeHtml}
+                ${tierBadgeHtml}
                 ${low ? '<span class="badge badge-danger" style="font-size:10px; padding:1px 6px;">余量低</span>' : ""}
                 ${quotaFreshnessBadgeHtml(acc)}
               </div>
@@ -7904,7 +7947,6 @@
 
             <div class="manage-mid-controls">
               <input class="inline-input" data-edit-alias="${escapeHtml(acc.user)}" value="${escapeHtml(acc.alias || "")}" placeholder="备注别名" title="编辑备注别名（失焦或回车保存）" />
-              ${tierGlassSelect}
               <label class="switch-wrap" title="是否加入智能切号备选池">
                 <input type="checkbox" class="switch-input" data-toggle-enabled="${escapeHtml(acc.user)}" ${acc.enabled ? "checked" : ""} />
                 <span>${acc.enabled ? "备选" : "停用"}</span>
