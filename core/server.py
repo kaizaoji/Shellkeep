@@ -653,6 +653,7 @@ class AgyKeepStateService:
                 if not raw_ts:
                     return False
                 try:
+                    from datetime import datetime
                     dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
                     return (time.time() - dt.timestamp()) > max_age_sec
                 except Exception:
