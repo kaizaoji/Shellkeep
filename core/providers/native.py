@@ -11,6 +11,7 @@ from __future__ import annotations
 import fcntl
 import getpass
 import hashlib
+import json
 import os
 from pathlib import Path
 import pty
