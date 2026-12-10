@@ -6971,11 +6971,59 @@
       const isCompact = state.dashAccountMode === "compact";
       accContainer.classList.toggle("compact-mode", isCompact);
 
-      if (!state.accounts.length) {
+      function getAccountEffective5hPct(acc) {
+        const wins = Array.isArray(acc.windows) ? acc.windows : [];
+        if (!wins.length) return -1; // 刚添加尚未读取额度，排在有效有额账号后、0% 耗尽前或并列
+        const poolMap = new Map();
+        wins.forEach(w => {
+          const rem = typeof w.remaining === "number" ? w.remaining : null;
+          if (rem === null) return;
+          const pool = String(w.pool || w.name || "default").toLowerCase().includes("claude") || String(w.pool || w.name || "").toLowerCase().includes("gpt")
+            ? "claude-gpt"
+            : (String(w.pool || w.name || "").toLowerCase().includes("gemini") ? "gemini" : "default");
+          const is5h = /5\s*h|5\s*hour/i.test(String(w.name || ""));
+          const cur = poolMap.get(pool) || { h5: null, minAll: null };
+          cur.minAll = cur.minAll === null ? rem : Math.min(cur.minAll, rem);
+          if (is5h) cur.h5 = cur.h5 === null ? rem : Math.max(cur.h5, rem);
+          poolMap.set(pool, cur);
+        });
+        let best5h = -1;
+        poolMap.forEach(v => {
+          // 若同池 7d 已耗尽（minAll === 0），该池有效可用量为 0，防止 5h=100%/7d=0% 虚高排在前面
+          const eff = v.h5 !== null ? Math.min(v.h5, v.minAll ?? v.h5) : (v.minAll ?? 0);
+          if (eff > best5h) best5h = eff;
+        });
+        return best5h >= 0 ? best5h : (getAccountRemainingPct(acc) ?? -1);
+      }
+
+      function sortAccountsForDisplay(list) {
+        return [...list].sort((a, b) => {
+          const actA = a.active ? 1 : 0;
+          const actB = b.active ? 1 : 0;
+          if (actA !== actB) return actB - actA;
+          const usableA = (a.enabled !== false && !a.sign_in_expired) ? 1 : 0;
+          const usableB = (b.enabled !== false && !b.sign_in_expired) ? 1 : 0;
+          if (usableA !== usableB) return usableB - usableA;
+          const h5A = getAccountEffective5hPct(a);
+          const h5B = getAccountEffective5hPct(b);
+          if (h5A !== h5B) return h5B - h5A;
+          const remA = getAccountRemainingPct(a) ?? -1;
+          const remB = getAccountRemainingPct(b) ?? -1;
+          if (remA !== remB) return remB - remA;
+          const priA = a.priority ? 1 : 0;
+          const priB = b.priority ? 1 : 0;
+          if (priA !== priB) return priB - priA;
+          return String(a.user || "").localeCompare(String(b.user || ""));
+        });
+      }
+      window.__sortAccountsForDisplay = sortAccountsForDisplay;
+      const orderedDashAccounts = sortAccountsForDisplay(state.accounts);
+
+      if (!orderedDashAccounts.length) {
         const errText = state.provider.error || "暂未检测到账号，请在终端完成登录或检查 Magpie 状态。";
         accContainer.innerHTML = `<div class="empty-state">${escapeHtml(errText)}</div>`;
       } else if (isCompact) {
-        accContainer.innerHTML = state.accounts.map(acc => {
+        accContainer.innerHTML = orderedDashAccounts.map(acc => {
           const isActive = Boolean(acc.active);
           const remPct = getAccountRemainingPct(acc);
           const low = isAccountLowQuota(acc);
@@ -7037,7 +7085,7 @@
           `;
         }).join("");
       } else {
-        accContainer.innerHTML = state.accounts.map(acc => {
+        accContainer.innerHTML = orderedDashAccounts.map(acc => {
           const isActive = Boolean(acc.active);
           const low = isAccountLowQuota(acc);
           const shownEmail = displayEmail(acc.user);
@@ -7635,7 +7683,7 @@
       }
 
       const q = state.manageSearch.trim().toLowerCase();
-      const filtered = state.accounts.filter(acc => {
+      const baseFiltered = state.accounts.filter(acc => {
         if (state.manageFilter === "enabled" && !acc.enabled) return false;
         if (state.manageFilter === "disabled" && acc.enabled) return false;
         if (q) {
@@ -7644,6 +7692,9 @@
         }
         return true;
       });
+      const filtered = typeof window.__sortAccountsForDisplay === "function"
+        ? window.__sortAccountsForDisplay(baseFiltered)
+        : baseFiltered;
 
       const container = document.getElementById("manageAccountList");
       container.classList.toggle("grid-layout", state.manageLayout === "grid");
