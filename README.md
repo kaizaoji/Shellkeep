@@ -6,10 +6,11 @@
 
 **Switch accounts, never lose your terminal context.**
 
-*A zero-dependency macOS session manager & smart account switcher for **Antigravity (`agy` / Gemini)**, **Codex**, and **Claude Code**.*
+*A zero-dependency macOS session manager & native account switcher for **Antigravity (`agy` / Gemini)**, **Codex**, and **Claude Code**.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/kaizaoji/Shellkeep?color=3f6ee8&label=Release)](https://github.com/kaizaoji/Shellkeep/releases/latest)
+[![Tests](https://img.shields.io/badge/Tests-34%20Passed-2e9549.svg)](#development--testing)
 [![macOS](https://img.shields.io/badge/macOS-13%2B-111827.svg)](#installation)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20Stdlib%20Only-3776AB.svg)](#installation)
 [![Website](https://img.shields.io/badge/Website-shellkeep.kaizaoji.com-2563eb.svg)](https://shellkeep.kaizaoji.com)
@@ -20,25 +21,38 @@
 
 ---
 
-## Why ShellKeep?
+![ShellKeep Dashboard](docs/screenshots/dashboard.png)
 
-When running multiple AI CLI sessions across iTerm2, Ghostty, iGhostVT, Terminal, Warp, or tmux, hitting a 5-hour quota limit or expired login normally forces you to manually exit every terminal, copy conversation UUIDs, switch accounts, and painstakingly resume each session.
+### 30-Second Quick Start
 
-**ShellKeep** automates the entire lifecycle — **Pause → Switch → Resume in-place** — without proxying model traffic or patching any official CLI binary.
+```bash
+# Option A: Download ShellKeep-v0.2.2-macOS.dmg from Releases & drag to Applications
+# Option B: Run directly from source (Web console only, no DMG needed)
+git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
+./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
+```
 
-| Scenario | Without ShellKeep | With ShellKeep |
+---
+
+## Why Native Switching? (Minimizing Risk)
+
+**Core principle:** ShellKeep only performs operations that official CLIs already support natively — **gracefully pausing processes → switching local credentials → resuming with official CLI flags** (`--conversation`, `-i`, `codex resume`, `claude --resume`).
+
+| Dimension | Typical Proxy / Patch Switchers | **ShellKeep (Native Approach)** |
 |---|---|---|
-| **Quota hits 0% mid-task** | Manually exit every window, switch credentials, re-type `--conversation` IDs | One-click or automatic low-quota switch (`≤5% / ≤10% / ≤20%`) with in-place context restore |
-| **Interrupted AGY subagents** | Terminal sits idle at `>` after restart; subagents stay dead until manually prompted | Detects `generating` terminals before pause and injects official `-i` continuation to revive subagents |
-| **Multiple CLIs running together** | Switching one tool risks disrupting or corrupting others | Strict per-CLI isolation (`agy` / `codex` / `claude`) — switching AGY never interrupts Codex or Claude |
-| **Magpie + Local accounts** | Fragmented tools and manual credential juggling | Unified **Hybrid Pool** merging Magpie accounts and local macOS Keychain slots with auto-routed switching |
-| **Unexpected Mac reboot** | Hunting through history for lost conversation UUIDs | Persistent `run_logs.json` (`0600`) records every project, session ID, and one-click resume command |
+| **Model Traffic** | Intercepts & forwards API traffic through a local proxy or gateway | **Direct official CLI connection** — ShellKeep never touches model traffic |
+| **CLI Binary** | Patches, wraps internals, or injects into official binaries | **100% untouched official binaries** (`agy` / `codex` / `claude`) |
+| **Switch Timing** | Hot-swaps tokens mid-request, risking corrupted sessions or flags | **Graceful `SIGUSR1` pause first**, verifies 0 unmanaged processes, then switches |
+| **Quota Checks** | Concurrently sweeps all accounts on aggressive timers | **Serial single-account checks** (15–30 min staggered for idle backups; 5–10 min for the 1 active account) |
+| **Context Recovery** | Reconstructs or replays synthetic prompts | Uses official **`--conversation` / `-i` / `resume`** flags natively |
+
+> **Disclaimer:** Using native CLI flows and conservative single-account polling significantly reduces risk compared to API proxies or binary patches, but cannot guarantee account immunity. Please always respect each provider's Terms of Service.
 
 ---
 
 ## Supported Platforms
 
-| Platform | CLI Command | Session Wrap & Restore | Live 5h/7d Quota | Magpie Sync | Local Keychain / API Key | Auto-Switch |
+| Platform | CLI Command | Session Wrap & Restore | Live 5h/7d Quota | Magpie Integration | Local Keychain / API Key | Auto-Switch |
 |---|---|---|---|---|---|---|
 | **Antigravity (`agy` / Gemini)** | `agy` | Native (`presence/*.lock` + `-i` resume) | Yes (Gemini + Claude/GPT) | Yes | Yes | Yes |
 | **Codex** | `codex` | Native (`codex resume <id>`) | Yes | Yes | Yes | Yes |
@@ -51,25 +65,20 @@ When running multiple AI CLI sessions across iTerm2, Ghostty, iGhostVT, Terminal
 
 ## Visual Tour
 
-### Desktop Dashboard & Session Orchestrator
-Monitor multi-platform 5h/7d quotas and all managed terminals side-by-side. Pause, restart, resume, locate exact terminal tabs, or trigger smart account switching with a single click.
-
-![ShellKeep Dashboard](docs/screenshots/dashboard.png)
-
 ### Web Console & Hybrid Account Pool
-Both the native macOS desktop window and the browser Web console (`http://127.0.0.1:19527`) share the same glassmorphic UI. Manage Magpie accounts and local Keychain slots together, configure low-quota auto-switching, and calibrate plans inline.
+Both the native macOS desktop window and browser Web console (`http://127.0.0.1:19527`) share the same glassmorphic UI. Manage Magpie accounts and local Keychain slots in one unified Hybrid Pool, configure low-quota auto-switching (`≤5% / ≤10% / ≤20%`), and calibrate plans inline.
 
 ![ShellKeep Account Management](docs/screenshots/accounts.png)
 
 ### macOS Menubar Popover
-Always one click away in your macOS menu bar — showing live managed terminal counts, bottleneck remaining quota, collapsible account cards, and real-time step-by-step switch progress.
+Always one click away in your menu bar — showing live managed terminal counts, bottleneck remaining quota, collapsible 5h/7d quota sub-cards, and real-time step-by-step switch progress.
 
 <p align="center">
   <img src="docs/screenshots/popover.png" alt="ShellKeep Menubar Popover" width="420" />
 </p>
 
 ### Persistent Run Logs & One-Click Session Recovery
-Every switch, pause, resume, snapshot, and adoption event is persisted locally (`0600`) along with project names, conversation IDs, and one-click `cd <dir> && <resume_cmd>` recovery buttons.
+Every switch, pause, resume, snapshot, and adoption event is persisted locally (`run_logs.json`, `0600`) with project names, conversation IDs, and one-click `cd <dir> && <resume_cmd>` recovery buttons — so even after an unexpected reboot, every conversation is recoverable in seconds.
 
 ![ShellKeep Persistent Run Logs](docs/screenshots/logs.png)
 
@@ -79,22 +88,20 @@ Every switch, pause, resume, snapshot, and adoption event is persisted locally (
 
 - **Zero-Context-Loss Antigravity (`agy`) Switching**
   - Captures active `presence/<uuid>.lock` session IDs and full launch flags (`--model`, `--effort`, `--dangerously-skip-permissions`, etc.) before pausing.
-  - Automatically detects terminals in `generating` state right before pause and uses `agy`'s official one-shot `-i` (`--prompt-interactive`) flag after a successful switch to resume interrupted tasks and revive subagents (`subagents / swarm`), while leaving idle terminals untouched.
+  - Detects terminals in `generating` state before pause and injects `agy`'s official one-shot `-i` (`--prompt-interactive`) flag after a successful switch to resume interrupted tasks and revive subagents (`subagents / swarm`), while leaving idle terminals quiet.
   - Built-in exponential retry (~35s) for transient `in the middle of a turn` locks when `agy` or the Antigravity app is finishing a turn.
-- **Native Zero-Friction Wrapping (`shell-init`)**
-  - Add one line (`eval "$(shellkeep shell-init)"`) to `~/.zshrc` or `~/.bashrc` and simply type `agy`, `codex`, or `claude` as usual — interactive sessions are wrapped transparently while non-interactive scripts pass straight through.
-  - Wrapper processes automatically self-reload in-place (`os.execv`) on resume whenever ShellKeep is updated, keeping your original PID, terminal tab, and session intact.
-- **Deep Magpie Integration + Standalone Hybrid Pool**
-  - Pairs seamlessly with **Magpie** for live multi-account 5h/7d quota tracking, plan auto-sync (upgrades/downgrades automatically reflect on refresh), and direct account switching.
-  - Works completely standalone without Magpie via native macOS Keychain account slots and API Key slots; when both are present, ShellKeep unifies them into a single Hybrid Pool with clear source badges (`Magpie` / `Local`) and automatic switch routing.
-- **Anti-Ban Conservative Polling & Hard Safety Guardrails**
-  - Idle backup accounts refresh serially one-at-a-time every 15–30 minutes with 45–90s random staggering. Only the single active account with running terminals uses conservative IDE-like monitoring (10 min healthy / 5 min near threshold).
-  - Pre-switch unmanaged process guard strictly blocks switching if a stray CLI process is detected, sends a native macOS notification naming the blocking window, and offers one-click **Locate** & **Adopt**.
-  - Built-in GitHub Releases update checker & one-click `.dmg` downloader in the **About** page.
+- **Per-CLI Isolation & Transparent Wrapping (`shell-init`)**
+  - Strict isolation across `agy`, `codex`, and `claude` — switching AGY never interrupts running Codex or Claude terminals.
+  - Add `eval "$(shellkeep shell-init)"` to `~/.zshrc` or `~/.bashrc` and type `agy` / `codex` / `claude` as usual (non-interactive scripts pass straight through). Wrapper processes automatically self-reload in-place (`os.execv`) on resume when ShellKeep updates.
+- **Magpie Integration + Standalone Hybrid Pool**
+  - Pairs with **Magpie** for live multi-account 5h/7d quota tracking, automatic plan sync (upgrades/downgrades update on refresh), and direct account switching.
+  - Works standalone without Magpie via native macOS Keychain account slots and API Key slots; when both exist, ShellKeep merges them into a single Hybrid Pool with clear source badges (`Magpie` / `Local`) and automatic routing.
+- **One-Click In-App Auto-Update**
+  - Checks GitHub Releases from the About page, downloads the latest `.dmg`, silently replaces `/Applications/ShellKeep.app`, cleans up duplicate copies, and relaunches automatically.
 
 ---
 
-## Architecture & Switch Flow
+## How It Works
 
 ```text
   [1. Unmanaged Pre-Check] ──▶ Stray CLI found? ──▶ Block + macOS Alert + One-Click Adopt
@@ -113,40 +120,31 @@ Every switch, pause, resume, snapshot, and adoption event is persisted locally (
 
 ## Installation
 
-> **Requirements**: macOS 13+ and Python 3.11+ (zero third-party Python packages). **Magpie is optional.**
+> **Requirements:** macOS 13+ with **Python 3.11+** installed locally (zero third-party Python packages). **Magpie is optional.**
 
-### Option 1: macOS DMG Installer (Recommended — Out of the Box)
+### Option 1: macOS DMG App (Recommended)
 
-1. Download **`ShellKeep-v0.2.2-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or via [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
+1. Download **`ShellKeep-v0.2.2-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
 2. Open the DMG and drag `ShellKeep.app` into `Applications`.
-3. Launch `ShellKeep.app` — it bundles the zero-dependency Python runtime, automatically installs `~/.local/bin/shellkeep` (`agy-wrap` / `codex-wrap` / `claude-wrap`), and starts the local Web server (`http://127.0.0.1:19527`) powering both the native desktop app and browser Web console.
+3. **First-launch Gatekeeper note:** Because this open-source build is not Apple-notarized, right-click `ShellKeep.app` → **Open** on first launch (or run `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`).
+4. `ShellKeep.app` bundles ShellKeep's Python source runtime (calling your local `python3`), automatically installs `~/.local/bin/shellkeep`, and starts the local Web server (`127.0.0.1:19527`) powering both the desktop app and browser Web console.
 
 ### Option 2: Run from Source (Web Console Only, No DMG Needed)
 
 ```bash
-# 1. Clone and install CLI commands to ~/.local/bin
 git clone https://github.com/kaizaoji/Shellkeep.git
 cd Shellkeep
 ./install.sh
-
-# 2. (Recommended) Enable transparent wrapping in ~/.zshrc or ~/.bashrc
-eval "$(shellkeep shell-init)"
-
-# 3. Start the local Web console (listens on 127.0.0.1:19527)
-shellkeep ui
+eval "$(shellkeep shell-init)"   # Add to ~/.zshrc or ~/.bashrc
+shellkeep ui                     # Opens http://127.0.0.1:19527 in your browser
 ```
 
 ### Build macOS App & DMG from Source
 
 ```bash
-# Build local .app bundle
-bash macos-menubar/build_app.sh
-
-# Build and install to ~/Applications/ShellKeep.app
-bash macos-menubar/build_app.sh --install
-
-# Build redistributable DMG (dist/ShellKeep-v0.2.2-macOS.dmg)
-bash macos-menubar/build_app.sh --dmg
+bash macos-menubar/build_app.sh            # Build local .app
+bash macos-menubar/build_app.sh --install  # Install to /Applications/ShellKeep.app
+bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.2.2-macOS.dmg
 ```
 
 ---
@@ -155,21 +153,33 @@ bash macos-menubar/build_app.sh --dmg
 
 | Command | Description |
 |---|---|
-| `shellkeep ui` | Start local Web console & open in browser (`--no-open` for headless, `--lan` for LAN mode) |
+| `shellkeep ui` | Start local Web console & open in browser (`--no-open` headless, `--lan` LAN mode) |
 | `shellkeep list` | List all managed terminal instances, conversation IDs, and states |
 | `shellkeep snapshot` | Write & print recovery commands for all managed terminals |
-| `shellkeep shell-init` | Print zsh/bash auto-wrap functions (`agy`, `codex`, `claude`) |
+| `shellkeep shell-init` | Output zsh/bash auto-wrap functions (`agy`, `codex`, `claude`) |
 | `agy-wrap` / `codex-wrap` / `claude-wrap` | Explicitly launch a managed CLI session (optional once `shell-init` is enabled) |
-| `python3 agy_keep.py uninstall` | Remove symlinks from `~/.local/bin` (preserves user config & logs) |
+| `python3 agy_keep.py uninstall` | Remove symlinks from `~/.local/bin` (preserves config & logs) |
 
 ---
 
-## Security & Privacy
+## What ShellKeep Does NOT Do
 
-- **Zero Traffic Interception**: Never proxies or forwards model requests; never patches or injects into official CLI binaries.
-- **Local-First Loopback Server**: Binds strictly to `127.0.0.1:19527` by default with `X-AgyKeep-Token` authentication. In optional LAN mode, high-risk endpoints (launching terminals, upgrading CLI) remain strictly locked to loopback clients.
-- **Strict File Permissions**: State metadata & persistent logs live in `~/.local/state/agy-switch/` (`0700` dir, `0600` files) with zero plaintext credentials or chat content. Credentials & API keys are stored exclusively in macOS Keychain.
-- **Built-In Privacy Masking**: Emails, project names, and conversation IDs are masked by default across UI, logs, copy, and TXT exports.
+- Does **not** proxy, intercept, or inspect any LLM API traffic.
+- Does **not** modify, patch, or inject code into `agy`, `codex`, or `claude` binaries.
+- Does **not** upload credentials, chat history, or telemetry to any external server.
+- Does **not** switch Keychain credentials while an unmanaged process of the same CLI is still running (strict `block` policy prevents credential corruption).
+- State files in `~/.local/state/agy-switch/` (`0700` dir, `0600` files) store only session IDs, resume commands, and UI preferences; all secrets stay in macOS Keychain.
+
+---
+
+## FAQ
+
+- **What is Magpie? Do I have to install it?**
+  Magpie is an optional multi-account CLI helper that reads live 5h/7d quotas and switches accounts directly. Without Magpie, ShellKeep automatically works in Standalone mode using macOS Keychain slots and API Key slots.
+- **Why does macOS say the app cannot be verified on first launch?**
+  Open-source community builds are unsigned. Right-click `ShellKeep.app` → **Open**, or run `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`.
+- **Will uninstalling ShellKeep delete my conversations or CLI settings?**
+  No. `python3 agy_keep.py uninstall` only removes command symlinks in `~/.local/bin` and never touches your CLI conversations or accounts.
 
 ---
 
@@ -179,7 +189,7 @@ bash macos-menubar/build_app.sh --dmg
 python3 -m unittest discover -s tests -v
 ```
 
-All tests run in isolated temporary state directories with `DummyProvider` and never touch real user credentials or live terminal sessions.
+All 34 unit & end-to-end tests run against isolated temporary state directories (`STATE_ROOT`) with `DummyProvider` and never touch real credentials or live terminal sessions. PRs and issue reports are welcome!
 
 ---
 

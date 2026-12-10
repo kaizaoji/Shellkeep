@@ -6,10 +6,11 @@
 
 **换壳不换身 —— 切换账号，永不丢失终端上下文。**
 
-*面向 **Antigravity (`agy` / Gemini 反重力)**、**Codex**、**Claude Code** 的零依赖 macOS 跨终端会话托管与智能切号工具。*
+*面向 **Antigravity (`agy` / Gemini 反重力)**、**Codex**、**Claude Code** 的零依赖 macOS 跨终端会话托管与原生切号工具。*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/kaizaoji/Shellkeep?color=3f6ee8&label=Release)](https://github.com/kaizaoji/Shellkeep/releases/latest)
+[![Tests](https://img.shields.io/badge/Tests-34%20Passed-2e9549.svg)](#开发与测试)
 [![macOS](https://img.shields.io/badge/macOS-13%2B-111827.svg)](#安装与使用)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20纯标准库-3776AB.svg)](#安装与使用)
 [![Website](https://img.shields.io/badge/Website-shellkeep.kaizaoji.com-2563eb.svg)](https://shellkeep.kaizaoji.com)
@@ -20,25 +21,38 @@
 
 ---
 
-## 为什么需要 ShellKeep？
+![ShellKeep 总览工作台](docs/screenshots/dashboard.png)
 
-当你同时在 iTerm2、Ghostty、iGhostVT、Terminal、Warp 或 tmux 里开着多个 **Antigravity (`agy`)、Codex、Claude Code** 终端时，一旦 5 小时额度耗尽或账号登录过期，传统方式只能逐个手动退出终端、抄写会话 ID、切完号再逐个敲恢复命令——不仅打断思路，正在执行的子智能体任务也会全部中断。
+### 30 秒快速上手
 
-**ShellKeep** 把整套流程变成全自动闭环：**一键暂停 → 安全切号 → 原位无缝恢复上下文**，全程不代理模型流量、不修改任何官方 CLI 二进制。
+```bash
+# 方式一：前往 Releases 下载 ShellKeep-v0.2.2-macOS.dmg 拖入 Applications 启动
+# 方式二：直接运行源码脚本（纯 Web 控制台，无需安装 DMG）
+git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
+./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
+```
 
-| 使用场景 | 传统手动方式 | 使用 ShellKeep |
+---
+
+## 为什么采用原生方式切号？（降低风控风险）
+
+**核心原理：** ShellKeep 只做官方 CLI 本来就原生支持的操作——**优雅暂停进程 → 切换本地凭据 → 用官方恢复参数原位重启**（`--conversation`、`-i`、`codex resume`、`claude --resume`）。
+
+| 维度 | 常见切号代理 / 补丁方案 | **ShellKeep（原生方式）** |
 |---|---|---|
-| **Antigravity 额度见底** | 逐个退出终端 → 切号 → 手工抄 `--conversation` 恢复 | 一键或自动低额度切号（`≤5% / ≤10% / ≤20%`），全部终端原位无缝恢复 |
-| **切号时子智能体被中断** | 重启后停在 `>` 等待，子智能体全部停摆 | 暂停前自动识别「生成中」终端，切号后通过官方 `-i` 自动续跑并唤醒子智能体 |
-| **多平台 CLI 同时运行** | 切号容易互相干扰或并发写坏凭据 | 严格按 CLI 分池隔离（`agy` / `codex` / `claude`），切 AGY 绝不打断 Codex/Claude |
-| **Magpie + 本地槽位混用** | 工具割裂、切换方式不统一 | 自动融合为 **统一混合池**，来源徽章清晰区分、切号自动路由 |
-| **电脑意外重启 / 断电** | 翻遍历史命令找回各个项目的会话 ID | 运行日志持久化落盘（`0600`），附带项目名、会话 ID 与一键复制恢复命令 |
+| **模型请求流量** | 走本地代理或第三方网关转发 | **100% 由官方 CLI 直连**，ShellKeep 不经手任何模型流量 |
+| **CLI 程序本身** | 对官方二进制打补丁或内存注入 | **完全不修改官方原版程序**（`agy` / `codex` / `claude`） |
+| **切号时机** | 请求进行中强行热替换 Token，易损坏会话或触发异常 | **先通过 `SIGUSR1` 让全部受管进程正常暂停**，确认 0 未纳管进程后再切凭据 |
+| **额度刷新方式** | 多个账号高频并发扫接口 | **全局串行单账号错峰刷新**（闲置号 15~30 分钟；仅当前 1 个活跃号 5~10 分钟） |
+| **上下文恢复** | 自行拼接历史或重放上下文 | 直接调用官方 **`--conversation` / `-i` / `resume`** 参数原位恢复 |
+
+> **免责说明：** 坚持走官方原生 CLI 流程与单账号保守刷新，相比代理转发或补丁方案能显著降低风控风险，但无法承诺账号绝对安全。请始终遵守各平台服务条款。
 
 ---
 
 ## 支持平台一览
 
-| 平台 | CLI 命令 | 跨终端托管与恢复 | 实时 5h/7d 额度 | 配合 Magpie | 本地 Keychain / API Key | 低额度自动切号 |
+| 平台 | CLI 命令 | 跨终端托管与恢复 | 实时 5h/7d 额度 | 配合 Magpie | 本地 Keychain / API Key | 自动切号 |
 |---|---|---|---|---|---|---|
 | **Antigravity (`agy` / Gemini)** | `agy` | 原生支持（`presence/*.lock` + `-i` 续跑） | 支持（Gemini + Claude/GPT） | 支持 | 支持 | 支持 |
 | **Codex** | `codex` | 原生支持（`codex resume <id>`） | 支持 | 支持 | 支持 | 支持 |
@@ -49,27 +63,22 @@
 
 ---
 
-## 高清界面预览
+## 界面预览
 
-### 1. 桌面主控台 · 总览工作台
-左侧实时呈现多平台账号 5h/7d 分组额度子卡与智能切号推荐，右侧统一管控所有受管终端，支持一键暂停、重启、恢复、窗口精准定位（含 iGhostVT 标签页直达）：
-
-![ShellKeep 总览工作台](docs/screenshots/dashboard.png)
-
-### 2. Web 控制台 · 混合账号池与自动切号策略
-原生桌面窗口与浏览器 Web 端（`http://127.0.0.1:19527`）共享同一套玻璃态界面。支持 Magpie 与本地独立槽位混合展示、5h/7d 严格对齐、低额度自动切号阈值与套餐胶囊在线校准：
+### Web 控制台 · 混合账号池与自动切号策略
+原生桌面窗口与浏览器 Web 端（`http://127.0.0.1:19527`）共享同一套玻璃态界面。支持将 Magpie 账号与本地 Keychain 独立槽位融合为统一混合池，配置低额度自动切号（`≤5% / ≤10% / ≤20%`）并在线校准套餐标签：
 
 ![ShellKeep 账号管理与自动切号策略](docs/screenshots/accounts.png)
 
-### 3. macOS 顶部菜单栏下拉弹窗
-常驻 macOS 顶部菜单栏，实时显示受管终端数量与当前最低余量；点开即可切换平台、展开/折叠账号额度子卡、一键智能切号并查看实时分步进度：
+### macOS 顶部菜单栏下拉弹窗
+常驻顶部菜单栏，实时显示受管终端数与当前最低剩余额度；点开即可切换平台、展开/折叠 5h/7d 额度子卡、一键智能切号并查看实时分步进度：
 
 <p align="center">
   <img src="docs/screenshots/popover.png" alt="ShellKeep 顶部菜单栏下拉弹窗" width="420" />
 </p>
 
-### 4. 运行日志持久化与会话 ID 快捷恢复
-所有切号、暂停、恢复、快照与纳管记录均持久化保存（`run_logs.json`，`0600` 权限），支持按项目名或会话 ID 搜索，展开即可一键复制会话 ID 或 `cd <目录> && <恢复命令>`：
+### 运行日志持久化与会话 ID 快捷恢复
+每次切号、暂停、恢复、快照与纳管都会持久化落盘（`run_logs.json`，`0600` 权限），附带项目名、会话 ID 与一键复制 `cd <目录> && <恢复命令>` 按钮——即使电脑意外重启，打开日志也能秒级找回全部对话：
 
 ![ShellKeep 运行日志与会话恢复](docs/screenshots/logs.png)
 
@@ -77,23 +86,18 @@
 
 ## 核心能力详解
 
-### 1. Antigravity (`agy` / Gemini 反重力) 无缝切号与上下文恢复
-- **精准会话捕获**：暂停前通过 `lsof` 读取 `presence/<uuid>.lock` 真实会话 ID，完整保留 `--model`、`--effort`、`--dangerously-skip-permissions` 等启动参数与原工作目录。
-- **中断任务与子智能体自动续跑**：自动检测切号前正在「生成中」的 `agy` 终端，切号成功后仅对这些中断终端注入官方一次性 `-i`（`--prompt-interactive`）续跑指令，自动唤醒被重启中断的 `subagents / swarm`；闲置终端静默恢复不消耗新号额度。
-- **瞬态对话锁自动重试**：切号时若遇到 Antigravity 刚退出或桌面端正在收尾的 `in the middle of a turn` 锁，自动退避重试（最长约 35 秒），显著提升切号一次成功率。
-
-### 2. 原生支持 Codex、Claude Code 与零感自动纳管
-- 完整支持 **Codex** 与 **Claude Code** 的跨终端暂停、切号、原位恢复与权限预设，按 CLI 分池隔离、互不干扰。
-- 在 `~/.zshrc` / `~/.bashrc` 加入一行 `eval "$(shellkeep shell-init)"` 后，日常直接输入 `agy`、`codex`、`claude` 即可自动纳管（无需加 `-wrap`，非交互脚本自动透传）；更新 ShellKeep 后托管进程还支持通过 `os.execv` 原地热重载。
-
-### 3. 深度配合 Magpie，同时支持无 Magpie 独立运行
-- **配合 Magpie（推荐）**：自动对接本机 `magpie`，读取 Antigravity / Codex / Claude 多账号 5h/7d 实时额度与套餐等级（账号升级 Ultra / Max 或降级 Free 后自动同步，也可点击胶囊手动校准），实现一键直切与低额度自动切号。
-- **独立模式 & 混合池**：未安装 Magpie 亦可独立运行，支持将官方登录态镜像至本机 macOS Keychain 槽位及全品牌 API Key 槽位；同时存在 Magpie 与本地槽位时自动合并为统一混合池，切号按来源自动路由。
-
-### 4. 防封号保守巡检与安全合规设计
-- **防风控巡检节奏**：闲置备选账号每 15~30 分钟全局串行单账号错峰刷新（随机间隔 45~90 秒）；仅对存在运行中终端的当前 1 个活跃账号采用贴近官方 IDE 频率的保守巡检（余量充足 10 分钟 / 接近阈值 5 分钟），绝不并发扫接口。
-- **野生进程强安全拦截**：切号前强制预检未受管 CLI 进程（含 1.2 秒复检防误拦），发现即拦截并弹出 macOS 系统横幅通知点名拦路窗口，提供「定位」与「一键纳管」。
-- **内置在线检查更新**：关于页直连 GitHub Releases 检查新版本，发现新版本可一键下载 `.dmg` 并自动挂载打开。
+- **Antigravity (`agy` / Gemini 反重力) 无损切号与上下文恢复**
+  - 暂停前通过 `lsof` 精准读取每个终端的 `presence/<uuid>.lock` 会话 ID 与完整启动参数（`--model`、`--effort`、`--dangerously-skip-permissions` 等）。
+  - 自动检测切号前正在「生成中」的 `agy` 终端，切号成功后仅对这些被中断的终端注入官方一次性 `-i`（`--prompt-interactive`）续跑指令，自动唤醒被重启中断的子智能体（`subagents / swarm`）；闲置终端静默恢复不白耗额度。
+  - 内置瞬态对话锁退避重试（最长约 35 秒），遇到 `in the middle of a turn` 自动等待轮次结束再切。
+- **多 CLI 分池隔离与零感自动纳管（`shell-init`）**
+  - `agy`、`codex`、`claude` 严格分池隔离，切换 AGY 账号绝不打断正在运行的 Codex 或 Claude 终端。
+  - 在 `~/.zshrc` / `~/.bashrc` 加入 `eval "$(shellkeep shell-init)"` 后，日常直接输入 `agy` / `codex` / `claude` 即可透明纳管（非交互脚本自动透传）；更新 ShellKeep 后托管进程支持 `os.execv` 原地热重载。
+- **深度配合 Magpie + 无 Magpie 独立混合池**
+  - 安装 **Magpie** 时自动联动多账号 5h/7d 实时额度、套餐升级/降级自动同步与一键直切。
+  - 未安装 Magpie 亦可独立使用 macOS Keychain 槽位与全品牌 API Key 槽位；两者共存时自动合并为统一混合池，来源徽章（`Magpie` / `本地`）清晰区分，切号自动路由。
+- **应用内一键自动更新**
+  - 关于页直连 GitHub Releases 检查更新，发现新版本点击「下载并自动更新」即可自动下载 `.dmg`、静默替换 `/Applications/ShellKeep.app`、清理重复旧副本并自动重启。
 
 ---
 
@@ -116,40 +120,31 @@
 
 ## 安装与使用
 
-> **运行前提**：面向 **macOS 13+**，需本机已安装 **Python 3.11+**（零第三方 Python 依赖）；**Magpie 为可选组件**，不安装亦可完整使用。
+> **运行前提：** 面向 **macOS 13+**，需本机已安装 **Python 3.11+**（零第三方 Python 依赖）；**Magpie 为可选组件**，不安装亦可完整使用。
 
-### 方式一：安装 macOS DMG 客户端（推荐，开箱即用）
+### 方式一：安装 macOS DMG 客户端（推荐）
 
-1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或访问官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.2.2-macOS.dmg`**；
-2. 双击打开 DMG，将 `ShellKeep.app` 拖入 `Applications` 文件夹并启动；
-3. **内置零依赖运行时**：首次打开会自动安装 `~/.local/bin/shellkeep`（及 `agy-wrap` / `codex-wrap` / `claude-wrap`）并在后台拉起本地服务（`127.0.0.1:19527`），同时提供 **顶部菜单栏弹窗 + 原生桌面窗口 + 浏览器 Web 控制台**。
+1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.2.2-macOS.dmg`**；
+2. 双击打开 DMG，将 `ShellKeep.app` 拖入 `Applications` 文件夹；
+3. **首次打开提示**：由于开源构建未做 Apple 公证签名，首次打开请**右键点击 `ShellKeep.app` → 选择「打开」**（或在终端执行 `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`）；
+4. `ShellKeep.app` 内置了 ShellKeep 的 Python 源码运行时（调用本机已安装的 `python3`），首次启动会自动安装 `~/.local/bin/shellkeep` 并拉起本地 Web 服务（`127.0.0.1:19527`），同时提供桌面客户端、菜单栏弹窗与浏览器 Web 控制台。
 
 ### 方式二：直接运行源码脚本（纯 Web 控制台，无需安装 DMG）
 
 ```bash
-# 1. 克隆仓库并安装命令到 ~/.local/bin
 git clone https://github.com/kaizaoji/Shellkeep.git
 cd Shellkeep
 ./install.sh
-
-# 2. （推荐）开启交互式终端自动纳管：写入 ~/.zshrc 或 ~/.bashrc
-eval "$(shellkeep shell-init)"
-
-# 3. 启动本地 Web 控制台（默认监听 127.0.0.1:19527 并自动在浏览器打开）
-shellkeep ui
+eval "$(shellkeep shell-init)"   # 写入 ~/.zshrc 或 ~/.bashrc
+shellkeep ui                     # 自动在浏览器打开 http://127.0.0.1:19527
 ```
 
-### 从源码构建 macOS App 与 DMG 安装包
+### 从源码编译 macOS App 与 DMG
 
 ```bash
-# 仅编译本地 .app
-bash macos-menubar/build_app.sh
-
-# 编译并安装到 ~/Applications/ShellKeep.app
-bash macos-menubar/build_app.sh --install
-
-# 编译并生成可分发 DMG 安装包（输出至 dist/ShellKeep-v0.2.2-macOS.dmg）
-bash macos-menubar/build_app.sh --dmg
+bash macos-menubar/build_app.sh            # 仅编译本地 .app
+bash macos-menubar/build_app.sh --install  # 安装至 /Applications/ShellKeep.app
+bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.2.2-macOS.dmg
 ```
 
 ---
@@ -158,35 +153,49 @@ bash macos-menubar/build_app.sh --dmg
 
 | 命令 | 说明 |
 |---|---|
-| `shellkeep ui` | 启动本地 Web 控制台并在浏览器打开（`--no-open` 仅后台运行，`--lan` 开启局域网模式） |
+| `shellkeep ui` | 启动本地 Web 控制台并在浏览器打开（`--no-open` 后台运行，`--lan` 局域网模式） |
 | `shellkeep list` | 查看当前所有受管终端、会话 ID 与状态 |
 | `shellkeep snapshot` | 手动刷新并输出全部受管终端的恢复命令快照 |
-| `shellkeep shell-init` | 输出 zsh/bash 自动纳管函数，加入 `~/.zshrc` 后直接敲 `agy` / `codex` / `claude` 即可受管 |
+| `shellkeep shell-init` | 输出 zsh/bash 自动纳管函数（`agy` / `codex` / `claude`） |
 | `agy-wrap` / `codex-wrap` / `claude-wrap` | 手动以受管模式启动对应 CLI（启用 `shell-init` 后无需加 `-wrap`） |
-| `python3 agy_keep.py uninstall` | 卸载 `~/.local/bin` 下的软链接（保留本地配置与运行日志） |
+| `python3 agy_keep.py uninstall` | 卸载 `~/.local/bin` 软链接（保留本地配置与运行日志） |
 
 ---
 
-## 安全与隐私承诺
+## ShellKeep 绝不会做什么
 
-- **零流量中转**：不代理、不转发任何模型 API 请求；不修改或注入官方 CLI 二进制。
-- **默认仅回环监听**：本地服务默认只监听 `127.0.0.1:19527`，所有 API 经 `X-AgyKeep-Token` 鉴权；局域网模式下高危接口（拉起终端、升级 CLI）强制锁定仅允许本机调用。
-- **严格文件权限**：状态元数据与持久化日志仅存于 `~/.local/state/agy-switch/`（目录 `0700`，文件 `0600`），不含明文凭据与聊天正文；凭据与 API Key 仅加密存于本机 macOS Keychain。
-- **默认隐私脱敏**：账号邮箱、项目名与会话 ID 默认打码，复制与导出日志同步遵守隐私开关。
+- **不代理、不拦截、不查看**任何大模型 API 请求与聊天正文；
+- **不修改、不打补丁、不注入** `agy`、`codex`、`claude` 官方二进制；
+- **不向任何外部服务器上传**凭据、会话记录或遥测数据；
+- **不在存在未纳管进程时强行切号**（强制 `block` 策略，防止并发写坏 Keychain）；
+- `~/.local/state/agy-switch/`（目录 `0700`，文件 `0600`）仅存会话 ID、恢复命令与界面偏好，所有凭据与 API Key 仅加密存于本机 macOS Keychain。
 
 ---
 
-## 运行测试
+## 常见问题（FAQ）
+
+- **Magpie 是什么？必须安装吗？**
+  Magpie 是可选的多账号 CLI 辅助工具，用于读取实时 5h/7d 额度与直切账号。不安装 Magpie 时，ShellKeep 会自动以独立模式运行，支持 macOS Keychain 本地槽位与全品牌 API Key。
+- **为什么首次打开提示「无法验证开发者」？**
+  社区开源构建未做 Apple 商业公证，首次打开请右键 `ShellKeep.app` →「打开」，或在终端运行 `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`。
+- **卸载 ShellKeep 会删除我的对话历史或 CLI 配置吗？**
+  不会。`python3 agy_keep.py uninstall` 仅清理 `~/.local/bin` 下的软链接，不会删除任何对话或账号数据。
+
+---
+
+## 开发与测试
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
+全部 34 项单元与端到端测试均在临时隔离状态目录（`STATE_ROOT`）下配合 `DummyProvider` 运行，绝不读写真实账号凭据或打扰运行中的真实终端。欢迎提交 Issue 与 Pull Request！
+
 ---
 
 ## 开源协议
 
-本项目基于 **[MIT License](LICENSE)** 开源，可自由使用、修改与分发。
+本项目基于 **[MIT License](LICENSE)** 开源，可自由使用、修改、二次开发与分发。
 
 <div align="center">
   <br />
