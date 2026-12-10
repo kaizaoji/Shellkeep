@@ -37,6 +37,26 @@ STASH_KEYCHAIN_SERVICE = "agy-keep.stash.before_add"
 STASH_KEYCHAIN_ACCOUNT = "previous"
 
 
+def detect_live_agy_email(timeout_sec: float = 4.0) -> str:
+    """通过官方 `agy login --status` 读取本机当前真实登录的 Google 邮箱（纯只读）。"""
+    try:
+        agy_bin = engine.resolve_agy_binary()
+        proc = subprocess.run(
+            [agy_bin, "login", "--status"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        m = re.search(r"Signed in as\s+([^\s()]+@[^\s()]+)", out, re.I)
+        if m:
+            return m.group(1).strip()
+    except Exception:
+        pass
+    return ""
+
+
 def detect_current_account_tier(timeout_sec: float = 10.0) -> str:
     """通过官方 agy 启动横幅自动识别当前已登录账号的真实套餐（Google AI Ultra / Pro / Free）。"""
     try:
@@ -431,6 +451,14 @@ class NativeProvider(AccountProvider):
             else:
                 kc_note = f"（Keychain 槽位写入未完成：{w_err}）"
         elif capture_keychain:
+            if ag == "agy":
+                real_email = detect_live_agy_email()
+                if real_email and real_email.lower() != email.lower():
+                    return (
+                        False,
+                        f"浏览器实际登录的是 {real_email}，与你填写的 {email} 不一致！请在浏览器切换为 {email} 重新授权。",
+                        {},
+                    )
             ok, secret_val = _read_live_credential(ag)
             if ok and secret_val:
                 cred_fp = hashlib.sha256(secret_val.encode("utf-8")).hexdigest()[:16]
