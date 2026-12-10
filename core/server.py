@@ -2015,7 +2015,11 @@ class AgyKeepStateService:
                     # 原地静默挂载 DMG → 复制新包 → 清理重复旧副本 → 重启新版本 ShellKeep.app
                     mnt_dir = Path(tempfile.mkdtemp(prefix="shellkeep-upd-mnt-"))
                     att = subprocess.run(
-                        ["hdiutil", "attach", "-nobrowse", "-quiet", "-mountpoint", str(mnt_dir), str(dest)],
+                        [
+                            "hdiutil", "attach",
+                            "-nobrowse", "-readonly", "-noverify", "-noautoopen", "-quiet",
+                            "-mountpoint", str(mnt_dir), str(dest),
+                        ],
                         capture_output=True,
                         text=True,
                         timeout=30,
@@ -2039,7 +2043,16 @@ class AgyKeepStateService:
                                 check=False,
                             )
                         finally:
-                            subprocess.run(["hdiutil", "detach", "-quiet", str(mnt_dir)], capture_output=True, timeout=15, check=False)
+                            # 卸载 DMG 为尽力清理操作，绝不能因 Spotlight/Finder 占用超时而中断已完成的更新
+                            try:
+                                subprocess.run(
+                                    ["hdiutil", "detach", "-force", "-quiet", str(mnt_dir)],
+                                    capture_output=True,
+                                    timeout=6,
+                                    check=False,
+                                )
+                            except Exception:
+                                pass
                             try:
                                 mnt_dir.rmdir()
                             except OSError:
@@ -2058,15 +2071,18 @@ class AgyKeepStateService:
                             rm_dups_cmd = " ".join(shlex.quote(p) for p in rm_dups)
                             t_q = shlex.quote(str(target_app))
                             s_q = shlex.quote(str(staged_app))
+                            m_q = shlex.quote(str(mnt_dir))
                             updater_script = (
                                 "sleep 0.8; "
                                 "pkill -x ShellKeep 2>/dev/null || true; "
                                 "pkill -f 'shellkeep ui' 2>/dev/null || true; "
                                 "pkill -f 'agy-keep ui' 2>/dev/null || true; "
+                                "pkill -f 'agy_keep.py ui' 2>/dev/null || true; "
                                 "sleep 0.6; "
                                 f"rm -rf {t_q} {rm_dups_cmd}; "
                                 f"mv {s_q} {t_q}; "
                                 f"xattr -dr com.apple.quarantine {t_q} 2>/dev/null || true; "
+                                f"(hdiutil detach -force -quiet {m_q} 2>/dev/null || true; rmdir {m_q} 2>/dev/null || true) & "
                                 f"open -a {t_q}"
                             )
                             self._add_log("config", "ok", "自动下载并安装 ShellKeep 更新", f"已替换为 {target_app} 并准备自动重启")

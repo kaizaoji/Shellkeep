@@ -5588,7 +5588,7 @@
           <span class="brand-mark-tile about-hero-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
           <div class="about-hero-title-row">
             <span class="about-hero-title" id="aboutPageAppName">ShellKeep</span>
-            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.3</span></span>
+            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.4</span></span>
           </div>
           <div class="about-hero-sub">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
           <div class="about-hero-actions">
@@ -9848,6 +9848,7 @@
 
     function renderReleaseNotesHtml(rawMd) {
       const fmtInline = (s) => escapeHtml(s)
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener" style="color:var(--primary);text-decoration:underline">$1</a>')
         .replace(/`([^`]+)`/g, "<code>$1</code>")
         .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
       const lines = String(rawMd || "").replace(/\r\n/g, "\n").split("\n");

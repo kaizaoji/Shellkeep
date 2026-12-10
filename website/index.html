@@ -14,30 +14,81 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("sk-theme");
+        var preferDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var theme = saved === "light" || saved === "dark" ? saved : (preferDark ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (_) {}
+    })();
+  </script>
   <style>
     :root {
       --bg: #f8f9fb;
       --surface: #ffffff;
+      --surface-elevated: #ffffff;
       --surface-subtle: #f1f4f9;
+      --nav-bg: rgba(248, 249, 251, 0.84);
       --ink: #0f172a;
       --ink-2: #475569;
       --ink-3: #64748b;
       --border: rgba(15, 23, 42, 0.08);
       --border-strong: rgba(15, 23, 42, 0.14);
+      --inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.85);
       --brand: #2563eb;
       --brand-hover: #1d4ed8;
       --brand-tint: rgba(37, 99, 235, 0.08);
+      --brand-row: rgba(37, 99, 235, 0.035);
       --green: #16a34a;
       --green-tint: rgba(22, 163, 74, 0.1);
       --coral: #f06449;
+      --hero-glow: radial-gradient(62% 48% at 50% 0%, rgba(37, 99, 235, 0.09) 0%, rgba(37, 99, 235, 0) 72%);
+      --stage-backdrop: linear-gradient(145deg, #e8eef8 0%, #dde6f5 50%, #e9edf5 100%);
+      --menubar-bg: rgba(255, 255, 255, 0.78);
+      --menubar-ink: #0f172a;
+      --code-bg: #0f172a;
+      --code-ink: #e2e8f0;
       --shadow-stage: 0 24px 64px -20px rgba(15, 23, 42, 0.16), 0 4px 16px -4px rgba(15, 23, 42, 0.06);
       --shadow-btn: 0 8px 20px -6px rgba(37, 99, 235, 0.42);
+      --shadow-card: 0 2px 10px -2px rgba(15, 23, 42, 0.04);
       --radius-md: 12px;
       --radius-lg: 16px;
       --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
       --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
       --font-body: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
       --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #090b10;
+      --surface: #111520;
+      --surface-elevated: #181d2b;
+      --surface-subtle: #151a26;
+      --nav-bg: rgba(9, 11, 16, 0.82);
+      --ink: #f1f5f9;
+      --ink-2: #94a3b8;
+      --ink-3: #64748b;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.15);
+      --inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      --brand: #3b82f6;
+      --brand-hover: #60a5fa;
+      --brand-tint: rgba(59, 130, 246, 0.16);
+      --brand-row: rgba(59, 130, 246, 0.07);
+      --green: #34d399;
+      --green-tint: rgba(52, 211, 153, 0.14);
+      --coral: #fb7185;
+      --hero-glow: radial-gradient(65% 52% at 50% 0%, rgba(59, 130, 246, 0.18) 0%, rgba(59, 130, 246, 0) 70%);
+      --stage-backdrop: radial-gradient(circle at 20% 20%, #1c2742 0%, #0e1320 55%, #090c14 100%);
+      --menubar-bg: rgba(15, 20, 32, 0.78);
+      --menubar-ink: #e2e8f0;
+      --code-bg: #0b0f19;
+      --code-ink: #e2e8f0;
+      --shadow-stage: 0 32px 80px -20px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.06);
+      --shadow-btn: 0 10px 26px -8px rgba(59, 130, 246, 0.55);
+      --shadow-card: 0 10px 30px -12px rgba(0, 0, 0, 0.45);
     }
 
     *, *::before, *::after { box-sizing: border-box; }
@@ -49,18 +100,22 @@
       font-family: var(--font-body);
       -webkit-font-smoothing: antialiased;
       text-rendering: optimizeLegibility;
+      transition: background-color 0.22s ease, color 0.22s ease;
     }
 
     body {
       margin: 0;
       background: var(--bg);
+      background-image: var(--hero-glow);
+      background-repeat: no-repeat;
+      background-size: 100% 680px;
       color: var(--ink);
       line-height: 1.6;
       font-size: 16px;
     }
 
     ::selection {
-      background: rgba(37, 99, 235, 0.16);
+      background: rgba(59, 130, 246, 0.24);
       color: var(--ink);
     }
 
@@ -71,8 +126,7 @@
 
     ::-webkit-scrollbar { width: 8px; height: 8px; }
     ::-webkit-scrollbar-track { background: var(--bg); }
-    ::-webkit-scrollbar-thumb { background: rgba(15, 23, 42, 0.18); border-radius: 999px; }
-    ::-webkit-scrollbar-thumb:hover { background: rgba(15, 23, 42, 0.3); }
+    ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
 
     a { color: inherit; text-decoration: none; }
 
@@ -88,9 +142,9 @@
       position: sticky;
       top: 0;
       z-index: 50;
-      background: rgba(248, 249, 251, 0.82);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
+      background: var(--nav-bg);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
       border-bottom: 1px solid var(--border);
     }
 
@@ -99,7 +153,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 20px;
+      gap: 16px;
     }
 
     .brand {
@@ -117,8 +171,9 @@
       width: 32px;
       height: 32px;
       border-radius: 9px;
-      background: var(--surface);
+      background: var(--surface-elevated);
       border: 1px solid var(--border-strong);
+      box-shadow: var(--inner-highlight);
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -130,24 +185,19 @@
     .nav-links {
       display: flex;
       align-items: center;
-      gap: 26px;
+      gap: 24px;
       font-size: 14px;
       font-weight: 500;
       color: var(--ink-2);
     }
 
-    .nav-links a {
-      transition: color 0.15s ease;
-    }
-
-    .nav-links a:hover {
-      color: var(--ink);
-    }
+    .nav-links a { transition: color 0.15s ease; }
+    .nav-links a:hover { color: var(--ink); }
 
     .nav-actions {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
     }
 
     .btn {
@@ -162,7 +212,7 @@
       padding: 9px 18px;
       border: 1px solid transparent;
       cursor: pointer;
-      transition: transform 0.18s var(--ease-out), background 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+      transition: transform 0.18s var(--ease-out), background 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease, color 0.18s ease;
       white-space: nowrap;
     }
 
@@ -180,28 +230,36 @@
     }
 
     .btn-secondary {
-      background: var(--surface);
+      background: var(--surface-elevated);
       color: var(--ink);
       border-color: var(--border-strong);
+      box-shadow: var(--inner-highlight);
     }
 
     .btn-secondary:hover {
-      border-color: rgba(15, 23, 42, 0.28);
-      background: #ffffff;
+      border-color: var(--brand);
+      background: var(--surface);
     }
 
     .btn-ghost {
       background: transparent;
       color: var(--ink-2);
       border-color: var(--border);
-      padding: 7px 13px;
+      padding: 7px 12px;
       font-size: 13px;
     }
 
     .btn-ghost:hover {
       color: var(--ink);
-      background: var(--surface);
+      background: var(--surface-elevated);
       border-color: var(--border-strong);
+    }
+
+    .btn-icon {
+      width: 34px;
+      height: 34px;
+      padding: 0;
+      border-radius: 999px;
     }
 
     .btn-lg {
@@ -217,27 +275,34 @@
 
     /* Hero */
     .hero {
-      padding: 84px 0 44px;
+      padding: 80px 0 36px;
       text-align: center;
     }
 
     .hero h1 {
       font-family: var(--font-display);
-      font-size: clamp(2.4rem, 5.2vw, 3.85rem);
+      font-size: clamp(2.45rem, 5.4vw, 3.9rem);
       font-weight: 800;
-      line-height: 1.1;
-      letter-spacing: -0.03em;
+      line-height: 1.08;
+      letter-spacing: -0.032em;
       color: var(--ink);
-      margin: 0 auto 20px;
+      margin: 0 auto 18px;
       max-width: 18ch;
       text-wrap: balance;
     }
 
+    html[data-theme="dark"] .hero h1 {
+      background: linear-gradient(180deg, #ffffff 0%, #cbd5e1 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+
     .hero-sub {
-      font-size: clamp(1rem, 1.5vw, 1.18rem);
+      font-size: clamp(1rem, 1.45vw, 1.15rem);
       color: var(--ink-2);
-      max-width: 60ch;
-      margin: 0 auto 32px;
+      max-width: 56ch;
+      margin: 0 auto 30px;
       line-height: 1.65;
       text-wrap: balance;
     }
@@ -248,7 +313,7 @@
       justify-content: center;
       flex-wrap: wrap;
       gap: 12px;
-      margin-bottom: 18px;
+      margin-bottom: 16px;
     }
 
     .hero-meta {
@@ -260,6 +325,7 @@
       flex-wrap: wrap;
       gap: 8px 16px;
       font-variant-numeric: tabular-nums;
+      margin-bottom: 14px;
     }
 
     .hero-meta span {
@@ -269,15 +335,67 @@
     }
 
     .meta-dot {
-      width: 5px;
-      height: 5px;
+      width: 6px;
+      height: 6px;
       border-radius: 50%;
       background: var(--green);
+      box-shadow: 0 0 0 3px var(--green-tint);
     }
 
-    /* Authored Centerpiece: Interactive Product Stage */
+    .hero-gatekeeper {
+      display: inline-block;
+      max-width: 620px;
+      margin: 0 auto;
+      font-size: 12.5px;
+      color: var(--ink-3);
+    }
+
+    .hero-gatekeeper summary {
+      cursor: pointer;
+      list-style: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      transition: color 0.15s ease, background 0.15s ease;
+    }
+
+    .hero-gatekeeper summary::-webkit-details-marker { display: none; }
+    .hero-gatekeeper summary:hover { color: var(--ink-2); background: var(--surface-subtle); }
+
+    .hero-gatekeeper-box {
+      margin-top: 10px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      text-align: left;
+      box-shadow: var(--shadow-card);
+    }
+
+    .hero-gatekeeper-box code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink);
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    /* Interactive macOS Product Stage */
     .stage-section {
-      padding: 16px 0 96px;
+      padding: 18px 0 92px;
+    }
+
+    .stage-tabs-wrap {
+      display: flex;
+      justify-content: center;
+      overflow-x: auto;
+      padding-bottom: 4px;
     }
 
     .stage-tabs {
@@ -288,14 +406,7 @@
       border-radius: 999px;
       background: var(--surface-subtle);
       border: 1px solid var(--border);
-      margin: 0 auto 24px;
-    }
-
-    .stage-tabs-wrap {
-      display: flex;
-      justify-content: center;
-      overflow-x: auto;
-      padding-bottom: 4px;
+      margin: 0 auto 22px;
     }
 
     .stage-tab {
@@ -316,17 +427,17 @@
     .stage-tab:hover { color: var(--ink); }
 
     .stage-tab.active {
-      background: var(--surface);
+      background: var(--surface-elevated);
       color: var(--ink);
-      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1), var(--inner-highlight);
     }
 
     .stage-frame {
       position: relative;
       border-radius: 20px;
       background: var(--surface);
-      border: 1px solid var(--border);
-      box-shadow: var(--shadow-stage);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-stage), var(--inner-highlight);
       padding: 14px;
       overflow: hidden;
     }
@@ -334,34 +445,84 @@
     .stage-canvas {
       position: relative;
       width: 100%;
-      min-height: 420px;
+      aspect-ratio: 16 / 10;
+      min-height: 360px;
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
-      border-radius: 12px;
-      background: #f3f6fb;
+      border-radius: 13px;
+      background: var(--stage-backdrop);
       overflow: hidden;
+      padding: 18px;
+    }
+
+    .stage-canvas.is-popover-mode {
+      justify-content: flex-start;
+      padding-top: 0;
+    }
+
+    .mac-menubar {
+      display: none;
+      width: 100%;
+      height: 28px;
+      padding: 0 14px;
+      background: var(--menubar-bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      color: var(--menubar-ink);
+      font-size: 11.5px;
+      font-weight: 600;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+
+    .stage-canvas.is-popover-mode .mac-menubar {
+      display: flex;
+    }
+
+    .mac-menubar-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .mac-menubar-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--brand-tint);
+      color: var(--brand);
+      font-size: 11px;
     }
 
     .stage-img {
       width: 100%;
-      height: auto;
+      max-height: 100%;
+      object-fit: contain;
       display: block;
       border-radius: 10px;
-      transition: opacity 0.28s var(--ease-out), transform 0.32s var(--ease-out);
+      box-shadow: 0 14px 40px -12px rgba(0, 0, 0, 0.25);
+      transition: opacity 0.24s var(--ease-out), transform 0.28s var(--ease-out);
     }
 
     .stage-img.is-popover {
       width: auto;
-      max-width: min(420px, 92%);
-      margin: 24px auto;
-      border-radius: 16px;
-      box-shadow: 0 20px 50px -12px rgba(15, 23, 42, 0.24);
+      max-width: min(390px, 90%);
+      max-height: calc(100% - 44px);
+      margin: 12px auto 0;
+      border-radius: 15px;
+      box-shadow: 0 28px 60px -14px rgba(0, 0, 0, 0.36), 0 0 0 1px var(--border-strong);
     }
 
     .stage-img.fading {
       opacity: 0;
-      transform: translateY(6px);
+      transform: translateY(6px) scale(0.992);
     }
 
     .stage-caption {
@@ -375,20 +536,17 @@
       flex-wrap: wrap;
     }
 
-    .stage-caption strong {
-      color: var(--ink);
-      font-weight: 600;
-    }
+    .stage-caption strong { color: var(--ink); font-weight: 600; }
 
     /* Sections */
     .section {
-      padding: 88px 0;
+      padding: 84px 0;
       border-top: 1px solid var(--border);
     }
 
     .section-head {
       max-width: 66ch;
-      margin-bottom: 40px;
+      margin-bottom: 38px;
     }
 
     .section-head h2 {
@@ -409,11 +567,12 @@
       line-height: 1.65;
     }
 
-    /* Clean Editorial Comparison Table (Native Safety) */
+    /* Editorial Comparison & Platform Tables */
     .table-wrap {
       background: var(--surface);
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-strong);
       border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-card), var(--inner-highlight);
       overflow-x: auto;
     }
 
@@ -446,15 +605,23 @@
       white-space: nowrap;
     }
 
+    td code {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      padding: 2px 7px;
+      border-radius: 6px;
+      color: var(--ink);
+    }
+
     .col-native {
       color: var(--ink);
       font-weight: 500;
-      background: rgba(37, 99, 235, 0.03);
+      background: var(--brand-row);
     }
 
-    .col-other {
-      color: var(--ink-3);
-    }
+    .col-other { color: var(--ink-3); }
 
     .disclaimer {
       margin-top: 16px;
@@ -464,8 +631,9 @@
       line-height: 1.6;
     }
 
-    /* 4-Step Pipeline */
+    /* 4-Step Pipeline with Connecting Rail */
     .pipeline {
+      position: relative;
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 24px;
@@ -473,21 +641,34 @@
     }
 
     .step {
-      padding-top: 18px;
-      border-top: 2px solid var(--border-strong);
+      position: relative;
+      padding: 22px 20px 20px;
+      border-radius: var(--radius-lg);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-card), var(--inner-highlight);
+      transition: transform 0.2s var(--ease-out), border-color 0.2s ease;
+    }
+
+    .step:hover {
+      transform: translateY(-2px);
+      border-color: var(--border-strong);
     }
 
     .step.accent {
-      border-top-color: var(--brand);
+      border-top: 2px solid var(--brand);
     }
 
     .step-code {
       font-family: var(--font-mono);
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 600;
       color: var(--brand);
-      margin-bottom: 8px;
-      display: block;
+      margin-bottom: 10px;
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--brand-tint);
     }
 
     .step h3 {
@@ -515,8 +696,9 @@
 
     .install-panel {
       background: var(--surface);
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-strong);
       border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-card), var(--inner-highlight);
       padding: 28px;
       display: flex;
       flex-direction: column;
@@ -541,8 +723,9 @@
 
     .code-block {
       position: relative;
-      background: #0f172a;
-      color: #e2e8f0;
+      background: var(--code-bg);
+      color: var(--code-ink);
+      border: 1px solid rgba(255, 255, 255, 0.08);
       border-radius: var(--radius-md);
       padding: 16px 18px;
       font-family: var(--font-mono);
@@ -576,6 +759,7 @@
       font-size: 13px;
       color: var(--ink-3);
       background: var(--surface-subtle);
+      border: 1px solid var(--border);
       border-radius: 10px;
       padding: 12px 14px;
       line-height: 1.55;
@@ -587,7 +771,7 @@
       color: var(--ink);
     }
 
-    /* Status Pill in Platform Table */
+    /* Status Pills */
     .yes-pill {
       display: inline-flex;
       align-items: center;
@@ -596,6 +780,18 @@
       font-weight: 600;
       color: var(--green);
       background: var(--green-tint);
+      padding: 2px 9px;
+      border-radius: 999px;
+    }
+
+    .info-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--brand);
+      background: var(--brand-tint);
       padding: 2px 9px;
       border-radius: 999px;
     }
@@ -609,9 +805,7 @@
       border-top: 1px solid var(--border);
     }
 
-    .faq-item {
-      border-bottom: 1px solid var(--border);
-    }
+    .faq-item { border-bottom: 1px solid var(--border); }
 
     .faq-item summary {
       list-style: none;
@@ -651,14 +845,49 @@
       font-family: var(--font-mono);
       font-size: 12.5px;
       background: var(--surface-subtle);
+      border: 1px solid var(--border);
       padding: 2px 6px;
       border-radius: 5px;
       color: var(--ink);
     }
 
+    /* Closing CTA Band */
+    .closing-cta {
+      padding: 56px 0 72px;
+      border-top: 1px solid var(--border);
+    }
+
+    .closing-card {
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 20px;
+      box-shadow: var(--shadow-card), var(--inner-highlight);
+      padding: 36px 32px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+      flex-wrap: wrap;
+    }
+
+    .closing-card h2 {
+      font-family: var(--font-display);
+      font-size: clamp(1.35rem, 2.4vw, 1.75rem);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      margin: 0 0 6px;
+      color: var(--ink);
+    }
+
+    .closing-card p {
+      margin: 0;
+      font-size: 14.5px;
+      color: var(--ink-2);
+    }
+
     /* Footer */
     .footer {
-      padding: 40px 0 56px;
+      padding: 36px 0 52px;
       border-top: 1px solid var(--border);
       font-size: 13.5px;
       color: var(--ink-3);
@@ -675,8 +904,15 @@
     .footer-links {
       display: flex;
       align-items: center;
-      gap: 20px;
+      gap: 18px;
       flex-wrap: wrap;
+    }
+
+    .footer-links a {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: color 0.15s ease;
     }
 
     .footer-links a:hover { color: var(--ink); }
@@ -688,10 +924,12 @@
     }
 
     @media (max-width: 600px) {
-      .hero { padding: 56px 0 32px; }
-      .section { padding: 64px 0; }
+      .hero { padding: 54px 0 28px; }
+      .section { padding: 60px 0; }
       .pipeline { grid-template-columns: 1fr; }
       .stage-frame { padding: 8px; border-radius: 14px; }
+      .stage-canvas { aspect-ratio: auto; min-height: 280px; padding: 10px; }
+      .closing-card { padding: 24px 20px; }
       th, td { padding: 12px 14px; font-size: 13.5px; }
     }
   </style>
@@ -711,6 +949,10 @@
         <a href="#faq" data-i18n="nav_faq">常见问题</a>
       </nav>
       <div class="nav-actions">
+        <button type="button" class="btn btn-ghost btn-icon" id="themeToggle" aria-label="Toggle color theme" title="切换深浅色主题">
+          <svg id="themeIconSun" class="ico" style="display:none;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <svg id="themeIconMoon" class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
         <button type="button" class="btn btn-ghost" id="langToggle" aria-label="Switch language">EN</button>
         <a class="btn btn-ghost" href="https://github.com/kaizaoji/Shellkeep" target="_blank" rel="noopener">GitHub</a>
         <a class="btn btn-primary" href="https://github.com/kaizaoji/Shellkeep/releases/latest" target="_blank" rel="noopener" data-i18n="nav_download">下载 macOS 版</a>
@@ -723,25 +965,30 @@
       <div class="container">
         <h1 data-i18n="hero_title">换壳不换身，切号不断对话。</h1>
         <p class="hero-sub" data-i18n="hero_sub">
-          专为 macOS 打造的零依赖 AI CLI 跨终端会话托管与原生切号工具。全面支持 Antigravity（agy / Gemini 反重力）、Codex、Claude Code，深度配合 Magpie，切号或升级后全部终端原位无缝恢复上下文。
+          专为 macOS 打造的零依赖 AI CLI 会话托管与原生切号工具。支持 Antigravity（agy）、Codex、Claude Code，切号或升级后全部终端原位无缝续跑。
         </p>
         <div class="hero-ctas">
-          <a class="btn btn-primary btn-lg" href="https://github.com/kaizaoji/Shellkeep/releases/download/v0.2.3/ShellKeep-v0.2.3-macOS.dmg" rel="noopener">
+          <a class="btn btn-primary btn-lg" href="https://github.com/kaizaoji/Shellkeep/releases/download/v0.2.4/ShellKeep-v0.2.4-macOS.dmg" rel="noopener">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span data-i18n="cta_dmg">下载 macOS DMG (v0.2.3)</span>
+            <span data-i18n="cta_dmg">下载 macOS DMG (v0.2.4)</span>
           </a>
-          <a class="btn btn-secondary btn-lg" href="#install" data-i18n="cta_script">源码脚本快速运行</a>
-          <a class="btn btn-secondary btn-lg" href="https://github.com/kaizaoji/Shellkeep" target="_blank" rel="noopener">
-            <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
-            <span>GitHub</span>
-          </a>
+          <button type="button" class="btn btn-secondary btn-lg" id="heroCopyBtn">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span data-i18n="cta_copy">复制安装命令</span>
+          </button>
         </div>
         <div class="hero-meta">
-          <span><span class="meta-dot"></span><span data-i18n="meta_os">macOS 13+ · Python 3.11+ 纯标准库</span></span>
-          <span data-i18n="meta_license">MIT 开源协议</span>
-          <span data-i18n="meta_tests">34 项单元与端到端测试通过</span>
-          <span data-i18n="meta_magpie">Magpie 可选 · 支持独立运行</span>
+          <span><span class="meta-dot"></span><span data-i18n="meta_dmg">v0.2.4 · ~570 KB · Apple Silicon &amp; Intel</span></span>
+          <span data-i18n="meta_os">macOS 13+ · Python 3.11+ 纯标准库</span>
+          <span data-i18n="meta_license">MIT 开源 · Magpie 可选</span>
         </div>
+        <details class="hero-gatekeeper">
+          <summary data-i18n="gk_summary">首次打开提示「无法验证开发者」？点此查看一行解锁命令 ▾</summary>
+          <div class="hero-gatekeeper-box">
+            <code>xattr -dr com.apple.quarantine /Applications/ShellKeep.app</code>
+            <button type="button" class="btn btn-ghost" id="copyGkBtn" style="padding:4px 10px; font-size:12px;" data-i18n="copy_btn">复制</button>
+          </div>
+        </details>
       </div>
     </section>
 
@@ -749,7 +996,7 @@
     <section class="stage-section" aria-label="Product Preview">
       <div class="container">
         <div class="stage-tabs-wrap">
-          <div class="stage-tabs" role="tablist">
+          <div class="stage-tabs" role="tablist" aria-label="ShellKeep Screenshots">
             <button type="button" class="stage-tab active" role="tab" aria-selected="true" data-shot="dashboard" data-i18n="tab_dash">总览工作台</button>
             <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="accounts" data-i18n="tab_accounts">Web 控制台 · 混合池</button>
             <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="popover" data-i18n="tab_popover">顶部菜单栏弹窗</button>
@@ -757,7 +1004,14 @@
           </div>
         </div>
         <div class="stage-frame">
-          <div class="stage-canvas">
+          <div class="stage-canvas" id="stageCanvas">
+            <div class="mac-menubar" aria-hidden="true">
+              <span> &nbsp;ShellKeep &nbsp;File &nbsp;Edit &nbsp;Window</span>
+              <span class="mac-menubar-right">
+                <span class="mac-menubar-badge">● ShellKeep · 4/4</span>
+                <span>21:50</span>
+              </span>
+            </div>
             <img id="stageImage" class="stage-img" src="assets/screenshots/dashboard.png" alt="ShellKeep Dashboard" />
           </div>
           <div class="stage-caption">
@@ -855,8 +1109,8 @@
     <section class="section" id="platforms">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="plat_title">一套工具，统一管控六大 AI CLI 平台</h2>
-          <p data-i18n="plat_desc">配合 Magpie 可获得完整多账号实时 5h/7d 额度与一键直切；未安装 Magpie 亦可独立运行，通过本机 macOS Keychain 槽位与 API Key 管理多账号。</p>
+          <h2 data-i18n="plat_title">深度托管三大主力 CLI，并统一纳管多平台账号额度</h2>
+          <p data-i18n="plat_desc">Antigravity、Codex、Claude Code 支持完整终端会话托管与原位恢复；同时支持 GitHub Copilot 额度监控及 Kimi / DeepSeek 本机 Keychain API Key 统一管理。</p>
         </div>
 
         <div class="table-wrap">
@@ -866,8 +1120,8 @@
                 <th data-i18n="p_col1">平台</th>
                 <th data-i18n="p_col2">原生命令</th>
                 <th data-i18n="p_col3">会话托管与原位恢复</th>
-                <th data-i18n="p_col4">5h / 7d 实时额度</th>
-                <th data-i18n="p_col5">Magpie + 本地混合池</th>
+                <th data-i18n="p_col4">实时额度监控</th>
+                <th data-i18n="p_col5">账号池模式</th>
                 <th data-i18n="p_col6">低额度自动切号</th>
               </tr>
             </thead>
@@ -877,39 +1131,39 @@
                 <td><code>agy</code></td>
                 <td><span class="yes-pill">presence/*.lock + -i</span></td>
                 <td><span class="yes-pill">Gemini + Claude/GPT</span></td>
-                <td><span class="yes-pill">Yes</span></td>
-                <td><span class="yes-pill">Yes</span></td>
+                <td><span class="info-pill">Magpie + Keychain</span></td>
+                <td><span class="yes-pill" data-i18n="p_auto_full">5h/7d 瓶颈触发</span></td>
               </tr>
               <tr>
                 <td>Codex</td>
                 <td><code>codex</code></td>
                 <td><span class="yes-pill">codex resume</span></td>
-                <td><span class="yes-pill">Yes</span></td>
-                <td><span class="yes-pill">Yes</span></td>
-                <td><span class="yes-pill">Yes</span></td>
+                <td><span class="yes-pill">5h / 7d</span></td>
+                <td><span class="info-pill">Magpie + Keychain</span></td>
+                <td><span class="yes-pill" data-i18n="p_auto_yes">支持</span></td>
               </tr>
               <tr>
                 <td>Claude Code</td>
                 <td><code>claude</code></td>
                 <td><span class="yes-pill">claude --resume</span></td>
-                <td><span class="yes-pill">Yes</span></td>
-                <td><span class="yes-pill">Yes</span></td>
-                <td><span class="yes-pill">Yes</span></td>
+                <td><span class="yes-pill">5h / 7d</span></td>
+                <td><span class="info-pill">Magpie + Keychain</span></td>
+                <td><span class="yes-pill" data-i18n="p_auto_yes">支持</span></td>
               </tr>
               <tr>
                 <td>GitHub Copilot</td>
                 <td class="muted-dash">—</td>
-                <td class="muted-dash">—</td>
-                <td><span class="yes-pill">Yes</span></td>
-                <td><span class="yes-pill">Yes</span></td>
+                <td class="muted-dash" data-i18n="p_quota_only">仅额度面板</td>
+                <td><span class="yes-pill">Monthly Quota</span></td>
+                <td><span class="info-pill">Magpie</span></td>
                 <td class="muted-dash">—</td>
               </tr>
               <tr>
                 <td>Kimi / DeepSeek</td>
                 <td class="muted-dash">—</td>
+                <td class="muted-dash" data-i18n="p_key_only">仅凭据槽位</td>
                 <td class="muted-dash">—</td>
-                <td class="muted-dash">—</td>
-                <td><span class="yes-pill">Keychain API Key</span></td>
+                <td><span class="info-pill">Keychain API Key</span></td>
                 <td class="muted-dash">—</td>
               </tr>
             </tbody>
@@ -933,8 +1187,9 @@
               <p data-i18n="inst_a_d">内置 ShellKeep Python 源码运行时（调用本机 python3）。首次打开自动安装 CLI 命令并拉起本地服务，同时提供顶部菜单栏弹窗、原生桌面窗口与一键打开浏览器 Web 端，支持应用内一键检查并自动更新。</p>
             </div>
             <div>
-              <div style="margin-bottom:14px;">
-                <a class="btn btn-primary" href="https://github.com/kaizaoji/Shellkeep/releases/download/v0.2.3/ShellKeep-v0.2.3-macOS.dmg" rel="noopener" data-i18n="cta_dmg">下载 macOS DMG (v0.2.3)</a>
+              <div style="margin-bottom:14px; display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+                <a class="btn btn-primary" href="https://github.com/kaizaoji/Shellkeep/releases/download/v0.2.4/ShellKeep-v0.2.4-macOS.dmg" rel="noopener" data-i18n="cta_dmg">下载 macOS DMG (v0.2.4)</a>
+                <a class="btn btn-ghost" href="https://github.com/kaizaoji/Shellkeep/releases" target="_blank" rel="noopener" data-i18n="view_changelog">查看更新日志 →</a>
               </div>
               <div class="gatekeeper-note" data-i18n="gatekeeper">
                 <strong>首次打开提示：</strong>开源构建未做 Apple 公证，首次启动请右键点击 <code>ShellKeep.app</code> 选择「打开」，或在终端执行 <code>xattr -dr com.apple.quarantine /Applications/ShellKeep.app</code>。
@@ -1002,6 +1257,22 @@
         </div>
       </div>
     </section>
+
+    <!-- Closing Download Band -->
+    <section class="closing-cta">
+      <div class="container">
+        <div class="closing-card">
+          <div>
+            <h2 data-i18n="close_title">让每一次切号都像没发生过一样。</h2>
+            <p data-i18n="close_sub">开源免费 · 零第三方依赖 · 支持应用内一键检查并原地更新。</p>
+          </div>
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <a class="btn btn-primary btn-lg" href="https://github.com/kaizaoji/Shellkeep/releases/download/v0.2.4/ShellKeep-v0.2.4-macOS.dmg" rel="noopener" data-i18n="cta_dmg">下载 macOS DMG (v0.2.4)</a>
+            <a class="btn btn-secondary btn-lg" href="https://github.com/kaizaoji/Shellkeep" target="_blank" rel="noopener">Star on GitHub</a>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="footer">
@@ -1011,6 +1282,10 @@
         <span><strong>ShellKeep</strong> · MIT License · Zero-dependency macOS Utility</span>
       </div>
       <div class="footer-links">
+        <a href="https://x.com/kaizaoji" target="_blank" rel="noopener" aria-label="X @kaizaoji">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>
+          <span>@kaizaoji</span>
+        </a>
         <a href="https://github.com/kaizaoji/Shellkeep" target="_blank" rel="noopener">GitHub</a>
         <a href="https://github.com/kaizaoji/Shellkeep/releases" target="_blank" rel="noopener">Releases</a>
         <a href="https://github.com/kaizaoji/Shellkeep/issues" target="_blank" rel="noopener">Issues</a>
@@ -1020,6 +1295,9 @@
   </footer>
 
   <script>
+    const INSTALL_CMD = `git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep\n./install.sh\neval "$(shellkeep shell-init)"\nshellkeep ui`;
+    const GK_CMD = `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`;
+
     const SHOTS = {
       dashboard: {
         src: "assets/screenshots/dashboard.png",
@@ -1051,9 +1329,12 @@
       zh: {
         nav_native: "原生安全", nav_workflow: "工作原理", nav_platforms: "支持平台", nav_install: "安装使用", nav_faq: "常见问题", nav_download: "下载 macOS 版",
         hero_title: "换壳不换身，切号不断对话。",
-        hero_sub: "专为 macOS 打造的零依赖 AI CLI 跨终端会话托管与原生切号工具。全面支持 Antigravity（agy / Gemini 反重力）、Codex、Claude Code，深度配合 Magpie，切号或升级后全部终端原位无缝恢复上下文。",
-        cta_dmg: "下载 macOS DMG (v0.2.3)", cta_script: "源码脚本快速运行",
-        meta_os: "macOS 13+ · Python 3.11+ 纯标准库", meta_license: "MIT 开源协议", meta_tests: "34 项单元与端到端测试通过", meta_magpie: "Magpie 可选 · 支持独立运行",
+        hero_sub: "专为 macOS 打造的零依赖 AI CLI 会话托管与原生切号工具。支持 Antigravity（agy）、Codex、Claude Code，切号或升级后全部终端原位无缝续跑。",
+        cta_dmg: "下载 macOS DMG (v0.2.4)", cta_copy: "复制安装命令",
+        meta_dmg: "v0.2.4 · ~570 KB · Apple Silicon & Intel",
+        meta_os: "macOS 13+ · Python 3.11+ 纯标准库",
+        meta_license: "MIT 开源 · Magpie 可选",
+        gk_summary: "首次打开提示「无法验证开发者」？点此查看一行解锁命令 ▾",
         tab_dash: "总览工作台", tab_accounts: "Web 控制台 · 混合池", tab_popover: "顶部菜单栏弹窗", tab_logs: "持久化日志恢复",
         native_title: "走官方原生方式切号，最大限度降低风控风险",
         native_desc: "ShellKeep 只执行官方 CLI 本来就原生支持的操作：先让全部受管进程优雅暂停，再切换本地凭据，最后用官方参数原位恢复。绝不代理模型流量、绝不修改官方二进制。",
@@ -1070,13 +1351,15 @@
         s2_t: "优雅暂停并快照", s2_d: "通过 lsof 捕获每个终端的真实会话 ID（presence/*.lock）、完整启动参数及「生成中」状态，并持久化写入恢复快照与运行日志。",
         s3_t: "混合池路由切号", s3_d: "按账号来源自动路由 Magpie 直切或本机 macOS Keychain 独立槽位；遇瞬态对话锁（middle of a turn）自动退避重试最长 35 秒。",
         s4_t: "原位恢复与子智能体续跑", s4_d: "原终端标签页原目录无缝恢复同一会话；仅对切号前正在「生成中」的 AGY 终端注入一次性 -i 续跑指令，自动唤醒中断的子智能体。",
-        plat_title: "一套工具，统一管控六大 AI CLI 平台",
-        plat_desc: "配合 Magpie 可获得完整多账号实时 5h/7d 额度与一键直切；未安装 Magpie 亦可独立运行，通过本机 macOS Keychain 槽位与 API Key 管理多账号。",
-        p_col1: "平台", p_col2: "原生命令", p_col3: "会话托管与原位恢复", p_col4: "5h / 7d 实时额度", p_col5: "Magpie + 本地混合池", p_col6: "低额度自动切号",
+        plat_title: "深度托管三大主力 CLI，并统一纳管多平台账号额度",
+        plat_desc: "Antigravity、Codex、Claude Code 支持完整终端会话托管与原位恢复；同时支持 GitHub Copilot 额度监控及 Kimi / DeepSeek 本机 Keychain API Key 统一管理。",
+        p_col1: "平台", p_col2: "原生命令", p_col3: "会话托管与原位恢复", p_col4: "实时额度监控", p_col5: "账号池模式", p_col6: "低额度自动切号",
+        p_auto_full: "5h/7d 瓶颈触发", p_auto_yes: "支持", p_quota_only: "仅额度面板", p_key_only: "仅凭据槽位",
         inst_title: "两种方式，任选其一即可使用",
         inst_desc: "桌面客户端与浏览器 Web 控制台使用同一套本地服务（127.0.0.1:19527）。要求 macOS 13+ 与本机已安装 Python 3.11+（零第三方依赖）。",
         inst_a_t: "方式一：安装 macOS DMG 客户端",
         inst_a_d: "内置 ShellKeep Python 源码运行时（调用本机 python3）。首次打开自动安装 CLI 命令并拉起本地服务，同时提供顶部菜单栏弹窗、原生桌面窗口与一键打开浏览器 Web 端，支持应用内一键检查并自动更新。",
+        view_changelog: "查看更新日志 →",
         gatekeeper: "<strong>首次打开提示：</strong>开源构建未做 Apple 公证，首次启动请右键点击 <code>ShellKeep.app</code> 选择「打开」，或在终端执行 <code>xattr -dr com.apple.quarantine /Applications/ShellKeep.app</code>。",
         inst_b_t: "方式二：源码脚本启动纯 Web 控制台",
         inst_b_d: "无需安装 DMG 客户端，克隆仓库后 3 行命令即可在浏览器打开完整 Web 控制台，并开启交互式终端零感自动纳管。",
@@ -1089,14 +1372,19 @@
         q3: "我的账号凭据和聊天记录安全吗？会上传到外部服务器吗？",
         a3: "完全本地运行，零云端上传。状态目录 <code>~/.local/state/agy-switch/</code>（目录 0700、文件 0600）仅保存会话 ID、恢复命令与界面偏好，绝不保存明文凭据或聊天正文；所有凭据与 API Key 仅加密存于本机 macOS Keychain。",
         q4: "卸载 ShellKeep 会删除我原有的对话记录或 CLI 配置吗？",
-        a4: "不会。运行 <code>python3 agy_keep.py uninstall</code> 只会移除 <code>~/.local/bin</code> 下的命令软链接，绝不会触碰你的官方 CLI 配置、账号或历史对话。"
+        a4: "不会。运行 <code>python3 agy_keep.py uninstall</code> 只会移除 <code>~/.local/bin</code> 下的命令软链接，绝不会触碰你的官方 CLI 配置、账号或历史对话。",
+        close_title: "让每一次切号都像没发生过一样。",
+        close_sub: "开源免费 · 零第三方依赖 · 支持应用内一键检查并原地更新。"
       },
       en: {
         nav_native: "Native Safety", nav_workflow: "How It Works", nav_platforms: "Platforms", nav_install: "Install", nav_faq: "FAQ", nav_download: "Download for macOS",
         hero_title: "Switch accounts, never lose your terminal context.",
-        hero_sub: "A zero-dependency macOS session manager & native account switcher for Antigravity (agy / Gemini), Codex, and Claude Code — built to pair cleanly with Magpie and restore every terminal in-place.",
-        cta_dmg: "Download macOS DMG (v0.2.3)", cta_script: "Run from Source",
-        meta_os: "macOS 13+ · Python 3.11+ Stdlib Only", meta_license: "MIT Licensed", meta_tests: "34 Unit & E2E Tests Passing", meta_magpie: "Magpie Optional · Standalone Ready",
+        hero_sub: "A zero-dependency macOS session manager & native account switcher for Antigravity (agy), Codex, and Claude Code — restoring every terminal in-place.",
+        cta_dmg: "Download macOS DMG (v0.2.4)", cta_copy: "Copy Install Command",
+        meta_dmg: "v0.2.4 · ~570 KB · Apple Silicon & Intel",
+        meta_os: "macOS 13+ · Python 3.11+ Stdlib Only",
+        meta_license: "MIT Licensed · Magpie Optional",
+        gk_summary: "First-launch Gatekeeper warning? One-line unlock command ▾",
         tab_dash: "Desktop Dashboard", tab_accounts: "Web Console · Hybrid Pool", tab_popover: "Menubar Popover", tab_logs: "Persistent Run Logs",
         native_title: "Native CLI switching, designed to minimize account risk",
         native_desc: "ShellKeep only performs operations official CLIs already support natively: gracefully pause processes, switch local credentials, and resume with official flags. No API proxying, no binary patching.",
@@ -1113,13 +1401,15 @@
         s2_t: "Graceful Pause & Snapshot", s2_d: "Captures real conversation IDs via lsof (presence/*.lock), full launch flags, and generating state — persisted into snapshots and run logs.",
         s3_t: "Hybrid Pool Switch", s3_d: "Auto-routes between Magpie direct switch and local macOS Keychain slots, with ~35s exponential retry for transient mid-turn locks.",
         s4_t: "In-Place Wake & Subagents", s4_d: "Resumes every terminal in its original tab and directory; injects one-shot -i continuation only on interrupted generating AGY sessions.",
-        plat_title: "One utility for six AI CLI platforms",
-        plat_desc: "Pair with Magpie for live 5h/7d quotas and direct switching, or run completely standalone with macOS Keychain slots and API keys.",
-        p_col1: "Platform", p_col2: "CLI", p_col3: "Session Wrap & Restore", p_col4: "Live 5h/7d Quota", p_col5: "Magpie + Local Pool", p_col6: "Auto-Switch",
+        plat_title: "Deep terminal orchestration for 3 CLIs, unified pool for 6 platforms",
+        plat_desc: "Full session wrapping & in-place recovery for Antigravity, Codex, and Claude Code — plus live GitHub Copilot quota tracking and Keychain API Key slots for Kimi & DeepSeek.",
+        p_col1: "Platform", p_col2: "CLI", p_col3: "Session Wrap & Restore", p_col4: "Live Quota", p_col5: "Account Pool", p_col6: "Auto-Switch",
+        p_auto_full: "5h/7d Bottleneck", p_auto_yes: "Supported", p_quota_only: "Quota Panel Only", p_key_only: "Keychain Slots Only",
         inst_title: "Install the macOS app or run the Web console directly",
         inst_desc: "Both the desktop app and browser Web console share the same local server (127.0.0.1:19527). Requires macOS 13+ and local Python 3.11+.",
         inst_a_t: "Option 1: macOS DMG App",
         inst_a_d: "Bundles ShellKeep's Python runtime (using your local python3). Installs CLI commands automatically on first launch, includes menubar popover + desktop window + one-click in-app auto-update.",
+        view_changelog: "Release Notes →",
         gatekeeper: "<strong>First launch note:</strong> Open-source builds are unsigned. Right-click <code>ShellKeep.app</code> → Open on first launch, or run <code>xattr -dr com.apple.quarantine /Applications/ShellKeep.app</code>.",
         inst_b_t: "Option 2: Pure Web Console from Source",
         inst_b_d: "No DMG required — clone the repository and run 3 commands to launch the full Web console in your browser with transparent terminal wrapping.",
@@ -1132,14 +1422,32 @@
         q3: "Are my credentials or conversations uploaded anywhere?",
         a3: "Never. Everything runs 100% locally. <code>~/.local/state/agy-switch/</code> (0700/0600) stores only session IDs, resume commands, and preferences; credentials and API keys stay strictly inside macOS Keychain.",
         q4: "Does uninstalling ShellKeep delete my CLI conversations?",
-        a4: "No. Running <code>python3 agy_keep.py uninstall</code> only removes command symlinks from <code>~/.local/bin</code> and never touches your CLI data."
+        a4: "No. Running <code>python3 agy_keep.py uninstall</code> only removes command symlinks from <code>~/.local/bin</code> and never touches your CLI data.",
+        close_title: "Make every account switch feel like it never happened.",
+        close_sub: "Open-source MIT · Zero external dependencies · Built-in one-click auto-updater."
       }
     };
 
+    // Theme management
+    function syncThemeIcons() {
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      document.getElementById("themeIconSun").style.display = isDark ? "block" : "none";
+      document.getElementById("themeIconMoon").style.display = isDark ? "none" : "block";
+    }
+    syncThemeIcons();
+
+    document.getElementById("themeToggle").addEventListener("click", () => {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      try { localStorage.setItem("sk-theme", next); } catch (_) {}
+      syncThemeIcons();
+    });
+
+    // Language management with auto-detection & persistence
     let currentLang = "zh";
     let currentShot = "dashboard";
 
-    function applyLang(lang) {
+    function applyLang(lang, persist = false) {
       currentLang = lang;
       document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
       document.getElementById("langToggle").textContent = lang === "zh" ? "EN" : "中文";
@@ -1152,41 +1460,96 @@
         }
       });
       document.getElementById("stageCaptionText").innerHTML = SHOTS[currentShot][lang];
+      if (persist) {
+        try { localStorage.setItem("sk-lang", lang); } catch (_) {}
+      }
     }
 
+    (function initLang() {
+      try {
+        const saved = localStorage.getItem("sk-lang");
+        if (saved === "zh" || saved === "en") { applyLang(saved); return; }
+      } catch (_) {}
+      const navLang = (navigator.language || "zh").toLowerCase();
+      applyLang(navLang.startsWith("zh") ? "zh" : "en");
+    })();
+
     document.getElementById("langToggle").addEventListener("click", () => {
-      applyLang(currentLang === "zh" ? "en" : "zh");
+      applyLang(currentLang === "zh" ? "en" : "zh", true);
     });
 
+    // Preload all 4 screenshots for zero-flicker tab switching
+    Object.values(SHOTS).forEach((s) => { const im = new Image(); im.src = s.src; });
+
     const stageImg = document.getElementById("stageImage");
-    document.querySelectorAll(".stage-tab").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const key = btn.dataset.shot;
-        if (!SHOTS[key] || key === currentShot) return;
-        currentShot = key;
-        document.querySelectorAll(".stage-tab").forEach((b) => {
-          const active = b === btn;
-          b.classList.toggle("active", active);
-          b.setAttribute("aria-selected", active ? "true" : "false");
-        });
-        stageImg.classList.add("fading");
-        setTimeout(() => {
-          stageImg.src = SHOTS[key].src;
-          stageImg.classList.toggle("is-popover", SHOTS[key].popover);
-          document.getElementById("stageCaptionText").innerHTML = SHOTS[key][currentLang];
-          stageImg.classList.remove("fading");
-        }, 160);
+    const stageCanvas = document.getElementById("stageCanvas");
+    const stageTabs = Array.from(document.querySelectorAll(".stage-tab"));
+
+    function selectShot(key) {
+      if (!SHOTS[key] || key === currentShot) return;
+      currentShot = key;
+      stageTabs.forEach((b) => {
+        const active = b.dataset.shot === key;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      stageImg.classList.add("fading");
+      setTimeout(() => {
+        const meta = SHOTS[key];
+        const finishReveal = () => {
+          stageImg.classList.toggle("is-popover", meta.popover);
+          stageCanvas.classList.toggle("is-popover-mode", meta.popover);
+          document.getElementById("stageCaptionText").innerHTML = meta[currentLang];
+          requestAnimationFrame(() => stageImg.classList.remove("fading"));
+        };
+        stageImg.onload = finishReveal;
+        stageImg.src = meta.src;
+        if (stageImg.complete) finishReveal();
+      }, 140);
+    }
+
+    stageTabs.forEach((btn, idx) => {
+      btn.addEventListener("click", () => selectShot(btn.dataset.shot));
+      btn.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+          ev.preventDefault();
+          const nextIdx = (idx + (ev.key === "ArrowRight" ? 1 : -1) + stageTabs.length) % stageTabs.length;
+          stageTabs[nextIdx].focus();
+          selectShot(stageTabs[nextIdx].dataset.shot);
+        }
       });
     });
 
-    document.getElementById("copyInstallBtn").addEventListener("click", async () => {
-      const cmd = `git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep\n./install.sh\neval "$(shellkeep shell-init)"\nshellkeep ui`;
+    async function copyWithFeedback(text, btn, defaultLabelKey) {
+      const span = btn.querySelector("[data-i18n]") || btn;
       try {
-        await navigator.clipboard.writeText(cmd);
-        const btn = document.getElementById("copyInstallBtn");
-        btn.textContent = currentLang === "zh" ? "已复制" : "Copied";
-        setTimeout(() => { btn.textContent = I18N[currentLang].copy_btn; }, 1800);
-      } catch (_) {}
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
+        span.textContent = currentLang === "zh" ? "已复制 ✓" : "Copied ✓";
+      } catch (_) {
+        span.textContent = currentLang === "zh" ? "复制失败" : "Copy failed";
+      }
+      setTimeout(() => { span.textContent = I18N[currentLang][defaultLabelKey]; }, 1800);
+    }
+
+    document.getElementById("heroCopyBtn").addEventListener("click", (e) => {
+      copyWithFeedback(INSTALL_CMD, e.currentTarget, "cta_copy");
+    });
+    document.getElementById("copyInstallBtn").addEventListener("click", (e) => {
+      copyWithFeedback(INSTALL_CMD, e.currentTarget, "copy_btn");
+    });
+    document.getElementById("copyGkBtn").addEventListener("click", (e) => {
+      copyWithFeedback(GK_CMD, e.currentTarget, "copy_btn");
     });
   </script>
 </body>
