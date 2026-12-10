@@ -3434,7 +3434,7 @@
       padding: 10px 13px;
       box-shadow: var(--card-shadow);
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 174px 204px;
+      grid-template-columns: minmax(0, 1fr) 174px 132px;
       gap: 14px;
       align-items: center;
       position: relative;
@@ -3600,10 +3600,74 @@
     .manage-actions {
       display: flex;
       align-items: center;
-      gap: 5px;
+      gap: 6px;
       flex-wrap: nowrap;
       justify-content: flex-start;
-      width: 204px;
+      width: 132px;
+    }
+
+    .manage-actions .pill-btn,
+    .manage-actions .star-toggle-btn,
+    .manage-icon-btn {
+      appearance: none;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border-radius: 9px;
+      border: 1px solid rgba(114, 146, 232, 0.28);
+      background: rgba(255, 255, 255, 0.78);
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: all 0.16s var(--ease);
+    }
+
+    html[data-theme="dark"] .manage-actions .pill-btn,
+    html[data-theme="dark"] .manage-actions .star-toggle-btn,
+    html[data-theme="dark"] .manage-icon-btn {
+      background: rgba(255, 255, 255, 0.06);
+      border-color: rgba(148, 163, 184, 0.22);
+      color: var(--text-secondary);
+    }
+
+    .manage-actions .pill-btn:hover:not(:disabled),
+    .manage-icon-btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.96);
+      border-color: rgba(87, 128, 238, 0.45);
+      color: var(--text-primary);
+    }
+
+    html[data-theme="dark"] .manage-actions .pill-btn:hover:not(:disabled),
+    html[data-theme="dark"] .manage-icon-btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.12);
+      border-color: rgba(148, 163, 184, 0.42);
+      color: var(--text-primary);
+    }
+
+    .manage-icon-btn.primary {
+      background: rgba(63, 110, 232, 0.10);
+      border-color: rgba(63, 110, 232, 0.34);
+      color: var(--blue);
+    }
+
+    .manage-icon-btn.primary:hover:not(:disabled) {
+      background: var(--blue);
+      border-color: var(--blue);
+      color: #fff;
+    }
+
+    .manage-icon-btn.danger:hover:not(:disabled) {
+      background: var(--red-soft);
+      border-color: rgba(207, 64, 64, 0.42);
+      color: var(--red);
+    }
+
+    .manage-icon-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
     }
 
     .star-toggle-btn {
@@ -3618,6 +3682,7 @@
       align-items: center;
       justify-content: center;
       cursor: pointer;
+      flex-shrink: 0;
       font-size: 13px;
       transition: all 0.16s var(--ease);
     }
@@ -7954,12 +8019,12 @@
             </div>
 
             <div class="manage-actions">
-              ${quotaRefreshBtnHtml(acc)}
+              ${quotaRefreshBtnHtml(acc, false)}
               <button type="button" class="star-toggle-btn ${acc.priority ? "active" : ""}" data-toggle-priority="${escapeHtml(acc.user)}" title="${acc.priority ? "取消优先账号" : "设为优先账号"}">
                 ${acc.priority ? icon("starFilled", "sm") : icon("star", "sm")}
               </button>
-              ${isActive || !state.provider.supports_direct_switch ? "" : `<button type="button" class="pill-btn xs" data-switch-acc="${escapeHtml(acc.user)}" ${canSwitch ? "" : "disabled"}>${icon("switch", "xs")}<span>切换</span></button>`}
-              ${isNative && !String(acc.user || "").startsWith("当前官方登录账号") ? `<button type="button" class="pill-btn neutral xs" data-delete-standalone="${escapeHtml(acc.user)}" title="移除此独立槽位">${icon("trash", "xs")}<span>移除</span></button>` : ""}
+              ${isActive || !state.provider.supports_direct_switch ? "" : `<button type="button" class="manage-icon-btn primary" data-switch-acc="${escapeHtml(acc.user)}" ${canSwitch ? "" : "disabled"} title="切换到此账号">${icon("switch", "sm")}</button>`}
+              ${isNative && !String(acc.user || "").startsWith("当前官方登录账号") ? `<button type="button" class="manage-icon-btn danger" data-delete-standalone="${escapeHtml(acc.user)}" title="移除此独立槽位">${icon("trash", "sm")}</button>` : ""}
             </div>
           </div>
         `;
