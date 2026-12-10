@@ -251,7 +251,8 @@ class AgyKeepStateService:
         self._token_box = token_box if token_box is not None else [secrets.token_urlsafe(24)]
         self._op_lock = threading.Lock()
         self._busy = False
-        self._logs: list[dict[str, Any]] = []
+        self._logs_lock = threading.Lock()
+        self._logs: list[dict[str, Any]] = self._load_persisted_logs()
         self._cached_accounts_by_agent: dict[str, list[dict[str, Any]]] | None = None
         self._cached_errors_by_agent: dict[str, str] = {ag: "" for ag in AGENT_ORDER}
         self._cached_accounts_at: float = 0.0
@@ -264,7 +265,6 @@ class AgyKeepStateService:
         self._procs_gen: int = 0
         self._procs_refreshing: bool = False
         self._procs_lock = threading.Lock()
-        self._logs_lock = threading.Lock()
         # 切号 / 升级的真实分步进度，前端在请求进行中轮询 /api/progress 读取
         self._progress_lock = threading.Lock()
         self._progress: dict[str, Any] = {"active": False, "id": "", "steps": []}
@@ -334,6 +334,59 @@ class AgyKeepStateService:
         with self._progress_lock:
             return json.loads(json.dumps(self._progress))
 
+    @staticmethod
+    def _run_logs_file() -> Path:
+        return engine.STATE_ROOT / "run_logs.json"
+
+    def _load_persisted_logs(self) -> list[dict[str, Any]]:
+        try:
+            p = self._run_logs_file()
+            if not p.exists():
+                return []
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(raw, list):
+                return []
+            return [x for x in raw if isinstance(x, dict)][-200:]
+        except Exception:
+            return []
+
+    def _persist_logs_locked(self) -> None:
+        try:
+            engine.write_private_json(self._run_logs_file(), self._logs[-200:])
+        except Exception:
+            pass
+
+    @staticmethod
+    def _build_log_sessions(instances: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for inst in instances or []:
+            if not isinstance(inst, dict):
+                continue
+            ag = normalize_agent_id(inst.get("agent") or inst.get("cli_agent") or "agy")
+            cwd = str(inst.get("cwd") or "").strip()
+            project = str(inst.get("project") or (Path(cwd).name if cwd else "")).strip()
+            cid = str(inst.get("last_conversation_id") or inst.get("conversation_id") or inst.get("cid") or "").strip()
+            raw_cmd = str(inst.get("resume_command") or inst.get("command") or inst.get("adopt_command") or "").strip()
+            if not cid and not raw_cmd:
+                continue
+            key = (ag, cid, cwd)
+            if key in seen:
+                continue
+            seen.add(key)
+            if cwd and raw_cmd and not raw_cmd.startswith("cd "):
+                resume_cmd = f"cd {shlex.quote(cwd)} && {raw_cmd}"
+            else:
+                resume_cmd = raw_cmd
+            out.append({
+                "agent": ag,
+                "project": project or "终端",
+                "cwd": cwd,
+                "cid": cid,
+                "resume_cmd": resume_cmd,
+            })
+        return out
+
     def _add_log(
         self,
         category: str,
@@ -342,9 +395,11 @@ class AgyKeepStateService:
         summary: str,
         duration_ms: int | None = None,
         steps: list[dict[str, Any]] | None = None,
+        sessions: list[dict[str, Any]] | None = None,
     ) -> None:
         entry = {
             "id": f"log-{time.time_ns()}",
+            "date": time.strftime("%m-%d"),
             "time": time.strftime("%H:%M:%S"),
             "category": category,
             "level": level,
@@ -352,6 +407,7 @@ class AgyKeepStateService:
             "summary": summary,
             "duration_ms": duration_ms,
             "steps": steps or [],
+            "sessions": sessions or [],
         }
         if not hasattr(self, "_logs_lock") or not hasattr(self, "_logs"):
             return
@@ -359,12 +415,14 @@ class AgyKeepStateService:
             self._logs.append(entry)
             if len(self._logs) > 200:
                 self._logs = self._logs[-200:]
+            self._persist_logs_locked()
 
     def clear_logs(self) -> tuple[int, dict[str, Any]]:
         if not hasattr(self, "_logs_lock") or not hasattr(self, "_logs"):
-            return
+            return 200, {"ok": True, "message": "已清空运行日志"}
         with self._logs_lock:
             self._logs.clear()
+            self._persist_logs_locked()
         return 200, {"ok": True, "message": "已清空运行日志"}
 
     def _select_recommended_account(
@@ -1040,13 +1098,13 @@ class AgyKeepStateService:
                 ms = int((time.time() - t0) * 1000)
                 if not inst:
                     return 404, {"ok": False, "error": f"未找到受管终端 PID={wrap_pid}"}
-                self._add_log("terminal", "info", "暂停单个终端", f"已暂停 wrap_pid={wrap_pid}", duration_ms=ms)
+                self._add_log("terminal", "info", "暂停单个终端", f"已暂停 wrap_pid={wrap_pid}", duration_ms=ms, sessions=self._build_log_sessions([inst]))
                 return 200, {"ok": True, "message": f"已暂停终端 {wrap_pid}。"}
 
             _, instances = engine.pause_all_instances(agent=agent)
             ms = int((time.time() - t0) * 1000)
             scope_lbl = get_adapter(agent).short_label if agent else "全部"
-            self._add_log("terminal", "info", f"暂停{scope_lbl}受管终端", f"已暂停 {len(instances)} 个终端并写入恢复快照。", duration_ms=ms)
+            self._add_log("terminal", "info", f"暂停{scope_lbl}受管终端", f"已暂停 {len(instances)} 个终端并写入恢复快照。", duration_ms=ms, sessions=self._build_log_sessions(instances))
             return 200, {"ok": True, "paused_count": len(instances), "message": f"已暂停 {len(instances)} 个{scope_lbl}受管终端并备份恢复快照。"}
         finally:
             self._invalidate_procs_cache()
@@ -1070,7 +1128,7 @@ class AgyKeepStateService:
             instances = engine.wake_all_instances(reason="ui_resume", agent=agent)
             ms = int((time.time() - t0) * 1000)
             scope_lbl = get_adapter(agent).short_label if agent else "全部"
-            self._add_log("terminal", "ok", f"恢复{scope_lbl}受管终端", f"已向 {len(instances)} 个终端发送恢复信号。", duration_ms=ms)
+            self._add_log("terminal", "ok", f"恢复{scope_lbl}受管终端", f"已向 {len(instances)} 个终端发送恢复信号。", duration_ms=ms, sessions=self._build_log_sessions(instances))
             return 200, {"ok": True, "resumed_count": len(instances), "message": f"已向 {len(instances)} 个{scope_lbl}受管终端发送恢复信号。"}
         finally:
             self._invalidate_procs_cache()
@@ -1101,9 +1159,11 @@ class AgyKeepStateService:
                 if not clean_pids:
                     return 400, {"ok": False, "error": "所选终端 PID 无效，未执行重启。"}
                 restarted = 0
+                restarted_insts: list[dict[str, Any]] = []
                 for pid in clean_pids:
                     inst = engine.pause_single_instance(pid)
                     if inst:
+                        restarted_insts.append(inst)
                         if engine.wake_single_instance(pid):
                             restarted += 1
                 ms = int((time.time() - t0) * 1000)
@@ -1113,6 +1173,7 @@ class AgyKeepStateService:
                     f"重启所选受管终端 ({restarted}/{len(clean_pids)})",
                     f"已完成暂停并原位恢复 {restarted} 个终端（载入最新凭据与认证状态）。",
                     duration_ms=ms,
+                    sessions=self._build_log_sessions(restarted_insts),
                 )
                 return 200, {
                     "ok": restarted > 0,
@@ -1131,6 +1192,7 @@ class AgyKeepStateService:
                 f"重启{scope_lbl}受管终端",
                 f"已先暂停再原位恢复 {cnt} 个终端（载入最新凭据与认证状态）。",
                 duration_ms=ms,
+                sessions=self._build_log_sessions(paused_list or woke_list),
             )
             return 200, {
                 "ok": True,
@@ -1146,7 +1208,7 @@ class AgyKeepStateService:
         instances = engine.load_live_instances(cleanup_stale=True, refresh_cid=True, agent=None)
         path = engine.write_snapshot(instances)
         content = path.read_text(encoding="utf-8")
-        self._add_log("terminal", "info", "刷新恢复快照", f"已写入 {len(instances)} 个终端恢复命令至 {path}")
+        self._add_log("terminal", "info", "刷新恢复快照", f"已写入 {len(instances)} 个终端恢复命令至 {path}", sessions=self._build_log_sessions(instances))
         return 200, {"ok": True, "path": str(path), "content": content}
 
     def switch_account(
@@ -1304,7 +1366,7 @@ class AgyKeepStateService:
                     ui_config.update_ui_config_atomic(_clear_sa_active)
             if not ok:
                 steps.append({"label": "3. 切换账号凭据", "status": "error", "detail": msg})
-                self._add_log("switch", "error", f"{adapter.short_label} 切换至 {target} 失败", msg, duration_ms=int((time.time() - t0) * 1000), steps=steps)
+                self._add_log("switch", "error", f"{adapter.short_label} 切换至 {target} 失败", msg, duration_ms=int((time.time() - t0) * 1000), steps=steps, sessions=self._build_log_sessions(instances))
                 return 500, {"ok": False, "error": msg}
             steps.append({"label": "3. 切换账号凭据", "status": "ok", "detail": msg})
             self._progress_mark(2, "ok")
@@ -1325,7 +1387,7 @@ class AgyKeepStateService:
             self._invalidate_accounts_cache(drop_data=False)
             self._trigger_accounts_refresh_async()
             ms = int((time.time() - t0) * 1000)
-            self._add_log("switch", "ok", f"{adapter.short_label} 切号成功 → {target}", f"已无损恢复 {len(instances)} 个终端", duration_ms=ms, steps=steps)
+            self._add_log("switch", "ok", f"{adapter.short_label} 切号成功 → {target}", f"已无损恢复 {len(instances)} 个终端", duration_ms=ms, steps=steps, sessions=self._build_log_sessions(instances))
             return 200, {"ok": True, "agent": ag, "target": target, "message": f"已将 {adapter.short_label} 切换到 {target} 并原位恢复 {len(instances)} 个终端。", "steps": steps}
         finally:
             if paused_any:
@@ -1682,13 +1744,21 @@ class AgyKeepStateService:
                 launched = r.returncode == 0
 
             if launched:
-                adopted.append({"pid": pid, "project": project, "app": target_app, "command": adopt_cmd})
+                adopted.append({
+                    "pid": pid,
+                    "agent": item.get("agent") or "agy",
+                    "project": project,
+                    "cwd": str(cwd_path),
+                    "conversation_id": item.get("conversation_id") or "",
+                    "app": target_app,
+                    "command": adopt_cmd,
+                })
             else:
                 failed.append({"pid": pid, "project": project, "reason": f"原进程已退出，但拉起 {target_app} 失败，请手动执行：{adopt_cmd}"})
 
         self._invalidate_procs_cache()
         summary = f"成功纳管 {len(adopted)} 个窗口" + (f"，失败 {len(failed)} 个" if failed else "")
-        self._add_log("terminal", "ok" if adopted and not failed else "warn", "一键无缝纳管未受管终端", summary)
+        self._add_log("terminal", "ok" if adopted and not failed else "warn", "一键无缝纳管未受管终端", summary, sessions=self._build_log_sessions(adopted))
         return 200, {
             "ok": len(adopted) > 0,
             "adopted": adopted,

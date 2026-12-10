@@ -4094,6 +4094,89 @@
       display: flex;
     }
 
+    .log-sessions {
+      display: none;
+      margin-top: 9px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.032);
+      border: 1px solid rgba(15, 23, 42, 0.065);
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    html[data-theme="dark"] .log-sessions {
+      background: rgba(255, 255, 255, 0.04);
+      border-color: rgba(148, 163, 184, 0.14);
+    }
+
+    .log-card.expanded .log-sessions {
+      display: flex;
+    }
+
+    .log-sessions-title {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .log-session-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 8px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.72);
+      border: 1px solid rgba(114, 146, 232, 0.16);
+      font-size: 11.5px;
+    }
+
+    html[data-theme="dark"] .log-session-row {
+      background: rgba(15, 23, 42, 0.45);
+      border-color: rgba(148, 163, 184, 0.16);
+    }
+
+    .log-session-meta {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .log-session-proj {
+      font-weight: 700;
+      color: var(--text-primary);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .log-session-cid {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      background: rgba(15, 23, 42, 0.05);
+      padding: 1px 6px;
+      border-radius: 5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      cursor: pointer;
+    }
+
+    html[data-theme="dark"] .log-session-cid {
+      background: rgba(255, 255, 255, 0.08);
+    }
+
+    .log-session-cid:hover {
+      color: var(--blue);
+      background: rgba(63, 110, 232, 0.12);
+    }
+
     .log-step-item {
       display: grid;
       grid-template-columns: 20px minmax(0, 1fr) auto;
@@ -5357,7 +5440,7 @@
           <button type="button" class="filter-pill" data-level="warn">告警</button>
         </div>
         <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
-          <input type="search" class="search-input" id="logSearchInput" placeholder="搜索日志内容或账号…" style="width:170px;" />
+          <input type="search" class="search-input" id="logSearchInput" placeholder="搜索日志、项目或会话 ID…" style="width:188px;" />
           <button type="button" class="pill-btn neutral sm" id="logsToggleEmailsBtn" data-toggle-all-emails="1" title="一键显示或隐藏日志里的账号邮箱"></button>
           <button type="button" class="pill-btn neutral sm" id="copyLogsBtn"><svg class="ui-icon sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg><span>复制日志</span></button>
           <button type="button" class="pill-btn neutral sm" id="exportLogsBtn"><svg class="ui-icon sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg><span>导出 TXT</span></button>
@@ -8298,7 +8381,8 @@
           return false;
         }
         if (q) {
-          const hay = `${l.title || ""} ${l.summary || ""} ${l.time || ""}`.toLowerCase();
+          const sessHay = (l.sessions || []).map(s => `${s.project || ""} ${s.cid || ""} ${s.cwd || ""}`).join(" ");
+          const hay = `${l.title || ""} ${l.summary || ""} ${l.date || ""} ${l.time || ""} ${sessHay}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -8327,13 +8411,37 @@
           `;
         }).join("");
 
+        const sessions = Array.isArray(log.sessions) ? log.sessions : [];
+        const sessionsHtml = sessions.length
+          ? `<div class="log-sessions">
+              <div class="log-sessions-title"><span>关联会话记录（${sessions.length}）· 点击 ID 复制或一键复制恢复命令</span></div>
+              ${sessions.map(s => {
+                const agLbl = String(s.agent || "agy").toUpperCase();
+                const cidStr = String(s.cid || "");
+                const resumeCmd = String(s.resume_cmd || "");
+                return `
+                  <div class="log-session-row">
+                    <div class="log-session-meta">
+                      <span class="badge badge-balanced" style="font-size:9.5px; padding:1px 5px; flex-shrink:0;">${escapeHtml(agLbl)}</span>
+                      <span class="log-session-proj" title="${escapeHtml(s.cwd || "")}">${escapeHtml(s.project || "终端")}</span>
+                      ${cidStr ? `<span class="log-session-cid" data-copy-log-cid="${escapeHtml(cidStr)}" title="点击复制会话 ID：${escapeHtml(cidStr)}">${escapeHtml(cidStr)}</span>` : ""}
+                    </div>
+                    ${resumeCmd ? `<button type="button" class="pill-btn neutral xs" data-copy-log-cmd="${escapeHtml(resumeCmd)}" title="${escapeHtml(resumeCmd)}">${icon("copy", "xs")}<span>复制恢复命令</span></button>` : ""}
+                  </div>
+                `;
+              }).join("")}
+            </div>`
+          : "";
+
+        const timeLabel = log.date ? `${log.date} ${log.time || ""}` : (log.time || "");
         return `
           <article class="log-card ${expanded ? "expanded" : ""} ${isWarn ? "warn-card" : ""}">
             <div class="log-card-head" data-toggle-log="${escapeHtml(log.id)}">
               <div class="log-head-left">
-                <span class="log-time">${escapeHtml(log.time || "")}</span>
+                <span class="log-time">${escapeHtml(timeLabel)}</span>
                 <span class="badge ${badge.cls}">${escapeHtml(badge.label)}</span>
                 <span class="log-title">${escapeHtml(maskEmailsInText(log.title || ""))}</span>
+                ${sessions.length ? `<span class="badge badge-neutral" style="font-size:10px; padding:1px 6px;">${sessions.length} 会话</span>` : ""}
               </div>
               <div class="log-head-right">
                 <span class="log-duration">${escapeHtml(formatDurationMs(log.duration_ms))}</span>
@@ -8342,6 +8450,7 @@
             </div>
             <div class="log-summary">${escapeHtml(maskEmailsInText(log.summary || ""))}</div>
             ${stepsHtml ? `<div class="log-steps">${stepsHtml}</div>` : ""}
+            ${sessionsHtml}
           </article>
         `;
       }).join("");
@@ -10562,9 +10671,11 @@
       return state.logs.map(l => {
         const badge = getLogBadgeInfo(l);
         const dur = formatDurationMs(l.duration_ms);
-        const header = `[${l.time || ""}] [${badge.label}] ${maskEmailsInText(l.title)}${dur ? " (" + dur + ")" : ""}\n  ${maskEmailsInText(l.summary)}`;
+        const timeStr = l.date ? `${l.date} ${l.time || ""}` : (l.time || "");
+        const header = `[${timeStr}] [${badge.label}] ${maskEmailsInText(l.title)}${dur ? " (" + dur + ")" : ""}\n  ${maskEmailsInText(l.summary)}`;
         const stepLines = (l.steps || []).map(s => `    - ${maskEmailsInText(s.label)}: ${maskEmailsInText(s.detail)} [${s.status || "ok"}]`).join("\n");
-        return stepLines ? `${header}\n${stepLines}` : header;
+        const sessLines = (l.sessions || []).map(s => `    * [${String(s.agent || "agy").toUpperCase()}] ${s.project || ""} (${s.cid || "-"}) -> ${s.resume_cmd || ""}`).join("\n");
+        return [header, stepLines, sessLines].filter(Boolean).join("\n");
       }).join("\n\n");
     }
 
@@ -10889,7 +11000,17 @@
         return;
       }
 
-      // 10. 日志展开 / 收起
+      // 10. 日志展开 / 收起 & 会话 ID / 恢复命令一键复制
+      const copyLogCid = e.target.closest("[data-copy-log-cid]");
+      if (copyLogCid) {
+        copyText(copyLogCid.dataset.copyLogCid || "", "已复制会话 ID");
+        return;
+      }
+      const copyLogCmd = e.target.closest("[data-copy-log-cmd]");
+      if (copyLogCmd) {
+        copyText(copyLogCmd.dataset.copyLogCmd || "", "已复制快捷恢复命令，粘贴到终端即可恢复对话");
+        return;
+      }
       const toggleLogHead = e.target.closest("[data-toggle-log]");
       if (toggleLogHead) {
         const id = toggleLogHead.dataset.toggleLog;
