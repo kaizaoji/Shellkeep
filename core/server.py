@@ -486,22 +486,24 @@ class AgyKeepStateService:
             if m.get("enabled") is False:
                 continue
             bottleneck_rem = _account_bottleneck_remaining(acc, dimension)
+            has_quota_data = bottleneck_rem is not None
             candidates.append(
                 {
                     "user": user,
                     "idx": idx,
                     "priority": bool(m.get("priority", False)),
-                    "all_healthy": (bottleneck_rem is None or bottleneck_rem >= 1.0),
-                    "bottleneck": bottleneck_rem if bottleneck_rem is not None else 100.0,
-                    "score": _account_score(acc, dimension),
-                    "min_rem": min_rem if min_rem is not None else 100.0,
+                    "has_quota": has_quota_data,
+                    "all_healthy": (has_quota_data and bottleneck_rem >= 1.0),
+                    "bottleneck": bottleneck_rem if has_quota_data else -1.0,
+                    "score": _account_score(acc, dimension) if has_quota_data else -1.0,
+                    "min_rem": min_rem if min_rem is not None else -1.0,
                 }
             )
         if not candidates:
             return None
         if strategy == "priority-first":
             candidates.sort(
-                key=lambda c: (c["priority"], c["all_healthy"], c["bottleneck"], c["min_rem"], c["score"]),
+                key=lambda c: (c["priority"], c["has_quota"], c["all_healthy"], c["bottleneck"], c["min_rem"], c["score"]),
                 reverse=True,
             )
         elif strategy == "round-robin":
@@ -509,7 +511,7 @@ class AgyKeepStateService:
             candidates.sort(key=lambda c: (c["idx"] - active_idx) % max(len(accounts), 1))
         else:
             candidates.sort(
-                key=lambda c: (c["all_healthy"], c["bottleneck"], c["min_rem"], c["score"]),
+                key=lambda c: (c["has_quota"], c["all_healthy"], c["bottleneck"], c["min_rem"], c["score"]),
                 reverse=True,
             )
             # 若当前激活账号本身健康且综合/瓶颈余量已优于或等于最佳候选，不误导推荐切到更差账号
@@ -518,17 +520,20 @@ class AgyKeepStateService:
                 active_acc
                 and not active_acc.get("error")
                 and not active_acc.get("sign_in_expired")
-                and (active_min is None or active_min > 0.0)
+                and (active_min is None or active_min >= 1.0)
             ):
                 best = candidates[0]
-                active_all_healthy = active_bottleneck is None or active_bottleneck > 0.0
+                active_has_quota = active_bottleneck is not None
+                active_all_healthy = active_has_quota and active_bottleneck >= 1.0
                 if (
-                    (not best["all_healthy"] and active_all_healthy)
+                    (not best["has_quota"] and active_has_quota)
+                    or (not best["all_healthy"] and active_all_healthy)
                     or (
-                        best["all_healthy"] == active_all_healthy
-                        and best["bottleneck"] <= (active_bottleneck if active_bottleneck is not None else 0.0)
+                        best["has_quota"] == active_has_quota
+                        and best["all_healthy"] == active_all_healthy
+                        and best["bottleneck"] <= (active_bottleneck if active_bottleneck is not None else -1.0)
                         and best["score"] <= active_score
-                        and best["min_rem"] <= (active_min or 0.0)
+                        and best["min_rem"] <= (active_min if active_min is not None else -1.0)
                     )
                 ):
                     return None
@@ -625,7 +630,8 @@ class AgyKeepStateService:
                 last_at = self._last_auto_switch_at.get(ag, 0.0)
                 if now - last_at < cooldown:
                     continue
-            enr = self._enrich_accounts(accounts_by_agent.get(ag) or [], cfg, ag)
+            merged_ag = self._merge_hybrid_accounts(accounts_by_agent.get(ag) or [], cfg, ag, provider.name)
+            enr = self._enrich_accounts(merged_ag, cfg, ag)
             active_acc = next((a for a in enr if a.get("active")), None)
             if not active_acc:
                 continue
@@ -860,6 +866,7 @@ class AgyKeepStateService:
             standalone_active_u = str(
                 (active_map.get(ag) if isinstance(active_map, dict) else "")
                 or (cfg.get("standalone_active_user") if ag == "agy" else "")
+                or ""
             )
         added_standalone_active = False
         for s in slots:
@@ -883,7 +890,7 @@ class AgyKeepStateService:
                     "source": "native",
                 }
             )
-        if added_standalone_active:
+        if added_standalone_active and standalone_active_u:
             for entry in merged:
                 entry["active"] = (entry.get("source") == "native" and str(entry.get("user") or "") == standalone_active_u)
         return merged
@@ -1528,9 +1535,15 @@ class AgyKeepStateService:
             # 3. 执行切号（混合池按账号来源自动路由：独立槽位走 NativeProvider，其余走当前 provider）
             self._progress_mark(2, "running")
             engine.write_switch_state("switching", base_gen, reason=f"ui_switch:{ag}:{target}", agent=ag)
+            cached_ag_list = (self._cached_accounts_by_agent or {}).get(ag)
+            if not cached_ag_list and provider.name == "magpie":
+                try:
+                    cached_ag_list = provider.list_accounts(ag)
+                except Exception:
+                    cached_ag_list = []
             magpie_known = {
                 str(a.get("user") or "").strip()
-                for a in ((self._cached_accounts_by_agent or {}).get(ag) or [])
+                for a in (cached_ag_list or [])
                 if a.get("source") != "native"
             }
             standalone_known = {
@@ -1662,6 +1675,13 @@ class AgyKeepStateService:
                 engine.wake_all_instances(base_gen + 1, reason="ui_switch_rollback", agent=ag)
                 # 失败回滚也把终端唤醒了，进度上要写明，免得用户以为终端还停着
                 self._progress_mark(3, "ok", "操作未完成，已自动恢复全部终端")
+            else:
+                engine.write_switch_state(
+                    "idle",
+                    base_gen + (1 if succeeded else 0),
+                    reason="ui_switch_complete" if succeeded else "ui_switch_rollback",
+                    agent=ag,
+                )
             self._progress_end(succeeded)
             self._invalidate_procs_cache()
             self._busy = False
@@ -1820,7 +1840,7 @@ class AgyKeepStateService:
         threshold = int(sp.get("low_quota_threshold") or 0)
         dimension = str(sp.get("dimension") or "combined")
         has_live_terminals = any(
-            normalize_agent_id(i.get("cli_agent") or "agy") == agent
+            normalize_agent_id(i.get("agent") or i.get("cli_agent") or "agy") == agent
             for i in (self._cached_instances or [])
         )
 
@@ -2736,10 +2756,14 @@ class AgyKeepStateService:
                             oauth_url_box[0] = m.group(1).strip()
                             browser_ready.set()
             finally:
-                # 若超时仍未保存/取消，自动清理并无损还原原账号
+                # 仅在超时或 CLI 异常退出（returncode != 0）时自动还原原账号；
+                # Codex/Claude/AGY 完成浏览器登录后进程会正常退出（returncode == 0），此时必须保留新凭据等待用户点保存！
+                timed_out = (time.time() - started) >= 300.0
+                rc = proc.poll()
+                failed_or_timeout = timed_out or (rc is not None and rc != 0)
                 with self._login_lock:
                     still_mine = self._login_session_seq == session_seq and self._login_proc is proc
-                if still_mine:
+                if still_mine and failed_or_timeout:
                     self._cleanup_login_proc()
                     NativeProvider().cancel_add_new_account(agent=ag)
 

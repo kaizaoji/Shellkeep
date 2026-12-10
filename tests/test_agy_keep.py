@@ -1415,6 +1415,28 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
                 c_kimi, r_kimi = svc.begin_standalone_login({"agent": "kimi"})
                 self.assertEqual(c_kimi, 400)
                 self.assertIn("API Key", r_kimi.get("error", ""))
+
+                # 5. 无额度窗口（windows=[]）的账号绝不能压过有真实额度的账号
+                accs_empty = [
+                    {"user": "real@example.com", "active": True, "on": True, "windows": [{"name": "Gemini · 5 hours", "remaining": 20}]},
+                    {"user": "no_win@example.com", "active": False, "on": True, "windows": []},
+                ]
+                self.assertIsNone(svc._select_recommended_account(accs_empty, cfg, ag="agy"))
+                accs_empty2 = [
+                    {"user": "low@example.com", "active": True, "on": True, "windows": [{"name": "Gemini · 5 hours", "remaining": 5}]},
+                    {"user": "no_win@example.com", "active": False, "on": True, "windows": []},
+                    {"user": "good@example.com", "active": False, "on": True, "windows": [{"name": "Gemini · 5 hours", "remaining": 50}]},
+                ]
+                self.assertEqual(svc._select_recommended_account(accs_empty2, cfg, ag="agy"), "good@example.com")
+
+                # 6. 纯独立模式冷启动（standalone_active_users 为空）首槽必须保持 active=True，不被误覆写为 False
+                cold_cfg = {
+                    "standalone_slots": [{"user": "only@example.com", "cli_agent": "agy", "has_keychain_slot": True}],
+                    "standalone_active_users": {},
+                }
+                merged_cold = svc._merge_hybrid_accounts([], cold_cfg, "agy", "native")
+                self.assertEqual(len(merged_cold), 1)
+                self.assertTrue(merged_cold[0]["active"])
             finally:
                 restore()
 

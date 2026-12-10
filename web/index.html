@@ -5588,7 +5588,7 @@
           <span class="brand-mark-tile about-hero-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
           <div class="about-hero-title-row">
             <span class="about-hero-title" id="aboutPageAppName">ShellKeep</span>
-            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.7</span></span>
+            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.8</span></span>
           </div>
           <div class="about-hero-sub">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
           <div class="about-hero-actions">
@@ -7001,23 +7001,25 @@
       const windows = (acc && acc.windows) || [];
       if (!windows.length) return null;
       const dim = dimension || state.switchPolicy.dimension || "combined";
-      const matched = [];
+      const pools = {};
       for (const win of windows) {
         if (typeof win.remaining !== "number") continue;
         const name = String(win.name || win.pool || "").toLowerCase();
-        if (dim === "gemini-5h" && name.includes("gemini") && name.includes("5")) {
-          matched.push(win.remaining);
-        } else if (dim === "claude-5h" && (name.includes("claude") || name.includes("gpt")) && name.includes("5")) {
-          matched.push(win.remaining);
-        } else if (dim === "combined") {
-          matched.push(win.remaining);
-        }
+        const pk = name.includes("gemini")
+          ? "gemini"
+          : ((name.includes("claude") || name.includes("gpt")) ? "claude-gpt" : "default");
+        if (!pools[pk]) pools[pk] = [];
+        pools[pk].push(win.remaining);
       }
-      const list = matched.length
-        ? matched
-        : windows.filter(w => typeof w.remaining === "number").map(w => w.remaining);
-      if (!list.length) return null;
-      return Math.round(list.reduce((s, v) => s + v, 0) / list.length);
+      const poolMins = {};
+      for (const [k, arr] of Object.entries(pools)) {
+        poolMins[k] = Math.min(...arr);
+      }
+      if (dim === "gemini-5h" && typeof poolMins.gemini === "number") return Math.round(poolMins.gemini);
+      if (dim === "claude-5h" && typeof poolMins["claude-gpt"] === "number") return Math.round(poolMins["claude-gpt"]);
+      const vals = Object.values(poolMins);
+      if (!vals.length) return null;
+      return Math.round(Math.max(...vals));
     }
 
     function getAccountSoonestResetIso(acc) {
@@ -9373,12 +9375,27 @@
       renderAddDrawer();
       applyLanguageDom();
     });
+    async function abortPendingStandaloneLoginIfAny() {
+      if (!standaloneLoginInProgress) return;
+      const agToCancel = standaloneLoginAgent || state.addModalAgent || "agy";
+      standaloneLoginInProgress = false;
+      standaloneLoginNeedsCode = true;
+      standaloneOauthUrl = "";
+      syncStandaloneFormUI();
+      try {
+        await apiFetch("/api/accounts/standalone/cancel-login", "POST", { agent: agToCancel });
+      } catch (_) {}
+    }
+
     const addModalAgentSeg = document.getElementById("addModalAgentSeg");
     if (addModalAgentSeg) {
-      addModalAgentSeg.addEventListener("click", (e) => {
+      addModalAgentSeg.addEventListener("click", async (e) => {
         const btn = e.target.closest("[data-add-agent]");
         if (!btn) return;
         const nextAg = btn.dataset.addAgent || "agy";
+        if (standaloneLoginInProgress && nextAg !== standaloneLoginAgent) {
+          await abortPendingStandaloneLoginIfAny();
+        }
         state.addModalAgent = nextAg;
         if ((nextAg === "kimi" || nextAg === "deepseek") && state.addTab === "magpie") {
           state.addTab = "apikey";
@@ -9387,12 +9404,14 @@
         applyLanguageDom();
       });
     }
-    document.getElementById("closeAddDrawerBtn").addEventListener("click", () => {
+    document.getElementById("closeAddDrawerBtn").addEventListener("click", async () => {
+      await abortPendingStandaloneLoginIfAny();
       state.addDrawerOpen = false;
       renderAddDrawer();
     });
-    document.getElementById("addAccountDrawer").addEventListener("click", e => {
+    document.getElementById("addAccountDrawer").addEventListener("click", async e => {
       if (e.target.id === "addAccountDrawer") {
+        await abortPendingStandaloneLoginIfAny();
         state.addDrawerOpen = false;
         renderAddDrawer();
       }
@@ -11453,6 +11472,7 @@
           commitTermNoteEdit(state.editingTermNoteId, "", true);
         }
         if (state.addDrawerOpen) {
+          abortPendingStandaloneLoginIfAny();
           state.addDrawerOpen = false;
           renderAddDrawer();
         }

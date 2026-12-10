@@ -261,6 +261,10 @@ def _read_live_credential(agent: str = "agy") -> tuple[bool, str]:
             return False, "未找到 ~/.codex/auth.json 登录态"
         except OSError as exc:
             return False, f"读取 Codex 凭据失败：{exc}"
+    from ..adapters import get_adapter
+    adapter = get_adapter(ag)
+    if adapter.keychain_service:
+        return _read_keychain_secret(adapter.keychain_service, adapter.keychain_account or "")
     return False, f"不支持的 CLI 类型：{agent}"
 
 
@@ -301,6 +305,10 @@ def _write_live_credential(agent: str, secret_value: str) -> tuple[bool, str]:
         return _write_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, acct, secret_value)
     if ag == "codex":
         return _atomic_write_secret_file(CODEX_AUTH_FILE, secret_value)
+    from ..adapters import get_adapter
+    adapter = get_adapter(ag)
+    if adapter.keychain_service:
+        return _write_keychain_secret(adapter.keychain_service, adapter.keychain_account or ag, secret_value)
     return False, f"不支持的 CLI 类型：{agent}"
 
 
@@ -496,6 +504,17 @@ class NativeProvider(AccountProvider):
         kc_note = ""
         cred_fp = ""
         raw_api_key = (api_key or "").strip()
+        # 先读取暂存原账号用于后续防重校验与还原（绝不先写槽位再校验导致污染已有槽位）
+        stash_svc = STASH_KEYCHAIN_SERVICE if ag == "agy" else f"{STASH_KEYCHAIN_SERVICE}.{ag}"
+        has_stashed_original = False
+        stashed_secret = ""
+        stashed_fp = ""
+        if ag in ("agy", "codex", "claude"):
+            ok_stash, stashed_secret = _read_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
+            has_stashed_original = bool(ok_stash and stashed_secret)
+            if has_stashed_original:
+                stashed_fp = hashlib.sha256(stashed_secret.encode("utf-8")).hexdigest()[:16]
+
         if raw_api_key:
             cred_fp = hashlib.sha256(raw_api_key.encode("utf-8")).hexdigest()[:16]
             cfg_check = ui_config.load_ui_config()
@@ -530,6 +549,12 @@ class NativeProvider(AccountProvider):
             ok, secret_val = _read_live_credential(ag)
             if ok and secret_val:
                 cred_fp = hashlib.sha256(secret_val.encode("utf-8")).hexdigest()[:16]
+                if has_stashed_original and stashed_fp and cred_fp == stashed_fp:
+                    return (
+                        False,
+                        f"检测到当前 {ag.upper()} 登录凭据仍与原账号相同，请先在浏览器完成新账号登录后再点保存。",
+                        {},
+                    )
                 cfg_check = ui_config.load_ui_config()
                 for s in cfg_check.get("standalone_slots") or []:
                     if (
@@ -561,21 +586,6 @@ class NativeProvider(AccountProvider):
         live_windows, _ = self._query_current_usage() if ag == "agy" else ([], "")
         detected_tier = detect_current_account_tier() if (capture_keychain and ag == "agy") else ""
         explicit_tier = "" if tier in ("", "auto") else tier.strip()[:40]
-        # 若存在暂存原账号（零中断后台添加新号），保存完槽位后将还原原账号，绝不能把新号误标成「当前活跃账号」
-        stash_svc = STASH_KEYCHAIN_SERVICE if ag == "agy" else f"{STASH_KEYCHAIN_SERVICE}.{ag}"
-        has_stashed_original = False
-        stashed_secret = ""
-        if ag in ("agy", "codex", "claude"):
-            ok_stash, stashed_secret = _read_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
-            has_stashed_original = bool(ok_stash and stashed_secret)
-            if has_stashed_original and capture_keychain and not raw_api_key and cred_fp:
-                stashed_fp = hashlib.sha256(stashed_secret.encode("utf-8")).hexdigest()[:16]
-                if cred_fp == stashed_fp:
-                    return (
-                        False,
-                        f"检测到当前 {ag.upper()} 登录凭据仍与原账号相同，请先在浏览器完成新账号登录后再点保存。",
-                        {},
-                    )
 
         slot_obj_box: list[dict[str, Any]] = []
 
@@ -695,9 +705,9 @@ class NativeProvider(AccountProvider):
             same_ag = [s for s in slots if normalize_agent_id(s.get("cli_agent") or "agy") == ag]
             active_users = cfg.setdefault("standalone_active_users", {})
             if active_users.get(ag) == email:
-                active_users[ag] = same_ag[0]["user"] if same_ag else ""
+                active_users[ag] = ""
             if ag == "agy" and cfg.get("standalone_active_user") == email:
-                cfg["standalone_active_user"] = same_ag[0]["user"] if same_ag else ""
+                cfg["standalone_active_user"] = ""
 
         ui_config.update_ui_config_atomic(_del)
         _delete_keychain_secret(_slot_keychain_service(email, ag), email)
