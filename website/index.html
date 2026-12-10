@@ -1,0 +1,1193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShellKeep — 换壳不换身 · 多平台 AI CLI 跨终端会话托管与原生切号</title>
+  <meta name="description" content="ShellKeep 是一款零第三方依赖的 macOS 多平台 AI 终端会话托管与原生切号工具，支持 Antigravity (agy / Gemini 反重力)、Codex、Claude Code，深度配合 Magpie，切号不断对话、不丢上下文。" />
+  <meta property="og:title" content="ShellKeep — Switch accounts, never lose your terminal context" />
+  <meta property="og:description" content="Zero-dependency macOS session manager & native account switcher for Antigravity (agy/Gemini), Codex & Claude Code, with Magpie integration." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://shellkeep.kaizaoji.com" />
+  <meta property="og:image" content="https://shellkeep.kaizaoji.com/assets/screenshots/dashboard.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f8f9fb;
+      --surface: #ffffff;
+      --surface-subtle: #f1f4f9;
+      --ink: #0f172a;
+      --ink-2: #475569;
+      --ink-3: #64748b;
+      --border: rgba(15, 23, 42, 0.08);
+      --border-strong: rgba(15, 23, 42, 0.14);
+      --brand: #2563eb;
+      --brand-hover: #1d4ed8;
+      --brand-tint: rgba(37, 99, 235, 0.08);
+      --green: #16a34a;
+      --green-tint: rgba(22, 163, 74, 0.1);
+      --coral: #f06449;
+      --shadow-stage: 0 24px 64px -20px rgba(15, 23, 42, 0.16), 0 4px 16px -4px rgba(15, 23, 42, 0.06);
+      --shadow-btn: 0 8px 20px -6px rgba(37, 99, 235, 0.42);
+      --radius-md: 12px;
+      --radius-lg: 16px;
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      --font-body: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-body);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.6;
+      font-size: 16px;
+    }
+
+    ::selection {
+      background: rgba(37, 99, 235, 0.16);
+      color: var(--ink);
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--brand);
+      outline-offset: 2px;
+    }
+
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: var(--bg); }
+    ::-webkit-scrollbar-thumb { background: rgba(15, 23, 42, 0.18); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(15, 23, 42, 0.3); }
+
+    a { color: inherit; text-decoration: none; }
+
+    .container {
+      width: 100%;
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Sticky Top Navigation */
+    .nav-wrap {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(248, 249, 251, 0.82);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav {
+      height: 64px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-display);
+      font-weight: 800;
+      font-size: 17px;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+
+    .brand-mark {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 4px;
+    }
+
+    .brand-mark img { width: 100%; height: 100%; display: block; }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 26px;
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--ink-2);
+    }
+
+    .nav-links a {
+      transition: color 0.15s ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--ink);
+    }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      font-family: var(--font-body);
+      font-weight: 600;
+      font-size: 14px;
+      border-radius: 999px;
+      padding: 9px 18px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: transform 0.18s var(--ease-out), background 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+      white-space: nowrap;
+    }
+
+    .btn:active { transform: translateY(1px); }
+
+    .btn-primary {
+      background: var(--brand);
+      color: #ffffff;
+      box-shadow: var(--shadow-btn);
+    }
+
+    .btn-primary:hover {
+      background: var(--brand-hover);
+      transform: translateY(-1px);
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary:hover {
+      border-color: rgba(15, 23, 42, 0.28);
+      background: #ffffff;
+    }
+
+    .btn-ghost {
+      background: transparent;
+      color: var(--ink-2);
+      border-color: var(--border);
+      padding: 7px 13px;
+      font-size: 13px;
+    }
+
+    .btn-ghost:hover {
+      color: var(--ink);
+      background: var(--surface);
+      border-color: var(--border-strong);
+    }
+
+    .btn-lg {
+      padding: 13px 24px;
+      font-size: 15px;
+    }
+
+    .ico {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 84px 0 44px;
+      text-align: center;
+    }
+
+    .hero h1 {
+      font-family: var(--font-display);
+      font-size: clamp(2.4rem, 5.2vw, 3.85rem);
+      font-weight: 800;
+      line-height: 1.1;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+      margin: 0 auto 20px;
+      max-width: 18ch;
+      text-wrap: balance;
+    }
+
+    .hero-sub {
+      font-size: clamp(1rem, 1.5vw, 1.18rem);
+      color: var(--ink-2);
+      max-width: 60ch;
+      margin: 0 auto 32px;
+      line-height: 1.65;
+      text-wrap: balance;
+    }
+
+    .hero-ctas {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .hero-meta {
+      font-size: 13px;
+      color: var(--ink-3);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .hero-meta span {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .meta-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--green);
+    }
+
+    /* Authored Centerpiece: Interactive Product Stage */
+    .stage-section {
+      padding: 16px 0 96px;
+    }
+
+    .stage-tabs {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      margin: 0 auto 24px;
+    }
+
+    .stage-tabs-wrap {
+      display: flex;
+      justify-content: center;
+      overflow-x: auto;
+      padding-bottom: 4px;
+    }
+
+    .stage-tab {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--ink-2);
+      font-family: var(--font-body);
+      font-size: 13.5px;
+      font-weight: 600;
+      padding: 8px 16px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+      white-space: nowrap;
+    }
+
+    .stage-tab:hover { color: var(--ink); }
+
+    .stage-tab.active {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+    }
+
+    .stage-frame {
+      position: relative;
+      border-radius: 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-stage);
+      padding: 14px;
+      overflow: hidden;
+    }
+
+    .stage-canvas {
+      position: relative;
+      width: 100%;
+      min-height: 420px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 12px;
+      background: #f3f6fb;
+      overflow: hidden;
+    }
+
+    .stage-img {
+      width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 10px;
+      transition: opacity 0.28s var(--ease-out), transform 0.32s var(--ease-out);
+    }
+
+    .stage-img.is-popover {
+      width: auto;
+      max-width: min(420px, 92%);
+      margin: 24px auto;
+      border-radius: 16px;
+      box-shadow: 0 20px 50px -12px rgba(15, 23, 42, 0.24);
+    }
+
+    .stage-img.fading {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+
+    .stage-caption {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 14px 8px 2px;
+      font-size: 13.5px;
+      color: var(--ink-2);
+      flex-wrap: wrap;
+    }
+
+    .stage-caption strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    /* Sections */
+    .section {
+      padding: 88px 0;
+      border-top: 1px solid var(--border);
+    }
+
+    .section-head {
+      max-width: 66ch;
+      margin-bottom: 40px;
+    }
+
+    .section-head h2 {
+      font-family: var(--font-display);
+      font-size: clamp(1.75rem, 3.2vw, 2.35rem);
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      line-height: 1.18;
+      margin: 0 0 12px;
+      color: var(--ink);
+      text-wrap: balance;
+    }
+
+    .section-head p {
+      margin: 0;
+      color: var(--ink-2);
+      font-size: 16px;
+      line-height: 1.65;
+    }
+
+    /* Clean Editorial Comparison Table (Native Safety) */
+    .table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14.5px;
+      text-align: left;
+    }
+
+    th, td {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    tr:last-child td { border-bottom: 0; }
+
+    thead th {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--ink-3);
+      background: var(--surface-subtle);
+      letter-spacing: 0.01em;
+    }
+
+    tbody td:first-child {
+      font-weight: 600;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .col-native {
+      color: var(--ink);
+      font-weight: 500;
+      background: rgba(37, 99, 235, 0.03);
+    }
+
+    .col-other {
+      color: var(--ink-3);
+    }
+
+    .disclaimer {
+      margin-top: 16px;
+      font-size: 13.5px;
+      color: var(--ink-3);
+      max-width: 72ch;
+      line-height: 1.6;
+    }
+
+    /* 4-Step Pipeline */
+    .pipeline {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 24px;
+      margin-top: 32px;
+    }
+
+    .step {
+      padding-top: 18px;
+      border-top: 2px solid var(--border-strong);
+    }
+
+    .step.accent {
+      border-top-color: var(--brand);
+    }
+
+    .step-code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--brand);
+      margin-bottom: 8px;
+      display: block;
+    }
+
+    .step h3 {
+      font-family: var(--font-display);
+      font-size: 16px;
+      font-weight: 700;
+      margin: 0 0 8px;
+      color: var(--ink);
+    }
+
+    .step p {
+      margin: 0;
+      font-size: 14px;
+      color: var(--ink-2);
+      line-height: 1.6;
+    }
+
+    /* Dual Install Section */
+    .install-grid {
+      display: grid;
+      grid-template-columns: 1fr 1.15fr;
+      gap: 24px;
+      align-items: stretch;
+    }
+
+    .install-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 28px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 20px;
+    }
+
+    .install-panel h3 {
+      font-family: var(--font-display);
+      font-size: 19px;
+      font-weight: 700;
+      margin: 0 0 8px;
+      letter-spacing: -0.015em;
+    }
+
+    .install-panel p {
+      margin: 0;
+      font-size: 14.5px;
+      color: var(--ink-2);
+      line-height: 1.6;
+    }
+
+    .code-block {
+      position: relative;
+      background: #0f172a;
+      color: #e2e8f0;
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.7;
+      overflow-x: auto;
+    }
+
+    .code-block .cmd-comment { color: #64748b; }
+    .code-block .cmd-bin { color: #93c5fd; }
+
+    .copy-btn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: rgba(255, 255, 255, 0.1);
+      color: #f8fafc;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-family: var(--font-body);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+
+    .copy-btn:hover { background: rgba(255, 255, 255, 0.2); }
+
+    .gatekeeper-note {
+      font-size: 13px;
+      color: var(--ink-3);
+      background: var(--surface-subtle);
+      border-radius: 10px;
+      padding: 12px 14px;
+      line-height: 1.55;
+    }
+
+    .gatekeeper-note code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink);
+    }
+
+    /* Status Pill in Platform Table */
+    .yes-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--green);
+      background: var(--green-tint);
+      padding: 2px 9px;
+      border-radius: 999px;
+    }
+
+    .muted-dash { color: var(--ink-3); }
+
+    /* FAQ */
+    .faq-list {
+      display: flex;
+      flex-direction: column;
+      border-top: 1px solid var(--border);
+    }
+
+    .faq-item {
+      border-bottom: 1px solid var(--border);
+    }
+
+    .faq-item summary {
+      list-style: none;
+      padding: 20px 0;
+      font-weight: 600;
+      font-size: 16px;
+      color: var(--ink);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .faq-item summary::-webkit-details-marker { display: none; }
+
+    .faq-item summary svg {
+      transition: transform 0.2s var(--ease-out);
+      color: var(--ink-3);
+      flex-shrink: 0;
+    }
+
+    .faq-item[open] summary svg {
+      transform: rotate(45deg);
+      color: var(--brand);
+    }
+
+    .faq-body {
+      padding: 0 0 20px;
+      font-size: 14.5px;
+      color: var(--ink-2);
+      max-width: 72ch;
+      line-height: 1.65;
+    }
+
+    .faq-body code {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      background: var(--surface-subtle);
+      padding: 2px 6px;
+      border-radius: 5px;
+      color: var(--ink);
+    }
+
+    /* Footer */
+    .footer {
+      padding: 40px 0 56px;
+      border-top: 1px solid var(--border);
+      font-size: 13.5px;
+      color: var(--ink-3);
+    }
+
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+
+    .footer-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      flex-wrap: wrap;
+    }
+
+    .footer-links a:hover { color: var(--ink); }
+
+    @media (max-width: 900px) {
+      .pipeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .install-grid { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+
+    @media (max-width: 600px) {
+      .hero { padding: 56px 0 32px; }
+      .section { padding: 64px 0; }
+      .pipeline { grid-template-columns: 1fr; }
+      .stage-frame { padding: 8px; border-radius: 14px; }
+      th, td { padding: 12px 14px; font-size: 13.5px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="nav-wrap">
+    <div class="container nav">
+      <a class="brand" href="#">
+        <span class="brand-mark"><img src="assets/logo.svg" alt="" /></span>
+        <span>ShellKeep</span>
+      </a>
+      <nav class="nav-links" aria-label="Main Navigation">
+        <a href="#native" data-i18n="nav_native">原生安全</a>
+        <a href="#workflow" data-i18n="nav_workflow">工作原理</a>
+        <a href="#platforms" data-i18n="nav_platforms">支持平台</a>
+        <a href="#install" data-i18n="nav_install">安装使用</a>
+        <a href="#faq" data-i18n="nav_faq">常见问题</a>
+      </nav>
+      <div class="nav-actions">
+        <button type="button" class="btn btn-ghost" id="langToggle" aria-label="Switch language">EN</button>
+        <a class="btn btn-ghost" href="https://github.com/kaizaoji/Shellkeep" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn btn-primary" href="https://github.com/kaizaoji/Shellkeep/releases/latest" target="_blank" rel="noopener" data-i18n="nav_download">下载 macOS 版</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <h1 data-i18n="hero_title">换壳不换身，切号不断对话。</h1>
+        <p class="hero-sub" data-i18n="hero_sub">
+          专为 macOS 打造的零依赖 AI CLI 跨终端会话托管与原生切号工具。全面支持 Antigravity（agy / Gemini 反重力）、Codex、Claude Code，深度配合 Magpie，切号或升级后全部终端原位无缝恢复上下文。
+        </p>
+        <div class="hero-ctas">
+          <a class="btn btn-primary btn-lg" href="https://github.com/kaizaoji/Shellkeep/releases/download/v0.2.2/ShellKeep-v0.2.2-macOS.dmg" rel="noopener">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span data-i18n="cta_dmg">下载 macOS DMG (v0.2.2)</span>
+          </a>
+          <a class="btn btn-secondary btn-lg" href="#install" data-i18n="cta_script">源码脚本快速运行</a>
+          <a class="btn btn-secondary btn-lg" href="https://github.com/kaizaoji/Shellkeep" target="_blank" rel="noopener">
+            <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+            <span>GitHub</span>
+          </a>
+        </div>
+        <div class="hero-meta">
+          <span><span class="meta-dot"></span><span data-i18n="meta_os">macOS 13+ · Python 3.11+ 纯标准库</span></span>
+          <span data-i18n="meta_license">MIT 开源协议</span>
+          <span data-i18n="meta_tests">34 项单元与端到端测试通过</span>
+          <span data-i18n="meta_magpie">Magpie 可选 · 支持独立运行</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Product Showcase -->
+    <section class="stage-section" aria-label="Product Preview">
+      <div class="container">
+        <div class="stage-tabs-wrap">
+          <div class="stage-tabs" role="tablist">
+            <button type="button" class="stage-tab active" role="tab" aria-selected="true" data-shot="dashboard" data-i18n="tab_dash">总览工作台</button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="accounts" data-i18n="tab_accounts">Web 控制台 · 混合池</button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="popover" data-i18n="tab_popover">顶部菜单栏弹窗</button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="logs" data-i18n="tab_logs">持久化日志恢复</button>
+          </div>
+        </div>
+        <div class="stage-frame">
+          <div class="stage-canvas">
+            <img id="stageImage" class="stage-img" src="assets/screenshots/dashboard.png" alt="ShellKeep Dashboard" />
+          </div>
+          <div class="stage-caption">
+            <span id="stageCaptionText"><strong>桌面主控台：</strong>一站式查看 Antigravity、Codex、Claude Code 实时 5h/7d 额度与全部受管终端，一键暂停、切号、原位恢复。</span>
+            <span style="font-family:var(--font-mono); font-size:12px; color:var(--ink-3);">http://127.0.0.1:19527</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Why Native Switching -->
+    <section class="section" id="native">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="native_title">走官方原生方式切号，最大限度降低风控风险</h2>
+          <p data-i18n="native_desc">ShellKeep 只执行官方 CLI 本来就原生支持的操作：先让全部受管进程优雅暂停，再切换本地凭据，最后用官方参数原位恢复。绝不代理模型流量、绝不修改官方二进制。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="tbl_dim">对比维度</th>
+                <th data-i18n="tbl_proxy">常见代理 / 补丁方案</th>
+                <th data-i18n="tbl_sk">ShellKeep（原生方式）</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td data-i18n="r1_k">模型请求流量</td>
+                <td class="col-other" data-i18n="r1_o">经由本地代理或第三方网关转发</td>
+                <td class="col-native" data-i18n="r1_s">100% 由官方 CLI 直连，ShellKeep 不经手任何模型流量</td>
+              </tr>
+              <tr>
+                <td data-i18n="r2_k">CLI 程序本身</td>
+                <td class="col-other" data-i18n="r2_o">对官方二进制打补丁或进程注入</td>
+                <td class="col-native" data-i18n="r2_s">完全使用官方原版程序（agy / codex / claude），零篡改</td>
+              </tr>
+              <tr>
+                <td data-i18n="r3_k">切号时机</td>
+                <td class="col-other" data-i18n="r3_o">请求进行中强行热替换 Token，易损坏会话</td>
+                <td class="col-native" data-i18n="r3_s">先通过 SIGUSR1 优雅暂停全部受管进程、确认 0 未纳管后再切凭据</td>
+              </tr>
+              <tr>
+                <td data-i18n="r4_k">额度刷新方式</td>
+                <td class="col-other" data-i18n="r4_o">多个账号高频并发扫接口</td>
+                <td class="col-native" data-i18n="r4_s">全局串行单账号错峰刷新（闲置号 15~30 分钟，活跃号 5~10 分钟）</td>
+              </tr>
+              <tr>
+                <td data-i18n="r5_k">上下文恢复</td>
+                <td class="col-other" data-i18n="r5_o">自行拼接历史记录或伪造重放</td>
+                <td class="col-native" data-i18n="r5_s">调用官方 --conversation / -i / resume 参数原位恢复并唤醒子智能体</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="disclaimer" data-i18n="native_disclaimer">免责说明：坚持原生 CLI 流程与保守单账号刷新相比代理或补丁方案能显著降低风控风险，但无法承诺账号绝对安全，请遵守各平台服务条款。</p>
+      </div>
+    </section>
+
+    <!-- How It Works -->
+    <section class="section" id="workflow">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="wf_title">四步闭环：从预检到原位续跑</h2>
+          <p data-i18n="wf_desc">在 ~/.zshrc 加入一行 shell-init 后，日常直接输入 agy、codex 或 claude 即可自动受管。无论手动切号还是低额度自动切号，都走同一套原子安全链路。</p>
+        </div>
+
+        <div class="pipeline">
+          <div class="step">
+            <span class="step-code">STEP 01 · GUARD</span>
+            <h3 data-i18n="s1_t">预检未纳管进程</h3>
+            <p data-i18n="s1_d">按 CLI 分池隔离检查野生进程（含 1.2s 复检防误拦）；发现未纳管窗口立即拦截并弹 macOS 系统通知，支持一键定位与纳管。</p>
+          </div>
+          <div class="step">
+            <span class="step-code">STEP 02 · SIGUSR1</span>
+            <h3 data-i18n="s2_t">优雅暂停并快照</h3>
+            <p data-i18n="s2_d">通过 lsof 捕获每个终端的真实会话 ID（presence/*.lock）、完整启动参数及「生成中」状态，并持久化写入恢复快照与运行日志。</p>
+          </div>
+          <div class="step accent">
+            <span class="step-code">STEP 03 · SWITCH</span>
+            <h3 data-i18n="s3_t">混合池路由切号</h3>
+            <p data-i18n="s3_d">按账号来源自动路由 Magpie 直切或本机 macOS Keychain 独立槽位；遇瞬态对话锁（middle of a turn）自动退避重试最长 35 秒。</p>
+          </div>
+          <div class="step accent">
+            <span class="step-code">STEP 04 · SIGUSR2</span>
+            <h3 data-i18n="s4_t">原位恢复与子智能体续跑</h3>
+            <p data-i18n="s4_d">原终端标签页原目录无缝恢复同一会话；仅对切号前正在「生成中」的 AGY 终端注入一次性 -i 续跑指令，自动唤醒中断的子智能体。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Platform Matrix -->
+    <section class="section" id="platforms">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="plat_title">一套工具，统一管控六大 AI CLI 平台</h2>
+          <p data-i18n="plat_desc">配合 Magpie 可获得完整多账号实时 5h/7d 额度与一键直切；未安装 Magpie 亦可独立运行，通过本机 macOS Keychain 槽位与 API Key 管理多账号。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="p_col1">平台</th>
+                <th data-i18n="p_col2">原生命令</th>
+                <th data-i18n="p_col3">会话托管与原位恢复</th>
+                <th data-i18n="p_col4">5h / 7d 实时额度</th>
+                <th data-i18n="p_col5">Magpie + 本地混合池</th>
+                <th data-i18n="p_col6">低额度自动切号</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Antigravity (Gemini)</td>
+                <td><code>agy</code></td>
+                <td><span class="yes-pill">presence/*.lock + -i</span></td>
+                <td><span class="yes-pill">Gemini + Claude/GPT</span></td>
+                <td><span class="yes-pill">Yes</span></td>
+                <td><span class="yes-pill">Yes</span></td>
+              </tr>
+              <tr>
+                <td>Codex</td>
+                <td><code>codex</code></td>
+                <td><span class="yes-pill">codex resume</span></td>
+                <td><span class="yes-pill">Yes</span></td>
+                <td><span class="yes-pill">Yes</span></td>
+                <td><span class="yes-pill">Yes</span></td>
+              </tr>
+              <tr>
+                <td>Claude Code</td>
+                <td><code>claude</code></td>
+                <td><span class="yes-pill">claude --resume</span></td>
+                <td><span class="yes-pill">Yes</span></td>
+                <td><span class="yes-pill">Yes</span></td>
+                <td><span class="yes-pill">Yes</span></td>
+              </tr>
+              <tr>
+                <td>GitHub Copilot</td>
+                <td class="muted-dash">—</td>
+                <td class="muted-dash">—</td>
+                <td><span class="yes-pill">Yes</span></td>
+                <td><span class="yes-pill">Yes</span></td>
+                <td class="muted-dash">—</td>
+              </tr>
+              <tr>
+                <td>Kimi / DeepSeek</td>
+                <td class="muted-dash">—</td>
+                <td class="muted-dash">—</td>
+                <td class="muted-dash">—</td>
+                <td><span class="yes-pill">Keychain API Key</span></td>
+                <td class="muted-dash">—</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Installation -->
+    <section class="section" id="install">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="inst_title">两种方式，任选其一即可使用</h2>
+          <p data-i18n="inst_desc">桌面客户端与浏览器 Web 控制台使用同一套本地服务（127.0.0.1:19527）。要求 macOS 13+ 与本机已安装 Python 3.11+（零第三方依赖）。</p>
+        </div>
+
+        <div class="install-grid">
+          <div class="install-panel">
+            <div>
+              <h3 data-i18n="inst_a_t">方式一：安装 macOS DMG 客户端</h3>
+              <p data-i18n="inst_a_d">内置 ShellKeep Python 源码运行时（调用本机 python3）。首次打开自动安装 CLI 命令并拉起本地服务，同时提供顶部菜单栏弹窗、原生桌面窗口与一键打开浏览器 Web 端，支持应用内一键检查并自动更新。</p>
+            </div>
+            <div>
+              <div style="margin-bottom:14px;">
+                <a class="btn btn-primary" href="https://github.com/kaizaoji/Shellkeep/releases/download/v0.2.2/ShellKeep-v0.2.2-macOS.dmg" rel="noopener" data-i18n="cta_dmg">下载 macOS DMG (v0.2.2)</a>
+              </div>
+              <div class="gatekeeper-note" data-i18n="gatekeeper">
+                <strong>首次打开提示：</strong>开源构建未做 Apple 公证，首次启动请右键点击 <code>ShellKeep.app</code> 选择「打开」，或在终端执行 <code>xattr -dr com.apple.quarantine /Applications/ShellKeep.app</code>。
+              </div>
+            </div>
+          </div>
+
+          <div class="install-panel">
+            <div>
+              <h3 data-i18n="inst_b_t">方式二：源码脚本启动纯 Web 控制台</h3>
+              <p data-i18n="inst_b_d">无需安装 DMG 客户端，克隆仓库后 3 行命令即可在浏览器打开完整 Web 控制台，并开启交互式终端零感自动纳管。</p>
+            </div>
+            <div class="code-block">
+              <button type="button" class="copy-btn" id="copyInstallBtn" data-i18n="copy_btn">复制</button>
+<pre style="margin:0;"><span class="cmd-comment"># 1. Clone &amp; install CLI commands to ~/.local/bin</span>
+<span class="cmd-bin">git</span> clone https://github.com/kaizaoji/Shellkeep.git &amp;&amp; cd Shellkeep
+<span class="cmd-bin">./install.sh</span>
+
+<span class="cmd-comment"># 2. Enable transparent wrapping in ~/.zshrc (no -wrap needed)</span>
+<span class="cmd-bin">eval</span> "$(shellkeep shell-init)"
+
+<span class="cmd-comment"># 3. Launch local Web console at http://127.0.0.1:19527</span>
+<span class="cmd-bin">shellkeep</span> ui</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- FAQ -->
+    <section class="section" id="faq">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="faq_title">常见问题</h2>
+        </div>
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>
+              <span data-i18n="q1">Magpie 是什么？必须安装才能用 ShellKeep 吗？</span>
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </summary>
+            <div class="faq-body" data-i18n="a1">不是必须。Magpie 是可选的多账号 CLI 辅助工具，安装后 ShellKeep 会自动联动读取 Antigravity / Codex / Claude 实时 5h/7d 额度并支持一键直切；未安装 Magpie 时，ShellKeep 自动以独立模式运行，支持 macOS Keychain 本地槽位与全品牌 API Key。</div>
+          </details>
+          <details class="faq-item">
+            <summary>
+              <span data-i18n="q2">切号后，正在运行的 Antigravity 子智能体（subagents / swarm）会怎样？</span>
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </summary>
+            <div class="faq-body" data-i18n="a2">切号重启 agy 时，官方 language server 会停止旧会话下的子智能体。ShellKeep 会在暂停前自动标记当时处于「生成中」的终端，切号成功后通过官方一次性 <code>-i</code> 参数自动发送续跑指令，让主智能体唤醒中断的子智能体继续任务；闲置终端则静默恢复，绝不浪费新号额度。</div>
+          </details>
+          <details class="faq-item">
+            <summary>
+              <span data-i18n="q3">我的账号凭据和聊天记录安全吗？会上传到外部服务器吗？</span>
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </summary>
+            <div class="faq-body" data-i18n="a3">完全本地运行，零云端上传。状态目录 <code>~/.local/state/agy-switch/</code>（目录 0700、文件 0600）仅保存会话 ID、恢复命令与界面偏好，绝不保存明文凭据或聊天正文；所有凭据与 API Key 仅加密存于本机 macOS Keychain。</div>
+          </details>
+          <details class="faq-item">
+            <summary>
+              <span data-i18n="q4">卸载 ShellKeep 会删除我原有的对话记录或 CLI 配置吗？</span>
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </summary>
+            <div class="faq-body" data-i18n="a4">不会。运行 <code>python3 agy_keep.py uninstall</code> 只会移除 <code>~/.local/bin</code> 下的命令软链接，绝不会触碰你的官方 CLI 配置、账号或历史对话。</div>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div style="display:flex; align-items:center; gap:10px;">
+        <span class="brand-mark" style="width:24px; height:24px; border-radius:7px; padding:3px;"><img src="assets/logo.svg" alt="" /></span>
+        <span><strong>ShellKeep</strong> · MIT License · Zero-dependency macOS Utility</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/kaizaoji/Shellkeep" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/kaizaoji/Shellkeep/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/kaizaoji/Shellkeep/issues" target="_blank" rel="noopener">Issues</a>
+        <a href="https://shellkeep.kaizaoji.com">shellkeep.kaizaoji.com</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const SHOTS = {
+      dashboard: {
+        src: "assets/screenshots/dashboard.png",
+        popover: false,
+        zh: "<strong>桌面主控台：</strong>一站式查看 Antigravity、Codex、Claude Code 实时 5h/7d 额度与全部受管终端，一键暂停、切号、原位恢复。",
+        en: "<strong>Desktop Dashboard:</strong> Monitor live 5h/7d quotas across Antigravity, Codex & Claude Code alongside all managed terminals."
+      },
+      accounts: {
+        src: "assets/screenshots/accounts.png",
+        popover: false,
+        zh: "<strong>Web 控制台 · 混合池：</strong>统一融合 Magpie 与本机 Keychain 独立槽位，支持低额度自动切号（≤5% / ≤10% / ≤20%）与在线套餐校准。",
+        en: "<strong>Web Console &amp; Hybrid Pool:</strong> Merge Magpie and local Keychain slots into one pool with automatic low-quota switching."
+      },
+      popover: {
+        src: "assets/screenshots/popover.png",
+        popover: true,
+        zh: "<strong>顶部菜单栏下拉弹窗：</strong>常驻 macOS 顶栏，折叠式 5h/7d 额度子卡，一点即可智能切号并实时查看分步进度。",
+        en: "<strong>macOS Menubar Popover:</strong> One click from your menu bar — collapsible quota cards, instant switching, and live progress."
+      },
+      logs: {
+        src: "assets/screenshots/logs.png",
+        popover: false,
+        zh: "<strong>持久化运行日志：</strong>自动落盘切号明细与全部关联会话 ID，即使电脑意外重启也能一键复制恢复命令找回对话。",
+        en: "<strong>Persistent Run Logs:</strong> Locally persisted switch history with project names, session UUIDs, and one-click resume commands."
+      }
+    };
+
+    const I18N = {
+      zh: {
+        nav_native: "原生安全", nav_workflow: "工作原理", nav_platforms: "支持平台", nav_install: "安装使用", nav_faq: "常见问题", nav_download: "下载 macOS 版",
+        hero_title: "换壳不换身，切号不断对话。",
+        hero_sub: "专为 macOS 打造的零依赖 AI CLI 跨终端会话托管与原生切号工具。全面支持 Antigravity（agy / Gemini 反重力）、Codex、Claude Code，深度配合 Magpie，切号或升级后全部终端原位无缝恢复上下文。",
+        cta_dmg: "下载 macOS DMG (v0.2.2)", cta_script: "源码脚本快速运行",
+        meta_os: "macOS 13+ · Python 3.11+ 纯标准库", meta_license: "MIT 开源协议", meta_tests: "34 项单元与端到端测试通过", meta_magpie: "Magpie 可选 · 支持独立运行",
+        tab_dash: "总览工作台", tab_accounts: "Web 控制台 · 混合池", tab_popover: "顶部菜单栏弹窗", tab_logs: "持久化日志恢复",
+        native_title: "走官方原生方式切号，最大限度降低风控风险",
+        native_desc: "ShellKeep 只执行官方 CLI 本来就原生支持的操作：先让全部受管进程优雅暂停，再切换本地凭据，最后用官方参数原位恢复。绝不代理模型流量、绝不修改官方二进制。",
+        tbl_dim: "对比维度", tbl_proxy: "常见代理 / 补丁方案", tbl_sk: "ShellKeep（原生方式）",
+        r1_k: "模型请求流量", r1_o: "经由本地代理或第三方网关转发", r1_s: "100% 由官方 CLI 直连，ShellKeep 不经手任何模型流量",
+        r2_k: "CLI 程序本身", r2_o: "对官方二进制打补丁或进程注入", r2_s: "完全使用官方原版程序（agy / codex / claude），零篡改",
+        r3_k: "切号时机", r3_o: "请求进行中强行热替换 Token，易损坏会话", r3_s: "先通过 SIGUSR1 优雅暂停全部受管进程、确认 0 未纳管后再切凭据",
+        r4_k: "额度刷新方式", r4_o: "多个账号高频并发扫接口", r4_s: "全局串行单账号错峰刷新（闲置号 15~30 分钟，活跃号 5~10 分钟）",
+        r5_k: "上下文恢复", r5_o: "自行拼接历史记录或伪造重放", r5_s: "调用官方 --conversation / -i / resume 参数原位恢复并唤醒子智能体",
+        native_disclaimer: "免责说明：坚持原生 CLI 流程与保守单账号刷新相比代理或补丁方案能显著降低风控风险，但无法承诺账号绝对安全，请遵守各平台服务条款。",
+        wf_title: "四步闭环：从预检到原位续跑",
+        wf_desc: "在 ~/.zshrc 加入一行 shell-init 后，日常直接输入 agy、codex 或 claude 即可自动受管。无论手动切号还是低额度自动切号，都走同一套原子安全链路。",
+        s1_t: "预检未纳管进程", s1_d: "按 CLI 分池隔离检查野生进程（含 1.2s 复检防误拦）；发现未纳管窗口立即拦截并弹 macOS 系统通知，支持一键定位与纳管。",
+        s2_t: "优雅暂停并快照", s2_d: "通过 lsof 捕获每个终端的真实会话 ID（presence/*.lock）、完整启动参数及「生成中」状态，并持久化写入恢复快照与运行日志。",
+        s3_t: "混合池路由切号", s3_d: "按账号来源自动路由 Magpie 直切或本机 macOS Keychain 独立槽位；遇瞬态对话锁（middle of a turn）自动退避重试最长 35 秒。",
+        s4_t: "原位恢复与子智能体续跑", s4_d: "原终端标签页原目录无缝恢复同一会话；仅对切号前正在「生成中」的 AGY 终端注入一次性 -i 续跑指令，自动唤醒中断的子智能体。",
+        plat_title: "一套工具，统一管控六大 AI CLI 平台",
+        plat_desc: "配合 Magpie 可获得完整多账号实时 5h/7d 额度与一键直切；未安装 Magpie 亦可独立运行，通过本机 macOS Keychain 槽位与 API Key 管理多账号。",
+        p_col1: "平台", p_col2: "原生命令", p_col3: "会话托管与原位恢复", p_col4: "5h / 7d 实时额度", p_col5: "Magpie + 本地混合池", p_col6: "低额度自动切号",
+        inst_title: "两种方式，任选其一即可使用",
+        inst_desc: "桌面客户端与浏览器 Web 控制台使用同一套本地服务（127.0.0.1:19527）。要求 macOS 13+ 与本机已安装 Python 3.11+（零第三方依赖）。",
+        inst_a_t: "方式一：安装 macOS DMG 客户端",
+        inst_a_d: "内置 ShellKeep Python 源码运行时（调用本机 python3）。首次打开自动安装 CLI 命令并拉起本地服务，同时提供顶部菜单栏弹窗、原生桌面窗口与一键打开浏览器 Web 端，支持应用内一键检查并自动更新。",
+        gatekeeper: "<strong>首次打开提示：</strong>开源构建未做 Apple 公证，首次启动请右键点击 <code>ShellKeep.app</code> 选择「打开」，或在终端执行 <code>xattr -dr com.apple.quarantine /Applications/ShellKeep.app</code>。",
+        inst_b_t: "方式二：源码脚本启动纯 Web 控制台",
+        inst_b_d: "无需安装 DMG 客户端，克隆仓库后 3 行命令即可在浏览器打开完整 Web 控制台，并开启交互式终端零感自动纳管。",
+        copy_btn: "复制",
+        faq_title: "常见问题",
+        q1: "Magpie 是什么？必须安装才能用 ShellKeep 吗？",
+        a1: "不是必须。Magpie 是可选的多账号 CLI 辅助工具，安装后 ShellKeep 会自动联动读取 Antigravity / Codex / Claude 实时 5h/7d 额度并支持一键直切；未安装 Magpie 时，ShellKeep 自动以独立模式运行，支持 macOS Keychain 本地槽位与全品牌 API Key。",
+        q2: "切号后，正在运行的 Antigravity 子智能体（subagents / swarm）会怎样？",
+        a2: "切号重启 agy 时，官方 language server 会停止旧会话下的子智能体。ShellKeep 会在暂停前自动标记当时处于「生成中」的终端，切号成功后通过官方一次性 <code>-i</code> 参数自动发送续跑指令，让主智能体唤醒中断的子智能体继续任务；闲置终端则静默恢复，绝不浪费新号额度。",
+        q3: "我的账号凭据和聊天记录安全吗？会上传到外部服务器吗？",
+        a3: "完全本地运行，零云端上传。状态目录 <code>~/.local/state/agy-switch/</code>（目录 0700、文件 0600）仅保存会话 ID、恢复命令与界面偏好，绝不保存明文凭据或聊天正文；所有凭据与 API Key 仅加密存于本机 macOS Keychain。",
+        q4: "卸载 ShellKeep 会删除我原有的对话记录或 CLI 配置吗？",
+        a4: "不会。运行 <code>python3 agy_keep.py uninstall</code> 只会移除 <code>~/.local/bin</code> 下的命令软链接，绝不会触碰你的官方 CLI 配置、账号或历史对话。"
+      },
+      en: {
+        nav_native: "Native Safety", nav_workflow: "How It Works", nav_platforms: "Platforms", nav_install: "Install", nav_faq: "FAQ", nav_download: "Download for macOS",
+        hero_title: "Switch accounts, never lose your terminal context.",
+        hero_sub: "A zero-dependency macOS session manager & native account switcher for Antigravity (agy / Gemini), Codex, and Claude Code — built to pair cleanly with Magpie and restore every terminal in-place.",
+        cta_dmg: "Download macOS DMG (v0.2.2)", cta_script: "Run from Source",
+        meta_os: "macOS 13+ · Python 3.11+ Stdlib Only", meta_license: "MIT Licensed", meta_tests: "34 Unit & E2E Tests Passing", meta_magpie: "Magpie Optional · Standalone Ready",
+        tab_dash: "Desktop Dashboard", tab_accounts: "Web Console · Hybrid Pool", tab_popover: "Menubar Popover", tab_logs: "Persistent Run Logs",
+        native_title: "Native CLI switching, designed to minimize account risk",
+        native_desc: "ShellKeep only performs operations official CLIs already support natively: gracefully pause processes, switch local credentials, and resume with official flags. No API proxying, no binary patching.",
+        tbl_dim: "Dimension", tbl_proxy: "Typical Proxy / Patch Tools", tbl_sk: "ShellKeep (Native Approach)",
+        r1_k: "Model Traffic", r1_o: "Intercepted and forwarded via local proxy or gateway", r1_s: "100% direct official CLI connection — ShellKeep never touches traffic",
+        r2_k: "CLI Binary", r2_o: "Patched binaries or runtime injection", r2_s: "Untouched official agy / codex / claude binaries",
+        r3_k: "Switch Timing", r3_o: "Hot-swaps tokens mid-request, risking corrupted state", r3_s: "Graceful SIGUSR1 pause first, verifies 0 unmanaged processes, then switches",
+        r4_k: "Quota Polling", r4_o: "Concurrent high-frequency multi-account sweeping", r4_s: "Serial single-account staggered refresh (15–30m idle; 5–10m active)",
+        r5_k: "Context Recovery", r5_o: "Replays or reconstructs synthetic history", r5_s: "Uses official --conversation / -i / resume flags and revives subagents",
+        native_disclaimer: "Disclaimer: Native CLI flows and conservative single-account polling significantly reduce risk compared to proxies or patches, but cannot guarantee immunity. Always respect provider Terms of Service.",
+        wf_title: "Four-step atomic loop, from pre-check to resume",
+        wf_desc: "Add one shell-init line to ~/.zshrc and run agy, codex, or claude as usual. Manual and automatic low-quota switches share the exact same safety pipeline.",
+        s1_t: "Unmanaged Pre-Check", s1_d: "Per-CLI isolation check with 1.2s double-check for transient probes. Blocks on stray windows with a macOS notification and one-click Locate & Adopt.",
+        s2_t: "Graceful Pause & Snapshot", s2_d: "Captures real conversation IDs via lsof (presence/*.lock), full launch flags, and generating state — persisted into snapshots and run logs.",
+        s3_t: "Hybrid Pool Switch", s3_d: "Auto-routes between Magpie direct switch and local macOS Keychain slots, with ~35s exponential retry for transient mid-turn locks.",
+        s4_t: "In-Place Wake & Subagents", s4_d: "Resumes every terminal in its original tab and directory; injects one-shot -i continuation only on interrupted generating AGY sessions.",
+        plat_title: "One utility for six AI CLI platforms",
+        plat_desc: "Pair with Magpie for live 5h/7d quotas and direct switching, or run completely standalone with macOS Keychain slots and API keys.",
+        p_col1: "Platform", p_col2: "CLI", p_col3: "Session Wrap & Restore", p_col4: "Live 5h/7d Quota", p_col5: "Magpie + Local Pool", p_col6: "Auto-Switch",
+        inst_title: "Install the macOS app or run the Web console directly",
+        inst_desc: "Both the desktop app and browser Web console share the same local server (127.0.0.1:19527). Requires macOS 13+ and local Python 3.11+.",
+        inst_a_t: "Option 1: macOS DMG App",
+        inst_a_d: "Bundles ShellKeep's Python runtime (using your local python3). Installs CLI commands automatically on first launch, includes menubar popover + desktop window + one-click in-app auto-update.",
+        gatekeeper: "<strong>First launch note:</strong> Open-source builds are unsigned. Right-click <code>ShellKeep.app</code> → Open on first launch, or run <code>xattr -dr com.apple.quarantine /Applications/ShellKeep.app</code>.",
+        inst_b_t: "Option 2: Pure Web Console from Source",
+        inst_b_d: "No DMG required — clone the repository and run 3 commands to launch the full Web console in your browser with transparent terminal wrapping.",
+        copy_btn: "Copy",
+        faq_title: "Frequently Asked Questions",
+        q1: "What is Magpie? Do I have to install it?",
+        a1: "No, Magpie is optional. When installed, ShellKeep reads live 5h/7d quotas and switches accounts directly; without Magpie, ShellKeep works standalone via macOS Keychain slots and API keys.",
+        q2: "What happens to running Antigravity subagents during a switch?",
+        a2: "Restarting agy stops child subagents in the old language server. ShellKeep detects terminals that were actively generating before pause and sends a one-shot official <code>-i</code> continuation prompt after switching so the parent agent revives stopped subagents while idle tabs remain quiet.",
+        q3: "Are my credentials or conversations uploaded anywhere?",
+        a3: "Never. Everything runs 100% locally. <code>~/.local/state/agy-switch/</code> (0700/0600) stores only session IDs, resume commands, and preferences; credentials and API keys stay strictly inside macOS Keychain.",
+        q4: "Does uninstalling ShellKeep delete my CLI conversations?",
+        a4: "No. Running <code>python3 agy_keep.py uninstall</code> only removes command symlinks from <code>~/.local/bin</code> and never touches your CLI data."
+      }
+    };
+
+    let currentLang = "zh";
+    let currentShot = "dashboard";
+
+    function applyLang(lang) {
+      currentLang = lang;
+      document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+      document.getElementById("langToggle").textContent = lang === "zh" ? "EN" : "中文";
+      const dict = I18N[lang];
+      document.querySelectorAll("[data-i18n]").forEach((el) => {
+        const key = el.getAttribute("data-i18n");
+        if (dict[key] !== undefined) {
+          if (dict[key].includes("<")) el.innerHTML = dict[key];
+          else el.textContent = dict[key];
+        }
+      });
+      document.getElementById("stageCaptionText").innerHTML = SHOTS[currentShot][lang];
+    }
+
+    document.getElementById("langToggle").addEventListener("click", () => {
+      applyLang(currentLang === "zh" ? "en" : "zh");
+    });
+
+    const stageImg = document.getElementById("stageImage");
+    document.querySelectorAll(".stage-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.shot;
+        if (!SHOTS[key] || key === currentShot) return;
+        currentShot = key;
+        document.querySelectorAll(".stage-tab").forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        stageImg.classList.add("fading");
+        setTimeout(() => {
+          stageImg.src = SHOTS[key].src;
+          stageImg.classList.toggle("is-popover", SHOTS[key].popover);
+          document.getElementById("stageCaptionText").innerHTML = SHOTS[key][currentLang];
+          stageImg.classList.remove("fading");
+        }, 160);
+      });
+    });
+
+    document.getElementById("copyInstallBtn").addEventListener("click", async () => {
+      const cmd = `git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep\n./install.sh\neval "$(shellkeep shell-init)"\nshellkeep ui`;
+      try {
+        await navigator.clipboard.writeText(cmd);
+        const btn = document.getElementById("copyInstallBtn");
+        btn.textContent = currentLang === "zh" ? "已复制" : "Copied";
+        setTimeout(() => { btn.textContent = I18N[currentLang].copy_btn; }, 1800);
+      } catch (_) {}
+    });
+  </script>
+</body>
+</html>
