@@ -3487,6 +3487,42 @@
       border-top: 1px solid rgba(114, 146, 232, 0.16);
     }
 
+    .manage-acc-head {
+      display: grid;
+      grid-template-columns: 205px 54px minmax(0, 1fr);
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .manage-acc-email-cell {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .manage-acc-source-cell {
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-start;
+    }
+
+    .manage-acc-tags-cell {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .manage-account-list.grid-layout .manage-acc-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
     .manage-mid-controls {
       display: grid;
       grid-template-columns: 112px 56px;
@@ -4938,6 +4974,12 @@
       }
       .manage-account-card {
         grid-template-columns: 1fr;
+      }
+      .manage-acc-head {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
       }
       .manage-mid-controls {
         width: auto;
@@ -8122,13 +8164,17 @@
         return `
           <div class="manage-account-card ${isActive ? "active" : ""} ${acc.enabled ? "" : "disabled-rot"}">
             <div style="min-width:0;">
-              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                <span class="email-toggle" data-toggle-email="${escapeHtml(acc.user)}" style="font-size:13.5px; font-weight:700; color:var(--text-primary);" title="点击切换脱敏/完整邮箱">${escapeHtml(shownEmail)}</span>
-                ${isActive ? '<span class="active-pill" style="padding:1.5px 8px; font-size:10.5px;">当前</span>' : ""}
-                ${sourceBadgeHtml}
-                ${tierBadgeHtml}
-                ${low ? '<span class="badge badge-danger" style="font-size:10px; padding:1px 6px;">余量低</span>' : ""}
-                ${quotaFreshnessBadgeHtml(acc)}
+              <div class="manage-acc-head">
+                <div class="manage-acc-email-cell">
+                  <span class="email-toggle" data-toggle-email="${escapeHtml(acc.user)}" style="font-size:13.5px; font-weight:700; color:var(--text-primary);" title="点击切换脱敏/完整邮箱">${escapeHtml(shownEmail)}</span>
+                </div>
+                <div class="manage-acc-source-cell">${sourceBadgeHtml}</div>
+                <div class="manage-acc-tags-cell">
+                  ${tierBadgeHtml}
+                  ${isActive ? '<span class="active-pill" style="padding:1.5px 8px; font-size:10.5px;">当前</span>' : ""}
+                  ${low ? '<span class="badge badge-danger" style="font-size:10px; padding:1px 6px;">余量低</span>' : ""}
+                  ${quotaFreshnessBadgeHtml(acc)}
+                </div>
               </div>
               <div style="margin-top:6px;">
                 ${manageQuotaBarsHtml(acc)}
