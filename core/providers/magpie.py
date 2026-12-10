@@ -13,13 +13,52 @@ import threading
 from typing import Any
 
 from ..adapters import AGENT_ORDER, get_adapter, normalize_agent_id
+from .. import engine
 from .base import AccountProvider
 
 
 HOME = Path.home()
 _FRESH_QUOTA_LOCK = threading.Lock()
-# 缓存 magpie quota refresh 返回的最新实时读数，按 readAt 单调时间戳防 magpie accounts --json 旧快照回弹
+# 持久化缓存 magpie quota refresh 返回的最新实时读数（STATE_ROOT/quota_cache.json，0600），
+# 按 readAt 单调时间戳防止重启或升级后回弹到 magpie accounts --json 的数小时前旧快照
 _FRESH_QUOTA_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+_FRESH_QUOTA_LOADED_PATH: Path | None = None
+
+
+def _quota_cache_path() -> Path:
+    return engine.STATE_ROOT / "quota_cache.json"
+
+
+def _ensure_quota_cache_loaded_locked() -> None:
+    global _FRESH_QUOTA_LOADED_PATH
+    path = _quota_cache_path()
+    if _FRESH_QUOTA_LOADED_PATH == path:
+        return
+    _FRESH_QUOTA_CACHE.clear()
+    _FRESH_QUOTA_LOADED_PATH = path
+    try:
+        if not path.exists():
+            return
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        for k, val in raw.items():
+            if not isinstance(k, str) or ":" not in k or not isinstance(val, dict):
+                continue
+            ag, user = k.split(":", 1)
+            if ag and user and isinstance(val.get("windows"), list):
+                _FRESH_QUOTA_CACHE[(ag, user)] = val
+    except Exception:
+        pass
+
+
+def _save_quota_cache_locked() -> None:
+    path = _quota_cache_path()
+    try:
+        payload = {f"{ag}:{user}": val for (ag, user), val in _FRESH_QUOTA_CACHE.items()}
+        engine.write_private_json(path, payload)
+    except Exception:
+        pass
 
 
 def _parse_iso_ts(raw: Any) -> float:
@@ -33,6 +72,8 @@ def _parse_iso_ts(raw: Any) -> float:
 
 def _record_fresh_cards(ag: str, cards: list[dict[str, Any]]) -> None:
     with _FRESH_QUOTA_LOCK:
+        _ensure_quota_cache_loaded_locked()
+        changed = False
         for card in cards:
             if not isinstance(card, dict) or card.get("error"):
                 continue
@@ -56,6 +97,9 @@ def _record_fresh_cards(ag: str, cards: list[dict[str, Any]]) -> None:
                 "plan": card.get("plan"),
                 "lapsed": card.get("lapsed"),
             }
+            changed = True
+        if changed:
+            _save_quota_cache_locked()
 
 
 def _merge_fresh_quota(ag: str, item: dict[str, Any]) -> None:
@@ -63,6 +107,7 @@ def _merge_fresh_quota(ag: str, item: dict[str, Any]) -> None:
     if not user:
         return
     with _FRESH_QUOTA_LOCK:
+        _ensure_quota_cache_loaded_locked()
         fresh = _FRESH_QUOTA_CACHE.get((ag, user))
     if not fresh:
         return
