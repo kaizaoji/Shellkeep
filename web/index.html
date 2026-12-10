@@ -2057,12 +2057,45 @@
     .badge-danger { background: var(--red-soft); color: var(--red); }
     .badge-adaptive { background: var(--teal-soft); color: var(--teal); }
     .badge-amber { background: var(--amber-soft); color: var(--amber); }
-    .manage-quota-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 5px 14px; }
-    .manage-quota-item { display: flex; align-items: center; gap: 6px; min-width: 0; }
-    .manage-quota-item .mq-label { font-size: 10.5px; font-weight: 600; color: var(--text-secondary); white-space: nowrap; flex-shrink: 0; min-width: 74px; }
-    .manage-quota-item .mini-track { flex: 1; min-width: 36px; }
-    .manage-quota-item .mini-pct { min-width: 32px; text-align: right; white-space: nowrap; flex-shrink: 0; }
-    .manage-quota-item .mq-reset { font-size: 10px; color: var(--text-muted); white-space: nowrap; flex-shrink: 0; }
+    .manage-quota-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 5px 14px;
+    }
+    .manage-quota-item {
+      display: grid;
+      grid-template-columns: 78px minmax(42px, 1fr) 34px 66px;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .manage-quota-item .mq-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .manage-quota-item .mini-track {
+      width: 100%;
+      min-width: 0;
+    }
+    .manage-quota-item .mini-pct {
+      width: 34px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .manage-quota-item .mq-reset {
+      width: 66px;
+      font-size: 10px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
     .manage-quota-item .mq-reset.danger { color: var(--red); font-weight: 600; }
     .quota-refreshing .ui-icon { animation: quotaSpin 0.9s linear infinite; }
     @keyframes quotaSpin { to { transform: rotate(360deg); } }
@@ -3401,8 +3434,8 @@
       padding: 10px 13px;
       box-shadow: var(--card-shadow);
       display: grid;
-      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1.05fr) auto;
-      gap: 11px;
+      grid-template-columns: minmax(0, 1fr) 278px 204px;
+      gap: 14px;
       align-items: center;
       position: relative;
       transition: all 0.18s var(--ease);
@@ -3441,17 +3474,40 @@
       padding: 12px 13px;
     }
 
+    .manage-account-list.grid-layout .manage-mid-controls {
+      width: auto;
+      grid-template-columns: minmax(84px, 1fr) 120px auto;
+    }
+
     .manage-account-list.grid-layout .manage-actions {
-      justify-content: space-between;
+      width: auto;
+      justify-content: flex-start;
+      flex-wrap: wrap;
       padding-top: 7px;
       border-top: 1px solid rgba(114, 146, 232, 0.16);
     }
 
     .manage-mid-controls {
-      display: flex;
+      display: grid;
+      grid-template-columns: 92px 118px 56px;
       align-items: center;
-      gap: 7px;
-      flex-wrap: wrap;
+      gap: 6px;
+      width: 278px;
+    }
+
+    .manage-mid-controls .inline-input {
+      width: 100%;
+      min-width: 0;
+    }
+
+    .manage-mid-controls .glass-select {
+      width: 100%;
+      min-width: 0;
+    }
+
+    .manage-mid-controls .glass-select-trigger {
+      width: 100%;
+      min-width: 0;
     }
 
     .inline-input {
@@ -3520,8 +3576,9 @@
       display: flex;
       align-items: center;
       gap: 5px;
-      flex-wrap: wrap;
-      justify-content: flex-end;
+      flex-wrap: nowrap;
+      justify-content: flex-start;
+      width: 204px;
     }
 
     .star-toggle-btn {
@@ -4685,8 +4742,17 @@
       .manage-account-card {
         grid-template-columns: 1fr;
       }
+      .manage-mid-controls {
+        width: auto;
+        grid-template-columns: minmax(84px, 1fr) 120px auto;
+      }
       .manage-actions {
+        width: auto;
+        flex-wrap: wrap;
         justify-content: flex-start;
+      }
+      .manage-quota-grid {
+        grid-template-columns: 1fr;
       }
       .live-proc-steps {
         grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -6465,7 +6531,7 @@
           <span class="mq-label">${escapeHtml(pool)} ${escapeHtml(lbl)}</span>
           <div class="mini-track"><div class="mini-fill ${st}" style="width:${rem > 0 ? Math.max(rem, 3) : 0}%"></div></div>
           <span class="mini-pct ${st}">${rem}%</span>
-          ${resetShort ? `<span class="mq-reset ${rem === 0 ? "danger" : ""}">${escapeHtml(resetShort)}</span>` : ""}
+          <span class="mq-reset ${rem === 0 && resetShort ? "danger" : ""}">${resetShort ? escapeHtml(resetShort) : ""}</span>
         </div>`;
       }).join("") + `</div>`;
     }
