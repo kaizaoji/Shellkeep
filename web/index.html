@@ -1612,19 +1612,66 @@
 
     .update-notes-pre {
       width: 100%;
-      max-height: 180px;
+      max-height: 210px;
       overflow-y: auto;
       text-align: left;
-      margin: 2px 0 0;
-      padding: 10px 12px;
+      margin: 4px 0 0;
+      padding: 11px 13px;
       border-radius: 12px;
       background: var(--code-bg);
       border: 1px solid var(--card-border);
       font-family: inherit;
-      font-size: 11.5px;
-      line-height: 1.55;
+      font-size: 12px;
+      line-height: 1.6;
       color: var(--text-secondary);
-      white-space: pre-wrap;
+      white-space: normal;
+      word-break: break-word;
+    }
+
+    .update-notes-pre h4 {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-primary);
+      margin: 8px 0 4px;
+    }
+
+    .update-notes-pre h4:first-child {
+      margin-top: 0;
+    }
+
+    .update-notes-pre ul {
+      margin: 0 0 6px;
+      padding-left: 16px;
+    }
+
+    .update-notes-pre ul:last-child {
+      margin-bottom: 0;
+    }
+
+    .update-notes-pre li {
+      margin-bottom: 3px;
+    }
+
+    .update-notes-pre p {
+      margin: 0 0 5px;
+    }
+
+    .update-notes-pre strong {
+      color: var(--text-primary);
+      font-weight: 700;
+    }
+
+    .update-notes-pre code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: rgba(15, 23, 42, 0.07);
+      color: var(--text-primary);
+    }
+
+    html[data-theme="dark"] .update-notes-pre code {
+      background: rgba(255, 255, 255, 0.1);
     }
 
     .update-modal-foot {
@@ -5597,7 +5644,7 @@
         <div class="update-modal-title" id="updateModalTitle">正在检查更新…</div>
         <div class="update-ver-diff" id="updateModalVerDiff" style="display:none;"></div>
         <div class="update-modal-desc" id="updateModalDesc">正在连接 GitHub Releases 获取最新版本信息…</div>
-        <pre class="update-notes-pre glass-scroll" id="updateModalNotes" style="display:none;"></pre>
+        <div class="update-notes-pre glass-scroll" id="updateModalNotes" style="display:none;"></div>
         <div class="update-modal-foot" id="updateModalFoot">
           <button type="button" class="pill-btn neutral sm" id="updateModalCancelBtn">取消</button>
         </div>
@@ -9799,6 +9846,38 @@
       if (modal) modal.classList.remove("open");
     }
 
+    function renderReleaseNotesHtml(rawMd) {
+      const fmtInline = (s) => escapeHtml(s)
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      const lines = String(rawMd || "").replace(/\r\n/g, "\n").split("\n");
+      const out = [];
+      let inList = false;
+      for (const raw of lines) {
+        const ln = raw.trim();
+        if (!ln) {
+          if (inList) { out.push("</ul>"); inList = false; }
+          continue;
+        }
+        const hMatch = ln.match(/^#{1,4}\s+(.+)$/);
+        if (hMatch) {
+          if (inList) { out.push("</ul>"); inList = false; }
+          out.push(`<h4>${fmtInline(hMatch[1])}</h4>`);
+          continue;
+        }
+        const liMatch = ln.match(/^[-*•]\s+(.+)$/);
+        if (liMatch) {
+          if (!inList) { out.push("<ul>"); inList = true; }
+          out.push(`<li>${fmtInline(liMatch[1])}</li>`);
+          continue;
+        }
+        if (inList) { out.push("</ul>"); inList = false; }
+        out.push(`<p>${fmtInline(ln)}</p>`);
+      }
+      if (inList) out.push("</ul>");
+      return out.join("");
+    }
+
     function renderUpdateModalState(kind, info = {}) {
       const iconEl = document.getElementById("updateModalIcon");
       const titleEl = document.getElementById("updateModalTitle");
@@ -9844,7 +9923,7 @@
           ? `检测到安装包 ${info.asset_name}，点击后将自动下载、替换当前应用并重启生效。`
           : "已发布新版本，点击下方可前往 GitHub Release 下载更新。";
         if (info.notes) {
-          notesEl.textContent = info.notes;
+          notesEl.innerHTML = renderReleaseNotesHtml(info.notes);
           notesEl.style.display = "block";
         } else {
           notesEl.style.display = "none";
