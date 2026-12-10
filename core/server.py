@@ -1276,9 +1276,13 @@ class AgyKeepStateService:
                 if not target:
                     return 400, {"ok": False, "error": f"未找到可切换的其他 {adapter.short_label} 启用账号。"}
 
-            # 1. 仅针对当前 CLI 预检野生进程（分池隔离）
+            # 1. 仅针对当前 CLI 预检野生进程（分池隔离）；若首次检测到，隔 1.2s 复检一次以过滤瞬时短命子进程
             instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
             unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
+            if unmanaged:
+                time.sleep(1.2)
+                instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
+                unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
             if unmanaged:
                 block_desc = "、".join(
                     f"{u.get('project') or '未知项目'}(PID {u.get('pid')}{' · ' + str(u.get('tty')) if u.get('tty') else ''})"
@@ -1383,10 +1387,13 @@ class AgyKeepStateService:
             if use_standalone_switch:
                 ok, msg = NativeProvider().switch_account(target, agent=ag)
             else:
+                # 刚暂停完 AGY 终端后给 language_server / presence 锁留 1s 释放缓冲，减少首次撞 middle of a turn
+                if ag == "agy" and instances:
+                    time.sleep(1.0)
                 ok, msg = provider.switch_account(target, agent=ag)
                 # 当 agy / Antigravity 刚暂停或桌面端正在收尾当前对话轮次时，Magpie 会短暂返回
-                # "in the middle of a turn; switch once it has finished"；自动退避重试最多 5 次（总计约 20s）
-                retry_waits = (2.0, 3.0, 4.0, 5.0, 6.0)
+                # "in the middle of a turn; switch once it has finished"；自动退避重试最多 7 次（总计约 35s）
+                retry_waits = (2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
                 for attempt, wait_s in enumerate(retry_waits, start=1):
                     low_msg = str(msg or "").lower()
                     if ok or ("middle of a turn" not in low_msg and "once it has finished" not in low_msg):
