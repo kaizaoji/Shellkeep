@@ -3531,8 +3531,32 @@
       padding: 1.5px 7px;
       min-height: 21px;
       font-size: 10.5px;
+      font-weight: 600;
       border-radius: 999px;
-      gap: 4px;
+      gap: 3px;
+      background: rgba(15, 23, 42, 0.045);
+      border-color: rgba(15, 23, 42, 0.08);
+      color: var(--text-secondary);
+      box-shadow: none;
+    }
+
+    html[data-theme="dark"] .tier-inline-wrap .glass-select-trigger {
+      background: rgba(255, 255, 255, 0.07);
+      border-color: rgba(148, 163, 184, 0.16);
+    }
+
+    .tier-inline-wrap .glass-select-trigger:hover {
+      background: rgba(63, 110, 232, 0.08);
+      border-color: rgba(63, 110, 232, 0.34);
+      color: var(--text-primary);
+    }
+
+    .tier-inline-wrap .glass-select-caret {
+      opacity: 0.55;
+    }
+
+    .tier-inline-wrap .glass-select-trigger:hover .glass-select-caret {
+      opacity: 1;
     }
 
     .inline-input {
@@ -6947,10 +6971,11 @@
         `;
       }).join("");
 
+      const shownTriggerLabel = selected.triggerLabel || selected.label;
       return `
         <div class="${cls}" data-gs-key="${escapeHtml(selectKey)}" ${extraData}>
           <button type="button" class="glass-select-trigger" aria-haspopup="listbox" aria-expanded="false">
-            <span class="glass-select-label">${escapeHtml(selected.label)}</span>
+            <span class="glass-select-label">${escapeHtml(shownTriggerLabel)}</span>
             <span class="glass-select-caret">${icon("chevronDown", "xs")}</span>
           </button>
           <div class="glass-select-menu glass-scroll" role="listbox">${optsHtml}</div>
@@ -7001,7 +7026,7 @@
         if (!user) return;
         patchConfig(
           { account_meta_patch: { user, agent: state.activeAgent || "agy", tier: newValue } },
-          newValue ? `套餐已标记为 ${newValue}` : "已清除套餐标记"
+          newValue ? `套餐已手动校准为 ${newValue}` : "已恢复套餐自动识别"
         );
         return;
       }
@@ -7981,17 +8006,27 @@
         const shownEmail = displayEmail(acc.user);
         const canSwitch = state.provider.supports_direct_switch && !state.busy && !state.isWorkflowRunning;
 
-        const tierBadgeHtml = acc.tier_auto
-          ? (acc.tier
-              ? `<span class="tier-readonly-pill" title="套餐由渠道自动同步，升级或降级后刷新额度会自动更新">${escapeHtml(acc.tier)}</span>`
-              : "")
-          : `<span class="tier-inline-wrap" title="本地/手动账号暂不支持自动读取套餐，升级或降级后可点击调整">${renderGlassSelectHtml({
-              selectKey: "acc-tier",
-              value: acc.tier || "",
-              options: getTierOptionsByAgent(state.activeAgent),
-              compact: true,
-              extraData: `data-acc-user="${escapeHtml(acc.user)}"`
-            })}</span>`;
+        const livePlan = String(acc.tier_live || "").trim();
+        const tierOverride = String(acc.tier_override || "").trim();
+        const baseTierOpts = getTierOptionsByAgent(state.activeAgent);
+        const tierOpts = livePlan
+          ? [
+              { value: "", label: `自动识别 · ${livePlan}`, triggerLabel: livePlan },
+              ...baseTierOpts.filter(o => o.value !== "")
+            ]
+          : baseTierOpts;
+        const tierTip = livePlan
+          ? (tierOverride
+              ? `已手动校准套餐（上游返回：${livePlan}），点选「自动识别」可恢复自动同步`
+              : "默认跟随渠道自动同步（升级/降级自动更新），如上游报偏可点击手动校准")
+          : "本地/手动账号暂不支持自动读取套餐，升级或降级后可点击调整";
+        const tierBadgeHtml = `<span class="tier-inline-wrap" title="${escapeHtml(tierTip)}">${renderGlassSelectHtml({
+          selectKey: "acc-tier",
+          value: tierOverride,
+          options: tierOpts,
+          compact: true,
+          extraData: `data-acc-user="${escapeHtml(acc.user)}"`
+        })}</span>`;
 
         return `
           <div class="manage-account-card ${isActive ? "active" : ""} ${acc.enabled ? "" : "disabled-rot"}">

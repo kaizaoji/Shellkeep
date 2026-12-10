@@ -684,9 +684,12 @@ class AgyKeepStateService:
             # 非 AGY 账号绝不复用历史上错存的 Google AI 套餐标签
             if item_ag != "agy" and raw_tier.lower().startswith("google ai"):
                 raw_tier = ""
-            # 渠道自动读出的实时 plan 优先于历史手动标签，确保升级/降级套餐后自动生效
-            item["tier"] = live_plan or raw_tier
-            item["tier_auto"] = bool(live_plan)
+            # raw_tier 为空即「自动识别」，实时跟随渠道 plan（升级/降级自动变）；
+            # raw_tier 非空表示用户手动校准，优先展示校准值，选回「自动识别」即恢复自动同步
+            item["tier_live"] = live_plan
+            item["tier_override"] = raw_tier
+            item["tier"] = raw_tier or live_plan
+            item["tier_auto"] = bool(live_plan) and not bool(raw_tier)
             item["enabled"] = m.get("enabled", True) is not False
             item["priority"] = bool(m.get("priority", False))
             # Magpie 登录过期时仍返回最后一次读到的额度（lapsed 为英文说明）；
