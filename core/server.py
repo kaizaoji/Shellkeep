@@ -272,6 +272,7 @@ class AgyKeepStateService:
         self._quota_refresh_at: dict[str, float] = {}
         self._auto_switch_lock = threading.Lock()
         self._last_auto_switch_at: dict[str, float] = {}
+        self._last_block_notify_at: dict[str, float] = {}
         self._auto_quota_lock = threading.Lock()
         self._auto_quota_user_last_at: dict[str, float] = {}
         self._auto_quota_next_allowed_at: float = 0.0
@@ -614,10 +615,12 @@ class AgyKeepStateService:
                 err_txt = str((res or {}).get("error") or "").lower() if isinstance(res, dict) else ""
                 # 1) 因手动操作抢锁（409 且非未纳管拦截）时清空冷却；
                 # 2) 因「in the middle of a turn」（Antigravity 正在生成中）失败时缩短为 30s 后自动重试，而不是白等 5 分钟；
-                # 3) 若被未纳管窗口拦截则保持完整冷却，避免刷屏日志。
+                # 3) 若被未纳管窗口拦截则保持完整冷却，并发送 macOS 系统通知（每 10 分钟最多一次）提醒用户去点「一键纳管」。
                 if code == 409 and not (isinstance(res, dict) and res.get("unmanaged")):
                     with self._auto_switch_lock:
                         self._last_auto_switch_at.pop(target_ag, None)
+                elif code == 409 and isinstance(res, dict) and res.get("unmanaged"):
+                    self._notify_auto_switch_blocked(target_ag, res.get("unmanaged") or [])
                 elif code != 200 and ("middle of a turn" in err_txt or "once it has finished" in err_txt):
                     with self._auto_switch_lock:
                         self._last_auto_switch_at[target_ag] = time.time() - max(0, cd - 30)
@@ -629,6 +632,28 @@ class AgyKeepStateService:
             # 单次检查最多触发一个 CLI 的切换，避免多端并发抢锁
             break
         return triggered
+
+    def _notify_auto_switch_blocked(self, ag: str, unmanaged: list[dict[str, Any]]) -> None:
+        if sys.platform != "darwin" or "unittest" in sys.modules:
+            return
+        now = time.time()
+        with self._auto_switch_lock:
+            if now - self._last_block_notify_at.get(ag, 0.0) < 600.0:
+                return
+            self._last_block_notify_at[ag] = now
+        names = [str(u.get("project") or f"PID {u.get('pid')}") for u in unmanaged[:3]]
+        sample = "、".join(names) + (f" 等 {len(unmanaged)} 个" if len(unmanaged) > 3 else "")
+        lbl = get_adapter(ag).short_label
+        msg = f"{lbl} 自动切号被 {len(unmanaged)} 个未纳管窗口拦截（{sample}），请打开 ShellKeep 点「一键纳管」"
+        safe_msg = msg.replace("\\", "\\\\").replace('"', '\\"')
+        try:
+            subprocess.Popen(
+                ["osascript", "-e", f'display notification "{safe_msg}" with title "ShellKeep 自动切号被拦截"'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass
 
     def _trigger_accounts_refresh_async(self) -> None:
         with self._accounts_lock:
@@ -1255,8 +1280,21 @@ class AgyKeepStateService:
             instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
             unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
             if unmanaged:
-                steps.append({"label": f"1. 预检 {adapter.short_label} 野生进程", "status": "error", "detail": f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程，已强制拦截"})
-                self._add_log("switch", "warn", f"{adapter.short_label} 切号预检拦截", f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程", steps=steps)
+                block_desc = "、".join(
+                    f"{u.get('project') or '未知项目'}(PID {u.get('pid')}{' · ' + str(u.get('tty')) if u.get('tty') else ''})"
+                    for u in unmanaged[:4]
+                )
+                if len(unmanaged) > 4:
+                    block_desc += f" 等 {len(unmanaged)} 个"
+                steps.append({"label": f"1. 预检 {adapter.short_label} 野生进程", "status": "error", "detail": f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程（{block_desc}），已强制拦截"})
+                self._add_log(
+                    "switch",
+                    "warn",
+                    f"{adapter.short_label} 切号预检拦截",
+                    f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程：{block_desc}",
+                    steps=steps,
+                    sessions=self._build_log_sessions(unmanaged),
+                )
                 return 409, {
                     "ok": False,
                     "error": f"检测到 {len(unmanaged)} 个未通过 {adapter.wrap_cmd} 启动的 {adapter.bin_name} 进程，请先手动退出后再切号（其他 CLI 终端不受影响）。",
