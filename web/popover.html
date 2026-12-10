@@ -281,6 +281,14 @@
   /* 界面内品牌标：玻璃小方块与按钮同质感，底色跟随主题变量 */
   .brand-mark-tile { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 8px; background: var(--blue-pill); border: 1px solid rgba(87, 128, 238, 0.40); box-shadow: 0 1px 2px rgba(31, 64, 160, 0.12); flex: none; }
   .brand-mark-tile img { display: block; width: 18px; height: 18px; }
+  .sk-tooltip {
+    position: fixed; z-index: 9999; pointer-events: none; max-width: 240px;
+    padding: 5px 9px; border-radius: 8px; background: rgba(23, 25, 31, 0.92); color: #f8fafc;
+    font-size: 11px; font-weight: 500; line-height: 1.4;
+    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.24), 0 0 0 1px rgba(255, 255, 255, 0.12) inset;
+    white-space: normal; word-break: break-word; opacity: 0; transition: opacity 0.14s ease;
+  }
+  .sk-tooltip.show { opacity: 1; }
 </style>
 </head>
 <body>
@@ -352,6 +360,7 @@
     </div>
   </footer>
 </div>
+<div class="sk-tooltip" id="skTooltip" role="tooltip"></div>
 
 <script>
   const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
@@ -861,6 +870,36 @@
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') postNative('closePopover');
   });
+
+  (function initPopTooltips() {
+    const tip = document.getElementById('skTooltip');
+    if (!tip) return;
+    let cur = null, tmr = null;
+    const hide = () => { clearTimeout(tmr); tmr = null; cur = null; tip.classList.remove('show'); };
+    const place = (el, txt) => {
+      tip.textContent = txt;
+      tip.style.left = '-9999px'; tip.style.top = '-9999px';
+      tip.classList.add('show');
+      const r = el.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight, vw = innerWidth, vh = innerHeight, pad = 8, gap = 6;
+      let left = Math.max(pad, Math.min(vw - w - pad, r.left + (r.width - w) / 2));
+      let top = (r.bottom + gap + h + pad > vh || r.top > vh * 0.65) ? (r.top - h - gap) : (r.bottom + gap);
+      top = Math.max(pad, Math.min(vh - h - pad, top));
+      tip.style.left = `${Math.round(left)}px`; tip.style.top = `${Math.round(top)}px`;
+    };
+    document.addEventListener('pointerover', e => {
+      const el = e.target && e.target.closest ? e.target.closest('[title], [data-sk-tip]') : null;
+      if (!el) { hide(); return; }
+      const raw = el.getAttribute('title');
+      if (raw) { el.dataset.skTip = raw; el.removeAttribute('title'); }
+      const txt = (el.dataset.skTip || '').trim();
+      if (!txt) { hide(); return; }
+      clearTimeout(tmr); cur = el;
+      tmr = setTimeout(() => { if (cur === el && document.contains(el)) place(el, txt); }, 240);
+    });
+    document.addEventListener('pointerout', e => { if (cur && (!e.relatedTarget || !cur.contains(e.relatedTarget))) hide(); });
+    document.addEventListener('pointerdown', hide, true);
+    window.addEventListener('scroll', hide, true);
+  })();
 
   load(false);
   setInterval(() => { if (!document.hidden) load(false); }, 5000);

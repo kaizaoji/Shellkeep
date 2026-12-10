@@ -4727,6 +4727,41 @@
       margin-top: 14px;
     }
 
+    /* 全局智能边界防溢出提示气泡（替代原生 title，绝不超出软件窗口四边） */
+    .sk-tooltip {
+      position: fixed;
+      z-index: 9999;
+      pointer-events: none;
+      max-width: 268px;
+      padding: 6px 10px;
+      border-radius: 9px;
+      background: rgba(23, 25, 31, 0.92);
+      color: #f8fafc;
+      font-size: 11.5px;
+      font-weight: 500;
+      line-height: 1.4;
+      letter-spacing: 0.01em;
+      box-shadow: 0 8px 22px rgba(15, 23, 42, 0.24), 0 0 0 1px rgba(255, 255, 255, 0.12) inset;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      white-space: normal;
+      word-break: break-word;
+      opacity: 0;
+      transform: translateY(3px);
+      transition: opacity 0.14s ease, transform 0.14s ease;
+    }
+
+    .sk-tooltip.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    html[data-theme="dark"] .sk-tooltip {
+      background: rgba(15, 23, 42, 0.95);
+      color: #f1f5f9;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(148, 163, 184, 0.24) inset;
+    }
+
     /* Toast */
     .toast {
       position: fixed;
@@ -6229,6 +6264,7 @@
 
   <!-- Toast -->
   <div class="toast" id="toast"></div>
+  <div class="sk-tooltip" id="skTooltip" role="tooltip"></div>
 
   <script>
     // ========= 0. 鉴权初始化（读取 #token=... 存入 sessionStorage/localStorage 并保留地址栏 hash） =========
@@ -8571,7 +8607,7 @@
         const url = wa.local_url || `http://127.0.0.1:${port}/`;
         openWebBtn.style.display = wa.mode === "off" ? "none" : "";
         openWebBtn.href = url;
-        openWebBtn.title = `在默认浏览器中打开 Web 控制台：http://127.0.0.1:${port}`;
+        openWebBtn.title = `在浏览器打开 Web 控制台 (:${port})`;
         const lbl = document.getElementById("footerOpenWebLabel");
         if (lbl) lbl.textContent = `网页端 · :${port}`;
       }
@@ -9074,6 +9110,94 @@
       }
       patchConfig({ default_preset_id: preset.id }, `默认恢复命令已设为「${preset.name}」`);
     }
+
+    // ========= 全局智能防溢出 Tooltip（统一接管所有 title，四边严格约束在软件窗口内） =========
+    (function initSmartTooltips() {
+      const tipEl = document.getElementById("skTooltip");
+      if (!tipEl) return;
+      let activeTarget = null;
+      let showTimer = null;
+
+      function hideTip() {
+        clearTimeout(showTimer);
+        showTimer = null;
+        activeTarget = null;
+        tipEl.classList.remove("show");
+      }
+
+      function positionTip(el, text) {
+        tipEl.textContent = text;
+        tipEl.style.left = "-9999px";
+        tipEl.style.top = "-9999px";
+        tipEl.classList.add("show");
+        const rect = el.getBoundingClientRect();
+        const tipW = tipEl.offsetWidth;
+        const tipH = tipEl.offsetHeight;
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const pad = 10;
+        const gap = 8;
+
+        // 水平居中并严格限制在窗口左右边界内
+        let left = rect.left + (rect.width - tipW) / 2;
+        left = Math.max(pad, Math.min(vw - tipW - pad, left));
+
+        // 下半屏（含底栏）优先显示在元素上方，上半屏优先显示在下方；若空间不足自动翻转并二次裁切
+        const preferAbove = rect.bottom + gap + tipH + pad > vh || rect.top > vh * 0.65;
+        let top = preferAbove ? (rect.top - tipH - gap) : (rect.bottom + gap);
+        if (top < pad) {
+          top = rect.bottom + gap;
+        }
+        if (top + tipH + pad > vh) {
+          top = Math.max(pad, rect.top - tipH - gap);
+        }
+        top = Math.max(pad, Math.min(vh - tipH - pad, top));
+
+        tipEl.style.left = `${Math.round(left)}px`;
+        tipEl.style.top = `${Math.round(top)}px`;
+      }
+
+      document.addEventListener("pointerover", (e) => {
+        const el = e.target && e.target.closest ? e.target.closest("[title], [data-sk-tip]") : null;
+        if (!el) {
+          hideTip();
+          return;
+        }
+        const rawTitle = el.getAttribute("title");
+        if (rawTitle) {
+          el.dataset.skTip = rawTitle;
+          el.removeAttribute("title");
+        }
+        const text = (el.dataset.skTip || "").trim();
+        if (!text) {
+          hideTip();
+          return;
+        }
+        if (activeTarget === el && tipEl.classList.contains("show")) {
+          if (tipEl.textContent !== text) positionTip(el, text);
+          return;
+        }
+        clearTimeout(showTimer);
+        activeTarget = el;
+        showTimer = setTimeout(() => {
+          if (activeTarget === el && document.contains(el)) {
+            positionTip(el, text);
+          }
+        }, 240);
+      });
+
+      document.addEventListener("pointerout", (e) => {
+        if (!activeTarget) return;
+        const rel = e.relatedTarget;
+        if (!rel || !activeTarget.contains(rel)) {
+          hideTip();
+        }
+      });
+
+      document.addEventListener("pointerdown", hideTip, true);
+      window.addEventListener("scroll", hideTip, true);
+      window.addEventListener("blur", hideTip);
+    })();
 
     // ========= 15. 弹窗与交互事件绑定 =========
     function toggleWindowExpandedView() {
