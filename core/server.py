@@ -2590,11 +2590,12 @@ class AgyKeepStateService:
                 except OSError as exc:
                     return 500, {"ok": False, "error": f"向官方 agy 提交授权码失败：{exc}"}
 
-            # 轮询官方 Keychain 等待 agy 完成 OAuth 令牌换取（最长 15 秒）
+            # 轮询官方登录态（antigravity-oauth-token / Keychain）等待 agy 完成 OAuth 令牌换取（最长 15 秒）
+            from .providers.native import _read_live_credential
             deadline = time.time() + 15.0
             got_secret = False
             while time.time() < deadline:
-                kc_ok, kc_val = _read_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+                kc_ok, kc_val = _read_live_credential("agy")
                 if kc_ok and kc_val:
                     got_secret = True
                     break

@@ -30,6 +30,7 @@ from .base import AccountProvider
 
 AGY_KEYCHAIN_SERVICE = "gemini"
 AGY_KEYCHAIN_ACCOUNT = "antigravity"
+AGY_OAUTH_TOKEN_FILE = Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
 CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
 CODEX_AUTH_FILE = Path.home() / ".codex" / "auth.json"
 SLOT_KEYCHAIN_PREFIX = "agy-keep.slot."
@@ -180,11 +181,57 @@ def _read_keychain_secret(service: str, account: str = "") -> tuple[bool, str]:
     return True, proc.stdout.rstrip("\r\n")
 
 
+def _atomic_write_secret_file(path: Path, content: str) -> tuple[bool, str]:
+    tmp_path: str | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(path.parent, 0o700)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            os.chmod(tmp_path, 0o600)
+            tf.write(content)
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+        tmp_path = None
+        return True, "ok"
+    except OSError as exc:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return False, f"写入 {path.name} 失败：{exc}"
+
+
 def _read_live_credential(agent: str = "agy") -> tuple[bool, str]:
-    """按 CLI 类型读取当前官方登录态（仅存内存）：agy/claude 读 Keychain，codex 读 ~/.codex/auth.json。"""
+    """按 CLI 类型读取当前官方登录态（仅存内存）：
+    - agy 同时打包 ~/.gemini/antigravity-cli/antigravity-oauth-token 与 macOS Keychain(gemini/antigravity)
+    - claude 读 Keychain，codex 读 ~/.codex/auth.json。
+    """
     ag = normalize_agent_id(agent)
     if ag == "agy":
-        return _read_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+        oauth_raw = ""
+        try:
+            if AGY_OAUTH_TOKEN_FILE.is_file():
+                oauth_raw = AGY_OAUTH_TOKEN_FILE.read_text(encoding="utf-8").strip()
+        except OSError:
+            oauth_raw = ""
+        kc_ok, kc_val = _read_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+        kc_raw = kc_val if (kc_ok and kc_val) else ""
+        if not oauth_raw and not kc_raw:
+            return False, "未找到 AGY OAuth 凭据（antigravity-oauth-token 与 Keychain 均为空）"
+        bundle = json.dumps(
+            {"__sk_agy_bundle_v1__": True, "oauth_file": oauth_raw, "keychain": kc_raw},
+            ensure_ascii=False,
+        )
+        return True, bundle
     if ag == "claude":
         ok, val = _read_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, "")
         return ok, val
@@ -204,37 +251,35 @@ def _write_live_credential(agent: str, secret_value: str) -> tuple[bool, str]:
     """按 CLI 类型将槽位凭据写回官方激活位置（0600 原子写入或 macOS Keychain）。"""
     ag = normalize_agent_id(agent)
     if ag == "agy":
+        try:
+            parsed = json.loads(secret_value)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("__sk_agy_bundle_v1__"):
+            oauth_raw = str(parsed.get("oauth_file") or "")
+            kc_raw = str(parsed.get("keychain") or "")
+            if oauth_raw:
+                f_ok, f_err = _atomic_write_secret_file(AGY_OAUTH_TOKEN_FILE, oauth_raw)
+                if not f_ok:
+                    return False, f_err
+            elif AGY_OAUTH_TOKEN_FILE.exists():
+                try:
+                    AGY_OAUTH_TOKEN_FILE.unlink()
+                except OSError:
+                    pass
+            if kc_raw:
+                k_ok, k_err = _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, kc_raw)
+                if not k_ok and not oauth_raw:
+                    return False, k_err
+            else:
+                _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+            return True, "ok"
         return _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, secret_value)
     if ag == "claude":
         acct = getpass.getuser() or "claude"
         return _write_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, acct, secret_value)
     if ag == "codex":
-        tmp_path: str | None = None
-        try:
-            CODEX_AUTH_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.chmod(CODEX_AUTH_FILE.parent, 0o700)
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=str(CODEX_AUTH_FILE.parent),
-                prefix=".auth.",
-                suffix=".tmp",
-                delete=False,
-            ) as tf:
-                tmp_path = tf.name
-                os.chmod(tmp_path, 0o600)
-                tf.write(secret_value)
-            os.replace(tmp_path, CODEX_AUTH_FILE)
-            os.chmod(CODEX_AUTH_FILE, 0o600)
-            tmp_path = None
-            return True, "ok"
-        except OSError as exc:
-            if tmp_path:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-            return False, f"写入 ~/.codex/auth.json 失败：{exc}"
+        return _atomic_write_secret_file(CODEX_AUTH_FILE, secret_value)
     return False, f"不支持的 CLI 类型：{agent}"
 
 
@@ -577,6 +622,11 @@ class NativeProvider(AccountProvider):
                     return False, f"暂存当前 {ag.upper()} 账号凭据失败，已中止操作以保护原账号：{w_err}"
         if ag == "agy":
             _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+            try:
+                if AGY_OAUTH_TOKEN_FILE.exists():
+                    AGY_OAUTH_TOKEN_FILE.unlink()
+            except OSError:
+                pass
         elif ag == "claude":
             _delete_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, getpass.getuser() or "claude")
             _delete_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, "")
