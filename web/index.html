@@ -5588,7 +5588,7 @@
           <span class="brand-mark-tile about-hero-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
           <div class="about-hero-title-row">
             <span class="about-hero-title" id="aboutPageAppName">ShellKeep</span>
-            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.5</span></span>
+            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.6</span></span>
           </div>
           <div class="about-hero-sub">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
           <div class="about-hero-actions">
@@ -8063,7 +8063,10 @@
         infoBox.innerHTML = `当前运行于 <strong>${escapeHtml(state.provider.display_name)}</strong>。如需多账号一键直切，请先安装 Magpie 并重启 <code>agy-keep ui</code>。`;
       }
 
-      // 独立模式按当前 CLI 自适应展示：AGY 支持官方浏览器 OAuth；Codex / Claude 突出「录入当前已登录号」
+      // 按当前平台真实能力自适应展示：
+      // - AGY / Codex / Claude Code：支持真实官方浏览器 OAuth 登录并自动暂存/还原原账号
+      // - GitHub Copilot：不支持本地独立 OAuth，明确引导使用「Magpie 联动授权」
+      // - Kimi / DeepSeek：仅支持 API Key 入槽
       const stTitle = document.getElementById("standaloneFormTitle");
       const stEmailLabel = document.getElementById("standaloneEmailLabel");
       const stEmailInput = document.getElementById("standaloneEmailInput");
@@ -8072,31 +8075,47 @@
       const stCurBtn = document.getElementById("saveCurrentStandaloneBtn");
       const stHint = document.getElementById("standaloneStatusHint");
       const isAgy = ag === "agy";
+      const isCodex = ag === "codex";
+      const isClaude = ag === "claude";
+      const isCopilot = ag === "copilot";
       const isApiKeyBrand = ag === "kimi" || ag === "deepseek";
+      const supportsBrowserOauth = isAgy || isCodex || isClaude;
       const stApiKeyWrap = document.getElementById("standaloneApiKeyWrap");
       if (stApiKeyWrap) stApiKeyWrap.style.display = isApiKeyBrand ? "flex" : "none";
-      if (stTitle) stTitle.textContent = isAgy ? "官方浏览器 OAuth 登录" : (isApiKeyBrand ? `${agLabel} API Key 安全入槽` : `${agLabel} 本地登录态入槽`);
-      if (stEmailLabel) stEmailLabel.textContent = isAgy ? "要添加的 Google 邮箱" : `要登记的 ${agLabel} 账号邮箱/标识`;
-      if (stEmailInput) stEmailInput.placeholder = isAgy
-        ? "如 pro2@gmail.com"
-        : (ag === "codex" ? "如 work@openai.com" : (ag === "claude" ? "如 dev@anthropic.com" : (ag === "copilot" ? "如 octocat@github.com" : `如 work@${ag}`)));
+      if (stTitle) {
+        stTitle.textContent = isCopilot
+          ? "GitHub Copilot 暂不支持本地独立登录"
+          : (supportsBrowserOauth ? `${agLabel} 官方浏览器 OAuth 登录` : `${agLabel} API Key 安全入槽（不支持浏览器 OAuth）`);
+      }
+      if (stEmailLabel) {
+        stEmailLabel.textContent = isAgy
+          ? "要添加的 Google 邮箱"
+          : (isCodex ? "要添加的 OpenAI / ChatGPT 邮箱" : (isClaude ? "要添加的 Anthropic / Claude 邮箱" : `要登记的 ${agLabel} 账号标识`));
+      }
+      if (stEmailInput) {
+        stEmailInput.disabled = isCopilot;
+        stEmailInput.placeholder = isAgy
+          ? "如 pro2@gmail.com"
+          : (isCodex ? "如 work@openai.com" : (isClaude ? "如 dev@anthropic.com" : (isCopilot ? "不支持本地入槽，请使用 Magpie 联动授权" : `如 work@${ag}`)));
+      }
       if (stTierWrap) stTierWrap.style.display = isAgy ? "flex" : "none";
-      if (stOauthBtn) stOauthBtn.style.display = isAgy ? "inline-flex" : "none";
+      if (stOauthBtn) stOauthBtn.style.display = supportsBrowserOauth ? "inline-flex" : "none";
       if (stCurBtn) {
-        stCurBtn.classList.toggle("primary", !isAgy);
-        stCurBtn.classList.toggle("neutral", isAgy);
+        stCurBtn.style.display = isCopilot ? "none" : "inline-flex";
+        stCurBtn.classList.toggle("primary", isApiKeyBrand);
+        stCurBtn.classList.toggle("neutral", !isApiKeyBrand);
         stCurBtn.textContent = isApiKeyBrand ? `保存 ${agLabel} 槽位` : "录入当前已登录号";
       }
       if (stHint && !standaloneLoginInProgress) {
         stHint.textContent = isAgy
-          ? "点击右侧按钮将自动暂存原号并直接拉起浏览器 Google OAuth（运行中终端无需退出），授权后粘贴授权码即可保存。"
-          : (isApiKeyBrand
-              ? `输入账号标识和 ${agLabel} API Key 后点击「保存 ${agLabel} 槽位」，密钥仅加密写入本机 macOS Keychain，支持一键切换。`
-              : (ag === "codex"
-                  ? "先在终端通过官方 codex login 登录目标账号，再输入邮箱并点击「录入当前已登录号」，将自动镜像 ~/.codex/auth.json 至本机 Keychain 槽位。"
-                  : (ag === "copilot"
-                      ? "推荐在上方 Magpie 标签页执行 magpie accounts add copilot 授权 GitHub Copilot 账号。"
-                      : "先在终端通过官方 claude /login 登录目标账号，再输入邮箱并点击「录入当前已登录号」，将自动镜像 Claude Code Keychain 凭据至独立槽位。")));
+          ? "点击右侧按钮将自动暂存原号并拉起官方 agy 浏览器 Google OAuth（运行中终端无需退出），授权后粘贴授权码即可保存。"
+          : (isCodex
+              ? "点击右侧按钮将自动暂存原 ~/.codex/auth.json 并拉起官方 codex login 浏览器授权，完成后点击保存并自动还原原号。"
+              : (isClaude
+                  ? "点击右侧按钮将自动暂存原 Claude Keychain 并拉起官方 claude auth login 浏览器授权，完成后点击保存并自动还原原号。"
+                  : (isCopilot
+                      ? "GitHub Copilot 不支持本地独立 OAuth 入槽。请切换到上方「Magpie 联动授权」标签页执行 magpie accounts add copilot。"
+                      : `${agLabel} 不支持浏览器 OAuth，仅支持 API Key 认证：输入标识和 API Key 后保存至本机 macOS Keychain。`)));
       }
     }
 
@@ -9559,6 +9578,8 @@
     });
 
     let standaloneLoginInProgress = false;
+    let standaloneLoginNeedsCode = true;
+    let standaloneLoginAgent = "agy";
     let standaloneOauthUrl = "";
     const cancelNativeLoginBtn = document.getElementById("cancelNativeLoginBtn");
     const saveCurrentStandaloneBtn = document.getElementById("saveCurrentStandaloneBtn");
@@ -9566,6 +9587,7 @@
     const submitAuthCodeBtn = document.getElementById("submitAuthCodeBtn");
     const standaloneIdleActionRow = document.getElementById("standaloneIdleActionRow");
     const standaloneOauthLiveBox = document.getElementById("standaloneOauthLiveBox");
+    const standaloneOauthUrlRow = document.getElementById("standaloneOauthUrlRow");
     const standaloneOauthUrlInput = document.getElementById("standaloneOauthUrlInput");
     const copyOauthUrlBtn = document.getElementById("copyOauthUrlBtn");
     const reopenOauthUrlBtn = document.getElementById("reopenOauthUrlBtn");
@@ -9573,22 +9595,29 @@
     const standaloneAuthCodeInput = document.getElementById("standaloneAuthCodeInput");
 
     function syncStandaloneFormUI() {
-      if (saveCurrentStandaloneBtn) saveCurrentStandaloneBtn.style.display = standaloneLoginInProgress ? "none" : "inline-flex";
+      const curAg = state.addModalAgent || state.activeAgent || "agy";
+      if (saveCurrentStandaloneBtn) {
+        saveCurrentStandaloneBtn.style.display = (standaloneLoginInProgress || curAg === "copilot") ? "none" : "inline-flex";
+      }
       if (standaloneIdleActionRow) standaloneIdleActionRow.style.display = standaloneLoginInProgress ? "none" : "flex";
       if (standaloneOauthLiveBox) standaloneOauthLiveBox.style.display = standaloneLoginInProgress ? "flex" : "none";
       if (standalonePrivacyBanner) standalonePrivacyBanner.style.display = standaloneLoginInProgress ? "none" : "flex";
+      if (standaloneOauthUrlRow) {
+        standaloneOauthUrlRow.style.display = (standaloneOauthUrl || standaloneLoginNeedsCode) ? "flex" : "none";
+      }
       if (standaloneOauthUrlInput) {
         standaloneOauthUrlInput.value = standaloneOauthUrl || "";
       }
       if (standaloneAuthCodeInput) {
-        if (standaloneLoginInProgress) {
+        standaloneAuthCodeInput.style.display = standaloneLoginNeedsCode ? "block" : "none";
+        if (standaloneLoginInProgress && standaloneLoginNeedsCode) {
           setTimeout(() => standaloneAuthCodeInput.focus(), 60);
-        } else {
+        } else if (!standaloneLoginInProgress) {
           standaloneAuthCodeInput.value = "";
         }
       }
       if (submitAuthCodeBtn) {
-        submitAuthCodeBtn.textContent = "完成登录";
+        submitAuthCodeBtn.textContent = standaloneLoginNeedsCode ? "完成登录" : "已完成浏览器登录，保存槽位";
       }
     }
 
@@ -9709,8 +9738,9 @@
       cancelNativeLoginBtn.addEventListener("click", async () => {
         cancelNativeLoginBtn.disabled = true;
         try {
-          const res = await apiFetch("/api/accounts/standalone/cancel-login", "POST", {});
+          const res = await apiFetch("/api/accounts/standalone/cancel-login", "POST", { agent: standaloneLoginAgent });
           standaloneLoginInProgress = false;
+          standaloneLoginNeedsCode = true;
           standaloneOauthUrl = "";
           syncStandaloneFormUI();
           showToast(res.message || "已取消并还原原账号");
@@ -9727,43 +9757,45 @@
     if (standaloneAddForm) {
       standaloneAddForm.addEventListener("submit", async e => {
         e.preventDefault();
+        const curAg = standaloneLoginInProgress ? standaloneLoginAgent : (state.addModalAgent || state.activeAgent || "agy");
         const email = document.getElementById("standaloneEmailInput").value.trim();
         const alias = document.getElementById("standaloneAliasInput").value.trim();
         if (!email) {
-          showToast("请输入要添加的 Google 邮箱");
+          showToast("请输入要添加的账号邮箱或标识名");
           return;
         }
         saveStandaloneSlotBtn.disabled = true;
         if (submitAuthCodeBtn) submitAuthCodeBtn.disabled = true;
         try {
           if (!standaloneLoginInProgress) {
-            // 第一步：暂存原号 -> 清空登录态 -> 拉起官方 agy 获取 OAuth 链接并自动打开浏览器（运行中终端零中断）
-            saveStandaloneSlotBtn.innerHTML = `${icon("refresh", "xs")}<span>正在获取登录链接...</span>`;
-            const res = await apiFetch("/api/accounts/standalone/begin-login", "POST", {});
+            saveStandaloneSlotBtn.innerHTML = `${icon("refresh", "xs")}<span>正在拉起官方浏览器登录...</span>`;
+            const res = await apiFetch("/api/accounts/standalone/begin-login", "POST", { agent: curAg, user: email });
+            standaloneLoginAgent = curAg;
+            standaloneLoginNeedsCode = res.needs_code !== false;
             standaloneOauthUrl = res.oauth_url || "";
             standaloneLoginInProgress = true;
             syncStandaloneFormUI();
-            showToast(res.message || "已打开登录页，请将页面显示的授权码粘贴到下方");
+            showToast(res.message || "已打开官方浏览器登录页");
             await fetchStatus(false, true);
           } else {
-            // 第二步：提交浏览器返回的授权码，由官方 agy 完成 OAuth 换取并写入 Keychain 槽位，随后无损还原原账号
-            const authCode = standaloneAuthCodeInput ? standaloneAuthCodeInput.value.trim() : "";
-            if (!authCode) {
+            const authCode = standaloneLoginNeedsCode && standaloneAuthCodeInput ? standaloneAuthCodeInput.value.trim() : "";
+            if (standaloneLoginNeedsCode && !authCode) {
               showToast("请先粘贴浏览器授权页返回的授权码");
               if (standaloneAuthCodeInput) standaloneAuthCodeInput.focus();
               return;
             }
-            if (submitAuthCodeBtn) submitAuthCodeBtn.textContent = "验证中...";
+            if (submitAuthCodeBtn) submitAuthCodeBtn.textContent = "验证并保存中...";
             const res = await apiFetch("/api/accounts/standalone/save", "POST", {
               user: email,
               alias,
               tier: standaloneTier,
-              agent: state.activeAgent || "agy",
+              agent: standaloneLoginAgent,
               auth_code: authCode,
               capture_keychain: true,
               resume_terminals: false
             });
             standaloneLoginInProgress = false;
+            standaloneLoginNeedsCode = true;
             standaloneOauthUrl = "";
             syncStandaloneFormUI();
             document.getElementById("standaloneEmailInput").value = "";

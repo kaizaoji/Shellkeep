@@ -2629,26 +2629,41 @@ class AgyKeepStateService:
         self._add_log("account", "ok", f"添加独立账号槽位 {user}", msg)
         return 200, {"ok": True, "message": msg, "slot": slot}
 
-    def begin_standalone_login(self) -> tuple[int, dict[str, Any]]:
-        """添加新账号无需退出或暂停正在运行的 agy 终端：
-        安全暂存原号 -> 清空当前 Keychain -> 在后台 PTY 运行官方 agy 并自动选择「1. Google OAuth」直接拉起浏览器授权。
+    def begin_standalone_login(self, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        """零中断拉起官方浏览器 OAuth 登录（支持 AGY / Codex / Claude Code）：
+        安全暂存原账号凭据 → 清空激活位 → 后台 PTY 启动官方登录命令拉起浏览器 → 完成后保存槽位并还原原账号。
         """
+        req_body = body if isinstance(body, dict) else {}
+        ag = normalize_agent_id(req_body.get("agent") or "agy")
+        email_hint = str(req_body.get("user") or "").strip()
+        if ag == "copilot":
+            return 400, {"ok": False, "error": "GitHub Copilot 暂不支持本地独立浏览器入槽，请切换到「Magpie 联动授权」执行 magpie accounts add copilot。"}
+        if ag in ("kimi", "deepseek"):
+            return 400, {"ok": False, "error": f"{ag.upper()} 仅支持 API Key 认证，请切换到「API Key / Token」标签页添加。"}
+
         self._cleanup_login_proc()
-        ok, msg = NativeProvider().begin_add_new_account()
+        ok, msg = NativeProvider().begin_add_new_account(agent=ag)
         if not ok:
             return 500, {"ok": False, "error": msg}
 
         master_fd: int | None = None
         slave_fd: int | None = None
         try:
-            agy_bin = engine.resolve_agy_binary()
+            adapter = get_adapter(ag)
+            cli_bin = adapter.resolve_binary()
+            if ag == "agy":
+                cmd = [cli_bin, "login", "--no-browser"]
+            elif ag == "codex":
+                cmd = [cli_bin, "login"]
+            else:
+                cmd = [cli_bin, "auth", "login"]
+                if email_hint and "@" in email_hint:
+                    cmd.extend(["--email", email_hint])
             master_fd, slave_fd = pty.openpty()
-            # 1024 列宽防止官方 agy 输出的 Google OAuth URL 折行截断
+            # 1024 列宽防止官方 CLI 输出的 OAuth URL 折行截断
             fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 1024, 0, 0))
-            # 使用官方 `agy login --no-browser` 子命令直接输出 Google OAuth 链接并等待粘贴授权码，
-            # 避免裸启交互式 agy 时被新版本启动提示或工作区信任菜单阻塞
             proc = subprocess.Popen(
-                [agy_bin, "login", "--no-browser"],
+                cmd,
                 stdin=slave_fd,
                 stdout=slave_fd,
                 stderr=slave_fd,
@@ -2665,8 +2680,8 @@ class AgyKeepStateService:
                     os.close(master_fd)
                 except OSError:
                     pass
-            NativeProvider().cancel_add_new_account()
-            return 500, {"ok": False, "error": f"启动官方 agy 失败：{exc}"}
+            NativeProvider().cancel_add_new_account(agent=ag)
+            return 500, {"ok": False, "error": f"启动官方 {ag.upper()} 登录失败：{exc}"}
         os.close(slave_fd)
 
         browser_ready = threading.Event()
@@ -2677,6 +2692,12 @@ class AgyKeepStateService:
             session_seq = self._login_session_seq
             self._login_proc = proc
             self._login_master_fd = master_fd
+
+        url_re = (
+            re.compile(r"(https://accounts\.google\.com/o/oauth2/[^\s\r\n\"'<>]+)")
+            if ag == "agy"
+            else re.compile(r"(https://(?:auth\.openai\.com|claude\.ai|console\.anthropic\.com)[^\s\r\n\"'<>]+)")
+        )
 
         def _pty_oauth_worker() -> None:
             buf = b""
@@ -2700,15 +2721,15 @@ class AgyKeepStateService:
                         break
                     buf = (buf + chunk)[-32768:]
                     txt = ansi_re.sub("", buf.decode("utf-8", errors="ignore"))
-                    if not sent_enter and any(k in txt for k in ("Google OAuth", "Sign in with Google", "Login with Google")):
+                    if ag == "agy" and not sent_enter and any(k in txt for k in ("Google OAuth", "Sign in with Google", "Login with Google")):
                         time.sleep(0.25)
                         try:
                             os.write(master_fd, b"\r")
                             sent_enter = True
                         except OSError:
                             break
-                    if not oauth_url_box[0] and "accounts.google.com/o/oauth2/" in txt:
-                        m = re.search(r"(https://accounts\.google\.com/o/oauth2/[^\s\r\n\"'<>]+)", txt)
+                    if not oauth_url_box[0]:
+                        m = url_re.search(txt)
                         if m:
                             oauth_url_box[0] = m.group(1).strip()
                             browser_ready.set()
@@ -2718,48 +2739,65 @@ class AgyKeepStateService:
                     still_mine = self._login_session_seq == session_seq and self._login_proc is proc
                 if still_mine:
                     self._cleanup_login_proc()
-                    NativeProvider().cancel_add_new_account()
+                    NativeProvider().cancel_add_new_account(agent=ag)
 
         threading.Thread(target=_pty_oauth_worker, daemon=True).start()
-        launched = browser_ready.wait(timeout=14.0)
+        wait_sec = 14.0 if ag == "agy" else 5.0
+        browser_ready.wait(timeout=wait_sec)
         oauth_url = oauth_url_box[0]
-        if oauth_url:
-            try:
-                if sys.platform == "darwin":
-                    subprocess.Popen(["open", oauth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                else:
-                    webbrowser.open(oauth_url)
-            except Exception:
-                pass
+        if ag == "agy":
+            if oauth_url:
+                try:
+                    if sys.platform == "darwin":
+                        subprocess.Popen(["open", oauth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    else:
+                        webbrowser.open(oauth_url)
+                except Exception:
+                    pass
+            else:
+                self._cleanup_login_proc()
+                NativeProvider().cancel_add_new_account(agent=ag)
+                self._add_log("account", "warn", "未能获取 Google OAuth 登录链接", "agy login 启动超时，已自动还原原账号")
+                return 504, {
+                    "ok": False,
+                    "launched": False,
+                    "oauth_url": "",
+                    "error": "未能自动捕获官方 Google OAuth 登录链接。已自动还原原账号；请在终端执行 agy login 或使用「Magpie 联动授权」添加。",
+                }
         else:
-            self._cleanup_login_proc()
-            NativeProvider().cancel_add_new_account()
-            self._add_log("account", "warn", "未能获取 Google OAuth 登录链接", "agy 启动超时或未输出 OAuth URL，已自动还原原账号")
-            return 504, {
-                "ok": False,
-                "launched": False,
-                "oauth_url": "",
-                "error": "未能自动捕获官方 Google OAuth 登录链接（可能被 AGY 首次启动提示阻塞）。已自动还原原账号；请在终端执行 agy auth login 或使用「Magpie 联动授权」添加。",
-            }
+            # codex login / claude auth login 会由官方 CLI 自动拉起浏览器并走本地回调；若同时抓到 URL 也透传给前端备用
+            if proc.poll() is not None and proc.returncode != 0:
+                self._cleanup_login_proc()
+                NativeProvider().cancel_add_new_account(agent=ag)
+                return 500, {"ok": False, "error": f"官方 {ag.upper()} 登录命令异常退出（退出码 {proc.returncode}），已还原原账号。"}
+
         self._add_log(
             "account",
             "ok",
-            "开始添加独立新账号（零中断）",
-            "已暂存原账号并拉起浏览器 Google OAuth，等待粘贴授权码",
+            f"开始添加 {ag.upper()} 独立新账号（零中断）",
+            f"已暂存原 {ag.upper()} 账号并拉起官方浏览器授权",
         )
         return 200, {
             "ok": True,
+            "agent": ag,
             "launched": True,
+            "needs_code": ag == "agy",
             "oauth_url": oauth_url,
-            "message": "已打开登录页，请将页面显示的授权码粘贴到下方（若浏览器未弹出，可复制链接手动打开）。",
+            "message": (
+                "已打开登录页，请将页面显示的授权码粘贴到下方（若浏览器未弹出，可复制链接手动打开）。"
+                if ag == "agy"
+                else f"已拉起官方 {ag.upper()} 浏览器登录页，请在浏览器中完成授权后点击下方「已完成浏览器登录，保存槽位」。"
+            ),
         }
 
-    def cancel_standalone_login(self) -> tuple[int, dict[str, Any]]:
+    def cancel_standalone_login(self, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         """取消添加新账号：终止临时 OAuth 进程并无损还原原账号凭据。"""
+        req_body = body if isinstance(body, dict) else {}
+        ag = normalize_agent_id(req_body.get("agent") or "agy")
         self._cleanup_login_proc()
-        ok, msg = NativeProvider().cancel_add_new_account()
-        self._refresh_accounts_after_local_change()
-        self._add_log("account", "info", "取消添加独立新账号", msg)
+        ok, msg = NativeProvider().cancel_add_new_account(agent=ag)
+        self._refresh_accounts_after_local_change(ag)
+        self._add_log("account", "info", f"取消添加 {ag.upper()} 独立新账号", msg)
         return (200 if ok else 500), {"ok": ok, "message": msg}
 
     def start_staggered_refresh(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -2901,8 +2939,16 @@ class AgyKeepStateService:
         prev_at = self._quota_refresh_at.get(key)
         self._quota_refresh_at[key] = now
         t0 = time.time()
-        # 若为本地独立槽位（不在 Magpie 中），走 NativeProvider 重读本机官方 `agy usage` 实时额度
+        # 若为本地独立槽位（不在 Magpie 中），仅当该槽位正是当前活跃账号时才读官方 usage，绝不拿别的活跃号数据串写
         if user in standalone_known and user not in magpie_known:
+            active_map = cfg.get("standalone_active_users") or {}
+            active_sa = str(active_map.get(ag) or "") if isinstance(active_map, dict) else ""
+            if active_sa != user:
+                self._quota_refresh_at.pop(key, None)
+                return 400, {
+                    "ok": False,
+                    "error": f"本地独立槽位 {user} 当前未激活，无法直接读取其额度（避免与当前活跃号串数据）；切入该账号后将自动更新。",
+                }
             try:
                 NativeProvider().list_accounts(ag)
                 ok, msg = True, f"已刷新本地独立账号 {user} 的实时额度"
@@ -3209,11 +3255,11 @@ def create_http_server(
                 self._send_json(code, res)
                 return
             if path == "/api/accounts/standalone/begin-login":
-                code, res = service.begin_standalone_login()
+                code, res = service.begin_standalone_login(body)
                 self._send_json(code, res)
                 return
             if path == "/api/accounts/standalone/cancel-login":
-                code, res = service.cancel_standalone_login()
+                code, res = service.cancel_standalone_login(body)
                 self._send_json(code, res)
                 return
             if path == "/api/accounts/refresh-quota":

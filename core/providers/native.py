@@ -463,11 +463,20 @@ class NativeProvider(AccountProvider):
         detected_tier = detect_current_account_tier() if (capture_keychain and ag == "agy") else ""
         final_tier = detected_tier or ("" if tier in ("", "auto") else tier.strip()[:40])
         # 若存在暂存原账号（零中断后台添加新号），保存完槽位后将还原原账号，绝不能把新号误标成「当前活跃账号」
+        stash_svc = STASH_KEYCHAIN_SERVICE if ag == "agy" else f"{STASH_KEYCHAIN_SERVICE}.{ag}"
         has_stashed_original = False
         stashed_secret = ""
-        if ag == "agy":
-            ok_stash, stashed_secret = _read_keychain_secret(STASH_KEYCHAIN_SERVICE, STASH_KEYCHAIN_ACCOUNT)
+        if ag in ("agy", "codex", "claude"):
+            ok_stash, stashed_secret = _read_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
             has_stashed_original = bool(ok_stash and stashed_secret)
+            if has_stashed_original and capture_keychain and not raw_api_key and cred_fp:
+                stashed_fp = hashlib.sha256(stashed_secret.encode("utf-8")).hexdigest()[:16]
+                if cred_fp == stashed_fp:
+                    return (
+                        False,
+                        f"检测到当前 {ag.upper()} 登录凭据仍与原账号相同，请先在浏览器完成新账号登录后再点保存。",
+                        {},
+                    )
 
         slot_obj_box: list[dict[str, Any]] = []
 
@@ -495,7 +504,10 @@ class NativeProvider(AccountProvider):
             else:
                 slots.append(slot_obj)
             cfg["standalone_slots"] = slots
-            if not has_stashed_original:
+            # 仅在纯独立模式且非后台暂存添加时，初始化默认活跃独立槽位；混合池下绝不抢夺 Magpie 当前账号标记
+            from .magpie import resolve_magpie_binary
+            has_magpie = bool(resolve_magpie_binary()) and ag in ("agy", "codex", "claude", "copilot")
+            if not has_stashed_original and not has_magpie:
                 active_users = cfg.setdefault("standalone_active_users", {})
                 if not active_users.get(ag):
                     active_users[ag] = email
@@ -511,9 +523,9 @@ class NativeProvider(AccountProvider):
         ui_config.update_ui_config_atomic(_commit)
 
         if has_stashed_original and stashed_secret:
-            r_ok, _ = _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, stashed_secret)
+            r_ok, _ = _write_live_credential(ag, stashed_secret)
             if r_ok:
-                _delete_keychain_secret(STASH_KEYCHAIN_SERVICE, STASH_KEYCHAIN_ACCOUNT)
+                _delete_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
         tier_note = f" · 实测套餐：{detected_tier}" if detected_tier else ""
         return (
             True,
@@ -521,28 +533,44 @@ class NativeProvider(AccountProvider):
             slot_obj_box[0] if slot_obj_box else {},
         )
 
-    def begin_add_new_account(self) -> tuple[bool, str]:
-        """暂存当前官方 Keychain 登录态并清空当前槽位，使启动官方 agy 时直接弹出浏览器 OAuth 登录页。"""
+    def begin_add_new_account(self, agent: str = "agy") -> tuple[bool, str]:
+        """暂存当前官方登录态并清空激活槽位，使启动官方 CLI 登录流程时直接弹出浏览器 OAuth 登录页（支持 agy/codex/claude）。"""
+        ag = normalize_agent_id(agent)
+        if ag not in ("agy", "codex", "claude"):
+            return False, f"{ag.upper()} 不支持本地浏览器 OAuth 登录。"
+        stash_svc = STASH_KEYCHAIN_SERVICE if ag == "agy" else f"{STASH_KEYCHAIN_SERVICE}.{ag}"
         # 若已存在未清理的 stash，保护原账号不被二次点击覆盖
-        has_stash, _ = _read_keychain_secret(STASH_KEYCHAIN_SERVICE, STASH_KEYCHAIN_ACCOUNT)
+        has_stash, _ = _read_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
         if not has_stash:
-            ok, cur_secret = _read_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+            ok, cur_secret = _read_live_credential(ag)
             if ok and cur_secret:
-                w_ok, w_err = _write_keychain_secret(STASH_KEYCHAIN_SERVICE, STASH_KEYCHAIN_ACCOUNT, cur_secret)
+                w_ok, w_err = _write_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT, cur_secret)
                 if not w_ok:
-                    return False, f"暂存当前账号凭据失败，已中止操作以保护原账号：{w_err}"
-        _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
-        return True, "已安全暂存原账号并清除当前登录态，正在拉起官方 agy 弹出浏览器登录新账号。"
+                    return False, f"暂存当前 {ag.upper()} 账号凭据失败，已中止操作以保护原账号：{w_err}"
+        if ag == "agy":
+            _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+        elif ag == "claude":
+            _delete_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, getpass.getuser() or "claude")
+            _delete_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, "")
+        elif ag == "codex":
+            try:
+                if CODEX_AUTH_FILE.exists():
+                    CODEX_AUTH_FILE.unlink()
+            except OSError:
+                pass
+        return True, f"已安全暂存原 {ag.upper()} 账号并准备拉起官方浏览器登录新账号。"
 
-    def cancel_add_new_account(self) -> tuple[bool, str]:
-        """取消添加新账号，将暂存的原账号凭据无损写回官方 Keychain。"""
-        ok, stashed = _read_keychain_secret(STASH_KEYCHAIN_SERVICE, STASH_KEYCHAIN_ACCOUNT)
+    def cancel_add_new_account(self, agent: str = "agy") -> tuple[bool, str]:
+        """取消添加新账号，将暂存的原账号凭据无损写回官方激活位置。"""
+        ag = normalize_agent_id(agent)
+        stash_svc = STASH_KEYCHAIN_SERVICE if ag == "agy" else f"{STASH_KEYCHAIN_SERVICE}.{ag}"
+        ok, stashed = _read_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
         if ok and stashed:
-            w_ok, w_err = _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, stashed)
+            w_ok, w_err = _write_live_credential(ag, stashed)
             if not w_ok:
-                return False, f"还原原账号凭据失败：{w_err}"
-            _delete_keychain_secret(STASH_KEYCHAIN_SERVICE, STASH_KEYCHAIN_ACCOUNT)
-            return True, "已取消添加，并无损还原原账号登录态。"
+                return False, f"还原原 {ag.upper()} 账号凭据失败：{w_err}"
+            _delete_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
+            return True, f"已取消添加，并无损还原原 {ag.upper()} 账号登录态。"
         return True, "已取消添加。"
 
     def delete_slot(self, user: str, agent: str = "agy") -> tuple[bool, str]:

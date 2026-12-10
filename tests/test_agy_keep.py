@@ -1338,6 +1338,86 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
             finally:
                 restore()
 
+    def test_v026_regressions_quota_recommend_and_standalone_guards(self) -> None:
+        from core.providers import magpie as magpie_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                svc = server.AgyKeepStateService(preferred_provider="magpie")
+                cfg = ui_config.load_ui_config()
+
+                # 1. 小数 0.45% 视为 0% 耗尽；且当前号仍有 Gemini 11% 时，绝不推荐 Gemini 0% 的账号
+                accs = [
+                    {
+                        "user": "cur@example.com",
+                        "active": True,
+                        "on": True,
+                        "windows": [
+                            {"name": "Gemini · 5 hours", "remaining": 80},
+                            {"name": "Gemini · 7 days", "remaining": 11},
+                            {"name": "Claude & GPT · 7 days", "remaining": 0},
+                        ],
+                    },
+                    {
+                        "user": "zero_gem@example.com",
+                        "active": False,
+                        "on": True,
+                        "windows": [
+                            {"name": "Gemini · 5 hours", "remaining": 0.458},
+                            {"name": "Gemini · 7 days", "remaining": 34},
+                            {"name": "Claude & GPT · 7 days", "remaining": 50},
+                        ],
+                    },
+                ]
+                self.assertIsNone(svc._select_recommended_account(accs, cfg, ag="agy"))
+
+                # 2. 持久化 quota_cache.json：清空内存缓存后重启仍能阻止 7 小时前旧快照回弹
+                magpie_mod._record_fresh_cards(
+                    "agy",
+                    [{
+                        "user": "stale@example.com",
+                        "readAt": "2026-12-10T22:55:00+08:00",
+                        "windows": [{"name": "Gemini · 7 days", "remaining": 0}],
+                    }],
+                )
+                with magpie_mod._FRESH_QUOTA_LOCK:
+                    magpie_mod._FRESH_QUOTA_CACHE.clear()
+                    magpie_mod._FRESH_QUOTA_LOADED_PATH = None
+                stale_item = {
+                    "user": "stale@example.com",
+                    "readAt": "2026-12-10T15:10:00+08:00",
+                    "windows": [{"name": "Gemini · 7 days", "remaining": 46}],
+                }
+                magpie_mod._merge_fresh_quota("agy", stale_item)
+                self.assertEqual(stale_item["windows"][0]["remaining"], 0)
+
+                # 3. 非活跃本地独立槽位点单号刷新必须拒绝，防止串读当前活跃账号额度
+                ui_config.update_ui_config_atomic(
+                    lambda c: c.__setitem__(
+                        "standalone_slots",
+                        [{"user": "inactive_local@example.com", "cli_agent": "agy", "has_keychain_slot": True}],
+                    )
+                )
+                dummy = DummyProvider()
+                dummy.name = "magpie"
+                dummy.refresh_quota = lambda ag, u=None: (True, "ok")  # type: ignore[attr-defined]
+                svc._resolve_provider = lambda _cfg: dummy  # type: ignore[method-assign]
+                svc._cached_accounts_by_agent = {"agy": dummy.list_accounts("agy"), "codex": [], "claude": [], "copilot": [], "kimi": [], "deepseek": []}
+                code_ref, res_ref = svc.refresh_account_quota({"user": "inactive_local@example.com", "agent": "agy"})
+                self.assertEqual(code_ref, 400)
+                self.assertIn("未激活", res_ref.get("error", ""))
+
+                # 4. Copilot / Kimi / DeepSeek 不支持本地浏览器 OAuth，必须明确拒绝而非占位
+                c_cop, r_cop = svc.begin_standalone_login({"agent": "copilot"})
+                self.assertEqual(c_cop, 400)
+                self.assertIn("Magpie", r_cop.get("error", ""))
+                c_kimi, r_kimi = svc.begin_standalone_login({"agent": "kimi"})
+                self.assertEqual(c_kimi, 400)
+                self.assertIn("API Key", r_kimi.get("error", ""))
+            finally:
+                restore()
+
 
 if __name__ == "__main__":
     unittest.main()
