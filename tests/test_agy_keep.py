@@ -56,17 +56,21 @@ class DummyProvider(AccountProvider):
     supports_direct_switch = True
     supports_multi_quota = True
 
+    def __init__(self) -> None:
+        self.active = "a@example.com"
+
     def is_available(self) -> bool:
         return True
 
-    def list_accounts(self):
+    def list_accounts(self, agent: str = "agy"):
         return [
-            {"user": "a@example.com", "active": True, "on": True, "windows": [{"remaining": 10}]},
-            {"user": "b@example.com", "active": False, "on": True, "windows": [{"remaining": 40}, {"remaining": 60}]},
-            {"user": "c@example.com", "active": False, "on": True, "windows": [{"remaining": 90}, {"remaining": 90}]},
+            {"user": "a@example.com", "active": self.active == "a@example.com", "on": True, "windows": [{"remaining": 10}]},
+            {"user": "b@example.com", "active": self.active == "b@example.com", "on": True, "windows": [{"remaining": 40}, {"remaining": 60}]},
+            {"user": "c@example.com", "active": self.active == "c@example.com", "on": True, "windows": [{"remaining": 90}, {"remaining": 90}]},
         ]
 
-    def switch_account(self, target: str):
+    def switch_account(self, target: str, agent: str = "agy"):
+        self.active = target
         return True, f"switched to {target}"
 
 
@@ -1116,6 +1120,223 @@ while not stop:
             unmanaged = engine.get_unmanaged_processes(fake_instances, agent="agy")
             # 2001（受管子进程）和 2002（受管孙进程）均不得被误判为未纳管，仅剩 3001
             self.assertEqual([u["pid"] for u in unmanaged], [3001])
+
+
+class TestSwitchFlowEndToEnd(unittest.TestCase):
+    """使用 DummyProvider 与隔离临时目录，端到端压测完整切号链路（含卡死子进程、回滚、混合池路由、无头过滤）。"""
+
+    def _with_temp_state(self, tmp: str):
+        old_state = engine.STATE_ROOT
+        old_inst = engine.INSTANCES_DIR
+        old_sw = engine.SWITCH_STATE_FILE
+        old_snap = engine.SNAPSHOT_FILE
+        engine.STATE_ROOT = Path(tmp) / "state"
+        engine.INSTANCES_DIR = engine.STATE_ROOT / "instances"
+        engine.SWITCH_STATE_FILE = engine.STATE_ROOT / "switch.state.json"
+        engine.SNAPSHOT_FILE = engine.STATE_ROOT / "last_snapshot.txt"
+        engine.ensure_state_dirs()
+
+        def _restore():
+            engine.STATE_ROOT = old_state
+            engine.INSTANCES_DIR = old_inst
+            engine.SWITCH_STATE_FILE = old_sw
+            engine.SNAPSHOT_FILE = old_snap
+
+        return _restore
+
+    def test_e2e_switch_with_sigterm_ignoring_managed_child_and_rollback(self) -> None:
+        from unittest import mock
+
+        fake_uuid = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb"
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            runs_log = Path(tmp) / "runs.jsonl"
+            fake_cli = Path(tmp) / "fake_agy.py"
+            # 模拟忙碌时忽略 SIGTERM 的 CLI（验证 wrap 缩短等待后自动强杀且切号成功原位恢复）
+            fake_cli.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, signal, sys, time\n"
+                "from pathlib import Path\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"with Path({str(runs_log)!r}).open('a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "while True:\n"
+                "    time.sleep(0.2)\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cli, 0o755)
+
+            env = os.environ.copy()
+            env["AGY_KEEP_STATE_DIR"] = str(engine.STATE_ROOT)
+            env["AGY_REAL_BIN"] = str(fake_cli)
+            wrap_link = Path(tmp) / "agy-wrap"
+            wrap_link.symlink_to(PROJECT_ROOT / "agy_keep.py")
+
+            proc = subprocess.Popen(
+                [str(wrap_link), "--conversation", fake_uuid, "--dangerously-skip-permissions"],
+                cwd=tmp,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                # 1) 等待受管实例上线
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    insts = engine.load_live_instances(cleanup_stale=True, agent="agy")
+                    if insts and insts[0].get("state") == "running" and insts[0].get("child_pid"):
+                        break
+                    time.sleep(0.1)
+                else:
+                    self.fail("agy-wrap 未在预期时间内注册受管实例")
+
+                dummy = DummyProvider()
+                svc = server.AgyKeepStateService(preferred_provider="magpie")
+                svc._resolve_provider = lambda _cfg: dummy  # type: ignore[method-assign]
+                # 隔离宿主真实进程：只把本测试的受管子进程视为存活 agy 进程
+                orig_list = engine.list_live_processes
+
+                def _scoped_live(agent="agy"):
+                    insts_now = engine.load_live_instances(cleanup_stale=True, agent="agy")
+                    out = []
+                    for i in insts_now:
+                        cpid = i.get("child_pid")
+                        if cpid and engine.is_pid_alive(int(cpid)):
+                            out.append({
+                                "pid": int(cpid),
+                                "ppid": int(i["wrap_pid"]),
+                                "tty": "ttys099",
+                                "comm": "agy",
+                                "args": f"agy --conversation {fake_uuid}",
+                                "agent": "agy",
+                            })
+                    return out
+
+                # 2) 正常切号（即使子进程忽略 SIGTERM，也应自动清理并在切号后原位恢复同会话）
+                with mock.patch.object(engine, "list_live_processes", side_effect=_scoped_live):
+                    code, res = svc.switch_account(target="b@example.com", agent="agy")
+                    self.assertEqual(code, 200, f"切号失败：{res}")
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(dummy.active, "b@example.com")
+
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    lines = [l for l in runs_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+                    if len(lines) >= 2:
+                        break
+                    time.sleep(0.1)
+                else:
+                    self.fail("切号完成后受管终端未原位恢复")
+                self.assertIn(fake_uuid, json.loads(lines[-1]))
+
+                # 3) 模拟切号后端失败 → 验证 500 且 finally 自动回滚唤醒终端
+                dummy.switch_account = lambda _t, agent="agy": (False, "模拟 Magpie 切号失败")  # type: ignore[method-assign]
+                with mock.patch.object(engine, "list_live_processes", side_effect=_scoped_live):
+                    code_err, res_err = svc.switch_account(target="a@example.com", agent="agy")
+                    self.assertEqual(code_err, 500)
+                    self.assertFalse(res_err["ok"])
+
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    lines = [l for l in runs_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+                    if len(lines) >= 3:
+                        break
+                    time.sleep(0.1)
+                else:
+                    self.fail("切号失败后未自动回滚唤醒受管终端")
+
+                # 4) 模拟真实未纳管交互窗口挡路 → 返回 409 且包含 unmanaged，不误切
+                def _with_wild(agent="agy"):
+                    return _scoped_live(agent) + [{
+                        "pid": 88888,
+                        "ppid": 1,
+                        "tty": "ttys077",
+                        "comm": "agy",
+                        "args": "agy --conversation deadbeef-1111-2222-3333-444455556666",
+                        "agent": "agy",
+                    }]
+
+                with mock.patch.object(engine, "list_live_processes", side_effect=_with_wild), \
+                     mock.patch.object(engine, "_detect_pid_cwd_cached", return_value=tmp), \
+                     mock.patch.object(engine, "detect_terminal_app", return_value="Terminal"):
+                    code_blk, res_blk = svc.switch_account(target="a@example.com", agent="agy")
+                    self.assertEqual(code_blk, 409)
+                    self.assertEqual(len(res_blk.get("unmanaged") or []), 1)
+                    self.assertEqual(res_blk["unmanaged"][0]["pid"], 88888)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+                restore()
+
+    def test_hybrid_pool_merge_and_auto_routed_switch(self) -> None:
+        from unittest import mock
+        from core.providers import native as native_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                # 在独立槽位里添加一个 Magpie 列表里没有的账号 extra@example.com
+                ui_config.update_ui_config_atomic(
+                    lambda c: c.__setitem__(
+                        "standalone_slots",
+                        [{
+                            "user": "extra@example.com",
+                            "cli_agent": "agy",
+                            "has_keychain_slot": True,
+                            "cached_windows": [{"name": "Gemini · 5 hours", "remaining": 95}],
+                        }],
+                    )
+                )
+                dummy = DummyProvider()
+                dummy.name = "magpie"
+                svc = server.AgyKeepStateService(preferred_provider="magpie")
+                svc._resolve_provider = lambda _cfg: dummy  # type: ignore[method-assign]
+                svc._cached_accounts_by_agent = {"agy": dummy.list_accounts("agy"), "codex": [], "claude": [], "copilot": [], "kimi": [], "deepseek": []}
+
+                cfg = ui_config.load_ui_config()
+                merged = svc._merge_hybrid_accounts(dummy.list_accounts("agy"), cfg, "agy", "magpie")
+                users = [m["user"] for m in merged]
+                self.assertIn("a@example.com", users)
+                self.assertIn("extra@example.com", users)
+                extra_item = next(m for m in merged if m["user"] == "extra@example.com")
+                self.assertEqual(extra_item["source"], "native")
+
+                # 切到独立槽位账号 → 自动路由至 NativeProvider.switch_account
+                native_calls: list[tuple[str, str]] = []
+                def _fake_native_switch(self_np, target, agent="agy"):
+                    native_calls.append((target, agent))
+                    ui_config.update_ui_config_atomic(lambda c: c["standalone_active_users"].__setitem__(agent, target))
+                    return True, f"已切换到独立槽位 {target}"
+
+                with mock.patch.object(engine, "load_live_instances", return_value=[]), \
+                     mock.patch.object(engine, "list_live_processes", return_value=[]), \
+                     mock.patch.object(native_mod.NativeProvider, "switch_account", _fake_native_switch):
+                    code1, res1 = svc.switch_account(target="extra@example.com", agent="agy")
+                    self.assertEqual(code1, 200, f"混合池切到独立槽位失败：{res1}")
+                    self.assertEqual(native_calls, [("extra@example.com", "agy")])
+
+                    # 验证切完后 standalone_active_users 生效，extra 成为 active
+                    cfg2 = ui_config.load_ui_config()
+                    merged2 = svc._merge_hybrid_accounts(dummy.list_accounts("agy"), cfg2, "agy", "magpie")
+                    self.assertTrue(next(m for m in merged2 if m["user"] == "extra@example.com")["active"])
+                    self.assertFalse(next(m for m in merged2 if m["user"] == "a@example.com")["active"])
+
+                    # 再切回 Magpie 账号 b@example.com → 走 DummyProvider 并清除 standalone_active_users
+                    code2, res2 = svc.switch_account(target="b@example.com", agent="agy")
+                    self.assertEqual(code2, 200, f"混合池切回 Magpie 失败：{res2}")
+                    self.assertEqual(dummy.active, "b@example.com")
+                    cfg3 = ui_config.load_ui_config()
+                    self.assertNotIn("agy", cfg3.get("standalone_active_users") or {})
+            finally:
+                restore()
 
 
 if __name__ == "__main__":
