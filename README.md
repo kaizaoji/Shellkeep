@@ -1,5 +1,9 @@
 # ShellKeep
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![macOS](https://img.shields.io/badge/macOS-13%2B-black.svg)](#快速上手)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](#快速上手)
+
 **换壳不换身 —— 多平台 AI CLI 跨终端会话托管与智能切号工具（完全兼容 `agy-keep` 命令）。**
 
 **Keep your AI CLI terminal sessions alive across account switches.**
@@ -28,18 +32,28 @@
 
 ## 快速上手
 
+### 方式一：下载 macOS 安装包（推荐，开箱即用）
+
+1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases) 下载 `ShellKeep-v0.2.0-macOS.dmg`；
+2. 双击打开 DMG，将 `ShellKeep.app` 拖入 `Applications` 文件夹并启动；
+3. 首次启动会自动安装 `shellkeep` / `agy-wrap` / `codex-wrap` / `claude-wrap` 命令并拉起本地 Web 控制台（`http://127.0.0.1:19527`），既可在桌面原生窗口使用，也可一键在浏览器打开 Web 控制台。
+
+### 方式二：直接运行源码脚本（仅需 Python 3.11+，无需安装 DMG）
+
 ```bash
-# 1. 安装命令到 ~/.local/bin（shellkeep、agy-wrap、codex-wrap、claude-wrap 及兼容别名 agy-keep）
+# 1. 克隆仓库并安装命令到 ~/.local/bin
+git clone https://github.com/kaizaoji/Shellkeep.git
+cd Shellkeep
 ./install.sh
 
 # 2. （推荐）开启交互式终端自动纳管：写入 ~/.zshrc 或 ~/.bashrc
 eval "$(shellkeep shell-init)"
 
-# 3. 启动本地 Web 控制台（默认监听 127.0.0.1:19527）
+# 3. 直接启动本地 Web 控制台（默认监听 127.0.0.1:19527）
 shellkeep ui
 
-# 4. （可选）编译并安装原生 macOS 菜单栏应用到 ~/Applications/ShellKeep.app
-bash macos-menubar/build_app.sh --install
+# 4. （可选）从源码编译 macOS 菜单栏 App 与 DMG 安装包
+bash macos-menubar/build_app.sh --dmg
 ```
 
 ## 运行测试
@@ -47,3 +61,7 @@ bash macos-menubar/build_app.sh --install
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源，可自由使用、修改与分发。

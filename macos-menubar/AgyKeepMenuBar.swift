@@ -93,6 +93,12 @@ final class AgyKeepBridge {
         }
     }
 
+    private func bundledRuntimeEntry() -> String? {
+        guard let resURL = Bundle.main.resourceURL else { return nil }
+        let entry = resURL.appendingPathComponent("runtime/agy_keep.py").path
+        return FileManager.default.fileExists(atPath: entry) ? entry : nil
+    }
+
     private func resolveAgyKeepBinary() -> String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let candidates = [
@@ -103,7 +109,22 @@ final class AgyKeepBridge {
             "/usr/local/bin/shellkeep",
             "/usr/local/bin/agy-keep",
         ]
-        return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+        if let found = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+            return found
+        }
+        if let bundled = bundledRuntimeEntry() {
+            // 新 Mac 首次通过 DMG 打开 ShellKeep.app 时，自动安装 ~/.local/bin/shellkeep 等命令软链接
+            let pyBin = resolvePython311Binary()
+            let installProc = Process()
+            installProc.executableURL = URL(fileURLWithPath: pyBin)
+            installProc.arguments = [bundled, "install"]
+            installProc.standardOutput = FileHandle.nullDevice
+            installProc.standardError = FileHandle.nullDevice
+            try? installProc.run()
+            installProc.waitUntilExit()
+            return bundled
+        }
+        return nil
     }
 
     private func resolvePython311Binary() -> String {
