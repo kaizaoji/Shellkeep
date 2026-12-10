@@ -8161,9 +8161,20 @@
         manageBestBtn.disabled = !state.provider.supports_direct_switch || !best || state.busy || state.isWorkflowRunning;
       }
       if (best) {
-        const rem = getAccountRemainingPct(best);
+        const wins = (best.windows || []).filter(w => typeof w.remaining === "number");
+        const gemVals = wins.filter(w => String(w.name || w.pool || "").toLowerCase().includes("gemini")).map(w => w.remaining);
+        const clVals = wins.filter(w => {
+          const nm = String(w.name || w.pool || "").toLowerCase();
+          return nm.includes("claude") || nm.includes("gpt");
+        }).map(w => w.remaining);
+        let summarySuffix = "";
+        if (gemVals.length && clVals.length) {
+          summarySuffix = `（Gemini ${Math.round(Math.min(...gemVals))}% · Claude/GPT ${Math.round(Math.min(...clVals))}%）`;
+        } else if (wins.length) {
+          summarySuffix = `（最低余量 ${Math.round(Math.min(...wins.map(w => w.remaining)))}%）`;
+        }
         document.getElementById("strategyLivePreview").innerHTML =
-          `推荐：<strong>${escapeHtml(best.alias || displayEmail(best.user))}</strong>${rem !== null ? `（${rem}%）` : ""}`;
+          `推荐：<strong>${escapeHtml(best.alias || displayEmail(best.user))}</strong>${summarySuffix}`;
       } else {
         document.getElementById("strategyLivePreview").textContent = state.provider.supports_direct_switch
           ? "当前已是最佳账号"

@@ -467,7 +467,7 @@ class AgyKeepStateService:
             if acc.get("error") or acc.get("sign_in_expired"):
                 continue
             min_rem = _account_effective_remaining(acc, dimension)
-            if min_rem is not None and min_rem <= 0.0:
+            if min_rem is not None and min_rem < 1.0:
                 continue
             m = _get_account_meta(meta, user, ag)
             if m.get("enabled") is False:
@@ -478,7 +478,7 @@ class AgyKeepStateService:
                     "user": user,
                     "idx": idx,
                     "priority": bool(m.get("priority", False)),
-                    "all_healthy": (bottleneck_rem is None or bottleneck_rem > 0.0),
+                    "all_healthy": (bottleneck_rem is None or bottleneck_rem >= 1.0),
                     "bottleneck": bottleneck_rem if bottleneck_rem is not None else 100.0,
                     "score": _account_score(acc, dimension),
                     "min_rem": min_rem if min_rem is not None else 100.0,
