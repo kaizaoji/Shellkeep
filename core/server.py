@@ -552,8 +552,9 @@ class AgyKeepStateService:
                 f"{reason}，自动切换至 {best}（冷却 {cooldown}s）",
             )
             def _run_auto_switch(target_u: str = best, target_ag: str = ag) -> None:
-                code, _ = self.switch_account(target=target_u, auto_best=False, agent=target_ag)
-                if code == 409:
+                code, res = self.switch_account(target=target_u, auto_best=False, agent=target_ag)
+                # 仅在因手动操作抢锁（409 且非未纳管拦截）时清空冷却；若被未纳管窗口拦截则保持冷却，避免每 30 秒刷屏日志
+                if code == 409 and not (isinstance(res, dict) and res.get("unmanaged")):
                     with self._auto_switch_lock:
                         self._last_auto_switch_at.pop(target_ag, None)
 

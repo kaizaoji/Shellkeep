@@ -356,7 +356,8 @@ def list_live_processes(agent: str | None = "agy") -> list[dict[str, Any]]:
         except ValueError:
             continue
         stat, tty, comm, args = parts[2], parts[3], parts[4], parts[5]
-        if stat.startswith("Z"):
+        # 跳过僵尸进程 Z 与无终端（tty 为 ?? / ?）的后台探针/无头子进程，不误拦交互式切号
+        if stat.startswith("Z") or tty in ("??", "?"):
             continue
         for adapter in target_adapters:
             if adapter.matches_process(comm, args):

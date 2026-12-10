@@ -8434,7 +8434,8 @@
           const activeAcc = state.accounts.find(a => a.active);
           openWildProcessModal({
             action: "切号",
-            current: activeAcc ? (activeAcc.alias || displayEmail(activeAcc.user)) : ""
+            current: activeAcc ? (activeAcc.alias || displayEmail(activeAcc.user)) : "",
+            retrySwitch: { target, autoBest, reasonLabel }
           });
           showToast(`切号被拦截，账号没有切换`);
         } else {
@@ -9569,11 +9570,16 @@
         const currentLine = blockInfo.current
           ? `当前账号仍是 <strong>${escapeHtml(blockInfo.current)}</strong>，各终端没有受影响。`
           : "各终端没有受影响。";
+        const hasRetrySwitch = Boolean(blockInfo.retrySwitch);
+        window.__pendingBlockedSwitch = blockInfo.retrySwitch || null;
         alertEl.innerHTML = `
           <div class="wba-head">${escapeHtml(action)}没有执行</div>
           <div class="wba-text">${currentLine}下面 ${state.unmanaged.length} 个窗口里的程序不是用 wrap 命令打开的，挡住了这次${escapeHtml(action)}：</div>
           <ul>${windows}</ul>
-          <div class="wba-text" style="margin-top:6px;">在这些窗口里退出程序，用下方「复制纳管命令」重新打开，然后再${escapeHtml(action)}一次。</div>`;
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:8px; flex-wrap:wrap;">
+            <span class="wba-text">可点右侧一键纳管并自动继续${escapeHtml(action)}，或手动退出后重试。</span>
+            ${hasRetrySwitch ? `<button type="button" class="pill-btn primary xs local-only" id="wildAdoptAndContinueBtn">${icon("zap", "xs")}<span>一键纳管并继续切号</span></button>` : ""}
+          </div>`;
         alertEl.dataset.pids = state.unmanaged.map(w => String(w.pid)).join(",");
         alertEl.dataset.action = action;
         alertEl.hidden = false;
@@ -9638,8 +9644,42 @@
     }
     document.getElementById("closeWildModal").addEventListener("click", () => document.getElementById("wildProcessModal").classList.remove("open"));
     document.getElementById("doneWildModalBtn").addEventListener("click", () => document.getElementById("wildProcessModal").classList.remove("open"));
-    document.getElementById("wildProcessModal").addEventListener("click", e => {
-      if (e.target.id === "wildProcessModal") document.getElementById("wildProcessModal").classList.remove("open");
+    document.getElementById("wildProcessModal").addEventListener("click", async e => {
+      if (e.target.id === "wildProcessModal") {
+        document.getElementById("wildProcessModal").classList.remove("open");
+        return;
+      }
+      const adoptGoBtn = e.target.closest("#wildAdoptAndContinueBtn");
+      if (adoptGoBtn) {
+        const alertEl = document.getElementById("wildBlockAlert");
+        const pids = (alertEl && alertEl.dataset.pids ? alertEl.dataset.pids.split(",") : [])
+          .map(x => Number(x))
+          .filter(n => Number.isInteger(n) && n > 1);
+        const retryInfo = window.__pendingBlockedSwitch;
+        if (!pids.length || !retryInfo) return;
+        adoptGoBtn.disabled = true;
+        adoptGoBtn.innerHTML = `<span>纳管并切号中…</span>`;
+        try {
+          const res = await apiFetch("/api/unmanaged/adopt", "POST", { pids });
+          if (!res.ok) {
+            showToast(res.message || "部分窗口未能自动纳管，请手动退出后重试");
+            await fetchStatus(false, true, true);
+            renderWildProcessModal();
+            adoptGoBtn.disabled = false;
+            adoptGoBtn.innerHTML = `${icon("zap", "xs")}<span>一键纳管并继续切号</span>`;
+            return;
+          }
+          showToast("已无缝纳管，正在自动继续切号…");
+          await new Promise(r => setTimeout(r, 1200));
+          document.getElementById("wildProcessModal").classList.remove("open");
+          await fetchStatus(false, true, true);
+          performSwitchAccount(retryInfo);
+        } catch (err) {
+          showToast((err && err.message) || "纳管失败");
+          adoptGoBtn.disabled = false;
+          adoptGoBtn.innerHTML = `${icon("zap", "xs")}<span>一键纳管并继续切号</span>`;
+        }
+      }
     });
     document.getElementById("recheckWildBtn").addEventListener("click", async () => {
       await fetchStatus(false, true, true);
