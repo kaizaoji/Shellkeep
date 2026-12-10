@@ -1484,6 +1484,13 @@ class AgyKeepStateService:
         from datetime import datetime
 
         base_interval = max(900.0, interval_min * 60.0)
+        auto_switch_on = bool(sp.get("auto_switch_enabled"))
+        threshold = int(sp.get("low_quota_threshold") or 0)
+        dimension = str(sp.get("dimension") or "combined")
+        has_live_terminals = any(
+            normalize_agent_id(i.get("cli_agent") or "agy") == agent
+            for i in (self._cached_instances or [])
+        )
 
         def _parse_read_ts(acc: dict[str, Any]) -> float:
             raw = acc.get("quota_read_at")
@@ -1496,8 +1503,11 @@ class AgyKeepStateService:
 
         # 仅挑选启用且未过期的账号：
         # 1) 优先处理 5h/7d 已耗尽且刚过重置时间（resetsAt + 20s）的账号，及时将其拉回备选切号池；
-        # 2) 其次按周期挑 1 个最久未更新的活跃/备选账号。全局仍严格遵守 45~90s 错峰串行防风控。
-        candidates: list[tuple[int, float, str, bool]] = []
+        # 2) 开启自动切号且存在活跃受管终端时，仅对「当前正在消耗额度的活跃账号」采用自适应节奏：
+        #    - 余量接近阈值（≤ max(25%, 阈值+15%)）：每 2 分钟检查一次；
+        #    - 余量充足：每 5 分钟检查一次；
+        #    其余闲置备选账号保持 15~30 分钟低频错峰，全局严格遵守 45~90s 串行防风控。
+        candidates: list[tuple[int, float, str, bool, float, bool]] = []
         for acc in enriched_accounts:
             user = str(acc.get("user") or "").strip()
             if not user or not acc.get("enabled", True) or acc.get("sign_in_expired"):
@@ -1520,16 +1530,28 @@ class AgyKeepStateService:
                     except Exception:
                         pass
 
-            if not reset_due and latest_ts > 0 and (now - latest_ts) < base_interval:
+            is_active_fast = False
+            acc_interval = base_interval
+            if acc.get("active") and auto_switch_on and threshold > 0 and has_live_terminals:
+                act_rem = _account_effective_remaining(acc, dimension)
+                if act_rem is not None and act_rem <= float(max(25, threshold + 15)):
+                    acc_interval = 120.0
+                else:
+                    acc_interval = min(base_interval, 300.0)
+                is_active_fast = acc_interval < base_interval
+
+            if not reset_due and latest_ts > 0 and (now - latest_ts) < acc_interval:
                 continue
             priority_rank = -1 if reset_due else (0 if acc.get("active") else 1)
-            candidates.append((priority_rank, latest_ts, user, reset_due))
+            candidates.append((priority_rank, latest_ts, user, reset_due, acc_interval, is_active_fast))
 
         if not candidates:
             return
         candidates.sort(key=lambda item: (item[0], item[1]))
         target_user = candidates[0][2]
         is_reset_refresh = candidates[0][3]
+        target_interval = candidates[0][4]
+        is_active_fast = candidates[0][5]
         target_key = f"{agent}:{target_user}"
 
         with self._auto_quota_lock:
@@ -1538,8 +1560,8 @@ class AgyKeepStateService:
             self._auto_quota_running = True
             # 每次自动刷新单个账号后，强制全局错峰冷却 45~90 秒，绝不同步并发刷多个账号
             stagger_sec = random.uniform(45.0, 90.0)
-            # 单账号加 0~10% 正向随机抖动，避免机械整点周期
-            jitter_sec = random.uniform(0.0, base_interval * 0.10)
+            # 单账号加正向随机抖动，避免机械整点周期
+            jitter_sec = random.uniform(0.0, min(target_interval * 0.12, 30.0))
             self._auto_quota_user_last_at[target_key] = now + jitter_sec
             self._auto_quota_next_allowed_at = now + stagger_sec
 
@@ -1548,15 +1570,21 @@ class AgyKeepStateService:
             try:
                 ok, msg = provider.refresh_quota(agent=agent, user=target_user)
                 ms = int((time.time() - t0) * 1000)
-                title_prefix = f"到点重置自动刷新 {agent.upper()} 额度" if is_reset_refresh else f"自动错峰刷新 {agent.upper()} 额度"
+                if is_reset_refresh:
+                    title_prefix = f"到点重置自动刷新 {agent.upper()} 额度"
+                elif is_active_fast:
+                    title_prefix = f"活跃账号自动巡检 {agent.upper()} 额度"
+                else:
+                    title_prefix = f"自动错峰刷新 {agent.upper()} 额度"
                 if ok:
                     self._invalidate_accounts_cache(drop_data=False)
                     self._trigger_accounts_refresh_async()
                     self._add_log("account", "ok" if is_reset_refresh else "info", title_prefix, f"账号 {target_user} 额度已更新，可参与备选切号", duration_ms=ms)
                 else:
-                    # 刷新失败时缩短退避至 5 分钟，避免到点重置账号苦等一整轮 30 分钟
+                    # 刷新失败时缩短退避至 5 分钟（活跃巡检 3 分钟），避免苦等一整轮
+                    retry_back = 180.0 if is_active_fast else 300.0
                     with self._auto_quota_lock:
-                        self._auto_quota_user_last_at[target_key] = time.time() - base_interval + 300.0
+                        self._auto_quota_user_last_at[target_key] = time.time() - target_interval + retry_back
                     self._add_log("account", "warn", f"{title_prefix}失败", f"账号 {target_user}：{msg}", duration_ms=ms)
             except Exception as exc:
                 self._add_log("account", "warn", f"自动刷新 {agent.upper()} 额度异常", f"账号 {target_user}：{exc}")
