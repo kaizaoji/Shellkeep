@@ -509,9 +509,42 @@ def get_unmanaged_processes(
     managed_wrap_pids = {int(inst["wrap_pid"]) for inst in instances if inst.get("wrap_pid")}
     managed_child_pids = {int(inst["child_pid"]) for inst in instances if inst.get("child_pid")}
     managed_tree_pids = managed_wrap_pids | managed_child_pids
+    # 沿进程祖先链向上最多追溯 6 层，避免受管 wrap/agy 派生的孙子进程被误判为未纳管
+    ppid_map: dict[int, int] = {}
+    if managed_tree_pids:
+        try:
+            ps_tree = subprocess.run(
+                ["ps", "-axo", "pid=,ppid="],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            for ln in ps_tree.stdout.splitlines():
+                toks = ln.split()
+                if len(toks) == 2 and toks[0].isdigit() and toks[1].isdigit():
+                    ppid_map[int(toks[0])] = int(toks[1])
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def _in_managed_tree(pid_val: int, ppid_val: int) -> bool:
+        if pid_val in managed_tree_pids or ppid_val in managed_tree_pids:
+            return True
+        cur = ppid_val
+        for _ in range(6):
+            if cur <= 1:
+                return False
+            nxt = ppid_map.get(cur, 0)
+            if nxt in managed_tree_pids:
+                return True
+            if nxt == cur or nxt <= 1:
+                return False
+            cur = nxt
+        return False
+
     unmanaged: list[dict[str, Any]] = []
     for p in list_live_processes(agent=agent):
-        if p["pid"] in managed_child_pids or int(p.get("ppid") or 0) in managed_tree_pids:
+        if _in_managed_tree(int(p["pid"]), int(p.get("ppid") or 0)):
             continue
         item = dict(p)
         ag = normalize_agent_id(p.get("agent") or agent or "agy")

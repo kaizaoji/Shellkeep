@@ -1341,52 +1341,80 @@ class AgyKeepStateService:
 
             remaining = engine.list_live_processes(ag)
             if remaining and instances:
-                # 仅对已进入 pausing/stop_failed 的受管 wrap 子进程执行兜底终止，避免误杀未处理 SIGUSR1 的 running wrap 导致会话丢失
-                pausing_wrap_pids = {
+                # 若仍有受管 wrap 停留在 running（偶发信号丢失），补发一次 SIGUSR1 并短暂等待自然退出
+                still_running_wraps = [
                     int(i["wrap_pid"])
                     for i in instances
-                    if i.get("wrap_pid") and i.get("state") in ("pausing", "stop_failed")
-                }
-                pausing_child_pids = {
-                    int(i["child_pid"])
-                    for i in instances
-                    if i.get("child_pid") and i.get("state") in ("pausing", "stop_failed")
-                }
-                stuck_managed = [
-                    p for p in remaining
-                    if int(p.get("ppid") or 0) in pausing_wrap_pids or int(p.get("pid") or 0) in pausing_child_pids
+                    if i.get("wrap_pid") and i.get("state") == "running"
                 ]
-                if stuck_managed:
-                    for p in stuck_managed:
-                        try:
-                            os.kill(int(p["pid"]), signal.SIGTERM)
-                        except OSError:
-                            pass
-                    deadline_kill = time.time() + 2.5
-                    while time.time() < deadline_kill:
-                        if not any(engine.is_pid_alive(int(p["pid"])) for p in stuck_managed):
+                for wpid in still_running_wraps:
+                    try:
+                        os.kill(wpid, signal.SIGUSR1)
+                    except OSError:
+                        pass
+                if still_running_wraps:
+                    wait_sig = time.time() + 2.5
+                    while time.time() < wait_sig:
+                        instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
+                        remaining = engine.list_live_processes(ag)
+                        if not remaining:
+                            break
+                        if not any(i.get("state") == "running" for i in instances):
                             break
                         time.sleep(0.15)
-                    for p in stuck_managed:
-                        pid_i = int(p["pid"])
-                        if engine.is_pid_alive(pid_i):
+
+                # 对所有已进入 pausing/paused/stop_failed 的受管 wrap 残留子进程执行兜底终止，避免因收尾慢误报「未纳管」
+                if remaining:
+                    managed_wrap_pids_all = {
+                        int(i["wrap_pid"])
+                        for i in instances
+                        if i.get("wrap_pid") and i.get("state") in ("pausing", "paused", "stop_failed")
+                    }
+                    managed_child_pids_all = {
+                        int(i["child_pid"])
+                        for i in instances
+                        if i.get("child_pid") and i.get("state") in ("pausing", "paused", "stop_failed")
+                    }
+                    stuck_managed = [
+                        p for p in remaining
+                        if int(p.get("ppid") or 0) in managed_wrap_pids_all or int(p.get("pid") or 0) in managed_child_pids_all
+                    ]
+                    if stuck_managed:
+                        for p in stuck_managed:
                             try:
-                                os.kill(pid_i, signal.SIGKILL)
+                                os.kill(int(p["pid"]), signal.SIGTERM)
                             except OSError:
                                 pass
-                    # 等 wrap 收到子进程退出并落盘 state=="paused" 后再切号唤醒，杜绝唤醒竞态
-                    deadline_pause = time.time() + 2.5
-                    while time.time() < deadline_pause:
-                        refreshed_insts = engine.load_live_instances(cleanup_stale=True, agent=ag)
-                        if not any(i.get("state") in ("running", "pausing") for i in refreshed_insts):
-                            break
-                        time.sleep(0.12)
-                    remaining = engine.list_live_processes(ag)
+                        deadline_kill = time.time() + 2.5
+                        while time.time() < deadline_kill:
+                            if not any(engine.is_pid_alive(int(p["pid"])) for p in stuck_managed):
+                                break
+                            time.sleep(0.15)
+                        for p in stuck_managed:
+                            pid_i = int(p["pid"])
+                            if engine.is_pid_alive(pid_i):
+                                try:
+                                    os.kill(pid_i, signal.SIGKILL)
+                                except OSError:
+                                    pass
+                        # 等 wrap 收到子进程退出并落盘 state=="paused" 后再切号唤醒，杜绝唤醒竞态
+                        deadline_pause = time.time() + 2.5
+                        while time.time() < deadline_pause:
+                            refreshed_insts = engine.load_live_instances(cleanup_stale=True, agent=ag)
+                            if not any(i.get("state") in ("running", "pausing") for i in refreshed_insts):
+                                break
+                            time.sleep(0.12)
+                        remaining = engine.list_live_processes(ag)
 
             if remaining:
+                enriched_unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
                 steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程存活"})
                 self._add_log("switch", "warn", f"{adapter.short_label} 切号中止并回滚", f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程未退出", steps=steps)
-                return 409, {"ok": False, "error": f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程未完全退出，已自动恢复受管终端。", "unmanaged": remaining}
+                return 409, {
+                    "ok": False,
+                    "error": f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程未完全退出，已自动恢复受管终端。",
+                    "unmanaged": enriched_unmanaged,
+                }
 
             self._progress_mark(1, "ok", f"已暂停 {len(instances)} 个终端")
             # 3. 执行切号（混合池按账号来源自动路由：独立槽位走 NativeProvider，其余走当前 provider）
