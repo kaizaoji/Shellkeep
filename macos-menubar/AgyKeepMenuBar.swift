@@ -100,6 +100,23 @@ final class AgyKeepBridge {
     }
 
     private func resolveAgyKeepBinary() -> String? {
+        // 优先使用 App 包内自带的 runtime/agy_keep.py：
+        // 1) 始终与当前 ShellKeep.app 版本严格一致；
+        // 2) 位于 /Applications/ShellKeep.app 内，彻底避开 macOS 更新换签名后访问 ~/Desktop 触发 TCC 权限冻结导致黑屏！
+        if let bundled = bundledRuntimeEntry() {
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            if !FileManager.default.isExecutableFile(atPath: "\(home)/.local/bin/shellkeep") {
+                let pyBin = resolvePython311Binary()
+                let installProc = Process()
+                installProc.executableURL = URL(fileURLWithPath: pyBin)
+                installProc.arguments = [bundled, "install"]
+                installProc.standardOutput = FileHandle.nullDevice
+                installProc.standardError = FileHandle.nullDevice
+                try? installProc.run()
+                installProc.waitUntilExit()
+            }
+            return bundled
+        }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let candidates = [
             "\(home)/.local/bin/shellkeep",
@@ -109,22 +126,7 @@ final class AgyKeepBridge {
             "/usr/local/bin/shellkeep",
             "/usr/local/bin/agy-keep",
         ]
-        if let found = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
-            return found
-        }
-        if let bundled = bundledRuntimeEntry() {
-            // 新 Mac 首次通过 DMG 打开 ShellKeep.app 时，自动安装 ~/.local/bin/shellkeep 等命令软链接
-            let pyBin = resolvePython311Binary()
-            let installProc = Process()
-            installProc.executableURL = URL(fileURLWithPath: pyBin)
-            installProc.arguments = [bundled, "install"]
-            installProc.standardOutput = FileHandle.nullDevice
-            installProc.standardError = FileHandle.nullDevice
-            try? installProc.run()
-            installProc.waitUntilExit()
-            return bundled
-        }
-        return nil
+        return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
     }
 
     private func resolvePython311Binary() -> String {
