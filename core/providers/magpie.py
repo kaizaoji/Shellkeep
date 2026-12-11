@@ -234,11 +234,17 @@ class MagpieProvider(AccountProvider):
         except ValueError:
             return True, "已刷新"
         _record_fresh_cards(ag, cards)
-        errors = [str(c.get("error")) for c in cards if isinstance(c, dict) and c.get("error")]
+        errors = [
+            str(c.get("error") or c.get("readError"))
+            for c in cards
+            if isinstance(c, dict) and (c.get("error") or c.get("readError"))
+        ]
         if errors:
             raw_err = errors[0]
             if "not eligible for Antigravity" in raw_err or "Eligibility" in raw_err:
                 return False, "该新 AGY 账号尚未完成 Google 首次资格验证：切入后在终端打开验证链接完成认证，再点「重启」即可恢复额度读取。"
+            if "temporarily unavailable" in raw_err.lower():
+                return False, f"官方额度接口暂时不可用，沿用上次缓存（{raw_err[:120]}）"
             return False, f"部分账号额度读取失败：{raw_err[:160]}"
         return True, "已刷新"
 
