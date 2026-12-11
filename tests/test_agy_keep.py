@@ -1482,6 +1482,59 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
             finally:
                 restore()
 
+    def test_native_slot_read_at_and_anti_pingpong_auto_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                svc = server.AgyKeepStateService(preferred_provider="magpie")
+                dummy = DummyProvider()
+                dummy.name = "magpie"
+                svc._resolve_provider = lambda _cfg: dummy  # type: ignore[method-assign]
+
+                old_ts = time.time() - 3600.0
+                cfg = ui_config.load_ui_config()
+                cfg["switch_policy"]["auto_switch_enabled"] = True
+                cfg["switch_policy"]["low_quota_threshold"] = 10
+                cfg["standalone_slots"] = [
+                    {
+                        "user": "stale_local@example.com",
+                        "cli_agent": "agy",
+                        "has_keychain_slot": True,
+                        "updated_at": old_ts,
+                        "cached_windows": [{"name": "Gemini · 7 days", "remaining": 100}],
+                    }
+                ]
+                merged = svc._merge_hybrid_accounts(
+                    [{"user": "cur@example.com", "active": True, "on": True, "windows": [{"name": "Gemini · 7 days", "remaining": 0}]}],
+                    cfg,
+                    "agy",
+                    "magpie",
+                )
+                local_item = next(a for a in merged if a["user"] == "stale_local@example.com")
+                self.assertTrue(local_item.get("readAt"), "本地独立槽位必须透出 readAt 以便判断过期")
+
+                # 过期超过 15 分钟的本地独立槽位不得被自动切号盲目切入
+                triggered = svc._maybe_auto_switch(
+                    {"agy": [{"user": "cur@example.com", "active": True, "on": True, "windows": [{"name": "Gemini · 7 days", "remaining": 0}]}]},
+                    {},
+                    cfg,
+                    async_run=False,
+                )
+                self.assertEqual(triggered, [])
+
+                # 即使是新鲜缓存，10 分钟内刚离开的账号也不得自动切回（防乒乓）
+                cfg["standalone_slots"][0]["updated_at"] = time.time()
+                svc._recently_switched_from["agy:stale_local@example.com"] = time.time()
+                triggered2 = svc._maybe_auto_switch(
+                    {"agy": [{"user": "cur@example.com", "active": True, "on": True, "windows": [{"name": "Gemini · 7 days", "remaining": 0}]}]},
+                    {},
+                    cfg,
+                    async_run=False,
+                )
+                self.assertEqual(triggered2, [])
+            finally:
+                restore()
+
 
 if __name__ == "__main__":
     unittest.main()
