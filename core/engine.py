@@ -390,48 +390,83 @@ def _detect_cid_cached(
     return cid
 
 
+def _iter_instance_dirs() -> list[Path]:
+    """返回主实例目录及 Agux 隔离工作树子目录（STATE_ROOT/agux-members/*/instances）。"""
+    dirs: list[Path] = [INSTANCES_DIR]
+    members_root = STATE_ROOT / "agux-members"
+    try:
+        if members_root.is_dir():
+            for sub in sorted(members_root.iterdir()):
+                inst_dir = sub / "instances"
+                if inst_dir.is_dir():
+                    dirs.append(inst_dir)
+    except OSError:
+        pass
+    return dirs
+
+
+def _find_instance_file(wrap_pid: int) -> Path | None:
+    for inst_dir in _iter_instance_dirs():
+        candidate = inst_dir / f"{wrap_pid}.json"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def load_live_instances(
     cleanup_stale: bool = True,
     refresh_cid: bool = False,
     agent: str | None = None,
 ) -> list[dict[str, Any]]:
-    """读取全部活跃受管终端（支持按 agent=agy|codex|claude 过滤，None 返回三端全部）。"""
+    """读取全部活跃受管终端（含 agux-members 隔离目录；支持按 agent=agy|codex|claude 过滤，None 返回全部）。"""
     ensure_state_dirs()
     filter_agent = normalize_agent_id(agent) if agent is not None else None
     instances: list[dict[str, Any]] = []
-    for file_path in sorted(INSTANCES_DIR.glob("*.json")):
-        data = read_json(file_path)
-        wrap_pid = int(data.get("wrap_pid") or 0)
-        if not is_pid_alive(wrap_pid):
-            if cleanup_stale:
-                try:
-                    file_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            _TERMINAL_APP_CACHE.pop(wrap_pid, None)
-            _PID_CID_CACHE.pop(wrap_pid, None)
+    seen_pids: set[int] = set()
+    for inst_dir in _iter_instance_dirs():
+        is_member_dir = inst_dir != INSTANCES_DIR
+        try:
+            files = sorted(inst_dir.glob("*.json"))
+        except OSError:
             continue
-        inst_agent = normalize_agent_id(data.get("agent") or "agy")
-        data["agent"] = inst_agent
-        if filter_agent is not None and inst_agent != filter_agent:
-            continue
-        if refresh_cid and data.get("state") == "running":
-            cid = _detect_cid_cached(
-                data.get("child_pid"),
-                data.get("argv") or [],
-                agent=inst_agent,
-                cwd=data.get("cwd"),
-            )
-            if cid:
-                data["last_conversation_id"] = cid
-                adapter = get_adapter(inst_agent)
-                rebuilt = (
-                    rebuild_resume_argv(data.get("argv") or [], cid)
-                    if inst_agent == "agy"
-                    else adapter.rebuild_resume_argv(data.get("argv") or [], cid)
+        for file_path in files:
+            data = read_json(file_path)
+            wrap_pid = int(data.get("wrap_pid") or 0)
+            if not is_pid_alive(wrap_pid):
+                if cleanup_stale:
+                    try:
+                        file_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                _TERMINAL_APP_CACHE.pop(wrap_pid, None)
+                _PID_CID_CACHE.pop(wrap_pid, None)
+                continue
+            if wrap_pid in seen_pids:
+                continue
+            seen_pids.add(wrap_pid)
+            inst_agent = normalize_agent_id(data.get("agent") or "agy")
+            data["agent"] = inst_agent
+            if is_member_dir:
+                data["state_root"] = str(inst_dir.parent)
+            if filter_agent is not None and inst_agent != filter_agent:
+                continue
+            if refresh_cid and data.get("state") == "running":
+                cid = _detect_cid_cached(
+                    data.get("child_pid"),
+                    data.get("argv") or [],
+                    agent=inst_agent,
+                    cwd=data.get("cwd"),
                 )
-                data["resume_command"] = adapter.format_resume_command(rebuilt)
-        instances.append(data)
+                if cid:
+                    data["last_conversation_id"] = cid
+                    adapter = get_adapter(inst_agent)
+                    rebuilt = (
+                        rebuild_resume_argv(data.get("argv") or [], cid)
+                        if inst_agent == "agy"
+                        else adapter.rebuild_resume_argv(data.get("argv") or [], cid)
+                    )
+                    data["resume_command"] = adapter.format_resume_command(rebuilt)
+            instances.append(data)
     return instances
 
 
@@ -584,20 +619,30 @@ def get_unmanaged_agy_processes(instances: list[dict[str, Any]] | None = None) -
     return get_unmanaged_processes(instances=instances, agent="agy")
 
 
-def _switch_state_file(agent: str = "agy") -> Path:
+def _switch_state_file(agent: str = "agy", root: Path | None = None) -> Path:
     ag = normalize_agent_id(agent)
+    if root is None:
+        if ag == "agy":
+            return SWITCH_STATE_FILE
+        return STATE_ROOT / f"switch_state_{ag}.json"
     if ag == "agy":
-        return SWITCH_STATE_FILE
-    return STATE_ROOT / f"switch_state_{ag}.json"
+        return root / "switch.state.json"
+    return root / f"switch_state_{ag}.json"
 
 
-def read_switch_state(agent: str = "agy") -> dict[str, Any]:
-    return read_json(_switch_state_file(agent), {"state": "idle", "generation": 0})
+def read_switch_state(agent: str = "agy", root: Path | None = None) -> dict[str, Any]:
+    return read_json(_switch_state_file(agent, root=root), {"state": "idle", "generation": 0})
 
 
-def write_switch_state(state: str, generation: int, reason: str = "", agent: str = "agy") -> None:
+def write_switch_state(
+    state: str,
+    generation: int,
+    reason: str = "",
+    agent: str = "agy",
+    root: Path | None = None,
+) -> None:
     write_private_json(
-        _switch_state_file(agent),
+        _switch_state_file(agent, root=root),
         {
             "state": state,
             "generation": generation,
@@ -635,9 +680,17 @@ def pause_all_instances(timeout: float = 18.0, agent: str | None = "agy") -> tup
     if not instances:
         return base_gen, []
 
+    member_roots: set[Path] = {
+        Path(str(inst["state_root"]))
+        for inst in instances
+        if inst.get("state_root")
+    }
     for a in target_agents:
         a_gen = int(read_switch_state(a).get("generation") or 0)
         write_switch_state("draining", a_gen, reason="switch_start", agent=a)
+        for mroot in member_roots:
+            m_gen = int(read_switch_state(a, root=mroot).get("generation") or 0)
+            write_switch_state("draining", m_gen, reason="switch_start", agent=a, root=mroot)
     for inst in instances:
         wrap_pid = int(inst["wrap_pid"])
         if is_pid_alive(wrap_pid):
@@ -662,8 +715,8 @@ def pause_all_instances(timeout: float = 18.0, agent: str | None = "agy") -> tup
 
 def pause_single_instance(wrap_pid: int, timeout: float = 12.0) -> dict[str, Any] | None:
     """仅暂停单个受管 agy-wrap 终端（不影响其他终端），发信号前校验受管记录文件存在。"""
-    inst_file = INSTANCES_DIR / f"{wrap_pid}.json"
-    if not inst_file.is_file() or not is_pid_alive(wrap_pid):
+    inst_file = _find_instance_file(wrap_pid)
+    if not inst_file or not is_pid_alive(wrap_pid):
         return None
     try:
         os.kill(wrap_pid, signal.SIGUSR1)
@@ -680,8 +733,8 @@ def pause_single_instance(wrap_pid: int, timeout: float = 12.0) -> dict[str, Any
 
 def wake_single_instance(wrap_pid: int) -> bool:
     """仅唤醒单个处于暂停状态的 agy-wrap 终端，发信号前校验受管记录文件存在。"""
-    inst_file = INSTANCES_DIR / f"{wrap_pid}.json"
-    if not inst_file.is_file() or not is_pid_alive(wrap_pid):
+    inst_file = _find_instance_file(wrap_pid)
+    if not inst_file or not is_pid_alive(wrap_pid):
         return False
     try:
         os.kill(wrap_pid, signal.SIGUSR2)
@@ -698,10 +751,19 @@ def wake_all_instances(
     ag = normalize_agent_id(agent) if agent is not None else None
     instances = load_live_instances(cleanup_stale=True, agent=ag)
     target_agents = (ag,) if ag is not None else AGENT_ORDER
+    member_roots: set[Path] = {
+        Path(str(inst["state_root"]))
+        for inst in instances
+        if inst.get("state_root")
+    }
     for a in target_agents:
         cur = read_switch_state(a)
         next_gen = (int(cur.get("generation") or 0) + 1) if new_generation is None else new_generation
         write_switch_state("idle", next_gen, reason=reason, agent=a)
+        for mroot in member_roots:
+            m_cur = read_switch_state(a, root=mroot)
+            m_next = max(int(m_cur.get("generation") or 0) + 1, next_gen)
+            write_switch_state("idle", m_next, reason=reason, agent=a, root=mroot)
     for inst in instances:
         wrap_pid = int(inst.get("wrap_pid") or 0)
         if is_pid_alive(wrap_pid):

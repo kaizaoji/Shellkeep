@@ -1440,6 +1440,48 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
             finally:
                 restore()
 
+    def test_agux_member_isolated_state_dir_discovered_and_synced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                member_root = engine.STATE_ROOT / "agux-members" / "deadbeef1234"
+                member_inst_dir = member_root / "instances"
+                member_inst_dir.mkdir(parents=True, exist_ok=True)
+                my_pid = os.getpid()
+                engine.write_private_json(
+                    member_inst_dir / f"{my_pid}.json",
+                    {
+                        "wrap_pid": my_pid,
+                        "child_pid": my_pid,
+                        "agent": "agy",
+                        "state": "paused",
+                        "cwd": tmp,
+                        "tty": "/dev/ttys005",
+                        "argv": ["agy"],
+                    },
+                )
+                live = engine.load_live_instances(cleanup_stale=False, agent="agy")
+                self.assertEqual(len(live), 1)
+                self.assertEqual(live[0]["wrap_pid"], my_pid)
+                self.assertEqual(live[0]["state_root"], str(member_root))
+                self.assertEqual(engine._find_instance_file(my_pid), member_inst_dir / f"{my_pid}.json")
+
+                # wake_all_instances 应同步更新隔离目录的 switch.state.json（不发真实 SIGUSR2 给当前测试进程）
+                orig_kill = engine.os.kill
+                sent: list[tuple[int, int]] = []
+                engine.os.kill = lambda pid, sig: sent.append((pid, int(sig)))  # type: ignore[assignment]
+                try:
+                    engine.wake_all_instances(reason="ui_switch_complete", agent="agy")
+                finally:
+                    engine.os.kill = orig_kill
+                sw = engine.read_switch_state("agy", root=member_root)
+                self.assertEqual(sw.get("state"), "idle")
+                self.assertEqual(sw.get("reason"), "ui_switch_complete")
+                self.assertGreaterEqual(int(sw.get("generation") or 0), 1)
+                self.assertTrue(any(p == my_pid and s == int(signal.SIGUSR2) for p, s in sent))
+            finally:
+                restore()
+
 
 if __name__ == "__main__":
     unittest.main()
