@@ -2481,6 +2481,12 @@
       cursor: default;
     }
 
+    .acc-crown-badge.sm {
+      width: 22px;
+      height: 22px;
+      border-radius: 7px;
+    }
+
     html[data-theme="dark"] .acc-crown-badge {
       background: linear-gradient(145deg, rgba(245, 158, 11, 0.28) 0%, rgba(217, 119, 6, 0.22) 100%);
       border-color: rgba(251, 191, 36, 0.55);
@@ -8785,7 +8791,7 @@
                 <div class="manage-acc-source-cell">${sourceBadgeHtml}</div>
                 <div class="manage-acc-tags-cell">
                   ${tierBadgeHtml}
-                  ${isActive ? '<span class="active-pill" style="padding:1.5px 8px; font-size:10.5px;">当前</span>' : ""}
+                  ${isActive ? `<span class="acc-crown-badge sm" title="当前使用中账号" aria-label="当前使用中账号">${icon("crown", "xs")}</span>` : ""}
                   ${low ? '<span class="badge badge-danger" style="font-size:10px; padding:1px 6px;">余量低</span>' : ""}
                   ${quotaFreshnessBadgeHtml(acc)}
                 </div>
