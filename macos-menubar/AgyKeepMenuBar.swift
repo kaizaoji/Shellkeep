@@ -440,7 +440,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
         let config = WKWebViewConfiguration()
         config.processPool = sharedWebProcessPool
         config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeepDesktop")
-        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.9"
+        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.10"
         let container = NSView(frame: window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1120, height: 780))
         container.autoresizingMask = [.width, .height]
 
