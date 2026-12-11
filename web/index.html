@@ -6002,7 +6002,7 @@
           <span class="brand-mark-tile about-hero-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
           <div class="about-hero-title-row">
             <span class="about-hero-title" id="aboutPageAppName">ShellKeep</span>
-            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.13</span></span>
+            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.14</span></span>
           </div>
           <div class="about-hero-sub">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
           <div class="about-hero-actions">
@@ -7307,13 +7307,19 @@
       const f = getQuotaFreshness(acc);
       const sz = compact ? "font-size:9.5px; padding:1px 5px; flex-shrink:0;" : "font-size:10px; padding:1px 6px;";
       if (f.expired) return `<span class="badge badge-danger" style="${sz}" title="登录已过期，额度无法刷新">登录已过期</span>`;
+      const readErr = String((acc && (acc.read_error || acc.readError)) || "").trim();
+      if (readErr) return `<span class="badge badge-danger" style="${sz}" title="读取额度失败：${escapeHtml(readErr)}">读取异常</span>`;
       if (f.stale) return `<span class="badge badge-amber" style="${sz}" title="额度数据更新于 ${escapeHtml(formatClockFromIso(f.readAt))}">额度 ${escapeHtml(formatAgoFromIso(f.readAt))}</span>`;
       return "";
     }
     function quotaFreshnessNoteHtml(acc) {
       const f = getQuotaFreshness(acc);
-      if (!f.expired && !f.stale) return "";
+      const readErr = String((acc && (acc.read_error || acc.readError)) || "").trim();
+      if (!f.expired && !f.stale && !readErr) return "";
       const when = f.readAt ? `${formatClockFromIso(f.readAt)}（${formatAgoFromIso(f.readAt)}）` : "未知时间";
+      if (!f.expired && readErr) {
+        return `<div class="quota-fresh-note expired"><div>${icon("alertTriangle", "xs")} <strong>额度读取异常：</strong>${escapeHtml(readErr)}</div></div>`;
+      }
       if (!f.expired) {
         return `<div class="quota-fresh-note">额度数据更新于 ${escapeHtml(when)}，可能不是最新。</div>`;
       }
@@ -8588,9 +8594,9 @@
           : (isCodex ? "如 work@openai.com" : (isClaude ? "如 dev@anthropic.com" : (isCopilot ? "不支持本地入槽，请使用 Magpie 联动授权" : `如 work@${ag}`)));
       }
       if (stTierWrap) stTierWrap.style.display = isAgy ? "flex" : "none";
-      if (stOauthBtn) stOauthBtn.style.display = supportsBrowserOauth ? "inline-flex" : "none";
+      if (stOauthBtn) stOauthBtn.style.display = (supportsBrowserOauth && !standaloneLoginInProgress) ? "inline-flex" : "none";
       if (stCurBtn) {
-        stCurBtn.style.display = isCopilot ? "none" : "inline-flex";
+        stCurBtn.style.display = (isCopilot || standaloneLoginInProgress) ? "none" : "inline-flex";
         stCurBtn.classList.toggle("primary", isApiKeyBrand);
         stCurBtn.classList.toggle("neutral", !isApiKeyBrand);
         stCurBtn.textContent = isApiKeyBrand ? `保存 ${agLabel} 槽位` : "录入当前已登录号";
@@ -9292,7 +9298,8 @@
       const mySeq = ++statusFetchSeq;
       isFetchingStatus = true;
       try {
-        const qs = forceAccounts ? `?force=1&agent=${encodeURIComponent(state.activeAgent || "agy")}` : (forceProcs ? "?force_procs=1" : "");
+        const agParam = `agent=${encodeURIComponent(state.activeAgent || "agy")}`;
+        const qs = forceAccounts ? `?force=1&${agParam}` : (forceProcs ? `?force_procs=1&${agParam}` : `?${agParam}`);
         if (forceAccounts || forceProcs || bypassBusy) lastStatusEtag = "";
         const useEtag = !forceAccounts && !forceProcs && !bypassBusy && Boolean(lastStatusEtag);
         const headers = { "X-AgyKeep-Token": authToken };
@@ -9316,7 +9323,14 @@
         const prevMpActive = Boolean(state.manualRefreshProgress && state.manualRefreshProgress.active);
         state.manualRefreshProgress = data.manual_refresh_progress || { active: false, done: 0, total: 0 };
         if (prevMpActive && !state.manualRefreshProgress.active && state.manualRefreshProgress.total > 0) {
-          showToast(`全部 ${state.manualRefreshProgress.total} 个账号已错峰刷新完成`);
+          const mpTot = state.manualRefreshProgress.total;
+          const mpOk = typeof state.manualRefreshProgress.ok_count === "number" ? state.manualRefreshProgress.ok_count : mpTot;
+          const mpFail = typeof state.manualRefreshProgress.fail_count === "number" ? state.manualRefreshProgress.fail_count : 0;
+          showToast(
+            mpFail > 0
+              ? `错峰刷新完成：成功 ${mpOk}/${mpTot}，${mpFail} 个失败（详见运行日志）`
+              : `全部 ${mpTot} 个账号已错峰刷新完成`
+          );
           if (state.refreshCooldown <= 0) startRefreshCooldown(30);
         }
         updateRefreshAllBtnUI();
@@ -9881,10 +9895,14 @@
       renderAddDrawer();
       applyLanguageDom();
     });
+    let standaloneBeginSeq = 0;
+    let standaloneBeginInFlight = false;
     async function abortPendingStandaloneLoginIfAny() {
-      if (!standaloneLoginInProgress) return;
+      standaloneBeginSeq += 1;
+      if (!standaloneLoginInProgress && !standaloneBeginInFlight) return;
       const agToCancel = standaloneLoginAgent || state.addModalAgent || "agy";
       standaloneLoginInProgress = false;
+      standaloneBeginInFlight = false;
       standaloneLoginNeedsCode = true;
       standaloneOauthUrl = "";
       syncStandaloneFormUI();
@@ -9923,7 +9941,10 @@
       }
     });
     document.querySelectorAll("#addAccountDrawer .add-tab-btn").forEach(btn => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
+        if (btn.dataset.addTab !== "standalone") {
+          await abortPendingStandaloneLoginIfAny();
+        }
         state.addTab = btn.dataset.addTab;
         renderAddDrawer();
       });
@@ -10043,6 +10064,7 @@
             }
           }, 2500);
         } else {
+          if (res && res.cooldown_left) startRefreshCooldown(res.cooldown_left);
           await fetchStatus(false, true);
           showToast(res.message || "已刷新当前账号额度");
         }
@@ -10200,7 +10222,7 @@
             alias,
             agent: curAg,
             api_key: secret,
-            capture_keychain: true,
+            capture_keychain: false,
             resume_terminals: false
           });
           if (userEl) userEl.value = "";
@@ -10292,12 +10314,25 @@
           showToast("请输入要添加的账号邮箱或标识名");
           return;
         }
+        if (!standaloneLoginInProgress && (curAg === "kimi" || curAg === "deepseek")) {
+          if (saveCurrentStandaloneBtn) saveCurrentStandaloneBtn.click();
+          return;
+        }
         saveStandaloneSlotBtn.disabled = true;
         if (submitAuthCodeBtn) submitAuthCodeBtn.disabled = true;
         try {
           if (!standaloneLoginInProgress) {
+            const myBeginSeq = ++standaloneBeginSeq;
+            standaloneBeginInFlight = true;
+            standaloneLoginAgent = curAg;
             saveStandaloneSlotBtn.innerHTML = `${icon("refresh", "xs")}<span>正在拉起官方浏览器登录...</span>`;
             const res = await apiFetch("/api/accounts/standalone/begin-login", "POST", { agent: curAg, user: email });
+            standaloneBeginInFlight = false;
+            // 若在 14s 拉起期间用户关闭了弹窗或切换了平台/标签，自动撤销刚拉起的登录并还原原号
+            if (myBeginSeq !== standaloneBeginSeq || !state.addDrawerOpen || state.addTab !== "standalone" || (state.addModalAgent || state.activeAgent || "agy") !== curAg) {
+              try { await apiFetch("/api/accounts/standalone/cancel-login", "POST", { agent: curAg }); } catch (_) {}
+              return;
+            }
             standaloneLoginAgent = curAg;
             standaloneLoginNeedsCode = res.needs_code !== false;
             standaloneOauthUrl = res.oauth_url || "";
@@ -10340,6 +10375,7 @@
             openWildProcessModal();
           }
         } finally {
+          standaloneBeginInFlight = false;
           saveStandaloneSlotBtn.disabled = false;
           saveStandaloneSlotBtn.innerHTML = `${icon("externalLink", "xs")}<span>跳转浏览器登录并添加</span>`;
           if (submitAuthCodeBtn) submitAuthCodeBtn.disabled = false;
@@ -11273,7 +11309,8 @@
     });
 
     document.getElementById("openMigrationBtn").addEventListener("click", () => openMigrationModal("export"));
-    document.getElementById("drawerImportFileBtn").addEventListener("click", () => {
+    document.getElementById("drawerImportFileBtn").addEventListener("click", async () => {
+      await abortPendingStandaloneLoginIfAny();
       state.addDrawerOpen = false;
       renderAddDrawer();
       openMigrationModal("import");
@@ -11847,7 +11884,7 @@
         apiFetch("/api/accounts/refresh-quota", "POST", { user, agent: ag })
           .then(() => { showToast(`已更新 ${displayEmail(user)} 的额度`); })
           .catch(err => { showToast(err.message || "刷新额度失败"); })
-          .finally(() => { delete state.refreshingQuota[key]; return fetchStatus(false, true); });
+          .finally(() => { delete state.refreshingQuota[key]; renderAll(); return fetchStatus(false, true); });
         return;
       }
 

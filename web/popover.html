@@ -447,12 +447,20 @@
     return `${dateStr} 重置 (${rel})`;
   }
 
-  function showToast(msg) {
+  function maskEmailsInText(txt) {
+    const s = String(txt || '');
+    if (showEmails) return s;
+    return s.replace(/([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-])[A-Za-z0-9.-]*\.[A-Za-z]{2,}/g, '$1•••@$2•••');
+  }
+
+  function showToast(msg, persistent = false) {
     const el = document.getElementById('toastBanner');
-    el.textContent = msg;
+    el.textContent = maskEmailsInText(msg);
     el.classList.add('show');
     clearTimeout(el._t);
-    el._t = setTimeout(() => el.classList.remove('show'), 2800);
+    if (!persistent) {
+      el._t = setTimeout(() => el.classList.remove('show'), 2800);
+    }
   }
 
   async function api(path, method = 'GET', body = null) {
@@ -717,25 +725,44 @@
     el.innerHTML = '';
   }
 
-  // 切号被野生进程拦下时，写清楚「没有切换」和是哪几个窗口挡住，直到用户手动关闭
-  function showSwitchBlock(blockers) {
+  // 切号/升级被野生进程拦下时，写清楚「没有切换」和是哪几个窗口挡住，支持定位与一键纳管
+  function showSwitchBlock(blockers, actionLabel = '切号') {
     const el = document.getElementById('switchBlockAlert');
     const items = blockers.map((w, idx) => {
       const project = w.project || (w.cwd ? w.cwd.split('/').filter(Boolean).pop() : '') || '未知项目';
       return `<li><strong>${esc(project)}</strong> · ${esc(w.app || '终端')} 窗口（${esc(w.tty || '-')}）
         <button type="button" class="ba-locate" data-block-idx="${idx}">定位</button></li>`;
     }).join('');
+    const pids = blockers.map(w => Number(w.pid || 0)).filter(p => p > 1);
     el.innerHTML = `
-      <div class="ba-head"><span>切号被拦截，账号没有切换</span><button type="button" class="ba-close" id="switchBlockClose">知道了</button></div>
+      <div class="ba-head"><span>${esc(actionLabel)}被拦截，操作未执行</span><button type="button" class="ba-close" id="switchBlockClose">知道了</button></div>
       <div>下面 ${blockers.length} 个窗口里的程序不是用 wrap 命令打开的：</div>
       <ul>${items}</ul>
-      <div>在这些窗口里退出程序，改用 wrap 命令重新打开，再切号一次。</div>`;
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:4px;">
+        <span>可一键纳管或在原窗口退出后重试。</span>
+        ${pids.length ? '<button type="button" class="ba-locate" id="switchBlockAdoptBtn">一键纳管</button>' : ''}
+      </div>`;
     el.hidden = false;
     document.getElementById('switchBlockClose').addEventListener('click', hideSwitchBlock);
     el.querySelectorAll('[data-block-idx]').forEach(btn => {
       btn.addEventListener('click', () => focusBlocker(blockers[Number(btn.dataset.blockIdx)]));
     });
-    showToast('切号被拦截，账号没有切换');
+    const adoptBtn = document.getElementById('switchBlockAdoptBtn');
+    if (adoptBtn && pids.length) {
+      adoptBtn.addEventListener('click', async () => {
+        adoptBtn.disabled = true;
+        try {
+          const res = await api('/api/terminal/adopt', 'POST', { pids });
+          hideSwitchBlock();
+          showToast(res.message || '已一键纳管，可重新切号');
+          await load(false, true);
+        } catch (err) {
+          showToast(err.message || '一键纳管失败');
+          adoptBtn.disabled = false;
+        }
+      });
+    }
+    showToast(`${actionLabel}被拦截，操作未执行`);
   }
 
   async function runPost(path, body = {}) {
@@ -745,48 +772,59 @@
     const progressId = trackProgress ? `pop-${Date.now()}-${Math.random().toString(36).slice(2, 7)}` : '';
     const reqBody = trackProgress ? { ...body, progress_id: progressId } : body;
     let pollTimer = null;
-    showToast('正在执行…');
-    if (trackProgress) {
-      pollTimer = setInterval(async () => {
-        try {
-          const p = await api('/api/progress');
-          if (p && p.id === progressId && Array.isArray(p.steps)) {
-            const running = p.steps.find(s => s.status === 'running');
-            const doneCnt = p.steps.filter(s => s.status === 'ok').length;
-            if (running) {
-              const el = document.getElementById('toastBanner');
-              el.textContent = `[${doneCnt + 1}/${p.steps.length}] ${running.label}${running.detail ? ' · ' + running.detail : ''}`;
-              el.classList.add('show');
-            }
+    showToast('正在执行…', trackProgress);
+    const pollProgressOnce = async () => {
+      try {
+        const p = await api('/api/progress');
+        if (p && p.id === progressId && Array.isArray(p.steps)) {
+          const running = p.steps.find(s => s.status === 'running');
+          const doneCnt = p.steps.filter(s => s.status === 'ok').length;
+          if (running) {
+            showToast(`[${doneCnt + 1}/${p.steps.length}] ${running.label}${running.detail ? ' · ' + running.detail : ''}`, true);
           }
-        } catch (_) {}
-      }, 650);
+        }
+      } catch (_) {}
+    };
+    if (trackProgress) {
+      pollTimer = setInterval(pollProgressOnce, 650);
     }
     try {
       const r = await api(path, 'POST', reqBody);
-      if (path === '/api/switch') hideSwitchBlock();
-      showToast(r.message || '执行成功');
+      if (trackProgress) hideSwitchBlock();
+      if (path === '/api/switch' && statusData) {
+        const switchedTarget = String((r && r.target) || (body && body.target) || '').trim();
+        const curSummary = statusData.agents && statusData.agents[activeAgent];
+        if (switchedTarget && curSummary && Array.isArray(curSummary.accounts)) {
+          curSummary.accounts.forEach(a => { if (a) a.active = String(a.user || '') === switchedTarget; });
+          render();
+        }
+      }
+      showToast(r.message || '执行成功', false);
       postNative('refreshBadge');
     } catch (e) {
       const blockers = e.data && Array.isArray(e.data.unmanaged) ? e.data.unmanaged : [];
-      if (path === '/api/switch' && e.status === 409 && blockers.length) {
-        showSwitchBlock(blockers);
+      if (trackProgress && e.status === 409 && blockers.length) {
+        showSwitchBlock(blockers, path === '/api/upgrade' ? '升级' : '切号');
       } else {
-        showToast(e.message);
+        showToast(e.message, false);
       }
     } finally {
       if (pollTimer) clearInterval(pollTimer);
       postBusy = false;
-      await load(false);
+      await load(false, trackProgress);
     }
   }
 
   let loadedUiVersion = '';
-  async function load(force = false) {
+  async function load(force = false, forceProcs = false) {
     try {
       const bodyEl = document.getElementById('mainBody');
       const prevScroll = bodyEl ? bodyEl.scrollTop : 0;
-      statusData = await api(force ? `/api/status?force=1&agent=${encodeURIComponent(activeAgent || 'agy')}` : '/api/status');
+      const agQs = `agent=${encodeURIComponent(activeAgent || 'agy')}`;
+      const statusUrl = force
+        ? `/api/status?force=1&${agQs}`
+        : (forceProcs ? `/api/status?force_procs=1&${agQs}` : `/api/status?${agQs}`);
+      statusData = await api(statusUrl);
       // 服务端页面更新后自动重载（菜单栏弹窗只加载一次页面）；切号进行中不打断
       if (statusData && statusData.ui_version) {
         if (!loadedUiVersion) loadedUiVersion = statusData.ui_version;

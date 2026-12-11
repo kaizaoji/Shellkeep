@@ -75,13 +75,13 @@ def _record_fresh_cards(ag: str, cards: list[dict[str, Any]]) -> None:
         _ensure_quota_cache_loaded_locked()
         changed = False
         for card in cards:
-            if not isinstance(card, dict) or card.get("error"):
+            if not isinstance(card, dict) or card.get("error") or card.get("readError"):
                 continue
             user = str(card.get("user") or card.get("account") or "").strip()
             if not user:
                 continue
             windows = card.get("windows")
-            if not isinstance(windows, list):
+            if not isinstance(windows, list) or not windows:
                 continue
             read_at = str(card.get("readAt") or card.get("asOf") or "")
             new_ts = _parse_iso_ts(read_at)

@@ -233,19 +233,12 @@ def _read_live_credential(agent: str = "agy") -> tuple[bool, str]:
                 oauth_raw = AGY_OAUTH_TOKEN_FILE.read_text(encoding="utf-8").strip()
         except OSError:
             oauth_raw = ""
-        # 若 antigravity-oauth-token 存在，优先仅保存该文件（不混入运行中旧终端回写的 Keychain，避免切号时被旧 Keychain 覆盖）
-        if oauth_raw:
-            bundle = json.dumps(
-                {"__sk_agy_bundle_v1__": True, "oauth_file": oauth_raw, "keychain": ""},
-                ensure_ascii=False,
-            )
-            return True, bundle
         kc_ok, kc_val = _read_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
         kc_raw = kc_val if (kc_ok and kc_val) else ""
-        if not kc_raw:
+        if not oauth_raw and not kc_raw:
             return False, "未找到 AGY OAuth 凭据（antigravity-oauth-token 与 Keychain 均为空）"
         bundle = json.dumps(
-            {"__sk_agy_bundle_v1__": True, "oauth_file": "", "keychain": kc_raw},
+            {"__sk_agy_bundle_v1__": True, "oauth_file": oauth_raw, "keychain": kc_raw},
             ensure_ascii=False,
         )
         return True, bundle
@@ -279,25 +272,34 @@ def _write_live_credential(agent: str, secret_value: str) -> tuple[bool, str]:
         if isinstance(parsed, dict) and parsed.get("__sk_agy_bundle_v1__"):
             oauth_raw = str(parsed.get("oauth_file") or "")
             kc_raw = str(parsed.get("keychain") or "")
-            if oauth_raw:
+            if oauth_raw and not kc_raw:
                 f_ok, f_err = _atomic_write_secret_file(AGY_OAUTH_TOKEN_FILE, oauth_raw)
                 if not f_ok:
                     return False, f_err
-                # agy 启动优先读 macOS Keychain(gemini/antigravity)；当使用 antigravity-oauth-token 槽位时必须清空旧 Keychain，
-                # 防止旧终端残留的 Keychain 覆盖新账号登录态
+                # agy 启动优先读 macOS Keychain(gemini/antigravity)；当使用纯 antigravity-oauth-token 槽位时清空旧 Keychain
                 _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+                return True, "ok"
+            if kc_raw:
+                # 先写 Keychain，成功后再处理 oauth_file（防止 Keychain 锁定失败时把原 oauth_file 先删了导致丢登录态）
+                k_ok, k_err = _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, kc_raw)
+                if not k_ok:
+                    return False, k_err
+                if oauth_raw:
+                    f_ok, f_err = _atomic_write_secret_file(AGY_OAUTH_TOKEN_FILE, oauth_raw)
+                    if not f_ok:
+                        return False, f_err
+                elif AGY_OAUTH_TOKEN_FILE.exists():
+                    try:
+                        AGY_OAUTH_TOKEN_FILE.unlink()
+                    except OSError:
+                        pass
                 return True, "ok"
             if AGY_OAUTH_TOKEN_FILE.exists():
                 try:
                     AGY_OAUTH_TOKEN_FILE.unlink()
                 except OSError:
                     pass
-            if kc_raw:
-                k_ok, k_err = _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, kc_raw)
-                if not k_ok:
-                    return False, k_err
-            else:
-                _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+            _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
             return True, "ok"
         return _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, secret_value)
     if ag == "claude":
@@ -353,13 +355,15 @@ class NativeProvider(AccountProvider):
                 continue
         return False
 
+    _RECENT_USAGE_AT: float = 0.0
+    _RECENT_USAGE_RESULT: tuple[list[dict[str, Any]], str] = ([], "")
+
     def __init__(self) -> None:
-        self._recent_usage_at: float = 0.0
-        self._recent_usage_result: tuple[list[dict[str, Any]], str] = ([], "")
+        pass
 
     def _query_current_usage(self, allow_recent: bool = False) -> tuple[list[dict[str, Any]], str]:
-        if allow_recent and (time.time() - getattr(self, "_recent_usage_at", 0.0)) < 3.0:
-            return getattr(self, "_recent_usage_result", ([], ""))
+        if allow_recent and (time.time() - NativeProvider._RECENT_USAGE_AT) < 3.0:
+            return NativeProvider._RECENT_USAGE_RESULT
         try:
             agy_bin = engine.resolve_agy_binary()
             proc = subprocess.run(
@@ -371,8 +375,9 @@ class NativeProvider(AccountProvider):
             )
             raw = (proc.stdout or proc.stderr).strip()
             res = (parse_agy_usage_output(raw), raw)
-            self._recent_usage_at = time.time()
-            self._recent_usage_result = res
+            if res[0]:
+                NativeProvider._RECENT_USAGE_AT = time.time()
+                NativeProvider._RECENT_USAGE_RESULT = res
             return res
         except subprocess.TimeoutExpired:
             return [], "读取 agy usage 超时，可稍后点击刷新重试。"
@@ -382,14 +387,12 @@ class NativeProvider(AccountProvider):
     def refresh_quota(self, agent: str = "agy", user: str | None = None) -> tuple[bool, str]:
         """独立模式单账号/当前池刷新：仅通过官方 `agy usage` 刷新当前激活的 Antigravity 账号。"""
         ag = normalize_agent_id(agent)
-        if user is None:
-            # 全量刷新由随后的 list_accounts(query_usage=True) 统一读取
-            return True, "已刷新"
         if ag != "agy":
             return False, "独立模式暂仅支持通过官方 agy usage 刷新 Antigravity 额度"
         cfg = ui_config.load_ui_config()
         all_slots: list[dict[str, Any]] = list(cfg.get("standalone_slots") or [])
         slots = [s for s in all_slots if normalize_agent_id(s.get("cli_agent") or "agy") == ag]
+        active_user = ""
         if slots:
             active_map = cfg.get("standalone_active_users") or {}
             active_user = str(
@@ -398,22 +401,47 @@ class NativeProvider(AccountProvider):
                 or slots[0].get("user")
                 or ""
             )
-            if user != active_user:
+            if user is not None and user.strip().lower() != active_user.strip().lower():
                 return False, "独立模式仅支持刷新当前激活账号，切换至此账号后会自动读取"
-        elif user != "当前官方登录账号":
+        elif user is not None and user != "当前官方登录账号":
             return False, "独立模式仅支持刷新当前激活账号"
         windows, raw = self._query_current_usage(allow_recent=False)
         if not windows:
             return False, raw or "未能从 agy usage 读取到额度"
+        if slots and active_user:
+            now_ts = time.time()
+            active_low = active_user.strip().lower()
+
+            def _patch_windows(fresh_cfg: dict[str, Any]) -> None:
+                for s in fresh_cfg.get("standalone_slots") or []:
+                    if (
+                        normalize_agent_id(s.get("cli_agent") or "agy") == ag
+                        and str(s.get("user") or "").strip().lower() == active_low
+                    ):
+                        s["cached_windows"] = windows
+                        s["updated_at"] = now_ts
+
+            ui_config.update_ui_config_atomic(_patch_windows)
         return True, "已通过官方 agy usage 更新额度"
 
+    @staticmethod
+    def _ts_to_iso(ts_val: Any) -> str:
+        if isinstance(ts_val, (int, float)) and ts_val > 0:
+            try:
+                from datetime import datetime, timezone
+                return datetime.fromtimestamp(float(ts_val), tz=timezone.utc).isoformat()
+            except Exception:
+                return ""
+        return ""
+
     def list_accounts(self, agent: str = "agy", query_usage: bool = True) -> list[dict[str, Any]]:
-        """query_usage=False 时不调用联网的 agy usage，额度沿用上次缓存，用于增删槽位后立刻刷新列表。"""
+        """query_usage=False 时不调用联网的 agy usage，额度沿用上次缓存，用于增删槽位与高频轮询。"""
         ag = normalize_agent_id(agent)
         cfg = ui_config.load_ui_config()
         all_slots: list[dict[str, Any]] = list(cfg.get("standalone_slots") or [])
         slots = [s for s in all_slots if normalize_agent_id(s.get("cli_agent") or "agy") == ag]
         live_windows, usage_text = self._query_current_usage(allow_recent=True) if (ag == "agy" and query_usage) else ([], "")
+        refreshed_now = time.time() if live_windows else 0.0
 
         if not slots:
             has_live, _ = _read_live_credential(ag)
@@ -427,6 +455,7 @@ class NativeProvider(AccountProvider):
                     "active": True,
                     "on": True,
                     "windows": live_windows,
+                    "readAt": self._ts_to_iso(refreshed_now) if refreshed_now else "",
                     "usage_text": usage_text,
                     "source": "native",
                 }
@@ -439,16 +468,18 @@ class NativeProvider(AccountProvider):
             or slots[0].get("user")
             or ""
         )
+        active_low = active_user.strip().lower()
         result: list[dict[str, Any]] = []
-        changed = False
+        should_persist = False
         for slot in slots:
             user = str(slot.get("user") or "")
-            is_active = user == active_user
+            is_active = user.strip().lower() == active_low
             prev_windows = slot.get("cached_windows") or []
             windows = live_windows if (is_active and live_windows) else prev_windows
-            if is_active and live_windows and live_windows != prev_windows:
-                changed = True
+            if is_active and live_windows:
+                should_persist = True
             prev_tier = str(slot.get("detected_tier") or "")
+            read_ts = refreshed_now if (is_active and live_windows) else slot.get("updated_at")
             result.append(
                 {
                     "agent": f"{ag}-native",
@@ -458,27 +489,32 @@ class NativeProvider(AccountProvider):
                     "on": True,
                     "plan": prev_tier,
                     "windows": windows,
+                    "readAt": self._ts_to_iso(read_ts),
                     "usage_text": usage_text if is_active else "",
                     "has_keychain_slot": bool(slot.get("has_keychain_slot", False)),
                     "source": "native",
                 }
             )
-        if changed and live_windows and ag == "agy":
-            # 原子局部更新 cached_windows，绝不用 8 秒前的旧 cfg 覆盖并发修改（如 token 轮换）
+        if should_persist and live_windows and ag == "agy":
+            # 即使额度百分比与上次相同，只要本次实测成功就必须刷新 updated_at，避免长期误判为过期快照
             def _patch_windows(fresh_cfg: dict[str, Any]) -> None:
                 for s in fresh_cfg.get("standalone_slots") or []:
-                    if normalize_agent_id(s.get("cli_agent") or "agy") == ag and str(s.get("user") or "") == active_user:
+                    if (
+                        normalize_agent_id(s.get("cli_agent") or "agy") == ag
+                        and str(s.get("user") or "").strip().lower() == active_low
+                    ):
                         s["cached_windows"] = live_windows
-                        s["updated_at"] = time.time()
+                        s["updated_at"] = refreshed_now
             ui_config.update_ui_config_atomic(_patch_windows)
         return result
 
-    def list_all_accounts(self) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+    def list_all_accounts(self, query_usage: bool = False) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+        """默认不主动联网跑 agy usage（避免 45s SWR 后台轮询高频撞接口），仅返回本地缓存；由自动巡检与手动刷新触发实测。"""
         accounts_map: dict[str, list[dict[str, Any]]] = {}
         errors_map: dict[str, str] = {}
         for ag in AGENT_ORDER:
             try:
-                accounts_map[ag] = self.list_accounts(ag)
+                accounts_map[ag] = self.list_accounts(ag, query_usage=query_usage)
                 errors_map[ag] = ""
             except Exception as exc:
                 accounts_map[ag] = []
@@ -515,6 +551,10 @@ class NativeProvider(AccountProvider):
             if has_stashed_original:
                 stashed_fp = hashlib.sha256(stashed_secret.encode("utf-8")).hexdigest()[:16]
 
+        email = user.strip()
+        if "@" in email:
+            email = email.lower()
+        email_low = email.lower()
         if raw_api_key:
             cred_fp = hashlib.sha256(raw_api_key.encode("utf-8")).hexdigest()[:16]
             cfg_check = ui_config.load_ui_config()
@@ -523,7 +563,7 @@ class NativeProvider(AccountProvider):
                     normalize_agent_id(s.get("cli_agent") or "agy") == ag
                     and s.get("cred_fingerprint")
                     and s.get("cred_fingerprint") == cred_fp
-                    and s.get("user") != email
+                    and str(s.get("user") or "").strip().lower() != email_low
                 ):
                     return (
                         False,
@@ -533,14 +573,18 @@ class NativeProvider(AccountProvider):
             w_ok, w_err = _write_keychain_secret(_slot_keychain_service(email, ag), email, raw_api_key)
             if w_ok:
                 has_kc = True
-                if not any(normalize_agent_id(s.get("cli_agent") or "agy") == ag for s in (cfg_check.get("standalone_slots") or [])):
+                # 仅对原生 API Key 平台（kimi/deepseek）初始化激活位；绝不用裸 API Key 覆盖 OAuth 平台的 ~/.codex/auth.json 或 Keychain！
+                if ag in ("kimi", "deepseek") and not any(
+                    normalize_agent_id(s.get("cli_agent") or "agy") == ag
+                    for s in (cfg_check.get("standalone_slots") or [])
+                ):
                     _write_live_credential(ag, raw_api_key)
             else:
                 kc_note = f"（Keychain 槽位写入未完成：{w_err}）"
         elif capture_keychain:
             if ag == "agy":
                 real_email = detect_live_agy_email()
-                if real_email and real_email.lower() != email.lower():
+                if real_email and real_email.lower() != email_low:
                     return (
                         False,
                         f"浏览器实际登录的是 {real_email}，与你填写的 {email} 不一致！请在浏览器切换为 {email} 重新授权。",
@@ -561,7 +605,7 @@ class NativeProvider(AccountProvider):
                         normalize_agent_id(s.get("cli_agent") or "agy") == ag
                         and s.get("cred_fingerprint")
                         and s.get("cred_fingerprint") == cred_fp
-                        and s.get("user") != email
+                        and str(s.get("user") or "").strip().lower() != email_low
                     ):
                         return (
                             False,
@@ -580,11 +624,11 @@ class NativeProvider(AccountProvider):
                     {},
                 )
 
-        # 若刚刚通过 antigravity-oauth-token 登录，临时清理可能由旧终端回写的 Keychain，确保 usage/套餐识别读的是新账号
-        if ag == "agy" and capture_keychain and AGY_OAUTH_TOKEN_FILE.is_file():
+        # 仅在 OAuth 捕获（非 API Key）且为 AGY 时清理旧 Keychain 并读取新账号实测额度/套餐
+        if ag == "agy" and capture_keychain and not raw_api_key and AGY_OAUTH_TOKEN_FILE.is_file():
             _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
-        live_windows, _ = self._query_current_usage() if ag == "agy" else ([], "")
-        detected_tier = detect_current_account_tier() if (capture_keychain and ag == "agy") else ""
+        live_windows, _ = self._query_current_usage() if (ag == "agy" and not raw_api_key and capture_keychain) else ([], "")
+        detected_tier = detect_current_account_tier() if (capture_keychain and not raw_api_key and ag == "agy") else ""
         explicit_tier = "" if tier in ("", "auto") else tier.strip()[:40]
 
         slot_obj_box: list[dict[str, Any]] = []
@@ -592,7 +636,12 @@ class NativeProvider(AccountProvider):
         def _commit(cfg: dict[str, Any]) -> None:
             slots: list[dict[str, Any]] = list(cfg.get("standalone_slots") or [])
             existing = next(
-                (s for s in slots if normalize_agent_id(s.get("cli_agent") or "agy") == ag and s.get("user") == email),
+                (
+                    s
+                    for s in slots
+                    if normalize_agent_id(s.get("cli_agent") or "agy") == ag
+                    and str(s.get("user") or "").strip().lower() == email_low
+                ),
                 None,
             )
             slot_obj = {
@@ -607,21 +656,28 @@ class NativeProvider(AccountProvider):
             if existing:
                 slots = [
                     slot_obj
-                    if (normalize_agent_id(s.get("cli_agent") or "agy") == ag and s.get("user") == email)
+                    if (
+                        normalize_agent_id(s.get("cli_agent") or "agy") == ag
+                        and str(s.get("user") or "").strip().lower() == email_low
+                    )
                     else s
                     for s in slots
                 ]
             else:
                 slots.append(slot_obj)
             cfg["standalone_slots"] = slots
-            # 仅在纯独立模式且非后台暂存添加时，初始化默认活跃独立槽位；混合池下绝不抢夺 Magpie 当前账号标记
+            # 纯独立模式（含用户手动切到 provider_mode="native"）且非后台暂存添加时，初始化/更新活跃槽位；混合池下绝不抢夺 Magpie 当前账号标记
             from .magpie import resolve_magpie_binary
-            has_magpie = bool(resolve_magpie_binary()) and ag in ("agy", "codex", "claude", "copilot")
-            if not has_stashed_original and not has_magpie:
+            use_magpie_mode = (
+                str(cfg.get("provider_mode") or "auto") != "native"
+                and bool(resolve_magpie_binary())
+                and ag in ("agy", "codex", "claude", "copilot")
+            )
+            if not has_stashed_original and not use_magpie_mode:
                 active_users = cfg.setdefault("standalone_active_users", {})
-                if not active_users.get(ag):
+                if (capture_keychain and not raw_api_key) or not active_users.get(ag):
                     active_users[ag] = email
-                if ag == "agy" and not cfg.get("standalone_active_user"):
+                if ag == "agy" and ((capture_keychain and not raw_api_key) or not cfg.get("standalone_active_user")):
                     cfg["standalone_active_user"] = email
             meta_root = cfg.setdefault("account_meta", {})
             scoped_key = f"{ag}:{email}"

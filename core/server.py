@@ -301,6 +301,8 @@ class AgyKeepStateService:
         self._last_auto_switch_at: dict[str, float] = {}
         self._recently_switched_from: dict[str, float] = {}
         self._last_block_notify_at: dict[str, float] = {}
+        self._last_no_backup_log_at: dict[str, float] = {}
+        self._quota_refresh_lock = threading.Lock()
         self._auto_quota_lock = threading.Lock()
         self._auto_quota_user_last_at: dict[str, float] = {}
         self._auto_quota_user_backoff_until: dict[str, float] = {}
@@ -461,11 +463,17 @@ class AgyKeepStateService:
         accounts: list[dict[str, Any]],
         cfg: dict[str, Any],
         ag: str = "agy",
+        *,
+        exclude_users: set[str] | None = None,
+        skip_stale_native: bool = False,
+        stale_max_age_sec: float = 900.0,
     ) -> str | None:
         policy = cfg.get("switch_policy") or {}
         strategy = str(policy.get("strategy") or "max-remaining")
         dimension = str(policy.get("dimension") or "combined")
         meta = cfg.get("account_meta") or {}
+        excl_low = {u.strip().lower() for u in (exclude_users or set()) if u}
+        now_ts = time.time()
 
         active_acc = next((a for a in accounts if a.get("active")), None)
         active_min = _account_effective_remaining(active_acc, dimension) if active_acc else None
@@ -478,9 +486,23 @@ class AgyKeepStateService:
             user = str(acc.get("user") or "")
             if not user or acc.get("active") or not acc.get("on", True):
                 continue
-            # 排除已过期/报错账号以及当前维度下所有模型池均已耗尽（< 1%）的账号
-            if acc.get("error") or acc.get("sign_in_expired"):
+            if excl_low and user.strip().lower() in excl_low:
                 continue
+            # 排除已过期/报错/readError 账号以及当前维度下所有模型池均已耗尽（< 1%）的账号
+            if acc.get("error") or acc.get("readError") or acc.get("read_error") or acc.get("sign_in_expired"):
+                continue
+            if skip_stale_native and acc.get("source") == "native":
+                raw_ts = str(acc.get("quota_read_at") or acc.get("readAt") or acc.get("asOf") or "").strip()
+                is_stale_n = True
+                if raw_ts:
+                    try:
+                        from datetime import datetime
+                        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                        is_stale_n = (now_ts - dt.timestamp()) > stale_max_age_sec
+                    except Exception:
+                        is_stale_n = True
+                if is_stale_n:
+                    continue
             min_rem = _account_effective_remaining(acc, dimension)
             if min_rem is not None and min_rem < 1.0:
                 continue
@@ -654,8 +676,29 @@ class AgyKeepStateService:
             )
             if not need_switch:
                 continue
-            best = self._select_recommended_account(enr, cfg, ag=ag)
+            # 选号时直接排除 10 分钟内刚切走的账号与过期超过 15 分钟的本地独立槽位，让次优健康备选账号自然接替（避免饿死其他备选）
+            recent_excluded: set[str] = set()
+            for rk, rts in getattr(self, "_recently_switched_from", {}).items():
+                if rk.startswith(f"{ag}:") and (now - rts) < 600.0:
+                    recent_excluded.add(rk[len(ag) + 1 :])
+            best = self._select_recommended_account(
+                enr,
+                cfg,
+                ag=ag,
+                exclude_users=recent_excluded,
+                skip_stale_native=True,
+                stale_max_age_sec=900.0,
+            )
             if not best:
+                last_nb = getattr(self, "_last_no_backup_log_at", {}).get(ag, 0.0)
+                if now - last_nb >= 900.0:
+                    self._last_no_backup_log_at[ag] = now
+                    self._add_log(
+                        "switch",
+                        "warn",
+                        f"{get_adapter(ag).short_label} 低额度提醒（暂无可切换健康备选）",
+                        f"当前账号 {active_acc.get('user') or ''} 余量偏低或已过期，但其余备选账号均已耗尽、缓存过期或刚切离",
+                    )
                 continue
             best_acc = next((a for a in enr if a.get("user") == best), None)
             # 防乒乓与防切入 0% 池：
@@ -691,12 +734,6 @@ class AgyKeepStateService:
                 except Exception:
                     return False
 
-            # 防乒乓：绝不自动切回 10 分钟内刚切走（大概率已耗尽或用户刚手动离开）的账号
-            recent_left_at = getattr(self, "_recently_switched_from", {}).get(f"{ag}:{best}", 0.0)
-            if recent_left_at and (now - recent_left_at) < 600.0:
-                continue
-
-            # 本地独立槽位非激活时无法提前联网验额：若缓存已超过 15 分钟，禁止盲切回旧缓存
             best_is_native = bool(best_acc and best_acc.get("source") == "native")
             best_is_stale = _quota_is_stale(best_acc, max_age_sec=900.0)
             if best_is_native and best_is_stale:
@@ -754,7 +791,8 @@ class AgyKeepStateService:
                         with self._accounts_lock:
                             if self._cached_accounts_by_agent is None:
                                 self._cached_accounts_by_agent = {k: [] for k in AGENT_ORDER}
-                            self._cached_accounts_by_agent[target_ag] = fresh_merged
+                            # 仅存 provider 原始列表，避免将 native 槽位混入 _cached_accounts_by_agent 污染 Magpie 批量刷新
+                            self._cached_accounts_by_agent[target_ag] = fresh_raw
                             self._cached_accounts_at = time.time()
                         target_fresh = next((a for a in fresh_enr if a.get("user") == target_u), None)
                         t_bn = _account_bottleneck_remaining(target_fresh, dim) if target_fresh else None
@@ -763,6 +801,7 @@ class AgyKeepStateService:
                         if (
                             not target_fresh
                             or target_fresh.get("error")
+                            or target_fresh.get("readError")
                             or target_fresh.get("sign_in_expired")
                             or (t_check is not None and t_check <= float(thr))
                         ):
@@ -777,15 +816,22 @@ class AgyKeepStateService:
                             with self._auto_switch_lock:
                                 self._last_auto_switch_at[target_ag] = time.time() - max(0, cd - 30)
                             return
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        # 异常时 fail-closed，绝不凭未核实的过期缓存继续盲切
+                        self._add_log(
+                            "switch",
+                            "warn",
+                            "自动切号已取消（复核实时额度异常）",
+                            f"复核 {target_u} 时发生异常（{exc}），已中止切换以防切入 0% 账号",
+                        )
+                        return
 
                 code, res = self.switch_account(target=target_u, auto_best=False, agent=target_ag)
                 err_txt = str((res or {}).get("error") or "").lower() if isinstance(res, dict) else ""
-                # 1) 因手动操作抢锁（409 且非未纳管拦截）时清空冷却；
+                # 1) 仅当因并发抢锁（busy_lock=True）导致 409 时清空冷却；受管子进程卡死（stuck_managed）保留完整冷却防死循环暂停
                 # 2) 因「in the middle of a turn」（Antigravity 正在生成中）失败时缩短为 30s 后自动重试，而不是白等 5 分钟；
                 # 3) 若被未纳管窗口拦截则保持完整冷却，并发送 macOS 系统通知（每 10 分钟最多一次）提醒用户去点「一键纳管」。
-                if code == 409 and not (isinstance(res, dict) and res.get("unmanaged")):
+                if code == 409 and isinstance(res, dict) and res.get("busy_lock"):
                     with self._auto_switch_lock:
                         self._last_auto_switch_at.pop(target_ag, None)
                 elif code == 409 and isinstance(res, dict) and res.get("unmanaged"):
@@ -878,9 +924,10 @@ class AgyKeepStateService:
         seen_users: set[str] = set()
         for item in (raw_list or []):
             u = str(item.get("user") or "").strip()
-            if not u or u in seen_users:
+            u_low = u.lower()
+            if not u or u_low in seen_users:
                 continue
-            seen_users.add(u)
+            seen_users.add(u_low)
             entry = dict(item)
             if not entry.get("source"):
                 entry["source"] = "native" if provider_name == "native" else "magpie"
@@ -901,13 +948,15 @@ class AgyKeepStateService:
                 or (cfg.get("standalone_active_user") if ag == "agy" else "")
                 or ""
             )
+        standalone_active_low = standalone_active_u.strip().lower()
         added_standalone_active = False
         for s in slots:
             u = str(s.get("user") or "").strip()
-            if not u or u in seen_users:
+            u_low = u.lower()
+            if not u or u_low in seen_users:
                 continue
-            seen_users.add(u)
-            is_act = (u == standalone_active_u) if standalone_active_u else (not merged and provider_name == "native")
+            seen_users.add(u_low)
+            is_act = (u_low == standalone_active_low) if standalone_active_low else (not merged and provider_name == "native")
             if is_act:
                 added_standalone_active = True
             updated_at = s.get("updated_at")
@@ -962,8 +1011,9 @@ class AgyKeepStateService:
             item["enabled"] = m.get("enabled", True) is not False
             item["priority"] = bool(m.get("priority", False))
             # Magpie 登录过期时仍返回最后一次读到的额度（lapsed 为英文说明）；
-            # 转成布尔 + 读取时间给页面，避免把几小时前的旧额度当实时数据展示
+            # 转成布尔 + 读取时间 + read_error 给页面，避免把几小时前的旧额度或读取失败静默吞掉
             item["sign_in_expired"] = bool(acc.get("lapsed"))
+            item["read_error"] = str(acc.get("readError") or acc.get("error") or "").strip()
             item["quota_read_at"] = str(acc.get("readAt") or acc.get("asOf") or "")
             if item["sign_in_expired"] and acc.get("source") != "native":
                 item["relogin_command"] = f"magpie accounts add {get_adapter(item_ag).magpie_agent}"
@@ -981,18 +1031,24 @@ class AgyKeepStateService:
         provider = self._resolve_provider(cfg)
         now = time.time()
 
-        # 手动刷新施加 30s 冷却保护，防止高频探额
+        # 手动刷新施加 30s 冷却保护，且与进行中的错峰刷新互斥，防止并发撞接口
         cooldown_left = 0
         cooldown_blocked = False
         if force_accounts:
-            elapsed = now - self._last_manual_refresh_at
-            if self._cached_accounts_by_agent is not None and elapsed < REFRESH_COOLDOWN_SEC:
-                cooldown_left = int(REFRESH_COOLDOWN_SEC - elapsed) + 1
-                force_accounts = False
-                cooldown_blocked = True
-            else:
-                self._last_manual_refresh_at = now
-                cooldown_left = int(REFRESH_COOLDOWN_SEC)
+            with self._manual_refresh_lock:
+                stagger_active = bool(self._manual_refresh_state.get("active"))
+                elapsed = now - self._last_manual_refresh_at
+                if stagger_active:
+                    force_accounts = False
+                    cooldown_blocked = True
+                    cooldown_left = 5
+                elif self._cached_accounts_by_agent is not None and elapsed < REFRESH_COOLDOWN_SEC:
+                    cooldown_left = int(REFRESH_COOLDOWN_SEC - elapsed) + 1
+                    force_accounts = False
+                    cooldown_blocked = True
+                else:
+                    self._last_manual_refresh_at = now
+                    cooldown_left = int(REFRESH_COOLDOWN_SEC)
 
         if force_accounts:
             if hasattr(provider, "refresh_quota"):
@@ -1428,7 +1484,7 @@ class AgyKeepStateService:
         ag = normalize_agent_id(agent)
         adapter = get_adapter(ag)
         if not self._op_lock.acquire(blocking=False):
-            return 409, {"ok": False, "error": "已有切号操作正在执行中，请勿重复点击。"}
+            return 409, {"ok": False, "busy_lock": True, "error": "已有切号操作正在执行中，请勿重复点击。"}
         succeeded = False
         paused_any = False
         base_gen = int(engine.read_switch_state(ag).get("generation") or 0)
@@ -1453,9 +1509,53 @@ class AgyKeepStateService:
                 raw_accounts = provider.list_accounts(ag)
                 hybrid_accounts = self._merge_hybrid_accounts(raw_accounts, cfg, ag, provider.name)
                 enriched_accounts = self._enrich_accounts(hybrid_accounts, cfg, ag)
-                target = self._select_recommended_account(enriched_accounts, cfg, ag=ag)
+                # 智能切号优先避开 10 分钟内刚切离的账号与缓存超 15 分钟的本地独立槽位；若无其他选择再兜底
+                now_pick = time.time()
+                recent_excl = {
+                    rk[len(ag) + 1 :]
+                    for rk, rts in getattr(self, "_recently_switched_from", {}).items()
+                    if rk.startswith(f"{ag}:") and (now_pick - rts) < 600.0
+                }
+                target = self._select_recommended_account(
+                    enriched_accounts,
+                    cfg,
+                    ag=ag,
+                    exclude_users=recent_excl,
+                    skip_stale_native=True,
+                ) or self._select_recommended_account(enriched_accounts, cfg, ag=ag)
                 if not target:
                     return 400, {"ok": False, "error": f"未找到可切换的其他 {adapter.short_label} 启用账号。"}
+                # 若选中的 Magpie 候选账号缓存超过 15 分钟，暂停终端前先实时刷新复核，防止切入实际已 0% 的账号
+                picked_acc = next((a for a in enriched_accounts if a.get("user") == target), None)
+                if (
+                    picked_acc
+                    and picked_acc.get("source") != "native"
+                    and provider.name == "magpie"
+                    and hasattr(provider, "refresh_quota")
+                ):
+                    raw_ts = str(picked_acc.get("quota_read_at") or picked_acc.get("readAt") or "").strip()
+                    is_stale_pick = False
+                    if raw_ts:
+                        try:
+                            from datetime import datetime
+                            is_stale_pick = (time.time() - datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).timestamp()) > 900.0
+                        except Exception:
+                            is_stale_pick = False
+                    if is_stale_pick:
+                        ref_ok, _ = provider.refresh_quota(ag, user=target)
+                        if ref_ok:
+                            raw_accounts = provider.list_accounts(ag)
+                            hybrid_accounts = self._merge_hybrid_accounts(raw_accounts, cfg, ag, provider.name)
+                            enriched_accounts = self._enrich_accounts(hybrid_accounts, cfg, ag)
+                            target = self._select_recommended_account(
+                                enriched_accounts,
+                                cfg,
+                                ag=ag,
+                                exclude_users=recent_excl,
+                                skip_stale_native=True,
+                            ) or self._select_recommended_account(enriched_accounts, cfg, ag=ag)
+                            if not target:
+                                return 400, {"ok": False, "error": f"实时复核后未找到可用的 {adapter.short_label} 备选账号。"}
 
             # 1. 仅针对当前 CLI 预检野生进程（分池隔离）；若首次检测到，隔 1.2s 复检一次以过滤瞬时短命子进程
             instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
@@ -1570,6 +1670,7 @@ class AgyKeepStateService:
                 self._add_log("switch", "warn", f"{adapter.short_label} 切号中止并回滚", f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程未退出", steps=steps)
                 return 409, {
                     "ok": False,
+                    "stuck_managed": not bool(enriched_unmanaged),
                     "error": f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程未完全退出，已自动恢复受管终端。",
                     "unmanaged": enriched_unmanaged,
                 }
@@ -1910,7 +2011,7 @@ class AgyKeepStateService:
         - 其他未切过去查看的平台（Claude / Codex / Copilot / AGY）自动按兜底周期（max(设定周期, 30 分钟)）定期轮询保鲜；
         - 全局严格串行，每次仅刷新 1 个最久未更新账号，账号间随机间隔 45~90 秒并带抖动。
         """
-        if self._busy or provider.name != "magpie":
+        if self._busy or provider.name not in ("magpie", "native"):
             return
         if self._manual_refresh_state.get("active"):
             return
@@ -2033,9 +2134,7 @@ class AgyKeepStateService:
             t0 = time.time()
             try:
                 if target_is_native:
-                    np = NativeProvider()
-                    np.list_accounts(target_agent, query_usage=True)
-                    ok, msg = True, "已通过官方 agy usage 更新本地活跃账号额度"
+                    ok, msg = NativeProvider().refresh_quota(agent=target_agent, user=target_user)
                 else:
                     ok, msg = provider.refresh_quota(agent=target_agent, user=target_user)
                 ms = int((time.time() - t0) * 1000)
@@ -2181,10 +2280,10 @@ class AgyKeepStateService:
             if launched:
                 adopted.append({
                     "pid": pid,
-                    "agent": item.get("agent") or "agy",
+                    "agent": info.get("agent") or "agy",
                     "project": project,
                     "cwd": str(cwd_path),
-                    "conversation_id": item.get("conversation_id") or "",
+                    "conversation_id": info.get("conversation_id") or "",
                     "app": target_app,
                     "command": adopt_cmd,
                 })
@@ -2866,6 +2965,9 @@ class AgyKeepStateService:
         auth_code = str(body.get("auth_code") or "").strip()
         capture_kc = bool(body.get("capture_keychain", True))
 
+        ag = normalize_agent_id(body.get("agent") or "agy")
+        api_key = str(body.get("api_key") or "").strip()
+
         if auth_code:
             # 在互斥锁内将用户从浏览器复制的授权码送入等待中的官方 agy PTY，防止并发清理关闭 fd
             with self._login_lock:
@@ -2880,17 +2982,23 @@ class AgyKeepStateService:
                 except OSError as exc:
                     return 500, {"ok": False, "error": f"向官方 agy 提交授权码失败：{exc}"}
 
-            # 轮询官方登录态（antigravity-oauth-token / Keychain）等待 agy 完成 OAuth 令牌换取（最长 15 秒）
+            # 轮询官方登录态（antigravity-oauth-token / Keychain）等待 agy 完成 OAuth 令牌换取（最长 15 秒）；
+            # 若期间官方进程非 0 退出，立刻中止，绝不把后台还原出的原账号误当新登录态保存（防串号）
             from .providers.native import _read_live_credential
             deadline = time.time() + 15.0
             got_secret = False
+            proc_failed = False
             while time.time() < deadline:
+                rc_now = proc.poll()
+                if rc_now is not None and rc_now != 0:
+                    proc_failed = True
+                    break
                 kc_ok, kc_val = _read_live_credential("agy")
                 if kc_ok and kc_val:
                     got_secret = True
                     break
                 time.sleep(0.4)
-            if not got_secret:
+            if proc_failed or not got_secret:
                 return (
                     400,
                     {
@@ -2899,10 +3007,9 @@ class AgyKeepStateService:
                     },
                 )
 
-        # 结束临时 OAuth 登录进程，确保还原原账号后不会被该进程覆盖 Keychain
-        self._cleanup_login_proc()
-        ag = normalize_agent_id(body.get("agent") or "agy")
-        api_key = str(body.get("api_key") or "").strip()
+        # 先校验并保存槽位；绝不在校验前就杀死仍在运行的 Codex/Claude OAuth 回调进程！
+        # 仅当用户提交了 auth_code 且已换取成功，或保存成功后，再清理临时登录进程；
+        # 若因账号不匹配/重复等终态错误失败且 OAuth 进程已结束，则自动还原暂存原账号，不留脏登录态。
         ok, msg, slot = NativeProvider().save_current_slot(
             user=user,
             alias=alias,
@@ -2912,7 +3019,15 @@ class AgyKeepStateService:
             api_key=api_key,
         )
         if not ok:
+            with self._login_lock:
+                still_waiting = self._login_proc is not None and self._login_proc.poll() is None
+            # 若登录进程已结束（例如 AGY 选错了 Google 账号、或 Codex/Claude 已登录到重复账号），自动清理并还原原号
+            if auth_code or not still_waiting:
+                self._cleanup_login_proc()
+                NativeProvider().cancel_add_new_account(agent=ag)
             return 400, {"ok": False, "error": msg}
+
+        self._cleanup_login_proc()
         self._refresh_accounts_after_local_change(ag)
         # 若此前为添加新账号暂停了受管终端，保存成功后自动唤醒恢复
         if body.get("resume_terminals"):
@@ -3026,14 +3141,37 @@ class AgyKeepStateService:
                             browser_ready.set()
             finally:
                 # 仅在超时或 CLI 异常退出（returncode != 0）时自动还原原账号；
-                # Codex/Claude/AGY 完成浏览器登录后进程会正常退出（returncode == 0），此时必须保留新凭据等待用户点保存！
+                # macOS PTY EOF/EIO 常略早于 proc.poll() 更新，先短等退出码避免漏判非 0 退出！
                 timed_out = (time.time() - started) >= 300.0
                 rc = proc.poll()
+                if rc is None and not timed_out:
+                    try:
+                        rc = proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        rc = proc.poll()
                 failed_or_timeout = timed_out or (rc is not None and rc != 0)
+                should_rollback = False
                 with self._login_lock:
                     still_mine = self._login_session_seq == session_seq and self._login_proc is proc
-                if still_mine and failed_or_timeout:
-                    self._cleanup_login_proc()
+                    if still_mine and failed_or_timeout:
+                        # 在同一把锁内原子接管并清理，杜绝与新并发 begin_standalone_login 的 TOCTOU 竞态
+                        old_fd = self._login_master_fd
+                        self._login_proc = None
+                        self._login_master_fd = None
+                        should_rollback = True
+                    else:
+                        old_fd = None
+                if should_rollback:
+                    if old_fd is not None:
+                        try:
+                            os.close(old_fd)
+                        except OSError:
+                            pass
+                    try:
+                        if proc.poll() is None:
+                            proc.terminate()
+                    except OSError:
+                        pass
                     NativeProvider().cancel_add_new_account(agent=ag)
 
         threading.Thread(target=_pty_oauth_worker, daemon=True).start()
@@ -3101,12 +3239,29 @@ class AgyKeepStateService:
         cfg = ui_config.load_ui_config()
         provider = self._resolve_provider(cfg)
 
-        if not hasattr(provider, "refresh_quota") or provider.name != "magpie":
-            self._invalidate_accounts_cache()
-            self._refresh_accounts_sync(cfg)
-            return 200, {"ok": True, "staggered": False, "total": 0, "message": "已刷新当前账号额度"}
-
         now = time.time()
+        if not hasattr(provider, "refresh_quota") or provider.name != "magpie":
+            with self._manual_refresh_lock:
+                elapsed = now - self._last_manual_refresh_at
+                if self._cached_accounts_by_agent is not None and elapsed < REFRESH_COOLDOWN_SEC:
+                    wait = int(REFRESH_COOLDOWN_SEC - elapsed) + 1
+                    return 429, {"ok": False, "error": f"冷却中，请 {wait} 秒后再刷新", "cooldown_left": wait}
+                self._last_manual_refresh_at = now
+            ok_nat, msg_nat = (
+                provider.refresh_quota(ag) if hasattr(provider, "refresh_quota") else (True, "已刷新")
+            )
+            self._invalidate_accounts_cache()
+            self._refresh_accounts_sync(ui_config.load_ui_config())
+            if not ok_nat:
+                return 502, {"ok": False, "staggered": False, "error": msg_nat}
+            return 200, {
+                "ok": True,
+                "staggered": False,
+                "total": 1,
+                "cooldown_left": int(REFRESH_COOLDOWN_SEC),
+                "message": msg_nat or "已刷新当前账号额度",
+            }
+
         with self._manual_refresh_lock:
             if self._manual_refresh_state.get("active"):
                 st = dict(self._manual_refresh_state)
@@ -3123,7 +3278,7 @@ class AgyKeepStateService:
                 wait = int(REFRESH_COOLDOWN_SEC - elapsed) + 1
                 return 429, {"ok": False, "error": f"冷却中，请 {wait} 秒后再刷新", "cooldown_left": wait}
             # 在同一把锁内先占坑，杜绝并发双击启动两个刷新线程
-            self._manual_refresh_state = {"active": True, "agent": ag, "done": 0, "total": 0}
+            self._manual_refresh_state = {"active": True, "agent": ag, "done": 0, "total": 0, "ok_count": 0, "fail_count": 0}
 
         try:
             cached_list = list((self._cached_accounts_by_agent or {}).get(ag) or [])
@@ -3131,25 +3286,35 @@ class AgyKeepStateService:
                 self._refresh_accounts_sync(cfg)
                 cached_list = list((self._cached_accounts_by_agent or {}).get(ag) or [])
 
-            # 活跃账号优先，其余依次排队；去重
-            ordered = sorted(cached_list, key=lambda a: (0 if a.get("active") else 1))
-            users: list[str] = []
+            # 仅收集 Magpie 账号（过滤掉混入的 native 槽位），活跃账号优先，大小写无关去重
+            ordered = sorted(
+                [a for a in cached_list if a.get("source") != "native"],
+                key=lambda a: (0 if a.get("active") else 1),
+            )
+            users: list[tuple[str, bool]] = []
+            seen_low: set[str] = set()
             for acc in ordered:
                 u = str(acc.get("user") or "").strip()
-                if u and u not in users:
-                    users.append(u)
+                if u and u.lower() not in seen_low:
+                    seen_low.add(u.lower())
+                    users.append((u, False))
+            # 混合池下若当前激活的是本地 AGY 独立槽位，也顺带用官方 agy usage 刷新它
+            active_sa_map = cfg.get("standalone_active_users") or {}
+            active_sa_u = str(active_sa_map.get(ag) or "").strip() if isinstance(active_sa_map, dict) else ""
+            if ag == "agy" and active_sa_u and active_sa_u.lower() not in seen_low:
+                users.insert(0, (active_sa_u, True))
 
             if not users:
                 with self._manual_refresh_lock:
-                    self._manual_refresh_state = {"active": False, "agent": "", "done": 0, "total": 0}
+                    self._manual_refresh_state = {"active": False, "agent": "", "done": 0, "total": 0, "ok_count": 0, "fail_count": 0}
                 return 200, {"ok": True, "staggered": False, "total": 0, "message": "当前平台暂无可刷新账号"}
 
             with self._manual_refresh_lock:
                 self._last_manual_refresh_at = now
-                self._manual_refresh_state = {"active": True, "agent": ag, "done": 0, "total": len(users)}
+                self._manual_refresh_state = {"active": True, "agent": ag, "done": 0, "total": len(users), "ok_count": 0, "fail_count": 0}
         except Exception:
             with self._manual_refresh_lock:
-                self._manual_refresh_state = {"active": False, "agent": "", "done": 0, "total": 0}
+                self._manual_refresh_state = {"active": False, "agent": "", "done": 0, "total": 0, "ok_count": 0, "fail_count": 0}
             raise
 
         def _worker() -> None:
@@ -3158,19 +3323,30 @@ class AgyKeepStateService:
             ok_cnt = 0
             fail_msgs: list[str] = []
             try:
-                for idx, user in enumerate(users):
+                for idx, (user, is_native_target) in enumerate(users):
                     try:
-                        ok_u, msg_u = provider.refresh_quota(ag, user)
+                        if is_native_target:
+                            ok_u, msg_u = NativeProvider().refresh_quota(ag, user)
+                        else:
+                            ok_u, msg_u = provider.refresh_quota(ag, user)
                         if ok_u:
                             ok_cnt += 1
+                            ukey = f"{ag}:{user}"
+                            with self._auto_quota_lock:
+                                self._auto_quota_user_fail_streak.pop(ukey, None)
+                                self._auto_quota_user_backoff_until.pop(ukey, None)
+                                self._auto_quota_user_last_at[ukey] = time.time()
                         else:
                             fail_msgs.append(f"{user}：{msg_u}")
                     except Exception as exc:
                         fail_msgs.append(f"{user}：{exc}")
                     self._invalidate_accounts_cache(drop_data=False)
-                    self._refresh_accounts_sync(cfg)
+                    # 每轮重新读取最新配置，避免用户中途关闭自动切号被旧 cfg 快照忽略
+                    self._refresh_accounts_sync(ui_config.load_ui_config())
                     with self._manual_refresh_lock:
                         self._manual_refresh_state["done"] = idx + 1
+                        self._manual_refresh_state["ok_count"] = ok_cnt
+                        self._manual_refresh_state["fail_count"] = len(fail_msgs)
                     if idx < len(users) - 1:
                         time.sleep(random.uniform(3.0, 6.0))
             finally:
@@ -3193,6 +3369,8 @@ class AgyKeepStateService:
                     )
                 with self._manual_refresh_lock:
                     self._manual_refresh_state["active"] = False
+                    self._manual_refresh_state["ok_count"] = ok_cnt
+                    self._manual_refresh_state["fail_count"] = len(fail_msgs)
                     self._last_manual_refresh_at = time.time()
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -3212,60 +3390,86 @@ class AgyKeepStateService:
         provider = self._resolve_provider(cfg)
         if not hasattr(provider, "refresh_quota"):
             return 400, {"ok": False, "error": "独立模式请用「刷新全部」更新额度"}
-        # 只接受列表里已有的账号（含 Magpie 账号与本地独立槽位），不把任意输入拼进命令
+        # 只接受列表里已有的账号（含 Magpie 账号、本地独立槽位及纯独立模式默认官方号），不把任意输入拼进命令
         magpie_known = {
-            str(a.get("user") or "")
+            str(a.get("user") or "").strip().lower()
             for a in (self._cached_accounts_by_agent or {}).get(ag, [])
-            if a.get("source") != "native"
+            if a.get("source") != "native" and str(a.get("user") or "").strip()
         }
-        standalone_known = {
-            str(s.get("user") or "").strip()
+        standalone_slots_ag = [
+            s
             for s in (cfg.get("standalone_slots") or [])
             if normalize_agent_id(s.get("cli_agent") or "agy") == ag and str(s.get("user") or "").strip()
-        }
-        if not user or (user not in magpie_known and user not in standalone_known):
+        ]
+        standalone_known = {str(s.get("user") or "").strip().lower() for s in standalone_slots_ag}
+        default_native_label = "当前官方登录账号"
+        is_default_native = (
+            provider.name == "native" and not standalone_slots_ag and ag == "agy" and user == default_native_label
+        )
+        user_low = user.lower()
+        if not user or (user_low not in magpie_known and user_low not in standalone_known and not is_default_native):
             return 400, {"ok": False, "error": "没有找到这个账号，请先刷新列表"}
         key = f"{ag}:{user}"
         now = time.time()
-        last = self._quota_refresh_at.get(key, 0.0)
-        if now - last < REFRESH_COOLDOWN_SEC:
-            wait = int(REFRESH_COOLDOWN_SEC - (now - last)) + 1
-            return 429, {"ok": False, "error": f"刚刷新过，请 {wait} 秒后再试", "cooldown_left": wait}
-        prev_at = self._quota_refresh_at.get(key)
-        self._quota_refresh_at[key] = now
+        qr_lock = getattr(self, "_quota_refresh_lock", None)
+        if qr_lock is None:
+            qr_lock = threading.Lock()
+            self._quota_refresh_lock = qr_lock
+        with qr_lock:
+            last = self._quota_refresh_at.get(key, 0.0)
+            if now - last < REFRESH_COOLDOWN_SEC:
+                wait = int(REFRESH_COOLDOWN_SEC - (now - last)) + 1
+                return 429, {"ok": False, "error": f"刚刷新过，请 {wait} 秒后再试", "cooldown_left": wait}
+            prev_at = self._quota_refresh_at.get(key)
+            self._quota_refresh_at[key] = now
         t0 = time.time()
-        # 若为本地独立槽位（不在 Magpie 中），仅当该槽位正是当前活跃账号时才读官方 usage 与套餐，绝不拿别的活跃号数据串写
-        if user in standalone_known and user not in magpie_known:
-            active_map = cfg.get("standalone_active_users") or {}
-            active_sa = str(active_map.get(ag) or "") if isinstance(active_map, dict) else ""
-            if active_sa != user:
-                self._quota_refresh_at.pop(key, None)
-                return 400, {
-                    "ok": False,
-                    "error": f"本地独立槽位 {user} 当前未激活，无法直接读取其额度（避免与当前活跃号串数据）；切入该账号后将自动更新。",
-                }
+        # 若为本地独立槽位（不在 Magpie 中）或纯独立默认号，仅当该槽位正是当前活跃账号时才读官方 usage 与套餐
+        if is_default_native or (user_low in standalone_known and user_low not in magpie_known):
+            if not is_default_native:
+                active_map = cfg.get("standalone_active_users") or {}
+                active_sa = str(
+                    (active_map.get(ag) if isinstance(active_map, dict) else "")
+                    or (cfg.get("standalone_active_user") if (ag == "agy" and provider.name == "native") else "")
+                    or (standalone_slots_ag[0].get("user") if (provider.name == "native" and standalone_slots_ag) else "")
+                    or ""
+                ).strip()
+                if active_sa.lower() != user_low:
+                    with qr_lock:
+                        if prev_at is None:
+                            self._quota_refresh_at.pop(key, None)
+                        else:
+                            self._quota_refresh_at[key] = prev_at
+                    return 400, {
+                        "ok": False,
+                        "error": f"本地独立槽位 {user} 当前未激活，无法直接读取其额度（避免与当前活跃号串数据）；切入该账号后将自动更新。",
+                    }
             try:
                 from .providers.native import detect_current_account_tier
                 np = NativeProvider()
-                np.list_accounts(ag)
-                detected_tier = detect_current_account_tier() if ag == "agy" else ""
-                if detected_tier:
-                    def _sync_slot_tier(c: dict[str, Any]) -> None:
-                        for s in c.get("standalone_slots") or []:
-                            if normalize_agent_id(s.get("cli_agent") or "agy") == ag and s.get("user") == user:
-                                s["detected_tier"] = detected_tier
-                    ui_config.update_ui_config_atomic(_sync_slot_tier)
-                ok, msg = True, f"已刷新本地独立账号 {user} 的实时额度" + (f"（套餐：{detected_tier}）" if detected_tier else "")
+                ok, msg = np.refresh_quota(ag, user)
+                if ok and not is_default_native and ag == "agy":
+                    detected_tier = detect_current_account_tier()
+                    if detected_tier:
+                        def _sync_slot_tier(c: dict[str, Any]) -> None:
+                            for s in c.get("standalone_slots") or []:
+                                if (
+                                    normalize_agent_id(s.get("cli_agent") or "agy") == ag
+                                    and str(s.get("user") or "").strip().lower() == user_low
+                                ):
+                                    s["detected_tier"] = detected_tier
+                        ui_config.update_ui_config_atomic(_sync_slot_tier)
+                        msg = f"已刷新本地独立账号 {user} 的实时额度（套餐：{detected_tier}）"
             except Exception as exc:
                 ok, msg = False, f"读取本地账号实时额度失败：{exc}"
         else:
             ok, msg = provider.refresh_quota(ag, user)
         ms = int((time.time() - t0) * 1000)
         if not ok:
-            if prev_at is None:
-                self._quota_refresh_at.pop(key, None)
-            else:
-                self._quota_refresh_at[key] = prev_at
+            with qr_lock:
+                if prev_at is None:
+                    self._quota_refresh_at.pop(key, None)
+                else:
+                    self._quota_refresh_at[key] = prev_at
             self._add_log("account", "error", f"刷新 {ag.upper()} 账号额度失败", f"{user}：{msg}", duration_ms=ms)
         else:
             aq_lock = getattr(self, "_auto_quota_lock", None)
@@ -3273,6 +3477,7 @@ class AgyKeepStateService:
                 with aq_lock:
                     self._auto_quota_user_fail_streak.pop(key, None)
                     self._auto_quota_user_backoff_until.pop(key, None)
+                    self._auto_quota_user_last_at[key] = time.time()
             self._add_log("account", "ok", f"刷新 {ag.upper()} 账号额度", f"已更新 {user} 的实时额度", duration_ms=ms)
         self._invalidate_accounts_cache()
         self._refresh_accounts_sync(cfg)

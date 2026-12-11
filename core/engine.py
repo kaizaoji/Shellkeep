@@ -966,9 +966,13 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     if not exited:
                         update_instance("stop_failed", child.pid, last_conversation_id)
                         sys.stderr.write(
-                            f"\n[agy-keep] 警告：子进程 {child.pid} 强制结束后仍未退出，请手动关闭该 {adapter.bin_name} 会话。\n"
+                            f"\n[agy-keep] 警告：子进程 {child.pid} 强制结束后仍未退出，为避免同一终端重复拉起，将继续等待该进程退出。\n"
                         )
                         sys.stderr.flush()
+                        # 子进程仍存活时绝不跳出循环去拉起第二个并发子进程；复位 pause_requested 并等待其自然退出或下次信号
+                        pause_requested = False
+                        resume_signaled = False
+                        continue
                     break
                 time.sleep(0.45)
 
@@ -1015,7 +1019,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     agent=adapter.agent_id,
                 )
                 wake_reason = str(read_switch_state(adapter.agent_id).get("reason") or "")
-                is_switch_ok = wake_reason in ("ui_switch_complete", "ui_wake")
+                is_switch_ok = wake_reason in ("ui_switch_complete", "ui_resume", "ui_wake")
                 still_pending = pending_interrupted_continue and (time.time() - pending_interrupted_at) <= 600.0
                 auto_continue = bool((cfg.get("switch_policy") or {}).get("auto_continue_interrupted", True))
                 if adapter.agent_id == "agy" and is_switch_ok and (was_generating or still_pending) and auto_continue and last_conversation_id:

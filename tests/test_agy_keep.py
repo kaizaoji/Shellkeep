@@ -1535,6 +1535,207 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
             finally:
                 restore()
 
+    def test_audit_add_account_regressions(self) -> None:
+        from core.providers import native as native_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            tmp_path = Path(tmp)
+            fake_oauth_file = tmp_path / "antigravity-oauth-token"
+            fake_codex_auth = tmp_path / "codex_auth.json"
+            fake_oauth_file.write_text("orig-oauth-token", encoding="utf-8")
+            fake_codex_auth.write_text('{"tokens":{"access_token":"orig-codex"}}', encoding="utf-8")
+
+            orig_oauth_file = native_mod.AGY_OAUTH_TOKEN_FILE
+            orig_codex_file = native_mod.CODEX_AUTH_FILE
+            orig_read_kc = native_mod._read_keychain_secret
+            orig_write_kc = native_mod._write_keychain_secret
+            orig_del_kc = native_mod._delete_keychain_secret
+            kc_store: dict[tuple[str, str], str] = {
+                (native_mod.AGY_KEYCHAIN_SERVICE, native_mod.AGY_KEYCHAIN_ACCOUNT): "orig-kc-secret",
+            }
+            try:
+                native_mod.AGY_OAUTH_TOKEN_FILE = fake_oauth_file
+                native_mod.CODEX_AUTH_FILE = fake_codex_auth
+                native_mod._read_keychain_secret = lambda s, a: (True, kc_store[(s, a)]) if (s, a) in kc_store else (False, "not found")  # type: ignore[assignment]
+                native_mod._write_keychain_secret = lambda s, a, v: (kc_store.__setitem__((s, a), v) or True, "ok")  # type: ignore[assignment]
+                native_mod._delete_keychain_secret = lambda s, a: (kc_store.pop((s, a), None) is not None, "ok")  # type: ignore[assignment]
+
+                # 1. _read_live_credential("agy") 必须同时保留 oauth_file 与 Keychain，绝不丢弃活跃 Keychain
+                ok_r, raw_bundle = native_mod._read_live_credential("agy")
+                self.assertTrue(ok_r)
+                parsed = json.loads(raw_bundle)
+                self.assertEqual(parsed["oauth_file"], "orig-oauth-token")
+                self.assertEqual(parsed["keychain"], "orig-kc-secret")
+
+                # 2. _write_live_credential("agy") 写 Keychain 失败时，绝不能先删掉原 AGY_OAUTH_TOKEN_FILE
+                native_mod._write_keychain_secret = lambda s, a, v: (False, "keychain locked")  # type: ignore[assignment]
+                kc_only_bundle = json.dumps({"__sk_agy_bundle_v1__": True, "oauth_file": "", "keychain": "new-kc"})
+                w_ok, _ = native_mod._write_live_credential("agy", kc_only_bundle)
+                self.assertFalse(w_ok)
+                self.assertTrue(fake_oauth_file.is_file(), "Keychain 写入失败时不得删除原 antigravity-oauth-token")
+                self.assertEqual(fake_oauth_file.read_text(encoding="utf-8"), "orig-oauth-token")
+
+                # 3. 给 codex 添加 API Key 槽位绝不能覆盖 ~/.codex/auth.json 的 OAuth JSON
+                native_mod._write_keychain_secret = lambda s, a, v: (kc_store.__setitem__((s, a), v) or True, "ok")  # type: ignore[assignment]
+                np = native_mod.NativeProvider()
+                ok_s, _, _ = np.save_current_slot(user="Work@OpenAI.com", agent="codex", api_key="sk-test-123", capture_keychain=False)
+                self.assertTrue(ok_s)
+                self.assertEqual(fake_codex_auth.read_text(encoding="utf-8"), '{"tokens":{"access_token":"orig-codex"}}')
+
+                # 4. 混合池邮箱大小写无关去重（alice@gmail.com 与 Alice@gmail.com 只展示 1 张卡）
+                svc = server.AgyKeepStateService(preferred_provider="magpie")
+                cfg = ui_config.load_ui_config()
+                cfg["standalone_slots"] = [{"user": "Alice@gmail.com", "cli_agent": "agy", "has_keychain_slot": True}]
+                merged = svc._merge_hybrid_accounts(
+                    [{"user": "alice@gmail.com", "active": True, "on": True, "windows": []}],
+                    cfg,
+                    "agy",
+                    "magpie",
+                )
+                self.assertEqual(len(merged), 1)
+                self.assertEqual(merged[0]["user"], "alice@gmail.com")
+            finally:
+                native_mod.AGY_OAUTH_TOKEN_FILE = orig_oauth_file
+                native_mod.CODEX_AUTH_FILE = orig_codex_file
+                native_mod._read_keychain_secret = orig_read_kc
+                native_mod._write_keychain_secret = orig_write_kc
+                native_mod._delete_keychain_secret = orig_del_kc
+                restore()
+
+    def test_audit_quota_refresh_regressions(self) -> None:
+        from core.providers import magpie as magpie_mod
+        from core.providers import native as native_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                # 1. _record_fresh_cards 遇到 readError 或空 windows 绝不能覆盖已有有效缓存
+                magpie_mod._record_fresh_cards(
+                    "agy",
+                    [{"user": "a@example.com", "readAt": "2026-12-11T10:00:00+00:00", "windows": [{"name": "Gemini · 7 days", "remaining": 65}]}],
+                )
+                magpie_mod._record_fresh_cards(
+                    "agy",
+                    [
+                        {"user": "a@example.com", "readAt": "2026-12-11T12:00:00+00:00", "readError": "timeout", "windows": []},
+                        {"user": "a@example.com", "readAt": "2026-12-11T12:05:00+00:00", "windows": []},
+                    ],
+                )
+                item = {"user": "a@example.com", "readAt": "2026-12-11T09:00:00+00:00", "windows": [{"name": "Gemini · 7 days", "remaining": 10}]}
+                magpie_mod._merge_fresh_quota("agy", item)
+                self.assertEqual(item["windows"][0]["remaining"], 65)
+
+                # 2. NativeProvider.list_accounts 即使额度值与上次相同，实测成功也必须刷新 updated_at 并透出 readAt
+                old_ts = time.time() - 7200.0
+                same_wins = [{"name": "Gemini · 5 hours", "remaining": 100.0}]
+                ui_config.update_ui_config_atomic(
+                    lambda c: (
+                        c.__setitem__(
+                            "standalone_slots",
+                            [{"user": "idle@example.com", "cli_agent": "agy", "has_keychain_slot": True, "cached_windows": same_wins, "updated_at": old_ts}],
+                        ),
+                        c.__setitem__("standalone_active_users", {"agy": "idle@example.com"}),
+                    )
+                )
+                np = native_mod.NativeProvider()
+                np._query_current_usage = lambda allow_recent=False: (same_wins, "ok")  # type: ignore[method-assign]
+                accs = np.list_accounts("agy", query_usage=True)
+                self.assertEqual(len(accs), 1)
+                self.assertTrue(accs[0].get("readAt"))
+                new_slot = ui_config.load_ui_config()["standalone_slots"][0]
+                self.assertGreater(float(new_slot["updated_at"]), old_ts + 3600.0)
+
+                # 3. NativeProvider.list_all_accounts() 默认 query_usage=False，不在 45s SWR 轮询中高频调 agy usage
+                called_usage = []
+                np._query_current_usage = lambda allow_recent=False: (called_usage.append(1) or [], "")  # type: ignore[method-assign]
+                np.list_all_accounts()
+                self.assertEqual(called_usage, [])
+
+                # 4. 纯独立模式单账号刷新：支持默认官方账号且失败时返回 502（不伪造 200）
+                ui_config.update_ui_config_atomic(lambda c: c.__setitem__("standalone_slots", []))
+                svc = server.AgyKeepStateService(preferred_provider="native")
+                orig_np_refresh = native_mod.NativeProvider.refresh_quota
+                native_mod.NativeProvider.refresh_quota = lambda self_np, agent="agy", user=None: (False, "agy usage timeout")  # type: ignore[method-assign]
+                try:
+                    code, res = svc.refresh_account_quota({"user": "当前官方登录账号", "agent": "agy"})
+                    self.assertEqual(code, 502)
+                    self.assertFalse(res.get("ok"))
+                finally:
+                    native_mod.NativeProvider.refresh_quota = orig_np_refresh  # type: ignore[method-assign]
+            finally:
+                restore()
+
+    def test_audit_smart_switch_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                svc = server.AgyKeepStateService(preferred_provider="magpie")
+                dummy = DummyProvider()
+                dummy.name = "magpie"
+                svc._resolve_provider = lambda _cfg: dummy  # type: ignore[method-assign]
+                cfg = ui_config.load_ui_config()
+                cfg["switch_policy"]["auto_switch_enabled"] = True
+                cfg["switch_policy"]["low_quota_threshold"] = 10
+
+                # 1. top 候选 B 刚切离（防乒乓）时，_maybe_auto_switch 必须回退选中次优健康账号 C，而不是饿死 C
+                svc._recently_switched_from["agy:b@example.com"] = time.time()
+                fresh_iso = "2099-01-01T00:00:00+00:00"
+                accs = [
+                    {"user": "a@example.com", "active": True, "on": True, "readAt": fresh_iso, "windows": [{"name": "Gemini · 7 days", "remaining": 0}]},
+                    {"user": "b@example.com", "active": False, "on": True, "readAt": fresh_iso, "windows": [{"name": "Gemini · 7 days", "remaining": 95}]},
+                    {"user": "c@example.com", "active": False, "on": True, "readAt": fresh_iso, "windows": [{"name": "Gemini · 7 days", "remaining": 80}]},
+                    {"user": "err@example.com", "active": False, "on": True, "readAt": fresh_iso, "readError": "quota read failed", "windows": [{"name": "Gemini · 7 days", "remaining": 100}]},
+                ]
+                switched_targets: list[str] = []
+                svc.switch_account = lambda target=None, auto_best=False, agent="agy", progress_id="": (switched_targets.append(str(target)) or 200, {"ok": True})  # type: ignore[method-assign]
+                triggered = svc._maybe_auto_switch({"agy": accs}, {}, cfg, async_run=False)
+                self.assertEqual(triggered, [("agy", "c@example.com")])
+                self.assertEqual(switched_targets, ["c@example.com"])
+
+                # 2. _maybe_auto_switch 过期复核阶段抛异常必须 fail-closed（不得继续盲切）
+                svc._last_auto_switch_at.clear()
+                switched_targets.clear()
+                stale_iso = "2020-01-01T00:00:00+00:00"
+                dummy.refresh_quota = lambda ag, user=None: (_ for _ in ()).throw(RuntimeError("network boom"))  # type: ignore[attr-defined]
+                accs_stale = [
+                    {"user": "a@example.com", "active": True, "on": True, "readAt": fresh_iso, "windows": [{"name": "Gemini · 7 days", "remaining": 0}]},
+                    {"user": "c@example.com", "active": False, "on": True, "readAt": stale_iso, "windows": [{"name": "Gemini · 7 days", "remaining": 80}]},
+                ]
+                svc._maybe_auto_switch({"agy": accs_stale}, {}, cfg, async_run=False)
+                self.assertEqual(switched_targets, [], "复核异常时必须 fail-closed，不得盲切")
+
+                # 3. adopt_unmanaged 不得因循环变量 item 报 AttributeError
+                orig_load = engine.load_live_instances
+                orig_unm = engine.get_unmanaged_processes
+                orig_alive = engine.is_pid_alive
+                orig_kill = os.kill
+                orig_sub_run = server.subprocess.run
+                try:
+                    engine.load_live_instances = lambda **kw: []  # type: ignore[assignment]
+                    engine.get_unmanaged_processes = lambda insts=None, agent=None: [  # type: ignore[assignment]
+                        {"pid": 54321, "agent": "agy", "cwd": tmp, "conversation_id": "11111111-2222-3333-4444-555555555555", "app": "Terminal"}
+                    ]
+                    engine.is_pid_alive = lambda pid: False  # type: ignore[assignment]
+                    def _fake_kill(pid: int, sig: int) -> None:
+                        if sig == 0:
+                            raise ProcessLookupError()
+                    os.kill = _fake_kill  # type: ignore[assignment]
+                    server.subprocess.run = lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "", "")  # type: ignore[assignment]
+                    code_ad, res_ad = svc.adopt_unmanaged({"pids": [54321]})
+                    self.assertEqual(code_ad, 200)
+                    self.assertTrue(res_ad.get("ok"))
+                    self.assertEqual(res_ad["adopted"][0]["agent"], "agy")
+                    self.assertEqual(res_ad["adopted"][0]["conversation_id"], "11111111-2222-3333-4444-555555555555")
+                finally:
+                    engine.load_live_instances = orig_load  # type: ignore[assignment]
+                    engine.get_unmanaged_processes = orig_unm  # type: ignore[assignment]
+                    engine.is_pid_alive = orig_alive  # type: ignore[assignment]
+                    os.kill = orig_kill  # type: ignore[assignment]
+                    server.subprocess.run = orig_sub_run  # type: ignore[assignment]
+            finally:
+                restore()
+
 
 if __name__ == "__main__":
     unittest.main()
