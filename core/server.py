@@ -302,6 +302,8 @@ class AgyKeepStateService:
         self._last_block_notify_at: dict[str, float] = {}
         self._auto_quota_lock = threading.Lock()
         self._auto_quota_user_last_at: dict[str, float] = {}
+        self._auto_quota_user_backoff_until: dict[str, float] = {}
+        self._auto_quota_user_fail_streak: dict[str, int] = {}
         self._auto_quota_next_allowed_at: float = 0.0
         self._auto_quota_running: bool = False
         self._manual_refresh_lock = threading.Lock()
@@ -1890,6 +1892,8 @@ class AgyKeepStateService:
                     continue
                 read_ts = _parse_read_ts(acc)
                 user_key = f"{norm_ag}:{user}"
+                if now < self._auto_quota_user_backoff_until.get(user_key, 0.0):
+                    continue
                 last_auto = self._auto_quota_user_last_at.get(user_key, 0.0)
                 latest_ts = max(read_ts, last_auto)
 
@@ -1961,6 +1965,9 @@ class AgyKeepStateService:
                 else:
                     title_prefix = f"自动错峰刷新 {target_agent.upper()} 额度"
                 if ok:
+                    with self._auto_quota_lock:
+                        self._auto_quota_user_fail_streak.pop(target_key, None)
+                        self._auto_quota_user_backoff_until.pop(target_key, None)
                     self._invalidate_accounts_cache(drop_data=False)
                     self._trigger_accounts_refresh_async()
                     detail_msg = (
@@ -1970,13 +1977,35 @@ class AgyKeepStateService:
                     )
                     self._add_log("account", "ok" if is_reset_refresh else "info", title_prefix, detail_msg, duration_ms=ms)
                 else:
-                    # 刷新失败时缩短退避至 5 分钟（活跃巡检 3 分钟），避免苦等一整轮
-                    retry_back = 180.0 if is_active_fast else 300.0
+                    # 刷新失败时指数退避（15 → 30 → 60 分钟），绝不每 3 分钟反复高频撞接口
                     with self._auto_quota_lock:
-                        self._auto_quota_user_last_at[target_key] = time.time() - target_interval + retry_back
-                    self._add_log("account", "warn", f"{title_prefix}失败", f"账号 {target_user}：{msg}", duration_ms=ms)
+                        streak = self._auto_quota_user_fail_streak.get(target_key, 0) + 1
+                        self._auto_quota_user_fail_streak[target_key] = streak
+                        backoff_sec = min(3600.0, 900.0 * (2 ** min(streak - 1, 2)))
+                        now_ts = time.time()
+                        self._auto_quota_user_last_at[target_key] = now_ts
+                        self._auto_quota_user_backoff_until[target_key] = now_ts + backoff_sec
+                    self._add_log(
+                        "account",
+                        "warn",
+                        f"{title_prefix}失败",
+                        f"账号 {target_user}：{msg}（连续第 {streak} 次失败，已自动退避 {int(backoff_sec // 60)} 分钟后再试）",
+                        duration_ms=ms,
+                    )
             except Exception as exc:
-                self._add_log("account", "warn", f"自动刷新 {target_agent.upper()} 额度异常", f"账号 {target_user}：{exc}")
+                with self._auto_quota_lock:
+                    streak = self._auto_quota_user_fail_streak.get(target_key, 0) + 1
+                    self._auto_quota_user_fail_streak[target_key] = streak
+                    backoff_sec = min(3600.0, 900.0 * (2 ** min(streak - 1, 2)))
+                    now_ts = time.time()
+                    self._auto_quota_user_last_at[target_key] = now_ts
+                    self._auto_quota_user_backoff_until[target_key] = now_ts + backoff_sec
+                self._add_log(
+                    "account",
+                    "warn",
+                    f"自动刷新 {target_agent.upper()} 额度异常",
+                    f"账号 {target_user}：{exc}（已自动退避 {int(backoff_sec // 60)} 分钟后再试）",
+                )
             finally:
                 with self._auto_quota_lock:
                     self._auto_quota_running = False
