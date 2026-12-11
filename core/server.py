@@ -3187,6 +3187,11 @@ class AgyKeepStateService:
                 self._quota_refresh_at[key] = prev_at
             self._add_log("account", "error", f"刷新 {ag.upper()} 账号额度失败", f"{user}：{msg}", duration_ms=ms)
         else:
+            aq_lock = getattr(self, "_auto_quota_lock", None)
+            if aq_lock is not None:
+                with aq_lock:
+                    self._auto_quota_user_fail_streak.pop(key, None)
+                    self._auto_quota_user_backoff_until.pop(key, None)
             self._add_log("account", "ok", f"刷新 {ag.upper()} 账号额度", f"已更新 {user} 的实时额度", duration_ms=ms)
         self._invalidate_accounts_cache()
         self._refresh_accounts_sync(cfg)
