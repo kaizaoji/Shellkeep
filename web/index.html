@@ -1005,6 +1005,13 @@
       display: block;
     }
 
+    #view-accounts.active,
+    #view-logs.active {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
     @keyframes panelIn {
       from { opacity: 0; transform: translateY(4px); }
       to { opacity: 1; transform: translateY(0); }
@@ -2797,7 +2804,8 @@
       display: flex;
       flex-direction: column;
       gap: 7px;
-      max-height: 410px;
+      flex: 1;
+      min-height: 0;
       overflow-y: auto;
       padding: 2px 4px 4px 1px;
       margin-right: -4px;
@@ -3053,6 +3061,15 @@
       display: flex;
       flex-direction: column;
       gap: 11px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .manage-list-section {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
     }
 
     /* 顶部紧凑操作栏（单行平台切换） */
@@ -3584,7 +3601,8 @@
       display: flex;
       flex-direction: column;
       gap: 7px;
-      max-height: 430px;
+      flex: 1;
+      min-height: 0;
       overflow-y: auto;
       padding: 2px 4px 10px 1px;
       margin-right: -4px;
@@ -4401,7 +4419,8 @@
       display: flex;
       flex-direction: column;
       gap: 9px;
-      max-height: 470px;
+      flex: 1;
+      min-height: 0;
       overflow-y: auto;
       padding-right: 4px;
     }
@@ -5759,7 +5778,7 @@
         </div>
 
         <!-- 4. 已接入账号列表 -->
-        <div>
+        <div class="manage-list-section">
           <div class="manage-toolbar">
             <div class="filter-pills" id="manageFilterPills">
               <button type="button" class="filter-pill active" data-acc-filter="all" title="显示当前平台全部账号">全部 (0)</button>
