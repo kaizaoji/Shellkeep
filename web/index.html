@@ -3370,7 +3370,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       cursor: pointer;
     }
 
@@ -3378,8 +3378,38 @@
       display: flex;
       align-items: center;
       gap: 8px;
-      flex-wrap: wrap;
+      flex: 1;
       min-width: 0;
+      flex-wrap: nowrap;
+    }
+
+    #strategyLivePreview {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .strategy-summary-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+      margin-left: auto;
+    }
+
+    #policyThresholdSeg.is-off {
+      opacity: 0.52;
+    }
+
+    @media (max-width: 860px) {
+      .strategy-summary-row {
+        flex-wrap: wrap;
+      }
+      .strategy-summary-left {
+        flex-wrap: wrap;
+      }
     }
 
     .strategy-summary-pills {
@@ -5651,11 +5681,10 @@
                 <button type="button" class="mini-seg-btn" data-threshold="5">≤ 5%</button>
                 <button type="button" class="mini-seg-btn active" data-threshold="10">≤ 10%</button>
                 <button type="button" class="mini-seg-btn" data-threshold="20">≤ 20%</button>
-                <button type="button" class="mini-seg-btn" data-threshold="0">关闭</button>
               </div>
               <span id="strategyLivePreview" style="font-size:11.5px; color:var(--text-secondary);">等待计算推荐账号…</span>
             </div>
-            <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+            <div class="strategy-summary-actions">
               <div id="quotaAutoRefreshSelectHost" style="display:inline-flex; align-items:center;" title="默认每 30 分钟错峰单账号自动刷新额度（账号间随机间隔 45~90 秒，防高频风控）"></div>
               <button type="button" class="pill-btn primary xs" id="manageSwitchBestBtn" disabled><svg class="ui-icon xs" viewBox="0 0 24 24" fill="currentColor" fill-opacity="0.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg><span>一键智能切号</span></button>
               <button type="button" class="pill-btn neutral xs" id="strategyExpandBtn"></button>
@@ -5695,9 +5724,9 @@
         <div>
           <div class="manage-toolbar">
             <div class="filter-pills" id="manageFilterPills">
-              <button type="button" class="filter-pill active" data-acc-filter="all">全部 (0)</button>
-              <button type="button" class="filter-pill" data-acc-filter="enabled">参与备选 (0)</button>
-              <button type="button" class="filter-pill" data-acc-filter="disabled">已停用 (0)</button>
+              <button type="button" class="filter-pill active" data-acc-filter="all" title="显示当前平台全部账号">全部 (0)</button>
+              <button type="button" class="filter-pill" data-acc-filter="enabled" title="仅显示已开启右侧「备选」开关、可参与自动切号与一键智能切号的账号">参与备选 (0)</button>
+              <button type="button" class="filter-pill" data-acc-filter="disabled" title="仅显示已关闭右侧「备选」开关、不参与自动切号的账号">已停用 (0)</button>
             </div>
             <div class="manage-toolbar-right">
               <div class="logs-search-wrap">
@@ -7460,12 +7489,18 @@
         }
         let unreadWarn = 0;
         let unreadNotice = 0;
+        const seenWarnSignatures = new Set();
         if (state.activeView !== "logs" && Array.isArray(state.logs)) {
           for (const l of state.logs) {
             if (!l) continue;
             if (seenKey && _getLogKey(l) === seenKey) break;
             if (l.level === "error" || l.level === "warn") {
-              unreadWarn += 1;
+              // 相同的后台巡检超时/告警只去重计 1 条，避免角标堆出 !31 刷屏
+              const sig = `${l.title || ""}|${String(l.detail || "").slice(0, 60)}`;
+              if (!seenWarnSignatures.has(sig)) {
+                seenWarnSignatures.add(sig);
+                unreadWarn += 1;
+              }
             } else if (l.level === "ok" && (String(l.title || "").includes("重置恢复") || String(l.title || "").includes("切号成功"))) {
               unreadNotice += 1;
             }
@@ -7474,14 +7509,14 @@
         logDot.classList.remove("has-alert", "has-notice");
         if (unreadWarn > 0) {
           logDot.classList.add("has-alert");
-          logDot.textContent = `!${unreadWarn}`;
-          logDot.title = `有 ${unreadWarn} 条未读告警/异常日志`;
+          logDot.textContent = unreadWarn > 9 ? "9+" : String(unreadWarn);
+          logDot.title = `有 ${unreadWarn} 类未读告警/异常日志（点击「运行日志」查看并消除）`;
         } else if (unreadNotice > 0) {
           logDot.classList.add("has-notice");
-          logDot.textContent = `+${unreadNotice}`;
+          logDot.textContent = unreadNotice > 9 ? "9+" : `+${unreadNotice}`;
           logDot.title = `有 ${unreadNotice} 条未读重置恢复/切号通知`;
         } else {
-          logDot.textContent = String(state.logs.length);
+          logDot.textContent = state.logs.length > 99 ? "99+" : String(state.logs.length);
           logDot.title = "";
         }
         logDot.style.display = state.logs.length > 0 ? "" : "none";
@@ -8494,8 +8529,10 @@
         fullWidth: true
       });
 
+      const thSeg = document.getElementById("policyThresholdSeg");
+      if (thSeg) thSeg.classList.toggle("is-off", !autoOn);
       document.querySelectorAll("#policyThresholdSeg [data-threshold]").forEach(btn => {
-        btn.classList.toggle("active", Number(btn.dataset.threshold) === thVal);
+        btn.classList.toggle("active", autoOn && Number(btn.dataset.threshold) === thVal);
       });
 
       const best = state.bestAccount ? state.accounts.find(a => a.user === state.bestAccount) : null;
@@ -8503,6 +8540,7 @@
       if (manageBestBtn) {
         manageBestBtn.disabled = !state.provider.supports_direct_switch || !best || state.busy || state.isWorkflowRunning;
       }
+      const previewEl = document.getElementById("strategyLivePreview");
       if (best) {
         const wins = (best.windows || []).filter(w => typeof w.remaining === "number");
         const gemVals = wins.filter(w => String(w.name || w.pool || "").toLowerCase().includes("gemini")).map(w => w.remaining);
@@ -8516,12 +8554,15 @@
         } else if (wins.length) {
           summarySuffix = `（最低余量 ${Math.round(Math.min(...wins.map(w => w.remaining)))}%）`;
         }
-        document.getElementById("strategyLivePreview").innerHTML =
-          `推荐：<strong>${escapeHtml(best.alias || displayEmail(best.user))}</strong>${summarySuffix}`;
+        const labelTxt = best.alias || displayEmail(best.user);
+        previewEl.innerHTML = `推荐：<strong>${escapeHtml(labelTxt)}</strong>${summarySuffix}`;
+        previewEl.title = `推荐：${labelTxt}${summarySuffix}`;
       } else {
-        document.getElementById("strategyLivePreview").textContent = state.provider.supports_direct_switch
+        const fallbackTxt = state.provider.supports_direct_switch
           ? "当前已是最佳账号"
           : "独立模式请手动重登";
+        previewEl.textContent = fallbackTxt;
+        previewEl.title = fallbackTxt;
       }
     }
 
@@ -9782,9 +9823,8 @@
       const btn = e.target.closest("[data-threshold]");
       if (!btn) return;
       const val = Number(btn.dataset.threshold);
-      if (Number(state.switchPolicy.low_quota_threshold) === val) return;
-      const patch = { low_quota_threshold: val };
-      if (val <= 0) patch.auto_switch_enabled = false;
+      if (Number(state.switchPolicy.low_quota_threshold) === val && state.switchPolicy.auto_switch_enabled) return;
+      const patch = { low_quota_threshold: val, auto_switch_enabled: val > 0 };
       patchConfig(
         { switch_policy: patch },
         val > 0 ? `低额度触发阈值已设为 ≤ ${val}%` : "已关闭低额度提醒与自动切号"
