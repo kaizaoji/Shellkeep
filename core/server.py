@@ -1955,7 +1955,7 @@ class AgyKeepStateService:
                 ok, msg = provider.refresh_quota(agent=target_agent, user=target_user)
                 ms = int((time.time() - t0) * 1000)
                 if is_reset_refresh:
-                    title_prefix = f"到点重置自动刷新 {target_agent.upper()} 额度"
+                    title_prefix = f"额度已重置恢复（{target_agent.upper()}）"
                 elif is_active_fast:
                     title_prefix = f"活跃账号自动巡检 {target_agent.upper()} 额度"
                 else:
@@ -1963,7 +1963,12 @@ class AgyKeepStateService:
                 if ok:
                     self._invalidate_accounts_cache(drop_data=False)
                     self._trigger_accounts_refresh_async()
-                    self._add_log("account", "ok" if is_reset_refresh else "info", title_prefix, f"账号 {target_user} 额度已更新，可参与备选切号", duration_ms=ms)
+                    detail_msg = (
+                        f"账号 {target_user} 已到点重置并恢复可用额度，随时可切回使用"
+                        if is_reset_refresh
+                        else f"账号 {target_user} 额度已更新，可参与备选切号"
+                    )
+                    self._add_log("account", "ok" if is_reset_refresh else "info", title_prefix, detail_msg, duration_ms=ms)
                 else:
                     # 刷新失败时缩短退避至 5 分钟（活跃巡检 3 分钟），避免苦等一整轮
                     retry_back = 180.0 if is_active_fast else 300.0
