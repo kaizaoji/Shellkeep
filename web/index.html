@@ -283,6 +283,15 @@
       padding: 20px 16px;
       -webkit-font-smoothing: antialiased;
       -moz-osx-font-smoothing: grayscale;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+
+    input,
+    textarea,
+    [contenteditable="true"] {
+      -webkit-user-select: text;
+      user-select: text;
     }
 
     /* 统一 Lucide / SF Symbols 线性内联 SVG 图标样式（严格整数像素，避免 1K/非 HiDPI 屏半像素发虚） */
@@ -2455,6 +2464,63 @@
       align-items: flex-end;
       gap: 3px;
       flex-shrink: 0;
+    }
+
+    .acc-crown-badge {
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(145deg, #fef3c7 0%, #fde68a 100%);
+      border: 1px solid rgba(217, 119, 6, 0.45);
+      color: #b45309;
+      box-shadow: 0 2px 7px rgba(217, 119, 6, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+      flex-shrink: 0;
+      cursor: default;
+    }
+
+    html[data-theme="dark"] .acc-crown-badge {
+      background: linear-gradient(145deg, rgba(245, 158, 11, 0.28) 0%, rgba(217, 119, 6, 0.22) 100%);
+      border-color: rgba(251, 191, 36, 0.55);
+      color: #fbbf24;
+      box-shadow: 0 2px 8px rgba(245, 158, 11, 0.24);
+    }
+
+    .acc-switch-icon-btn {
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      border-radius: 8px;
+      border: 1px solid var(--blue-pill-border);
+      background: var(--blue-pill-bg);
+      color: var(--blue-deep);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: all 0.16s var(--ease);
+    }
+
+    .acc-switch-icon-btn:hover:not(:disabled) {
+      background: var(--blue);
+      border-color: var(--blue);
+      color: #ffffff;
+      box-shadow: 0 3px 10px rgba(63, 110, 232, 0.28);
+      transform: translateY(-0.5px);
+    }
+
+    .acc-switch-icon-btn.muted {
+      background: rgba(148, 163, 184, 0.12);
+      border-color: rgba(148, 163, 184, 0.28);
+      color: var(--text-muted);
+    }
+
+    .acc-switch-icon-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
     }
 
     .active-pill {
@@ -6707,6 +6773,7 @@
       refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline>',
       star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>',
       starFilled: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" fill="currentColor" fill-opacity="0.88"></polygon>',
+      crown: '<path d="M2.5 17.5h19l-1.8-10.2-4.7 3.8L12 5.2l-3 5.9-4.7-3.8-1.8 10.2z" fill="currentColor" fill-opacity="0.32"></path><line x1="4" y1="20.5" x2="20" y2="20.5"></line>',
       alertTriangle: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" fill="currentColor" fill-opacity="0.14"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line>',
       shieldCheck: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" fill="currentColor" fill-opacity="0.14"></path><path d="m9 12 2 2 4-4"></path>',
       checkCircle: '<circle cx="12" cy="12" r="10" fill="currentColor" fill-opacity="0.14"></circle><path d="m9 12 2 2 4-4"></path>',
@@ -7989,10 +8056,10 @@
             : `<div style="font-size:11px; color:var(--text-muted);">${escapeHtml(acc.usage_text ? "官方独立模式（切至详细卡片查看 agy usage）" : "无额度窗口数据")}</div>`;
 
           const actionHtml = isActive
-            ? `<span class="active-pill">当前</span>`
+            ? `<span class="acc-crown-badge" title="当前使用中账号" aria-label="当前使用中账号">${icon("crown", "xs")}</span>`
             : (state.provider.supports_direct_switch
-                ? `<button type="button" class="${switchBtnCls}" data-switch-acc="${escapeHtml(acc.user)}" ${canSwitch ? "" : "disabled"} title="${acc.enabled ? "手动切换至此账号" : "已停用（仍可手动切换）"}">${icon("switch", "xs")}<span>切换</span></button>`
-                : `<span class="badge badge-neutral">需手动重登</span>`);
+                ? `<button type="button" class="acc-switch-icon-btn ${acc.enabled ? "" : "muted"}" data-switch-acc="${escapeHtml(acc.user)}" ${canSwitch ? "" : "disabled"} title="${acc.enabled ? "切换到此账号" : "已停用（仍可手动切换）"}" aria-label="切换到此账号">${icon("switch", "xs")}</button>`
+                : `<span class="badge badge-neutral" title="独立模式需手动重登">手动</span>`);
 
           return `
             <article class="account-card compact ${isActive ? "active" : ""} ${acc.enabled ? "" : "disabled-rot"}">
@@ -8059,10 +8126,10 @@
                 : `<div style="font-size:11.5px; color:var(--text-muted); padding:4px 0;">暂无配额窗口信息</div>`);
 
           const actionHtml = isActive
-            ? `<span class="active-pill">当前</span>`
+            ? `<span class="acc-crown-badge" title="当前使用中账号" aria-label="当前使用中账号">${icon("crown", "xs")}</span>`
             : (state.provider.supports_direct_switch
-                ? `<button type="button" class="${acc.enabled ? "pill-btn sm" : "pill-btn neutral sm"}" data-switch-acc="${escapeHtml(acc.user)}" ${canSwitch ? "" : "disabled"}>${icon("switch", "xs")}<span>切换</span></button>`
-                : `<span class="badge badge-neutral">需手动重登</span>`);
+                ? `<button type="button" class="acc-switch-icon-btn ${acc.enabled ? "" : "muted"}" data-switch-acc="${escapeHtml(acc.user)}" ${canSwitch ? "" : "disabled"} title="${acc.enabled ? "切换到此账号" : "已停用（仍可手动切换）"}" aria-label="切换到此账号">${icon("switch", "xs")}</button>`
+                : `<span class="badge badge-neutral" title="独立模式需手动重登">手动</span>`);
 
           const cardKey = quotaRefreshKey(acc);
           const expanded = Object.prototype.hasOwnProperty.call(state.dashExpandedMap, cardKey)
