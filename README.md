@@ -26,7 +26,7 @@
 ### 30-Second Quick Start
 
 ```bash
-# Option A: Download ShellKeep-v0.2.12-macOS.dmg from Releases & drag to Applications
+# Option A: Download ShellKeep-v0.2.13-macOS.dmg from Releases & drag to Applications
 # Option B: Run directly from source (Web console only, no DMG needed)
 git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
@@ -124,7 +124,7 @@ Every switch, pause, resume, snapshot, and adoption event is persisted locally (
 
 ### Option 1: macOS DMG App (Recommended)
 
-1. Download **`ShellKeep-v0.2.12-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
+1. Download **`ShellKeep-v0.2.13-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
 2. Open the DMG and drag `ShellKeep.app` into `Applications`.
 3. **First-launch Gatekeeper note:** Because this open-source build is not Apple-notarized, right-click `ShellKeep.app` → **Open** on first launch (or run `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`).
 4. `ShellKeep.app` bundles ShellKeep's Python source runtime (calling your local `python3`), automatically installs `~/.local/bin/shellkeep`, and starts the local Web server (`127.0.0.1:19527`) powering both the desktop app and browser Web console.
@@ -144,7 +144,7 @@ shellkeep ui                     # Opens http://127.0.0.1:19527 in your browser
 ```bash
 bash macos-menubar/build_app.sh            # Build local .app
 bash macos-menubar/build_app.sh --install  # Install to /Applications/ShellKeep.app
-bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.2.12-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.2.13-macOS.dmg
 ```
 
 ---
