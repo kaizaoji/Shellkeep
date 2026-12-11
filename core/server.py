@@ -1058,7 +1058,8 @@ class AgyKeepStateService:
         cur_ag_data = agents_summary[req_agent]
         enriched_accounts = cur_ag_data["accounts"]
         best_account = cur_ag_data["best_account"]
-        self._maybe_auto_refresh_quota(cfg, req_agent, provider, enriched_accounts)
+        all_ag_accounts = {ag_k: (ag_v.get("accounts") or []) for ag_k, ag_v in agents_summary.items()}
+        self._maybe_auto_refresh_quota(cfg, req_agent, provider, enriched_accounts, all_agents_accounts=all_ag_accounts)
 
         wa = cfg["web_access"]
         lan_ips = detect_lan_ips() if wa.get("mode") == "lan" else []
@@ -1827,9 +1828,14 @@ class AgyKeepStateService:
         agent: str,
         provider: Any,
         enriched_accounts: list[dict[str, Any]],
+        all_agents_accounts: dict[str, list[dict[str, Any]]] | None = None,
     ) -> None:
-        """防封号错峰自动刷新：默认 30 分钟（最低 15 分钟），全局串行每次仅刷新 1 个最久未更新账号，账号间随机间隔 45~90 秒并带抖动。"""
-        if self._busy or provider.name != "magpie" or not enriched_accounts:
+        """全平台防封号错峰自动刷新：
+        - 当前查看平台按设定周期（默认 30 分钟，最低 15 分钟）刷新；
+        - 其他未切过去查看的平台（Claude / Codex / Copilot / AGY）自动按兜底周期（max(设定周期, 30 分钟)）定期轮询保鲜；
+        - 全局严格串行，每次仅刷新 1 个最久未更新账号，账号间随机间隔 45~90 秒并带抖动。
+        """
+        if self._busy or provider.name != "magpie":
             return
         if self._manual_refresh_state.get("active"):
             return
@@ -1846,13 +1852,14 @@ class AgyKeepStateService:
         from datetime import datetime
 
         base_interval = max(900.0, interval_min * 60.0)
+        bg_fallback_interval = max(base_interval, 1800.0)
         auto_switch_on = bool(sp.get("auto_switch_enabled"))
         threshold = int(sp.get("low_quota_threshold") or 0)
         dimension = str(sp.get("dimension") or "combined")
-        has_live_terminals = any(
-            normalize_agent_id(i.get("agent") or i.get("cli_agent") or "agy") == agent
+        live_agents = {
+            normalize_agent_id(i.get("agent") or i.get("cli_agent") or "agy")
             for i in (self._cached_instances or [])
-        )
+        }
 
         def _parse_read_ts(acc: dict[str, Any]) -> float:
             raw = acc.get("quota_read_at")
@@ -1863,58 +1870,73 @@ class AgyKeepStateService:
                     return 0.0
             return 0.0
 
-        # 仅挑选启用且未过期的账号：
-        # 1) 优先处理 5h/7d 已耗尽且刚过重置时间（resetsAt + 20s）的账号，及时将其拉回备选切号池；
-        # 2) 开启自动切号且存在活跃受管终端时，仅对「当前正在消耗额度的活跃账号」采用保守防封节奏：
-        #    - 余量接近阈值（≤ max(25%, 阈值+15%)）：每 5 分钟检查一次（≤12 次/小时，贴近官方 IDE 自身刷新频率）；
-        #    - 余量充足：每 10 分钟检查一次；
-        #    其余闲置备选账号保持 15~30 分钟低频错峰，全局严格遵守 45~90s 串行防风控。
-        candidates: list[tuple[int, float, str, bool, float, bool]] = []
-        for acc in enriched_accounts:
-            user = str(acc.get("user") or "").strip()
-            if not user or not acc.get("enabled", True) or acc.get("sign_in_expired"):
+        scan_map: dict[str, list[dict[str, Any]]] = (
+            all_agents_accounts if isinstance(all_agents_accounts, dict) else {agent: enriched_accounts}
+        )
+        # 仅挑选 Magpie 纳管、启用且未过期的多平台账号（跳过本地独立槽位及 kimi/deepseek）
+        # 优先级：-1=到点重置 > 0=活跃账号(当前页或有活终端) > 1=当前页备选 > 2=其他平台兜底定期保鲜
+        candidates: list[tuple[int, float, str, str, bool, float, bool]] = []
+        for ag_key, acc_list in scan_map.items():
+            norm_ag = normalize_agent_id(ag_key)
+            if norm_ag in ("kimi", "deepseek") or not acc_list:
                 continue
-            read_ts = _parse_read_ts(acc)
-            user_key = f"{agent}:{user}"
-            last_auto = self._auto_quota_user_last_at.get(user_key, 0.0)
-            latest_ts = max(read_ts, last_auto)
+            is_cur_tab = norm_ag == normalize_agent_id(agent)
+            has_live_terminals = norm_ag in live_agents
+            for acc in acc_list:
+                if acc.get("source") == "native":
+                    continue
+                user = str(acc.get("user") or "").strip()
+                if not user or not acc.get("enabled", True) or acc.get("sign_in_expired"):
+                    continue
+                read_ts = _parse_read_ts(acc)
+                user_key = f"{norm_ag}:{user}"
+                last_auto = self._auto_quota_user_last_at.get(user_key, 0.0)
+                latest_ts = max(read_ts, last_auto)
 
-            reset_due = False
-            for win in (acc.get("windows") or []):
-                rem = win.get("remaining")
-                resets_raw = win.get("resetsAt") or win.get("resets_at")
-                if isinstance(rem, (int, float)) and rem <= 5.0 and isinstance(resets_raw, str) and resets_raw:
-                    try:
-                        resets_ts = datetime.fromisoformat(resets_raw.replace("Z", "+00:00")).timestamp()
-                        if now >= resets_ts + 20.0 and latest_ts < resets_ts:
-                            reset_due = True
-                            break
-                    except Exception:
-                        pass
+                reset_due = False
+                for win in (acc.get("windows") or []):
+                    rem = win.get("remaining")
+                    resets_raw = win.get("resetsAt") or win.get("resets_at")
+                    if isinstance(rem, (int, float)) and rem <= 5.0 and isinstance(resets_raw, str) and resets_raw:
+                        try:
+                            resets_ts = datetime.fromisoformat(resets_raw.replace("Z", "+00:00")).timestamp()
+                            if now >= resets_ts + 20.0 and latest_ts < resets_ts:
+                                reset_due = True
+                                break
+                        except Exception:
+                            pass
 
-            is_active_fast = False
-            acc_interval = base_interval
-            if acc.get("active") and auto_switch_on and threshold > 0 and has_live_terminals:
-                act_rem = _account_bottleneck_remaining(acc, dimension)
-                if act_rem is not None and act_rem <= float(max(25, threshold + 15)):
-                    acc_interval = min(base_interval, 300.0)
+                is_active_fast = False
+                acc_interval = base_interval if (is_cur_tab or has_live_terminals) else bg_fallback_interval
+                if acc.get("active") and auto_switch_on and threshold > 0 and has_live_terminals:
+                    act_rem = _account_bottleneck_remaining(acc, dimension)
+                    if act_rem is not None and act_rem <= float(max(25, threshold + 15)):
+                        acc_interval = min(base_interval, 300.0)
+                    else:
+                        acc_interval = min(base_interval, 600.0)
+                    is_active_fast = acc_interval < base_interval
+
+                if not reset_due and latest_ts > 0 and (now - latest_ts) < acc_interval:
+                    continue
+                if reset_due:
+                    priority_rank = -1
+                elif acc.get("active") and (is_cur_tab or has_live_terminals):
+                    priority_rank = 0
+                elif is_cur_tab:
+                    priority_rank = 1
                 else:
-                    acc_interval = min(base_interval, 600.0)
-                is_active_fast = acc_interval < base_interval
-
-            if not reset_due and latest_ts > 0 and (now - latest_ts) < acc_interval:
-                continue
-            priority_rank = -1 if reset_due else (0 if acc.get("active") else 1)
-            candidates.append((priority_rank, latest_ts, user, reset_due, acc_interval, is_active_fast))
+                    priority_rank = 2
+                candidates.append((priority_rank, latest_ts, norm_ag, user, reset_due, acc_interval, is_active_fast))
 
         if not candidates:
             return
         candidates.sort(key=lambda item: (item[0], item[1]))
-        target_user = candidates[0][2]
-        is_reset_refresh = candidates[0][3]
-        target_interval = candidates[0][4]
-        is_active_fast = candidates[0][5]
-        target_key = f"{agent}:{target_user}"
+        target_agent = candidates[0][2]
+        target_user = candidates[0][3]
+        is_reset_refresh = candidates[0][4]
+        target_interval = candidates[0][5]
+        is_active_fast = candidates[0][6]
+        target_key = f"{target_agent}:{target_user}"
 
         with self._auto_quota_lock:
             if self._auto_quota_running or now < self._auto_quota_next_allowed_at:
@@ -1930,14 +1952,14 @@ class AgyKeepStateService:
         def _bg() -> None:
             t0 = time.time()
             try:
-                ok, msg = provider.refresh_quota(agent=agent, user=target_user)
+                ok, msg = provider.refresh_quota(agent=target_agent, user=target_user)
                 ms = int((time.time() - t0) * 1000)
                 if is_reset_refresh:
-                    title_prefix = f"到点重置自动刷新 {agent.upper()} 额度"
+                    title_prefix = f"到点重置自动刷新 {target_agent.upper()} 额度"
                 elif is_active_fast:
-                    title_prefix = f"活跃账号自动巡检 {agent.upper()} 额度"
+                    title_prefix = f"活跃账号自动巡检 {target_agent.upper()} 额度"
                 else:
-                    title_prefix = f"自动错峰刷新 {agent.upper()} 额度"
+                    title_prefix = f"自动错峰刷新 {target_agent.upper()} 额度"
                 if ok:
                     self._invalidate_accounts_cache(drop_data=False)
                     self._trigger_accounts_refresh_async()
@@ -1949,7 +1971,7 @@ class AgyKeepStateService:
                         self._auto_quota_user_last_at[target_key] = time.time() - target_interval + retry_back
                     self._add_log("account", "warn", f"{title_prefix}失败", f"账号 {target_user}：{msg}", duration_ms=ms)
             except Exception as exc:
-                self._add_log("account", "warn", f"自动刷新 {agent.upper()} 额度异常", f"账号 {target_user}：{exc}")
+                self._add_log("account", "warn", f"自动刷新 {target_agent.upper()} 额度异常", f"账号 {target_user}：{exc}")
             finally:
                 with self._auto_quota_lock:
                     self._auto_quota_running = False
