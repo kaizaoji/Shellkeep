@@ -872,6 +872,19 @@
       align-items: center;
       justify-content: center;
       font-variant-numeric: tabular-nums;
+      transition: background 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+    }
+
+    .nav-count-dot.has-alert {
+      background: #ef4444;
+      color: #ffffff;
+      box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.18);
+    }
+
+    .nav-count-dot.has-notice {
+      background: #2563eb;
+      color: #ffffff;
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
     }
 
     .topbar-right {
@@ -7174,6 +7187,20 @@
       return p ? p.name.slice(0, 6) : "独立覆写";
     }
 
+    function _getLogKey(item) {
+      if (!item || typeof item !== "object") return "";
+      return String(item.id || `${item.time || ""}|${item.title || ""}|${item.detail || ""}`);
+    }
+
+    function markLogsSeen() {
+      if (!Array.isArray(state.logs) || !state.logs.length) return;
+      const latestKey = _getLogKey(state.logs[0]);
+      if (!latestKey) return;
+      state.lastSeenLogKey = latestKey;
+      try { localStorage.setItem("sk_last_seen_log_key", latestKey); } catch (_) {}
+      updateNavBadges();
+    }
+
     function updateNavBadges() {
       const expiredCnt = state.accounts.filter(a => a && a.sign_in_expired).length;
       const accDot = document.getElementById("navAccountCount");
@@ -7181,10 +7208,39 @@
         accDot.textContent = expiredCnt > 0 ? `!${expiredCnt}` : String(state.accounts.length);
         accDot.style.display = state.accounts.length > 0 ? "" : "none";
       }
-      const errLogs = state.logs.filter(l => l && (l.level === "error" || l.level === "warn")).length;
       const logDot = document.getElementById("navLogCount");
       if (logDot) {
-        logDot.textContent = String(errLogs || state.logs.length);
+        let seenKey = state.lastSeenLogKey;
+        if (seenKey === undefined) {
+          try { seenKey = localStorage.getItem("sk_last_seen_log_key") || ""; } catch (_) { seenKey = ""; }
+          state.lastSeenLogKey = seenKey;
+        }
+        let unreadWarn = 0;
+        let unreadNotice = 0;
+        if (state.activeView !== "logs" && Array.isArray(state.logs)) {
+          for (const l of state.logs) {
+            if (!l) continue;
+            if (seenKey && _getLogKey(l) === seenKey) break;
+            if (l.level === "error" || l.level === "warn") {
+              unreadWarn += 1;
+            } else if (l.level === "ok" && (String(l.title || "").includes("重置恢复") || String(l.title || "").includes("切号成功"))) {
+              unreadNotice += 1;
+            }
+          }
+        }
+        logDot.classList.remove("has-alert", "has-notice");
+        if (unreadWarn > 0) {
+          logDot.classList.add("has-alert");
+          logDot.textContent = `!${unreadWarn}`;
+          logDot.title = `有 ${unreadWarn} 条未读告警/异常日志`;
+        } else if (unreadNotice > 0) {
+          logDot.classList.add("has-notice");
+          logDot.textContent = `+${unreadNotice}`;
+          logDot.title = `有 ${unreadNotice} 条未读重置恢复/切号通知`;
+        } else {
+          logDot.textContent = String(state.logs.length);
+          logDot.title = "";
+        }
         logDot.style.display = state.logs.length > 0 ? "" : "none";
       }
     }
@@ -7403,6 +7459,9 @@
         panel.classList.toggle("active", panel.id === "view-" + actualView);
       });
       renderActiveViewOnly();
+      if (actualView === "logs") {
+        markLogsSeen();
+      }
       applyLanguageDom();
     }
 
