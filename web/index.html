@@ -4190,9 +4190,41 @@
       padding: 5px 8px;
       font-size: 11px;
       border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .preset-card .cmd-box-text {
+      flex: 1;
+      min-width: 0;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    .preset-card .cmd-box.copyable {
+      cursor: pointer;
+      transition: border-color 0.16s var(--ease), background 0.16s var(--ease);
+    }
+
+    .preset-card .cmd-box.copyable .cmd-copy-ico {
+      flex-shrink: 0;
+      color: var(--text-muted);
+      opacity: 0.6;
+      transition: opacity 0.16s var(--ease), color 0.16s var(--ease);
+    }
+
+    .preset-card .cmd-box.copyable:hover {
+      border-color: rgba(63, 110, 232, 0.45);
+      background: rgba(63, 110, 232, 0.06);
+    }
+
+    .preset-card .cmd-box.copyable:hover .cmd-copy-ico {
+      opacity: 1;
+      color: var(--blue);
     }
 
     .preset-desc {
@@ -8890,6 +8922,11 @@
         const previewCmd = mapped.cmd;
         const flagsChips = (mapped.flags || []).map(f => `<span class="boundary-chip">${escapeHtml(f)}</span>`).join("");
 
+        const canCopyCmd = Boolean(previewCmd && !preset.preserve_original);
+        const cmdBoxHtml = canCopyCmd
+          ? `<div class="cmd-box copyable" data-copy-cmd="${escapeHtml(previewCmd)}" title="点击复制：${escapeHtml(previewCmd)}"><span class="cmd-box-text">${formatCommandHtml(previewCmd)}</span><span class="cmd-copy-ico">${icon("copy", "xs")}</span></div>`
+          : `<div class="cmd-box" title="${escapeHtml(previewCmd)}"><span class="cmd-box-text">${formatCommandHtml(previewCmd)}</span></div>`;
+
         return `
           <article class="preset-card ${isDefault ? "selected" : ""} ${isPresetDangerous(preset) ? "danger-card" : ""}">
             <div style="display:flex; flex-direction:column; gap:6px; min-width:0;">
@@ -8900,7 +8937,7 @@
                 </div>
                 <span class="badge ${getBadgeClass(preset.risk)}">${escapeHtml(preset.risk_label || preset.risk)}</span>
               </div>
-              <div class="cmd-box" title="${escapeHtml(previewCmd)}">${formatCommandHtml(previewCmd)}</div>
+              ${cmdBoxHtml}
               <div class="preset-desc" title="${escapeHtml(preset.desc || "")}">${escapeHtml(preset.desc || "")}</div>
             </div>
 
