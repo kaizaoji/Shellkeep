@@ -5963,16 +5963,21 @@
       <!-- 子视图 ②：常用命令速查 -->
       <div id="presetsSubCommands" style="display:none; flex-direction:column; gap:10px;">
       <div class="cmdlib-controls">
-        <div class="cmdlib-top-row">
+        <div class="logs-toolbar" style="margin-bottom:0;">
           <div class="filter-pills" id="cmdCategoryFilters">
             <button type="button" class="filter-pill active" data-cat="all">全部命令</button>
-            <button type="button" class="filter-pill" data-cat="wrap">纳管启动</button>
-            <button type="button" class="filter-pill" data-cat="keep">切号与面板</button>
-            <button type="button" class="filter-pill" data-cat="agy">诊断与会话</button>
-            <button type="button" class="filter-pill" data-cat="magpie">账号管理</button>
-            <button type="button" class="filter-pill" data-cat="setup">安装与自动纳管</button>
+            <button type="button" class="filter-pill" data-cat="agy">Antigravity</button>
+            <button type="button" class="filter-pill" data-cat="codex">Codex</button>
+            <button type="button" class="filter-pill" data-cat="claude">Claude Code</button>
+            <button type="button" class="filter-pill" data-cat="keep">ShellKeep 托管</button>
+            <button type="button" class="filter-pill" data-cat="magpie">Magpie 账号</button>
           </div>
-          <input type="search" class="search-input" id="cmdSearchInput" placeholder="搜索命令、参数或用途…" />
+          <div class="logs-toolbar-right" style="min-width:200px;">
+            <div class="logs-search-wrap">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+              <input type="search" class="search-input" id="cmdSearchInput" placeholder="搜索命令、参数或用途…" />
+            </div>
+          </div>
         </div>
 
         <div class="param-preview-bar">
@@ -5985,7 +5990,7 @@
             <span>{账号}</span>
             <div id="previewAccSelectHost"></div>
           </div>
-          <span class="section-meta" style="margin-left:auto;">点击「复制」将直接复制已填入参数的命令</span>
+          <span class="section-meta" style="margin-left:auto;">点击命令框或「复制」将直接复制已填入参数的命令</span>
         </div>
       </div>
 
@@ -6864,165 +6869,374 @@
     ];
 
     const COMMAND_LIBRARY = [
+      // ===== Antigravity (agy) 常用命令 =====
       {
-        id: "c1",
-        cat: "wrap",
-        catLabel: "agy-wrap 纳管启动",
-        title: "标准纳管启动新会话",
-        desc: "通过 agy-wrap 启动并注册 TTY 与会话 UUID，后续切号可无缝暂停与恢复。",
-        cmd: "agy-wrap --mode auto"
-      },
-      {
-        id: "c2",
-        cat: "wrap",
-        catLabel: "agy-wrap 纳管启动",
-        title: "纳管并挂载指定历史会话",
-        desc: "将已有的 Antigravity 会话纳入 agy-keep 生命周期管理。",
-        cmd: "agy-wrap --conversation {会话ID} --mode accept-edits"
-      },
-      {
-        id: "c3",
-        cat: "wrap",
-        catLabel: "*-wrap 纳管启动",
-        title: "沙盒隔离模式纳管启动 (AGY)",
-        desc: "在沙盒边界下启动受管终端，并在切号后可选择保留 --sandbox 参数。",
-        cmd: "agy-wrap --sandbox"
-      },
-      {
-        id: "c3_codex",
-        cat: "wrap",
-        catLabel: "*-wrap 纳管启动",
-        title: "纳管启动 Codex 会话",
-        desc: "通过 codex-wrap 托管原生 codex；切号后由外壳内部自动执行 codex resume {id} 原位恢复。",
-        cmd: "codex-wrap --full-auto"
-      },
-      {
-        id: "c3_claude",
-        cat: "wrap",
-        catLabel: "*-wrap 纳管启动",
-        title: "纳管启动 Claude Code 会话",
-        desc: "通过 claude-wrap 托管原生 claude；切号后由外壳内部自动执行 claude --resume {id} 原位恢复。",
-        cmd: "claude-wrap --permission-mode acceptEdits"
-      },
-      {
-        id: "c3_shell",
-        cat: "setup",
-        catLabel: "新机安装与卸载",
-        title: "开启交互式终端自动纳管 (zsh / bash)",
-        desc: "写入 ~/.zshrc 后，直接敲 agy / codex / claude 将自动走 *-wrap 托管（脚本与非交互命令自动透传）。",
-        cmd: 'eval "$(agy-keep shell-init)"'
-      },
-      {
-        id: "c4",
-        cat: "keep",
-        catLabel: "agy-keep 切号与面板",
-        title: "启动本地 Web 控制台",
-        desc: "在回环地址启动 agy-keep 面板（端口与偏好设置实时同步）。",
-        cmd: "agy-keep ui --port {端口}"
-      },
-      {
-        id: "c5",
-        cat: "keep",
-        catLabel: "agy-keep 切号与面板",
-        title: "一键切换指定账号并自动恢复",
-        desc: "预检野生进程 → 优雅挂起受管终端 → 切换账号 → 按默认策略原位拉起。",
-        cmd: "agy-keep {账号}"
-      },
-      {
-        id: "c6",
-        cat: "keep",
-        catLabel: "agy-keep 切号与面板",
-        title: "交互式挑选账号并切换（--pick）",
-        desc: "列出多账号备选池配额余量，人工确认后执行单次无损切换。",
-        cmd: "agy-keep --pick"
-      },
-      {
-        id: "c6b",
-        cat: "keep",
-        catLabel: "agy-keep 切号与面板",
-        title: "查看当前受管终端与账号状态列表",
-        desc: "在终端快速核对受管 agy-wrap 实例、会话 ID 与野生进程状态。",
-        cmd: "agy-keep list"
-      },
-      {
-        id: "c7a",
-        cat: "keep",
-        catLabel: "agy-keep 切号与面板",
-        title: "刷新并写入恢复快照",
-        desc: "将全部受管 agy-wrap 终端的 UUID 与恢复命令写入 last_snapshot.txt。",
-        cmd: "agy-keep snapshot"
-      },
-      {
-        id: "c7b",
-        cat: "keep",
-        catLabel: "agy-keep 切号与面板",
-        title: "唤醒恢复全部已暂停的受管终端",
-        desc: "向已暂停的 agy-wrap 终端发送唤醒信号，按当前默认策略原位拉起。",
-        cmd: "agy-keep resume"
-      },
-      {
-        id: "c8",
+        id: "agy_auto",
         cat: "agy",
-        catLabel: "官方 agy 诊断与会话",
-        title: "按会话 UUID 直接恢复单终端",
-        desc: "使用官方 agy CLI 恢复指定会话，适合脱离 agy-wrap 手动排障。",
+        catLabel: "Antigravity · 模式",
+        title: "智能自动模式启动会话",
+        desc: "在官方安全边界内自动决策常规工具调用（已开启 shell-init 时自动纳管）。",
+        cmd: "agy --mode auto"
+      },
+      {
+        id: "agy_plan",
+        cat: "agy",
+        catLabel: "Antigravity · 模式",
+        title: "方案规划模式（Plan Mode）",
+        desc: "先只读调研代码库并输出方案，确认后再动手修改文件。",
+        cmd: "agy --mode plan"
+      },
+      {
+        id: "agy_continue",
+        cat: "agy",
+        catLabel: "Antigravity · 会话",
+        title: "继续当前目录最近一次对话",
+        desc: "无需查 UUID，直接续接本目录最近活跃的 Antigravity 会话。",
+        cmd: "agy -c"
+      },
+      {
+        id: "agy_resume",
+        cat: "agy",
+        catLabel: "Antigravity · 会话",
+        title: "按会话 UUID 恢复指定对话",
+        desc: "精确恢复目标会话并沿用智能自动模式，支持参数实时预览替换。",
         cmd: "agy --conversation {会话ID} --mode auto"
       },
       {
-        id: "c9",
+        id: "agy_prompt_i",
         cat: "agy",
-        catLabel: "官方 agy 诊断与会话",
-        title: "查看官方 CLI 版本与额度登录态",
-        desc: "核对本机官方 agy 版本号（当前：{agy版本}）及当前生效账号的配额窗口。",
-        cmd: "agy --version && agy usage"
+        catLabel: "Antigravity · 交互",
+        title: "带首条指令与高推理强度启动",
+        desc: "通过 -i 注入首条任务指令并留在交互会话中，可指定 --effort（low/medium/high/xhigh/max）。",
+        cmd: 'agy -i "检查当前改动并补充测试" --effort high'
       },
       {
-        id: "c9b",
+        id: "agy_print",
         cat: "agy",
-        catLabel: "官方 agy 诊断与会话",
-        title: "列出本机全部历史会话列表",
-        desc: "查询官方本地会话记录与 UUID，便于手动挂载或核对快照。",
+        catLabel: "Antigravity · 非交互",
+        title: "非交互单次执行并输出 JSON",
+        desc: "适合脚本、CI 或管道调用，执行单次任务后直接打印结构化结果退出。",
+        cmd: 'agy -p "总结最近 5 次提交" --output-format json'
+      },
+      {
+        id: "agy_sandbox",
+        cat: "agy",
+        catLabel: "Antigravity · 沙盒",
+        title: "沙盒隔离模式运行",
+        desc: "启用官方终端沙盒限制，隔离越界路径与高危系统命令。",
+        cmd: "agy --sandbox"
+      },
+      {
+        id: "agy_usage",
+        cat: "agy",
+        catLabel: "Antigravity · 诊断",
+        title: "查看版本、额度与可用模型",
+        desc: "核对本机 agy 版本（当前：{agy版本}）、当前账号实时配额窗口及模型列表。",
+        cmd: "agy --version && agy usage && agy models"
+      },
+      {
+        id: "agy_convs",
+        cat: "agy",
+        catLabel: "Antigravity · 会话",
+        title: "列出 / 清理本机历史会话",
+        desc: "查看本地保存的全部会话 UUID 与摘要，便于手动恢复或核对快照。",
         cmd: "agy conversations list"
       },
       {
-        id: "c10",
-        cat: "magpie",
-        catLabel: "magpie 账号管理",
-        title: "查看 Magpie 纳管的 agy-cli 账号池",
-        desc: "列出本机 Magpie 已绑定的 agy-cli 槽位与当前激活状态。",
-        cmd: "magpie accounts agy-cli"
+        id: "agy_mcp_plugin",
+        cat: "agy",
+        catLabel: "Antigravity · 扩展",
+        title: "查看已配置的 MCP 与插件",
+        desc: "核对当前启用的 MCP 服务器与插件状态，排障工具连接问题。",
+        cmd: "agy mcp list && agy plugin list"
       },
       {
-        id: "c10b",
+        id: "agy_remote",
+        cat: "agy",
+        catLabel: "Antigravity · 远程",
+        title: "开启 Web / 手机远程控制",
+        desc: "将本机 CLI 会话连接到远程控制端，支持随时查看状态或停止。",
+        cmd: "agy remote-control start"
+      },
+      {
+        id: "agy_update",
+        cat: "agy",
+        catLabel: "Antigravity · 升级",
+        title: "升级官方 Antigravity CLI",
+        desc: "拉取官方最新版本（建议在 ShellKeep 控制台点「升级」以自动暂停并恢复受管终端）。",
+        cmd: "agy update"
+      },
+
+      // ===== Codex (codex-cli 最新版) 常用命令 =====
+      {
+        id: "codex_full_auto",
+        cat: "codex",
+        catLabel: "Codex · 模式",
+        title: "Full-Auto 自动编辑模式启动",
+        desc: "在 workspace-write 沙盒边界内自动执行编辑与常规命令，兼顾效率与安全。",
+        cmd: "codex --full-auto"
+      },
+      {
+        id: "codex_resume_last",
+        cat: "codex",
+        catLabel: "Codex · 会话",
+        title: "续接最近一次 Codex 会话",
+        desc: "无需挑选列表，直接恢复最近一次交互会话（不加 --last 则打开交互选择器）。",
+        cmd: "codex resume --last"
+      },
+      {
+        id: "codex_resume_id",
+        cat: "codex",
+        catLabel: "Codex · 会话",
+        title: "按会话 ID 恢复指定 Codex 对话",
+        desc: "恢复特定历史线程并自动填入上方选中的会话 ID。",
+        cmd: "codex resume {会话ID}"
+      },
+      {
+        id: "codex_fork",
+        cat: "codex",
+        catLabel: "Codex · 会话",
+        title: "分叉（Fork）最近一次会话",
+        desc: "基于最近会话新建一条独立分支继续探索，不污染原对话历史。",
+        cmd: "codex fork --last"
+      },
+      {
+        id: "codex_agents",
+        cat: "codex",
+        catLabel: "Codex · 多会话",
+        title: "打开 Agent 会话指挥中心",
+        desc: "最新版新增命令：在终端里浏览、筛选并快速切换多个 Codex 会话。",
+        cmd: "codex agents"
+      },
+      {
+        id: "codex_exec",
+        cat: "codex",
+        catLabel: "Codex · 非交互",
+        title: "非交互执行单次编程任务",
+        desc: "headless 模式跑完即退出（简写 codex e），适合脚本与自动化流水线。",
+        cmd: 'codex exec "运行测试并修复所有失败用例"'
+      },
+      {
+        id: "codex_review",
+        cat: "codex",
+        catLabel: "Codex · 审查",
+        title: "非交互自动代码审查（Review）",
+        desc: "对当前仓库未提交改动或分支差异执行自动化代码审查并输出发现。",
+        cmd: "codex review"
+      },
+      {
+        id: "codex_queue",
+        cat: "codex",
+        catLabel: "Codex · 协同",
+        title: "向运行中会话排队发送消息",
+        desc: "无需打断当前生成，向已有 Codex 会话追加下一条待执行指令。",
+        cmd: 'codex queue "完成后补充回归测试"'
+      },
+      {
+        id: "codex_doctor",
+        cat: "codex",
+        catLabel: "Codex · 诊断",
+        title: "一键诊断安装、配置与登录态",
+        desc: "检查本机 Codex 二进制、config.toml、auth.json 与运行环境健康状态。",
+        cmd: "codex doctor"
+      },
+      {
+        id: "codex_mcp_plugin",
+        cat: "codex",
+        catLabel: "Codex · 扩展",
+        title: "管理 MCP 服务器与插件",
+        desc: "列出、添加或排查外部 MCP 服务与 Codex 插件配置。",
+        cmd: "codex mcp list && codex plugin list"
+      },
+      {
+        id: "codex_remote",
+        cat: "codex",
+        catLabel: "Codex · 远程",
+        title: "管理 Remote Control 守护进程",
+        desc: "启停带远程控制能力的 Codex app-server 后台守护进程。",
+        cmd: "codex remote-control status"
+      },
+      {
+        id: "codex_update_login",
+        cat: "codex",
+        catLabel: "Codex · 升级与登录",
+        title: "升级 Codex CLI / 查看登录状态",
+        desc: "将 Codex 更新到最新版本，或通过 codex login 管理官方认证。",
+        cmd: "codex update"
+      },
+
+      // ===== Claude Code (claude 最新版) 常用命令 =====
+      {
+        id: "claude_accept_edits",
+        cat: "claude",
+        catLabel: "Claude · 模式",
+        title: "自动批准编辑模式启动",
+        desc: "自动批准文件读写修改，高危 Shell 命令仍需人工确认。",
+        cmd: "claude --permission-mode acceptEdits"
+      },
+      {
+        id: "claude_worktree",
+        cat: "claude",
+        catLabel: "Claude · 隔离",
+        title: "在独立 Git Worktree 中启动会话",
+        desc: "自动创建隔离工作树并行开发新需求，不干扰主工作区改动。",
+        cmd: "claude -w feat-new"
+      },
+      {
+        id: "claude_continue",
+        cat: "claude",
+        catLabel: "Claude · 会话",
+        title: "继续当前目录最近对话",
+        desc: "立即续接本目录最近一次 Claude Code 对话上下文。",
+        cmd: "claude --continue"
+      },
+      {
+        id: "claude_resume",
+        cat: "claude",
+        catLabel: "Claude · 会话",
+        title: "按会话 ID 恢复指定对话",
+        desc: "精确恢复历史 Claude 会话（不带 ID 则弹出交互式会话列表）。",
+        cmd: "claude --resume {会话ID}"
+      },
+      {
+        id: "claude_bg",
+        cat: "claude",
+        catLabel: "Claude · 后台",
+        title: "后台启动异步 Agent 会话",
+        desc: "在后台运行长耗时任务并立即返回短 ID，可用 claude agents / attach 管理。",
+        cmd: 'claude --bg "全量审计并修复测试失败"'
+      },
+      {
+        id: "claude_agents_attach",
+        cat: "claude",
+        catLabel: "Claude · 后台",
+        title: "查看并接管后台 Agent 会话",
+        desc: "列出所有后台运行的 Claude 会话（配合 claude attach <id> / logs <id> / stop <id>）。",
+        cmd: "claude agents"
+      },
+      {
+        id: "claude_print",
+        cat: "claude",
+        catLabel: "Claude · 非交互",
+        title: "非交互单次打印输出（-p）",
+        desc: "单次提问并直接输出结果退出，适合脚本与组合管道。",
+        cmd: 'claude -p "解释当前 git diff 的核心改动"'
+      },
+      {
+        id: "claude_ultrareview",
+        cat: "claude",
+        catLabel: "Claude · 审查",
+        title: "多智能体云端代码审查（UltraReview）",
+        desc: "对当前分支或指定 PR 发起云端多智能体深度代码审查。",
+        cmd: "claude ultrareview"
+      },
+      {
+        id: "claude_doctor",
+        cat: "claude",
+        catLabel: "Claude · 诊断",
+        title: "诊断 Claude Code 安装与配置健康",
+        desc: "快速检查本地配置、权限、认证及环境依赖是否正常。",
+        cmd: "claude doctor"
+      },
+      {
+        id: "claude_mcp_plugin",
+        cat: "claude",
+        catLabel: "Claude · 扩展",
+        title: "管理 MCP 与插件 / 检查升级",
+        desc: "查看已配置的 MCP 服务器、插件列表，或执行 claude update 升级。",
+        cmd: "claude mcp list && claude plugin list"
+      },
+
+      // ===== ShellKeep 托管与切号命令 =====
+      {
+        id: "sk_shell_init",
+        cat: "keep",
+        catLabel: "ShellKeep · 自动纳管",
+        title: "开启交互式终端零感自动纳管",
+        desc: "写入 ~/.zshrc 后，直接敲 agy / codex / claude 即自动受管（非交互脚本自动透传）。",
+        cmd: 'eval "$(agy-keep shell-init)"'
+      },
+      {
+        id: "sk_wrap_multi",
+        cat: "keep",
+        catLabel: "ShellKeep · 显式纳管",
+        title: "显式纳管启动（适合自动化/子进程）",
+        desc: "在未加载 ~/.zshrc 的环境中显式托管（同理可用 codex-wrap / claude-wrap）。",
+        cmd: "agy-wrap --mode auto"
+      },
+      {
+        id: "sk_ui",
+        cat: "keep",
+        catLabel: "ShellKeep · 控制台",
+        title: "启动本地 Web 控制台",
+        desc: "在回环地址启动 ShellKeep 面板（端口与偏好设置实时同步）。",
+        cmd: "agy-keep ui --port {端口}"
+      },
+      {
+        id: "sk_switch",
+        cat: "keep",
+        catLabel: "ShellKeep · 切号",
+        title: "一键切换指定账号并原位恢复",
+        desc: "预检野生进程 → 优雅挂起受管终端 → 切换账号 → 按默认策略原位恢复。",
+        cmd: "agy-keep {账号}"
+      },
+      {
+        id: "sk_pick",
+        cat: "keep",
+        catLabel: "ShellKeep · 切号",
+        title: "交互式挑选账号并切换（--pick）",
+        desc: "列出多账号备选池配额余量，人工确认后执行无损切换。",
+        cmd: "agy-keep --pick"
+      },
+      {
+        id: "sk_list_snap",
+        cat: "keep",
+        catLabel: "ShellKeep · 状态",
+        title: "查看受管终端状态与写入快照",
+        desc: "核对受管实例、会话 ID 与野生进程，并更新 last_snapshot.txt 恢复清单。",
+        cmd: "agy-keep list && agy-keep snapshot"
+      },
+      {
+        id: "sk_resume",
+        cat: "keep",
+        catLabel: "ShellKeep · 恢复",
+        title: "唤醒恢复全部已暂停受管终端",
+        desc: "向已暂停的 *-wrap 终端发送唤醒信号，按默认预设原位拉起。",
+        cmd: "agy-keep resume"
+      },
+
+      // ===== Magpie 账号与额度管理 =====
+      {
+        id: "mp_list",
         cat: "magpie",
-        catLabel: "magpie 账号管理",
-        title: "以 JSON 格式输出 agy-cli 账号与配额",
-        desc: "供脚本或本地面板解析多账号槽位元数据与余量窗口。",
+        catLabel: "Magpie · 账号池",
+        title: "查看三端 Magpie 账号池与 JSON 配额",
+        desc: "查看 agy-cli（可替换为 codex / claude / copilot）的槽位与缓存余量。",
         cmd: "magpie accounts agy-cli --json"
       },
       {
-        id: "c11",
+        id: "mp_refresh",
         cat: "magpie",
-        catLabel: "magpie 账号管理",
-        title: "授权新 agy-cli 账号到 Magpie",
-        desc: "通过浏览器完成官方 OAuth 授权并写入本机 Magpie 槽位。",
+        catLabel: "Magpie · 刷新额度",
+        title: "实时重读指定平台 / 账号额度",
+        desc: "直接刷新最新 5h / 7d 配额窗口（支持 agy-cli / codex / claude / copilot）。",
+        cmd: "magpie quota refresh agy-cli {账号}"
+      },
+      {
+        id: "mp_add",
+        cat: "magpie",
+        catLabel: "Magpie · 授权",
+        title: "浏览器授权添加新账号到 Magpie",
+        desc: "完成官方 OAuth 授权并写入本机 Magpie 槽位（可换 codex / claude / copilot）。",
         cmd: "magpie accounts add agy-cli"
       },
       {
-        id: "c12",
-        cat: "setup",
-        catLabel: "新机安装与卸载",
-        title: "新机一键安装 agy-keep 与 agy-wrap",
-        desc: "将命令安装至 ~/.local/bin 并初始化本地状态目录。",
-        cmd: "./install.sh"
-      },
-      {
-        id: "c13",
-        cat: "setup",
-        catLabel: "新机安装与卸载",
-        title: "安全卸载（保留用户 Keychain 与会话）",
-        desc: "移除本地软链与控制台配置，绝不清理用户的原生 agy 会话数据库。",
-        cmd: "agy-keep uninstall"
+        id: "mp_backup",
+        cat: "magpie",
+        catLabel: "Magpie · 迁移",
+        title: "导出含登录态的 Magpie 迁移备份包",
+        desc: "换机时打包导出全部账号凭据，在新 Mac 上用 magpie restore 还原。",
+        cmd: "magpie backup --sign-ins"
       }
     ];
 
@@ -9055,7 +9269,7 @@
               <div class="cmd-card-desc" style="margin-top:4px;">${escapeHtml(resolvedDesc)}</div>
             </div>
             <div class="cmd-card-foot">
-              <div class="cmd-box">${formatCommandHtml(resolvedCmd)}</div>
+              <div class="cmd-box" style="cursor:pointer;" data-copy-cmd="${escapeHtml(resolvedCmd)}" title="点击复制：${escapeHtml(resolvedCmd)}">${formatCommandHtml(resolvedCmd)}</div>
               <button type="button" class="pill-btn sm" data-copy-cmd="${escapeHtml(resolvedCmd)}">复制</button>
             </div>
           </article>
