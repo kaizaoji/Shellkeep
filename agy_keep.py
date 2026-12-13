@@ -16,8 +16,11 @@ import sys
 import time
 from typing import Any
 
-# 确保软链接执行时也能找到同目录下的 core 包
+# 若从已签名的 macOS App 包（ShellKeep.app/Contents/Resources/runtime）内启动，
+# 禁止在包内写入 __pycache__/*.pyc，确保 codesign Sealed Resources 永久有效不被破坏（防 macOS TCC -67062 校验退化）
 PROJECT_ROOT = Path(__file__).resolve().parent
+if ".app/Contents/" in str(PROJECT_ROOT):
+    sys.dont_write_bytecode = True
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 

@@ -270,13 +270,15 @@ def detect_live_agy_email(timeout_sec: float = 4.0, home_dir: Path | None = None
     try:
         agy_bin = engine.resolve_agy_binary()
         env = _isolated_agy_env(home_dir) if home_dir is not None else None
+        safe_cwd = str(home_dir) if home_dir is not None else tempfile.gettempdir()
         proc = subprocess.run(
             [agy_bin, "login", "--status"],
             capture_output=True,
             text=True,
             timeout=timeout_sec,
             env=env,
-            cwd=str(home_dir) if home_dir is not None else None,
+            cwd=safe_cwd,
+            stdin=subprocess.DEVNULL,
             check=False,
         )
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -308,7 +310,8 @@ def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None
             stdout=slave_fd,
             stderr=slave_fd,
             env=env,
-            cwd=str(home_dir) if home_dir is not None else None,
+            cwd=str(home_dir) if home_dir is not None else tempfile.gettempdir(),
+            start_new_session=True,
             close_fds=True,
         )
     except Exception:
@@ -349,10 +352,17 @@ def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None
     finally:
         try:
             if proc.poll() is None:
-                proc.terminate()
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
                 try:
                     proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except OSError:
+                        pass
                     proc.kill()
         except Exception:
             pass
@@ -656,23 +666,36 @@ class NativeProvider(AccountProvider):
         try:
             agy_bin = engine.resolve_agy_binary()
             env = _isolated_agy_env(home_dir) if home_dir is not None else None
-            proc = subprocess.run(
+            safe_cwd = str(home_dir) if home_dir is not None else tempfile.gettempdir()
+            p = subprocess.Popen(
                 [agy_bin, "usage"],
-                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=12 if home_dir is not None else 8,
                 env=env,
-                cwd=str(home_dir) if home_dir is not None else None,
-                check=False,
+                cwd=safe_cwd,
+                start_new_session=True,
+                close_fds=True,
             )
-            raw = (proc.stdout or proc.stderr).strip()
+            try:
+                out_s, err_s = p.communicate(timeout=12 if home_dir is not None else 8)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                except OSError:
+                    p.kill()
+                try:
+                    p.wait(timeout=0.5)
+                except Exception:
+                    pass
+                return [], "读取 agy usage 超时，可稍后点击刷新重试。"
+            raw = (out_s or err_s or "").strip()
             res = (parse_agy_usage_output(raw), raw)
             if home_dir is None and res[0]:
                 NativeProvider._RECENT_USAGE_AT = time.time()
                 NativeProvider._RECENT_USAGE_RESULT = res
             return res
-        except subprocess.TimeoutExpired:
-            return [], "读取 agy usage 超时，可稍后点击刷新重试。"
         except Exception as exc:
             return [], f"无法读取 agy usage：{exc}"
 

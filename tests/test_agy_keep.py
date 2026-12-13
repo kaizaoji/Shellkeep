@@ -1339,6 +1339,7 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
                 restore()
 
     def test_v026_regressions_quota_recommend_and_standalone_guards(self) -> None:
+        import shlex
         from core.providers import magpie as magpie_mod
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1605,6 +1606,7 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
                 restore()
 
     def test_audit_quota_refresh_regressions(self) -> None:
+        import shlex
         from core.providers import magpie as magpie_mod
         from core.providers import native as native_mod
 
@@ -1740,6 +1742,7 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
     def test_agy_isolated_multi_account_login_refresh_and_switch_without_magpie(self) -> None:
         """纯本地独立模式（无 Magpie）：隔离 HOME 添加多个 AGY 账号、自动识别邮箱与额度、非激活槽位独立查额、Unified 兼容与切号清理。"""
         from core.adapters import AgyAdapter
+        import shlex
         from core.providers import magpie as magpie_mod
         from core.providers import native as native_mod
 
@@ -1960,6 +1963,116 @@ sys.exit(0)
                 native_mod._read_keychain_secret = orig_read_kc  # type: ignore[assignment]
                 native_mod._write_keychain_secret = orig_write_kc  # type: ignore[assignment]
                 native_mod._delete_keychain_secret = orig_del_kc  # type: ignore[assignment]
+                restore()
+
+    def test_magpie_pgrp_cleanup_orphan_claude_probe_guard_and_backoff(self) -> None:
+        """防 TCC 雪崩回归测试：
+        1) _run_cmd_in_pgrp 超时整组杀死子/孙进程，且工作目录脱离 ~/Desktop；
+        2) setsid 脱离的 `claude -p /usage --no-session-persistence` 孤儿探针能被精准识别与收割，且绝不误判用户交互会话；
+        3) 有活跃 Claude /usage 探针时 list_accounts / refresh_quota 源头避让不叠加；
+        4) 单飞互斥锁（Single-Flight）、连续超时指数退避与 Claude 10 分钟被动缓存门控。
+        """
+        import shlex
+        from core.providers import magpie as magpie_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            tmp_path = Path(tmp)
+            orig_magpie_bin = magpie_mod.resolve_magpie_binary
+            orig_inspect = magpie_mod.inspect_or_reap_claude_usage_probes
+            magpie_mod.reset_magpie_runtime_guards_for_tests()
+            try:
+                # 1. 验证 _is_claude_usage_probe_cmdline 精准匹配探针且绝不误伤用户交互式 claude 会话
+                self.assertTrue(
+                    magpie_mod._is_claude_usage_probe_cmdline(
+                        "/Users/u/.local/share/claude/versions/2.1.332 -p /usage --output-format json --no-session-persistence"
+                    )
+                )
+                self.assertTrue(magpie_mod._is_claude_usage_probe_cmdline("claude --print /usage --output-format json"))
+                self.assertFalse(magpie_mod._is_claude_usage_probe_cmdline("claude"))
+                self.assertFalse(magpie_mod._is_claude_usage_probe_cmdline("claude --resume 12345"))
+                self.assertFalse(magpie_mod._is_claude_usage_probe_cmdline("claude -p 'fix bug in /usage docs'"))
+                self.assertEqual(magpie_mod._parse_ps_etime_seconds("02:15"), 135)
+                self.assertEqual(magpie_mod._parse_ps_etime_seconds("01:02:03"), 3723)
+                self.assertEqual(magpie_mod._parse_ps_etime_seconds("1-00:00:05"), 86405)
+
+                # 2. 验证 _run_cmd_in_pgrp 在非桌面安全目录运行，且超时后整组杀死派生的孙进程（不留 PPID=1 孤儿）
+                pid_record = tmp_path / "grandchild.txt"
+                spawner = tmp_path / "fake_spawner.sh"
+                spawner.write_text(
+                    f"""#!/bin/sh
+/bin/sleep 60 &
+GC_PID=$!
+printf "%s\\n%s\\n" "$(pwd)" "$GC_PID" > {shlex.quote(str(pid_record))}
+/bin/sleep 60
+""",
+                    encoding="utf-8",
+                )
+                os.chmod(spawner, 0o755)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    magpie_mod._run_cmd_in_pgrp([str(spawner)], timeout=0.6)
+                rec_lines = pid_record.read_text(encoding="utf-8").splitlines()
+                self.assertNotIn("/Desktop", rec_lines[0])
+                gc_pid = int(rec_lines[1])
+                # 孙进程必须已被 os.killpg 彻底清理
+                time.sleep(0.15)
+                self.assertFalse(engine.is_pid_alive(gc_pid), "超时后孙进程必须随进程组一并被清理，不得残留孤儿进程")
+
+                # 3. 验证 Claude 被动轮询 10 分钟缓存门控 + 活跃探针源头避让
+                call_counter = tmp_path / "calls.txt"
+                fake_magpie = tmp_path / "fake_magpie.py"
+                fake_magpie.write_text(
+                    f"""#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+p = Path({str(call_counter)!r})
+p.write_text((p.read_text() if p.exists() else "") + " ".join(sys.argv[1:]) + "\\n", encoding="utf-8")
+if "codex" in sys.argv:
+    time.sleep(2.5)
+    sys.exit(1)
+print(json.dumps([{{"agent": "claude", "user": "c1@anthropic.com", "active": True, "on": True, "windows": [{{"name": "5 hours", "remaining": 88}}]}}]))
+""",
+                    encoding="utf-8",
+                )
+                os.chmod(fake_magpie, 0o755)
+                magpie_mod.resolve_magpie_binary = lambda: str(fake_magpie)  # type: ignore[assignment]
+                magpie_mod.inspect_or_reap_claude_usage_probes = lambda **kw: {"active": [], "killed": []}  # type: ignore[assignment]
+
+                mp = magpie_mod.MagpieProvider()
+                first_items = mp.list_accounts("claude", passive=True)
+                self.assertEqual(len(first_items), 1)
+                self.assertEqual(len(call_counter.read_text(encoding="utf-8").splitlines()), 1)
+
+                # 10 分钟内再次 passive=True 轮询 Claude，必须 0 子进程调用直接返回缓存
+                second_items = mp.list_accounts("claude", passive=True)
+                self.assertEqual(len(second_items), 1)
+                self.assertEqual(len(call_counter.read_text(encoding="utf-8").splitlines()), 1)
+
+                # 当检测到本机已有活跃的 `claude -p /usage` 探针时，即使超过缓存周期或主动 refresh_quota 也必须源头避让！
+                magpie_mod._AGENT_LAST_LIST_AT["claude"] = 0.0
+                magpie_mod.inspect_or_reap_claude_usage_probes = lambda **kw: {"active": [99991], "killed": []}  # type: ignore[assignment]
+                skipped_items = mp.list_accounts("claude", passive=True)
+                self.assertEqual(len(skipped_items), 1)
+                self.assertEqual(len(call_counter.read_text(encoding="utf-8").splitlines()), 1)
+                ok_rq, msg_rq = mp.refresh_quota("claude", "c1@anthropic.com")
+                self.assertFalse(ok_rq)
+                self.assertIn("已有运行中的 Claude /usage", msg_rq)
+                self.assertEqual(len(call_counter.read_text(encoding="utf-8").splitlines()), 1)
+
+                # 4. 验证连续失败指数退避（60s -> 120s）与单飞锁（Single-Flight）不阻塞
+                with self.assertRaises(RuntimeError):
+                    mp.list_accounts("codex", passive=True)
+                self.assertEqual(magpie_mod._AGENT_FAIL_STREAK.get("codex"), 1)
+                calls_after_fail = len(call_counter.read_text(encoding="utf-8").splitlines())
+                # 退避期内再次 passive 查询直接触发退避拦截，绝不再拉起新的 magpie 子进程
+                with self.assertRaises(RuntimeError) as ctx_bo:
+                    mp.list_accounts("codex", passive=True)
+                self.assertIn("退避", str(ctx_bo.exception))
+                self.assertEqual(len(call_counter.read_text(encoding="utf-8").splitlines()), calls_after_fail)
+            finally:
+                magpie_mod.reset_magpie_runtime_guards_for_tests()
+                magpie_mod.inspect_or_reap_claude_usage_probes = orig_inspect  # type: ignore[assignment]
+                magpie_mod.resolve_magpie_binary = orig_magpie_bin  # type: ignore[assignment]
                 restore()
 
 

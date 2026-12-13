@@ -109,7 +109,10 @@ final class AgyKeepBridge {
                 let pyBin = resolvePython311Binary()
                 let installProc = Process()
                 installProc.executableURL = URL(fileURLWithPath: pyBin)
-                installProc.arguments = [bundled, "install"]
+                installProc.arguments = ["-B", bundled, "install"]
+                var instEnv = ProcessInfo.processInfo.environment
+                instEnv["PYTHONDONTWRITEBYTECODE"] = "1"
+                installProc.environment = instEnv
                 installProc.standardOutput = FileHandle.nullDevice
                 installProc.standardError = FileHandle.nullDevice
                 try? installProc.run()
@@ -154,8 +157,10 @@ final class AgyKeepBridge {
         let pyBin = resolvePython311Binary()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pyBin)
-        proc.arguments = [agyKeepBin, "ui", "--no-open"]
+        proc.arguments = ["-B", agyKeepBin, "ui", "--no-open"]
+        proc.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         var env = ProcessInfo.processInfo.environment
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         let extraPath = "\(home.path)/.local/bin:/Library/Frameworks/Python.framework/Versions/3.13/bin:/Library/Frameworks/Python.framework/Versions/3.12/bin:/Library/Frameworks/Python.framework/Versions/3.11/bin:/opt/homebrew/bin:/usr/local/bin"
         env["PATH"] = "\(extraPath):\(env["PATH"] ?? "/usr/bin:/bin")"
         proc.environment = env
@@ -440,7 +445,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
         let config = WKWebViewConfiguration()
         config.processPool = sharedWebProcessPool
         config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeepDesktop")
-        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.15"
+        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.16"
         let container = NSView(frame: window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1120, height: 780))
         container.autoresizingMask = [.width, .height]
 

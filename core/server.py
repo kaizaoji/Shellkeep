@@ -32,6 +32,7 @@ import webbrowser
 from . import APP_NAME, REPO_URL, __version__, config as ui_config, engine
 from .adapters import AGENT_ORDER, get_adapter, normalize_agent_id
 from .providers import get_provider
+from .providers.magpie import inspect_or_reap_claude_usage_probes
 from .providers.native import (
     AGY_KEYCHAIN_ACCOUNT,
     AGY_KEYCHAIN_SERVICE,
@@ -324,6 +325,11 @@ class AgyKeepStateService:
         self._login_output_box: list[str] = [""]
         self._login_session_seq: int = 0
         self._rebind_callback: Any = None
+        # 启动时异步收割一次系统残留的超时 `claude -p /usage` 孤儿探针（存活 >60s 且无控制终端），防止历史泄漏拖慢 TCC
+        threading.Thread(
+            target=lambda: inspect_or_reap_claude_usage_probes(reap_older_than_sec=60.0),
+            daemon=True,
+        ).start()
         # 后台预热账号配额与进程快照，确保首次打开 Web / macOS App 毫秒级响应
         self._trigger_accounts_refresh_async()
         self._trigger_procs_refresh_async()
@@ -616,14 +622,23 @@ class AgyKeepStateService:
             self._procs_gen += 1
             self._cached_procs_at = 0.0
 
-    def _refresh_accounts_sync(self, cfg: dict[str, Any] | None = None, expected_gen: int | None = None) -> None:
+    def _refresh_accounts_sync(
+        self,
+        cfg: dict[str, Any] | None = None,
+        expected_gen: int | None = None,
+        *,
+        passive: bool = True,
+    ) -> None:
         c = cfg if cfg is not None else ui_config.load_ui_config()
         provider = self._resolve_provider(c)
         accounts_by_agent: dict[str, list[dict[str, Any]]] = {ag: [] for ag in AGENT_ORDER}
         errors_by_agent: dict[str, str] = {ag: "" for ag in AGENT_ORDER}
         try:
             if hasattr(provider, "list_all_accounts"):
-                accounts_by_agent, errors_by_agent = provider.list_all_accounts()
+                try:
+                    accounts_by_agent, errors_by_agent = provider.list_all_accounts(passive=passive)
+                except TypeError:
+                    accounts_by_agent, errors_by_agent = provider.list_all_accounts()
             else:
                 accounts_by_agent["agy"] = provider.list_accounts()
         except Exception as exc:
@@ -1060,9 +1075,12 @@ class AgyKeepStateService:
         if force_accounts:
             if hasattr(provider, "refresh_quota"):
                 provider.refresh_quota(req_agent)
-            self._refresh_accounts_sync(cfg)
-        elif self._cached_accounts_by_agent is None or (now - self._cached_accounts_at >= 45.0):
-            # Stale-While-Revalidate：不阻塞 HTTP 请求，后台异步并发刷新三端配额
+            try:
+                self._refresh_accounts_sync(cfg, passive=False)
+            except TypeError:
+                self._refresh_accounts_sync(cfg)
+        elif self._cached_accounts_by_agent is None or (now - self._cached_accounts_at >= 60.0):
+            # Stale-While-Revalidate：不阻塞 HTTP 请求，后台异步刷新（Claude 自动走 10 分钟缓存门控，不频繁拉起 /usage）
             self._trigger_accounts_refresh_async()
 
         cached_map = self._cached_accounts_by_agent
@@ -2101,7 +2119,14 @@ class AgyKeepStateService:
 
                 is_active_fast = False
                 acc_interval = base_interval if (is_cur_tab or has_live_terminals) else bg_fallback_interval
-                if acc.get("active") and auto_switch_on and threshold > 0 and has_live_terminals:
+                # Claude 账号刷新会在 Magpie 内部派生独立的 `claude -p /usage` 子进程（极重且易触发 macOS TCC 校验）：
+                # 非当前活跃终端且未查看 Claude 页时最少间隔 2 小时；即使是活跃 Claude 账号也至少间隔 30 分钟，优先依赖缓存！
+                if norm_ag == "claude":
+                    if not (is_cur_tab or has_live_terminals):
+                        acc_interval = max(acc_interval, 7200.0)
+                    else:
+                        acc_interval = max(acc_interval, 1800.0)
+                elif acc.get("active") and auto_switch_on and threshold > 0 and has_live_terminals:
                     act_rem = _account_bottleneck_remaining(acc, dimension)
                     if act_rem is not None and act_rem <= float(max(25, threshold + 15)):
                         acc_interval = min(base_interval, 300.0)
@@ -3604,7 +3629,10 @@ class AgyKeepStateService:
                         fail_msgs.append(f"{user}：{exc}")
                     self._invalidate_accounts_cache(drop_data=False)
                     # 每轮重新读取最新配置，避免用户中途关闭自动切号被旧 cfg 快照忽略
-                    self._refresh_accounts_sync(ui_config.load_ui_config())
+                    try:
+                        self._refresh_accounts_sync(ui_config.load_ui_config(), passive=False)
+                    except TypeError:
+                        self._refresh_accounts_sync(ui_config.load_ui_config())
                     with self._manual_refresh_lock:
                         self._manual_refresh_state["done"] = idx + 1
                         self._manual_refresh_state["ok_count"] = ok_cnt
@@ -3745,7 +3773,10 @@ class AgyKeepStateService:
                     self._auto_quota_user_last_at[key] = time.time()
             self._add_log("account", "ok", f"刷新 {ag.upper()} 账号额度", f"已更新 {user} 的实时额度", duration_ms=ms)
         self._invalidate_accounts_cache()
-        self._refresh_accounts_sync(cfg)
+        try:
+            self._refresh_accounts_sync(cfg, passive=False)
+        except TypeError:
+            self._refresh_accounts_sync(cfg)
         return (200 if ok else 502), ({"ok": True, "message": msg} if ok else {"ok": False, "error": msg})
 
     def delete_standalone_account(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -4098,6 +4129,14 @@ def serve_ui(
     preferred_provider: str | None = None,
     lan: bool = False,
 ) -> int:
+    # 服务进程强制切入安全临时目录（脱离 ~/Desktop / ~/Documents），从源头杜绝任何子进程继承受 TCC 保护的工作目录
+    try:
+        safe_srv_dir = Path(tempfile.gettempdir()) / "shellkeep-runtime-cwd"
+        safe_srv_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chdir(safe_srv_dir)
+    except OSError:
+        pass
+
     cfg = ui_config.load_ui_config()
     wa = cfg["web_access"]
     use_lan = lan or (wa.get("mode") == "lan")

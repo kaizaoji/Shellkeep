@@ -52,9 +52,9 @@ cat > "${PLIST_PATH}" <<'EOF'
   <key>CFBundleIdentifier</key>
   <string>dev.shellkeep.menubar</string>
   <key>CFBundleVersion</key>
-  <string>0.2.15</string>
+  <string>0.2.16</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.15</string>
+  <string>0.2.16</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleExecutable</key>
@@ -70,7 +70,26 @@ cat > "${PLIST_PATH}" <<'EOF'
 EOF
 
 chmod +x "${MACOS_DIR}/ShellKeep"
-echo "编译完成：${APP_BUNDLE}"
+
+# 正式代码签名（绑定 Info.plist、固定 Bundle Identifier 与 Sealed Resources）：
+# 彻底消除 ad-hoc linker-signed 的 MacOS error: -67062 (errSecCSUnsigned)，防止子进程触发 macOS tccd / sandboxd 校验风暴！
+SIGN_IDENTITY="${SHELLKEEP_CODESIGN_IDENTITY:-}"
+if [[ -z "${SIGN_IDENTITY}" ]]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ {print $2; exit}')"
+fi
+if [[ -z "${SIGN_IDENTITY}" ]]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ {print $2; exit}')"
+fi
+xattr -cr "${APP_BUNDLE}" 2>/dev/null || true
+if [[ -n "${SIGN_IDENTITY}" ]]; then
+  echo "正在使用证书签名应用包：${SIGN_IDENTITY}"
+  codesign --force --deep --sign "${SIGN_IDENTITY}" --identifier "dev.shellkeep.menubar" "${APP_BUNDLE}"
+else
+  echo "未检测到钥匙串开发者证书，使用绑定 Info.plist 与 Sealed Resources 的完整 Bundle 签名..."
+  codesign --force --deep --sign - --identifier "dev.shellkeep.menubar" "${APP_BUNDLE}"
+fi
+codesign --verify --deep --strict "${APP_BUNDLE}"
+echo "编译与代码签名验证完成：${APP_BUNDLE}"
 
 for arg in "$@"; do
   if [[ "${arg}" == "--install" ]]; then
@@ -85,7 +104,7 @@ for arg in "$@"; do
       echo "已安装至：${HOME}/Applications/ShellKeep.app"
     fi
   elif [[ "${arg}" == "--dmg" ]]; then
-    VERSION="0.2.15"
+    VERSION="0.2.16"
     DIST_DIR="${PROJECT_ROOT}/dist"
     DMG_STAGE="$(mktemp -d)"
     DMG_PATH="${DIST_DIR}/ShellKeep-v${VERSION}-macOS.dmg"
