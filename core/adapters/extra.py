@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from typing import Any
 
@@ -27,8 +28,18 @@ class CopilotAdapter(AgentAdapter):
         return shutil.which("gh") or "gh"
 
     def matches_process(self, comm: str, args: str) -> bool:
-        low = (args or "").lower()
-        return "gh copilot" in low or "copilot-cli" in low
+        parts = (args or "").split()
+        if not parts:
+            return False
+        comm_base = os.path.basename(comm or "").lower()
+        first_base = os.path.basename(parts[0]).lower()
+        if comm_base in ("copilot-wrap",) or first_base in ("copilot-wrap",):
+            return False
+        if comm_base in ("copilot-cli", "github-copilot-cli") or first_base in ("copilot-cli", "github-copilot-cli"):
+            return not any(f in parts[1:] for f in ("-h", "--help", "-v", "-V", "--version"))
+        if comm_base == "gh" or first_base == "gh":
+            return len(parts) > 1 and parts[1] == "copilot" and not any(f in parts[2:] for f in ("-h", "--help", "--version"))
+        return False
 
     def extract_cid_from_argv(self, argv: list[str]) -> str | None:
         return None
@@ -67,8 +78,14 @@ class KimiAdapter(AgentAdapter):
         return shutil.which("kimi") or "kimi"
 
     def matches_process(self, comm: str, args: str) -> bool:
-        c = (comm or "").lower()
-        return c == "kimi" or c.endswith("/kimi")
+        c = os.path.basename(comm or "").lower()
+        parts = (args or "").split()
+        first = os.path.basename(parts[0]).lower() if parts else ""
+        if c == "kimi-wrap" or first == "kimi-wrap":
+            return False
+        if not (c == "kimi" or first == "kimi"):
+            return False
+        return not any(f in parts[1:] for f in ("-h", "--help", "-v", "-V", "--version"))
 
     def extract_cid_from_argv(self, argv: list[str]) -> str | None:
         return None
@@ -107,8 +124,14 @@ class DeepSeekAdapter(AgentAdapter):
         return shutil.which("deepseek") or "deepseek"
 
     def matches_process(self, comm: str, args: str) -> bool:
-        c = (comm or "").lower()
-        return c == "deepseek" or c.endswith("/deepseek")
+        c = os.path.basename(comm or "").lower()
+        parts = (args or "").split()
+        first = os.path.basename(parts[0]).lower() if parts else ""
+        if c == "deepseek-wrap" or first == "deepseek-wrap":
+            return False
+        if not (c == "deepseek" or first == "deepseek"):
+            return False
+        return not any(f in parts[1:] for f in ("-h", "--help", "-v", "-V", "--version"))
 
     def extract_cid_from_argv(self, argv: list[str]) -> str | None:
         return None

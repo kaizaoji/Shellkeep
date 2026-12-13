@@ -29,16 +29,38 @@ class AgyAdapter(AgentAdapter):
 
     def resolve_binary(self) -> str:
         env_bin = os.environ.get("AGY_BIN")
-        if env_bin and Path(env_bin).is_file():
-            return env_bin
+        if env_bin:
+            p = Path(env_bin).expanduser()
+            if p.is_file():
+                return str(p.resolve())
         for candidate in (
             shutil.which("agy"),
             str(HOME / ".local/bin/agy"),
             str(HOME / ".gemini/antigravity-cli/bin/agy"),
         ):
             if candidate and Path(candidate).exists():
-                return candidate
+                return str(Path(candidate).resolve())
         raise FileNotFoundError("未找到 agy 命令，请确认已安装 Antigravity CLI 并在 PATH 中。")
+
+    @staticmethod
+    def _first_positional_subcmd(tokens: list[str]) -> str:
+        val_flags = {
+            "--model", "-m", "--mode", "--effort", "--conversation", "--resume", "-r",
+            "--add-dir", "--config", "-c", "--profile", "-p",
+        }
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                return tokens[idx + 1] if idx + 1 < len(tokens) else ""
+            if tok in val_flags:
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            return tok
+        return ""
 
     def matches_process(self, comm: str, args: str) -> bool:
         comm_name = Path(comm).name
@@ -48,10 +70,11 @@ class AgyAdapter(AgentAdapter):
             return False
         if not (comm_name == "agy" or first_name == "agy"):
             return False
-        # 排除非交互探针与单次调用（agy usage / acp / auth / --version / -p / --print）
-        if len(parts) > 1 and parts[1] in ("usage", "acp", "auth", "login", "logout", "status", "config", "--version", "-v", "update", "help"):
+        rest = parts[1:]
+        if any(f in rest for f in ("-p", "--print", "--version", "-v", "-V", "--help", "-h")):
             return False
-        if "-p" in parts[1:] or "--print" in parts[1:]:
+        subcmd = self._first_positional_subcmd(rest)
+        if subcmd in ("usage", "acp", "auth", "login", "logout", "status", "config", "update", "upgrade", "help"):
             return False
         return True
 

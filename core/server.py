@@ -19,6 +19,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -32,18 +33,36 @@ import webbrowser
 from . import APP_NAME, REPO_URL, __version__, config as ui_config, engine
 from .adapters import AGENT_ORDER, get_adapter, normalize_agent_id
 from .providers import get_provider
-from .providers.magpie import inspect_or_reap_claude_usage_probes
+from .providers import magpie as magpie_provider_mod
 from .providers.native import (
     AGY_KEYCHAIN_ACCOUNT,
     AGY_KEYCHAIN_SERVICE,
     NativeProvider,
+    STASH_KEYCHAIN_ACCOUNT,
+    STASH_KEYCHAIN_SERVICE,
     _isolated_agy_env,
     _read_isolated_agy_credential,
     _read_keychain_secret,
+    _read_live_credential,
+    shutdown_active_native_probes,
 )
 
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+EXPECTED_APPLE_TEAM_ID = "MS422UT229"
+
+
+def _is_tcc_protected_user_path(path_str: str) -> bool:
+    """纯字符串判断路径是否位于 macOS TCC 受保护的用户隐私目录（~/Desktop, ~/Documents, ~/Downloads, iCloud），全程零 stat/realpath 系统调用。"""
+    if not path_str:
+        return False
+    norm = os.path.normpath(os.path.expanduser(path_str))
+    home_norm = os.path.normpath(str(Path.home()))
+    for sub in ("Desktop", "Documents", "Downloads", "Library/Mobile Documents"):
+        pref = os.path.join(home_norm, sub)
+        if norm == pref or norm.startswith(pref + os.sep):
+            return True
+    return False
 
 
 def web_ui_version() -> str:
@@ -315,24 +334,86 @@ class AgyKeepStateService:
         self._auto_quota_running: bool = False
         self._manual_refresh_lock = threading.Lock()
         self._manual_refresh_state: dict[str, Any] = {"active": False, "agent": "", "done": 0, "total": 0}
-        self._agy_version: str = read_agy_version()
+        self._update_install_lock = threading.Lock()
+        self._agy_version: str = "unknown"
         self._login_lock = threading.Lock()
         self._login_proc: subprocess.Popen[bytes] | None = None
         self._login_master_fd: int | None = None
         self._login_stdin: Any = None
         self._login_temp_home: Path | None = None
         self._login_agent: str = ""
+        self._login_stashed_agent: str = ""
         self._login_output_box: list[str] = [""]
         self._login_session_seq: int = 0
         self._rebind_callback: Any = None
-        # 启动时异步收割一次系统残留的超时 `claude -p /usage` 孤儿探针（存活 >60s 且无控制终端），防止历史泄漏拖慢 TCC
-        threading.Thread(
-            target=lambda: inspect_or_reap_claude_usage_probes(reap_older_than_sec=60.0),
-            daemon=True,
-        ).start()
-        # 后台预热账号配额与进程快照，确保首次打开 Web / macOS App 毫秒级响应
+        self._bg_started: bool = False
+        self._stopping: bool = False
+
+    def start_background_tasks(self) -> None:
+        """仅在 HTTP 服务成功绑定端口后调用（幂等）：
+        1) 防止端口冲突重试或单元测试构造 AgyKeepStateService 时意外拉起后台真实进程扫描；
+        2) 异步收割历史超期（≥120s）且证实归属 Magpie 的僵死孤儿探针，并预热账号与进程缓存。
+        """
+        if getattr(self, "_bg_started", False):
+            return
+        self._bg_started = True
+        self._stopping = False
+
+        def _warmup() -> None:
+            self._agy_version = read_agy_version()
+            try:
+                magpie_provider_mod.inspect_or_reap_claude_usage_probes(reap_older_than_sec=120.0)
+            except Exception:
+                pass
+            # 启动自愈（防上次服务被 SIGKILL 导致添加 Codex/Claude 新号期间暂存的原凭据滞留在 stash 中）
+            try:
+                with self._login_lock:
+                    has_active_login = self._login_proc is not None
+                if not has_active_login:
+                    for ag_chk in ("agy", "codex", "claude"):
+                        stash_svc = STASH_KEYCHAIN_SERVICE if ag_chk == "agy" else f"{STASH_KEYCHAIN_SERVICE}.{ag_chk}"
+                        has_st, st_val = _read_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
+                        if has_st and st_val:
+                            has_live, _ = _read_live_credential(ag_chk)
+                            if not has_live:
+                                ok_rec, msg_rec = NativeProvider().cancel_add_new_account(agent=ag_chk)
+                                if ok_rec:
+                                    self._add_log("account", "info", f"启动自愈还原 {ag_chk.upper()} 暂存凭据", msg_rec)
+            except Exception:
+                pass
+
+        threading.Thread(target=_warmup, daemon=True).start()
         self._trigger_accounts_refresh_async()
         self._trigger_procs_refresh_async()
+
+    def shutdown_background_tasks(self) -> None:
+        """按严格安全顺序优雅关闭服务：
+        1) 最优先快速终止所有外部探测进程组与 setsid 后代（防超时被上层 SIGKILL 截断留下孤儿）；
+        2) 清理临时登录子进程并无损回滚任何未完成的 Keychain 暂存原凭据；
+        3) 若本服务进程正持有未完成的暂停/切号租约，立即回滚唤醒全部受管终端，绝不将用户终端留在永久挂起态。
+        """
+        self._stopping = True
+        try:
+            magpie_provider_mod.shutdown_active_magpie_probes(grace_sec=0.25)
+        except Exception:
+            pass
+        try:
+            shutdown_active_native_probes(grace_sec=0.25)
+        except Exception:
+            pass
+        try:
+            self._cleanup_login_proc(remove_temp_home=True, rollback_stash=True)
+        except Exception:
+            pass
+        try:
+            my_pid = os.getpid()
+            for ag_sw in AGENT_ORDER:
+                sw = engine.read_switch_state(ag_sw)
+                if str(sw.get("state") or "idle") != "idle" and int(sw.get("controller_pid") or 0) == my_pid:
+                    cur_g = int(sw.get("generation") or 0)
+                    engine.wake_all_instances(cur_g + 1, reason="ui_switch_rollback", agent=ag_sw)
+        except Exception:
+            pass
 
     @property
     def current_token(self) -> str:
@@ -628,9 +709,40 @@ class AgyKeepStateService:
         expected_gen: int | None = None,
         *,
         passive: bool = True,
+        only_agent: str | None = None,
     ) -> None:
+        if getattr(self, "_stopping", False):
+            return
+        with self._accounts_lock:
+            start_gen = self._accounts_gen if expected_gen is None else expected_gen
         c = cfg if cfg is not None else ui_config.load_ui_config()
         provider = self._resolve_provider(c)
+        target_ag = normalize_agent_id(only_agent) if only_agent else None
+
+        if target_ag is not None:
+            single_items: list[dict[str, Any]] = []
+            single_err = ""
+            try:
+                try:
+                    single_items = provider.list_accounts(target_ag, passive=passive)
+                except TypeError:
+                    single_items = provider.list_accounts(target_ag)
+            except Exception as exc:
+                single_err = str(exc)
+            with self._accounts_lock:
+                if self._accounts_gen != start_gen and expected_gen is not None:
+                    return
+                if self._cached_accounts_by_agent is None:
+                    self._cached_accounts_by_agent = {ag: [] for ag in AGENT_ORDER}
+                if not single_err or not self._cached_accounts_by_agent.get(target_ag):
+                    self._cached_accounts_by_agent[target_ag] = single_items
+                self._cached_errors_by_agent[target_ag] = single_err
+                self._cached_accounts_at = time.time()
+                snap_accounts = dict(self._cached_accounts_by_agent)
+                snap_errors = dict(self._cached_errors_by_agent)
+            self._maybe_auto_switch(snap_accounts, snap_errors, c, async_run=True)
+            return
+
         accounts_by_agent: dict[str, list[dict[str, Any]]] = {ag: [] for ag in AGENT_ORDER}
         errors_by_agent: dict[str, str] = {ag: "" for ag in AGENT_ORDER}
         try:
@@ -644,7 +756,7 @@ class AgyKeepStateService:
         except Exception as exc:
             errors_by_agent["agy"] = str(exc)
         with self._accounts_lock:
-            if expected_gen is not None and self._accounts_gen != expected_gen:
+            if self._accounts_gen != start_gen:
                 return
             self._cached_accounts_by_agent = accounts_by_agent
             self._cached_errors_by_agent = errors_by_agent
@@ -1076,7 +1188,7 @@ class AgyKeepStateService:
             if hasattr(provider, "refresh_quota"):
                 provider.refresh_quota(req_agent)
             try:
-                self._refresh_accounts_sync(cfg, passive=False)
+                self._refresh_accounts_sync(cfg, passive=False, only_agent=req_agent)
             except TypeError:
                 self._refresh_accounts_sync(cfg)
         elif self._cached_accounts_by_agent is None or (now - self._cached_accounts_at >= 60.0):
@@ -1386,12 +1498,18 @@ class AgyKeepStateService:
                 ms = int((time.time() - t0) * 1000)
                 if not inst:
                     return 404, {"ok": False, "error": f"未找到受管终端 PID={wrap_pid}"}
+                if inst.get("state") != "paused":
+                    return 504, {"ok": False, "error": f"暂停终端 PID={wrap_pid} 超时（当前状态：{inst.get('state')}）"}
                 self._add_log("terminal", "info", "暂停单个终端", f"已暂停 wrap_pid={wrap_pid}", duration_ms=ms, sessions=self._build_log_sessions([inst]))
                 return 200, {"ok": True, "message": f"已暂停终端 {wrap_pid}。"}
 
             _, instances = engine.pause_all_instances(agent=agent)
+            not_paused = [i for i in instances if i.get("state") not in ("paused",)]
             ms = int((time.time() - t0) * 1000)
             scope_lbl = get_adapter(agent).short_label if agent else "全部"
+            if not_paused:
+                self._add_log("terminal", "warn", f"暂停{scope_lbl}受管终端部分未就绪", f"{len(not_paused)}/{len(instances)} 个终端未能在超时内进入 paused 状态。", duration_ms=ms, sessions=self._build_log_sessions(instances))
+                return 504, {"ok": False, "paused_count": len(instances) - len(not_paused), "error": f"有 {len(not_paused)} 个{scope_lbl}终端未能在时限内完成暂停，请检查终端状态后重试。"}
             self._add_log("terminal", "info", f"暂停{scope_lbl}受管终端", f"已暂停 {len(instances)} 个终端并写入恢复快照。", duration_ms=ms, sessions=self._build_log_sessions(instances))
             return 200, {"ok": True, "paused_count": len(instances), "message": f"已暂停 {len(instances)} 个{scope_lbl}受管终端并备份恢复快照。"}
         finally:
@@ -1513,11 +1631,12 @@ class AgyKeepStateService:
             return 409, {"ok": False, "busy_lock": True, "error": "已有切号操作正在执行中，请勿重复点击。"}
         succeeded = False
         paused_any = False
-        base_gen = int(engine.read_switch_state(ag).get("generation") or 0)
+        base_gen = 0
         t0 = time.time()
         steps: list[dict[str, Any]] = []
         try:
             self._busy = True
+            base_gen = int(engine.read_switch_state(ag).get("generation") or 0)
             lbl = adapter.short_label
             self._progress_begin(progress_id, "switch", [
                 f"预检 {lbl} 野生进程", f"暂停并捕获 {lbl} 会话", "切换账号凭据", f"原位恢复 {lbl} 终端",
@@ -1623,7 +1742,10 @@ class AgyKeepStateService:
             else:
                 steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"无运行中 {adapter.short_label} 受管终端"})
 
-            remaining = engine.list_live_processes(ag)
+            scan_ok, remaining = engine.list_live_processes_checked(ag)
+            if not scan_ok:
+                steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": "系统进程表 ps 查询超时，为保护凭据一致性已中止切号"})
+                return 503, {"ok": False, "error": "系统繁忙导致进程状态校验超时，已安全中止切号并自动恢复受管终端。"}
             if remaining and instances:
                 # 若仍有受管 wrap 停留在 running（偶发信号丢失），补发一次 SIGUSR1 并短暂等待自然退出
                 still_running_wraps = [
@@ -1640,7 +1762,10 @@ class AgyKeepStateService:
                     wait_sig = time.time() + 2.5
                     while time.time() < wait_sig:
                         instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
-                        remaining = engine.list_live_processes(ag)
+                        scan_ok_retry, remaining = engine.list_live_processes_checked(ag)
+                        if not scan_ok_retry:
+                            steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": "等待期间系统进程表 ps 查询超时，已中止切号"})
+                            return 503, {"ok": False, "error": "系统繁忙导致进程状态校验超时，已安全中止切号并自动恢复受管终端。"}
                         if not remaining:
                             break
                         if not any(i.get("state") == "running" for i in instances):
@@ -1688,7 +1813,10 @@ class AgyKeepStateService:
                             if not any(i.get("state") in ("running", "pausing") for i in refreshed_insts):
                                 break
                             time.sleep(0.12)
-                        remaining = engine.list_live_processes(ag)
+                        scan_ok_after_kill, remaining = engine.list_live_processes_checked(ag)
+                        if not scan_ok_after_kill:
+                            steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": "收尾清理后系统进程表 ps 查询超时，已中止切号"})
+                            return 503, {"ok": False, "error": "系统繁忙导致进程状态校验超时，已安全中止切号并自动恢复受管终端。"}
 
             if remaining:
                 enriched_unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
@@ -1867,9 +1995,10 @@ class AgyKeepStateService:
                 if prev_active_user and prev_active_user != target:
                     self._recently_switched_from[f"{ag}:{prev_active_user}"] = now_done
             if (use_standalone_switch or provider.name == "native") and ag == "agy":
-                def _refresh_new_native_slot() -> None:
+                def _refresh_new_native_slot(new_target: str = str(target or "")) -> None:
                     try:
-                        NativeProvider().list_accounts("agy", query_usage=True)
+                        # 强制走实时 allow_recent=False 查询并精确写回切入的新槽位，绝不复用前一号的 3s 缓存
+                        NativeProvider().refresh_quota("agy", new_target or None)
                     except Exception:
                         pass
                 threading.Thread(target=_refresh_new_native_slot, daemon=True).start()
@@ -1885,35 +2014,37 @@ class AgyKeepStateService:
             self._add_log("switch", "ok", f"{adapter.short_label} 切号成功 → {target}", f"已无损恢复 {len(instances)} 个终端", duration_ms=ms, steps=steps, sessions=self._build_log_sessions(instances))
             return 200, {"ok": True, "agent": ag, "target": target, "message": f"已将 {adapter.short_label} 切换到 {target} 并原位恢复 {len(instances)} 个终端。", "steps": steps}
         finally:
-            if paused_any:
-                engine.wake_all_instances(base_gen + 1, reason="ui_switch_rollback", agent=ag)
-                # 失败回滚也把终端唤醒了，进度上要写明，免得用户以为终端还停着
-                self._progress_mark(3, "ok", "操作未完成，已自动恢复全部终端")
-            else:
-                engine.write_switch_state(
-                    "idle",
-                    base_gen + (1 if succeeded else 0),
-                    reason="ui_switch_complete" if succeeded else "ui_switch_rollback",
-                    agent=ag,
-                )
-            self._progress_end(succeeded)
-            self._invalidate_procs_cache()
-            self._busy = False
-            self._op_lock.release()
+            try:
+                if paused_any:
+                    engine.wake_all_instances(base_gen + 1, reason="ui_switch_rollback", agent=ag)
+                    self._progress_mark(3, "ok", "操作未完成，已自动恢复全部终端")
+                else:
+                    engine.write_switch_state(
+                        "idle",
+                        base_gen + (1 if succeeded else 0),
+                        reason="ui_switch_complete" if succeeded else "ui_switch_rollback",
+                        agent=ag,
+                    )
+                self._progress_end(succeeded)
+                self._invalidate_procs_cache()
+            finally:
+                self._busy = False
+                self._op_lock.release()
 
     def upgrade_agy(self, progress_id: str = "") -> tuple[int, dict[str, Any]]:
         """无损升级 agy：预检 → 暂停全部终端 → agy update → 校验版本 → 自动原位恢复。"""
         if not self._op_lock.acquire(blocking=False):
             return 409, {"ok": False, "error": "当前有操作正在进行，请稍候。"}
-        self._busy = True
         succeeded = False
-        self._progress_begin(progress_id, "upgrade", ["预检野生进程", "暂停全部终端", "执行 agy update", "原位恢复全部终端"])
-        self._progress_mark(0, "running")
         paused_any = False
-        base_gen = int(engine.read_switch_state("agy").get("generation") or 0)
+        base_gen = 0
         t0 = time.time()
         steps: list[dict[str, Any]] = []
         try:
+            self._busy = True
+            self._progress_begin(progress_id, "upgrade", ["预检野生进程", "暂停全部终端", "执行 agy update", "原位恢复全部终端"])
+            self._progress_mark(0, "running")
+            base_gen = int(engine.read_switch_state("agy").get("generation") or 0)
             instances = engine.load_live_instances(cleanup_stale=True, agent="agy")
             unmanaged = engine.get_unmanaged_agy_processes(instances)
             if unmanaged:
@@ -1924,9 +2055,11 @@ class AgyKeepStateService:
 
             before_ver = read_agy_version()
             if instances:
-                base_gen, instances = engine.pause_all_instances(agent="agy")
                 paused_any = True
-            remaining_live = engine.list_live_agy_processes()
+                base_gen, instances = engine.pause_all_instances(agent="agy")
+            scan_ok_upg, remaining_live = engine.list_live_processes_checked("agy")
+            if not scan_ok_upg:
+                return 503, {"ok": False, "error": "升级前系统进程表查询超时，已安全中止升级并恢复终端。"}
             if remaining_live:
                 return 409, {"ok": False, "error": f"暂停后仍检测到 {len(remaining_live)} 个活跃 agy 进程，已中止升级并自动恢复终端。"}
             steps.append({"label": "2. 暂停全部终端", "status": "ok", "detail": f"已暂停 {len(instances)} 个 agy 终端，确认 0 活跃 agy"})
@@ -1934,7 +2067,12 @@ class AgyKeepStateService:
             self._progress_mark(1, "ok", f"已暂停 {len(instances)} 个终端")
             self._progress_mark(2, "running")
             agy_bin = engine.resolve_agy_binary()
-            proc = subprocess.run([agy_bin, "update"], capture_output=True, text=True, timeout=120, check=False)
+            try:
+                proc = magpie_provider_mod._run_cmd_in_pgrp([agy_bin, "update"], timeout=120.0)
+            except subprocess.TimeoutExpired:
+                steps.append({"label": "3. 执行 agy update", "status": "error", "detail": "执行超时（120 秒），已整组清理升级子进程"})
+                self._add_log("terminal", "error", "升级 agy 超时", "agy update 超过 120 秒未完成，已自动恢复受管终端", duration_ms=int((time.time() - t0) * 1000), steps=steps)
+                return 504, {"ok": False, "error": "执行 agy update 超时（120 秒），已清理升级子进程并自动恢复全部终端。"}
             after_ver = read_agy_version()
             self._agy_version = after_ver
             out_line = ((proc.stdout or proc.stderr).strip().splitlines() or ["完成"])[-1][:140]
@@ -1956,20 +2094,28 @@ class AgyKeepStateService:
             self._add_log("terminal", "ok", "无损升级 agy 完成", f"{before_ver} → {after_ver}", duration_ms=ms, steps=steps)
             return 200, {"ok": True, "message": f"升级完成（{before_ver} → {after_ver}），已自动恢复 {len(instances)} 个 agy 终端。", "steps": steps}
         finally:
-            if paused_any:
-                engine.wake_all_instances(base_gen + 1, reason="ui_upgrade_rollback", agent="agy")
-                # 失败回滚也把终端唤醒了，进度上要写明，免得用户以为终端还停着
-                self._progress_mark(3, "ok", "操作未完成，已自动恢复全部终端")
-            self._progress_end(succeeded)
-            self._invalidate_procs_cache()
-            self._busy = False
-            self._op_lock.release()
+            try:
+                if paused_any:
+                    engine.wake_all_instances(base_gen + 1, reason="ui_upgrade_rollback", agent="agy")
+                    self._progress_mark(3, "ok", "操作未完成，已自动恢复全部终端")
+                self._progress_end(succeeded)
+                self._invalidate_procs_cache()
+            finally:
+                self._busy = False
+                self._op_lock.release()
 
     def launch_terminal(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         cwd = str(body.get("cwd") or str(Path.home())).strip()
-        cwd_path = Path(cwd).expanduser()
-        if not cwd_path.is_dir():
+        expanded_cwd = os.path.expanduser(cwd)
+        cwd_norm = (
+            os.path.normpath(expanded_cwd)
+            if os.path.isabs(expanded_cwd)
+            else os.path.normpath(os.path.join(str(Path.home()), expanded_cwd))
+        )
+        # 若目标位于 ~/Desktop 等受 TCC 保护目录，服务进程不做 stat/is_dir，直接交由 Terminal/iTerm2 自身在 shell 中 cd
+        if not _is_tcc_protected_user_path(cwd_norm) and not Path(cwd_norm).is_dir():
             return 400, {"ok": False, "error": f"目录不存在：{cwd}"}
+        cwd_path = Path(cwd_norm)
 
         app = str(body.get("app") or "Terminal")
         ag = normalize_agent_id(body.get("agent") or "agy")
@@ -2126,6 +2272,9 @@ class AgyKeepStateService:
                         acc_interval = max(acc_interval, 7200.0)
                     else:
                         acc_interval = max(acc_interval, 1800.0)
+                    # Claude 即使命中 reset_due，若 10 分钟内刚探测过也严禁高频重试
+                    if reset_due and latest_ts > 0 and (now - latest_ts) < 600.0:
+                        reset_due = False
                 elif acc.get("active") and auto_switch_on and threshold > 0 and has_live_terminals:
                     act_rem = _account_bottleneck_remaining(acc, dimension)
                     if act_rem is not None and act_rem <= float(max(25, threshold + 15)):
@@ -2194,6 +2343,10 @@ class AgyKeepStateService:
                         else f"账号 {target_user} 额度已更新，可参与备选切号"
                     )
                     self._add_log("account", "ok" if is_reset_refresh else "info", title_prefix, detail_msg, duration_ms=ms)
+                elif str(msg or "").startswith("[BUSY]"):
+                    # 单飞互斥或后台已有探针活跃导致的源头避让：不属于外部接口错误，仅推迟 120s 再看，绝不累计失败退避
+                    with self._auto_quota_lock:
+                        self._auto_quota_user_last_at[target_key] = time.time() - max(0.0, target_interval - 120.0)
                 else:
                     # 刷新失败时指数退避（15 → 30 → 60 分钟），绝不每 3 分钟反复高频撞接口
                     with self._auto_quota_lock:
@@ -2261,9 +2414,10 @@ class AgyKeepStateService:
 
             adopt_cmd = str(info.get("adopt_command") or "").strip()
             cwd_str = str(info.get("cwd") or str(Path.home())).strip()
-            cwd_path = Path(cwd_str).expanduser()
-            if not cwd_path.is_dir():
-                cwd_path = Path.home()
+            cwd_norm = os.path.normpath(os.path.expanduser(cwd_str)) if cwd_str else str(Path.home())
+            if not os.path.isabs(cwd_norm):
+                cwd_norm = str(Path.home())
+            cwd_path = Path(cwd_norm)
             project = str(info.get("project") or cwd_path.name)
             orig_app = str(info.get("app") or "Terminal")
             # 仅 Terminal / iTerm2 支持 AppleScript 无缝新开窗口，其余（如 agux / ighostvt）回落到 Terminal
@@ -2508,8 +2662,21 @@ class AgyKeepStateService:
                 "message": message,
             }
 
+    @staticmethod
+    def _resolve_install_apps_dir() -> Path:
+        # 若当前正运行于某个 .app/Contents/Resources/runtime 内，优先原位更新当前运行包所在的目录（防止 /Applications 与 ~/Applications 错位）
+        for parent in Path(__file__).resolve().parents:
+            if parent.suffix.lower() == ".app" and parent.parent.is_dir() and os.access(parent.parent, os.W_OK):
+                return parent.parent
+        return Path("/Applications") if os.access("/Applications", os.W_OK) else (Path.home() / "Applications")
+
+    @staticmethod
+    def _resolve_downloads_dir() -> Path:
+        # 使用应用专属缓存目录而非 ~/Downloads，彻底避免下载更新包时触发 macOS kTCCServiceSystemPolicyDownloadsFolder 弹窗或阻塞
+        return Path.home() / "Library" / "Caches" / "dev.shellkeep.menubar" / "updates"
+
     def download_app_update(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """安全下载 GitHub Release 安装包至 ~/Downloads，macOS .dmg 自动静默替换当前 App 并重启。"""
+        """安全下载 GitHub Release 安装包至应用缓存目录，macOS .dmg 经严格签名校验后原子替换当前 App 并重启。"""
         import tempfile
         import urllib.parse
         import urllib.request
@@ -2518,20 +2685,24 @@ class AgyKeepStateService:
         if not raw_url:
             return 400, {"ok": False, "error": "缺少下载地址。"}
         parsed = urllib.parse.urlparse(raw_url)
-        allowed_hosts = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
         host_low = (parsed.hostname or "").lower()
-        if parsed.scheme != "https" or host_low not in allowed_hosts:
-            return 400, {"ok": False, "error": "安全限制：仅允许从 GitHub 官方域名下载更新。"}
-        if host_low == "github.com":
-            repo_prefix = urllib.parse.urlparse(REPO_URL.rstrip("/")).path.rstrip("/") + "/"
-            if not parsed.path.startswith(repo_prefix):
-                return 400, {"ok": False, "error": "安全限制：仅允许下载本项目官方仓库的 Release 资源。"}
+        repo_releases_prefix = urllib.parse.urlparse(REPO_URL.rstrip("/")).path.rstrip("/") + "/releases/download/"
+        if parsed.scheme != "https" or host_low != "github.com" or not parsed.path.startswith(repo_releases_prefix):
+            return 400, {"ok": False, "error": "安全限制：仅允许从本项目官方 GitHub Releases 地址下载更新。"}
 
         fname = Path(parsed.path).name
         if fname.lower().endswith((".dmg", ".zip", ".pkg")):
+            upd_lock = getattr(self, "_update_install_lock", None)
+            if upd_lock is None:
+                upd_lock = threading.Lock()
+                self._update_install_lock = upd_lock
+            if not upd_lock.acquire(blocking=False):
+                return 409, {"ok": False, "error": "已有应用更新任务正在下载或校验中，请稍候。"}
             safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", fname)[:120]
-            dest = Path.home() / "Downloads" / safe_name
-            tmp_dest = dest.with_name(f".{safe_name}.{os.getpid()}.part")
+            downloads_dir = self._resolve_downloads_dir()
+            downloads_dir.mkdir(parents=True, exist_ok=True)
+            dest = downloads_dir / safe_name
+            tmp_dest = downloads_dir / f".{safe_name}.{os.getpid()}.{secrets.token_hex(4)}.part"
             try:
                 expected_total = max(0, int(body.get("asset_size") or 0))
             except (TypeError, ValueError):
@@ -2610,6 +2781,7 @@ class AgyKeepStateService:
                             ["curl", "-fsSL", "--max-time", "90", "-A", f"{APP_NAME}/{__version__}", "-o", str(tmp_dest), raw_url],
                             capture_output=True,
                             text=True,
+                            timeout=95,
                             check=False,
                         )
                     finally:
@@ -2625,33 +2797,40 @@ class AgyKeepStateService:
                     downloaded=final_size,
                     total=max(expected_total, final_size),
                     speed_bps=final_size / elapsed,
-                    message="下载完成，正在挂载并替换应用…",
+                    message="下载完成，正在校验镜像与代码签名…",
                 )
                 tmp_dest.replace(dest)
                 if dest.suffix.lower() == ".dmg" and sys.platform == "darwin":
-                    # 原地静默挂载 DMG → 复制新包 → 清理重复旧副本 → 重启新版本 ShellKeep.app
+                    import plistlib
+
                     mnt_dir = Path(tempfile.mkdtemp(prefix="shellkeep-upd-mnt-"))
-                    att = subprocess.run(
-                        [
-                            "hdiutil", "attach",
-                            "-nobrowse", "-readonly", "-noverify", "-noautoopen", "-quiet",
-                            "-mountpoint", str(mnt_dir), str(dest),
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                        check=False,
-                    )
-                    src_app = mnt_dir / "ShellKeep.app"
-                    if att.returncode == 0 and src_app.is_dir():
-                        use_sys_apps = os.access("/Applications", os.W_OK)
-                        apps_dir = Path("/Applications") if use_sys_apps else (Path.home() / "Applications")
-                        apps_dir.mkdir(parents=True, exist_ok=True)
-                        target_app = apps_dir / "ShellKeep.app"
-                        staged_app = apps_dir / f".ShellKeep.app.new.{os.getpid()}"
-                        try:
-                            if staged_app.exists():
-                                shutil.rmtree(staged_app, ignore_errors=True)
+                    attached_ok = False
+                    attach_err = ""
+                    src_app_found = False
+                    apps_dir = self._resolve_install_apps_dir()
+                    target_app = apps_dir / "ShellKeep.app"
+                    staged_app: Path | None = None
+                    try:
+                        # 启用完整 DMG 校验（不使用 -noverify），确保损坏镜像在挂载阶段即被拦截
+                        att = subprocess.run(
+                            [
+                                "hdiutil", "attach",
+                                "-nobrowse", "-readonly", "-noautoopen", "-quiet",
+                                "-mountpoint", str(mnt_dir), str(dest),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=35,
+                            check=False,
+                        )
+                        attached_ok = att.returncode == 0
+                        if not attached_ok:
+                            attach_err = (att.stderr or att.stdout or "hdiutil attach 校验失败").strip()[:160]
+                        src_app = mnt_dir / "ShellKeep.app"
+                        if attached_ok and src_app.is_dir():
+                            src_app_found = True
+                            apps_dir.mkdir(parents=True, exist_ok=True)
+                            staged_app = apps_dir / f".ShellKeep.app.new.{os.getpid()}.{secrets.token_hex(3)}"
                             cp_res = subprocess.run(
                                 ["ditto", str(src_app), str(staged_app)],
                                 capture_output=True,
@@ -2659,80 +2838,154 @@ class AgyKeepStateService:
                                 timeout=60,
                                 check=False,
                             )
-                        finally:
-                            # 卸载 DMG 为尽力清理操作，绝不能因 Spotlight/Finder 占用超时而中断已完成的更新
+                            if cp_res.returncode != 0 or not staged_app.is_dir():
+                                raise RuntimeError("复制新应用包到暂存目录失败")
+                    finally:
+                        if attached_ok:
                             try:
                                 subprocess.run(
                                     ["hdiutil", "detach", "-force", "-quiet", str(mnt_dir)],
                                     capture_output=True,
-                                    timeout=6,
+                                    timeout=8,
                                     check=False,
                                 )
                             except Exception:
                                 pass
-                            try:
-                                mnt_dir.rmdir()
-                            except OSError:
-                                pass
-
-                        if cp_res.returncode == 0 and staged_app.is_dir():
-                            dup_user_app = Path.home() / "Applications" / "ShellKeep.app"
-                            dup_legacy_app = Path.home() / "Applications" / "AgyKeep.app"
-                            dup_sys_app = Path("/Applications/ShellKeep.app")
-                            # 清理另一处 Applications 里的重复副本，避免系统里出现两个 ShellKeep.app
-                            rm_dups = [str(dup_legacy_app)]
-                            if target_app == dup_sys_app:
-                                rm_dups.append(str(dup_user_app))
-                            elif os.access("/Applications", os.W_OK) and dup_sys_app.exists():
-                                rm_dups.append(str(dup_sys_app))
-                            rm_dups_cmd = " ".join(shlex.quote(p) for p in rm_dups)
-                            t_q = shlex.quote(str(target_app))
-                            s_q = shlex.quote(str(staged_app))
-                            m_q = shlex.quote(str(mnt_dir))
-                            my_pid = os.getpid()
-                            updater_script = (
-                                "sleep 0.8; "
-                                "pkill -x ShellKeep 2>/dev/null || true; "
-                                f"kill {my_pid} 2>/dev/null || true; "
-                                "pkill -f '[s]hellkeep ui' 2>/dev/null || true; "
-                                "pkill -f '[a]gy-keep ui' 2>/dev/null || true; "
-                                "pkill -f '[a]gy_keep.py ui' 2>/dev/null || true; "
-                                "sleep 0.8; "
-                                f"rm -rf {t_q} {rm_dups_cmd}; "
-                                f"mv {s_q} {t_q}; "
-                                f"xattr -dr com.apple.quarantine {t_q} 2>/dev/null || true; "
-                                f"(hdiutil detach -force -quiet {m_q} 2>/dev/null || true; rmdir {m_q} 2>/dev/null || true) & "
-                                f"open -a {t_q} --args --open-window"
-                            )
-                            self._add_log("config", "ok", "自动下载并安装 ShellKeep 更新", f"已替换为 {target_app} 并准备自动重启")
-                            subprocess.Popen(
-                                ["/bin/sh", "-c", updater_script],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                start_new_session=True,
-                            )
-                            self._set_update_dl_progress(
-                                active=False,
-                                stage="restarting",
-                                downloaded=final_size,
-                                total=max(expected_total, final_size),
-                                speed_bps=0,
-                                message="已替换完成，ShellKeep 正在重启…",
-                            )
-                            return 200, {
-                                "ok": True,
-                                "auto_restarting": True,
-                                "downloaded_path": str(dest),
-                                "installed_path": str(target_app),
-                                "message": f"已下载并自动替换为最新版本（{target_app}），ShellKeep 正在重启…",
-                            }
-                        shutil.rmtree(staged_app, ignore_errors=True)
-                    else:
                         try:
                             mnt_dir.rmdir()
                         except OSError:
                             pass
-                    # 若静默挂载/替换失败则降级为直接打开 DMG 供手动拖拽
+
+                    if not attached_ok or not src_app_found:
+                        dmg_err = (
+                            f"更新镜像挂载或完整性校验未通过：{attach_err}"
+                            if not attached_ok
+                            else "更新镜像中未找到有效的 ShellKeep.app 应用包"
+                        )
+                        self._set_update_dl_progress(active=False, stage="error", message=dmg_err)
+                        self._add_log("config", "warn", "拦截异常自动更新镜像", dmg_err)
+                        return 502, {"ok": False, "error": f"{dmg_err}（原应用未受任何改动）"}
+
+                    if staged_app is not None and staged_app.is_dir():
+                        # 严苛校验暂存包：1) Bundle ID 与主程序存在；2) codesign --verify --deep --strict；3) 发布者 TeamIdentifier 不降级
+                        verify_err = ""
+                        try:
+                            plist_p = staged_app / "Contents" / "Info.plist"
+                            exe_p = staged_app / "Contents" / "MacOS" / "ShellKeep"
+                            if not plist_p.is_file() or not exe_p.is_file():
+                                verify_err = "安装包结构不完整（缺少 Info.plist 或可执行文件）"
+                            else:
+                                with plist_p.open("rb") as pf:
+                                    pl_data = plistlib.load(pf)
+                                if pl_data.get("CFBundleIdentifier") != "dev.shellkeep.menubar":
+                                    verify_err = f"Bundle Identifier 不匹配（{pl_data.get('CFBundleIdentifier')}）"
+                            if not verify_err:
+                                cs_ver = subprocess.run(
+                                    ["codesign", "--verify", "--deep", "--strict", str(staged_app)],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=15,
+                                    check=False,
+                                )
+                                if cs_ver.returncode != 0:
+                                    verify_err = f"新版本代码签名或资源封印校验未通过：{(cs_ver.stderr or cs_ver.stdout).strip()[:140]}"
+                            if not verify_err:
+                                new_cs = subprocess.run(
+                                    ["codesign", "-dv", str(staged_app)],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=8,
+                                    check=False,
+                                )
+                                new_cs_info = new_cs.stderr or ""
+                                if "Info.plist=not bound" in new_cs_info:
+                                    verify_err = "更新包未绑定 Info.plist（不完整签名会导致 macOS -67062 TCC 风暴），已拒绝安装"
+                                else:
+                                    new_m = re.search(r"^TeamIdentifier=(.+)$", new_cs_info, re.M)
+                                    new_team = (new_m.group(1).strip() if new_m else "not set")
+                                    cur_team = "not set"
+                                    if target_app.is_dir():
+                                        cur_cs = subprocess.run(
+                                            ["codesign", "-dv", str(target_app)],
+                                            capture_output=True,
+                                            text=True,
+                                            timeout=8,
+                                            check=False,
+                                        )
+                                        cur_m = re.search(r"^TeamIdentifier=(.+)$", cur_cs.stderr or "", re.M)
+                                        cur_team = (cur_m.group(1).strip() if cur_m else "not set")
+                                    expected_team = cur_team if cur_team != "not set" else EXPECTED_APPLE_TEAM_ID
+                                    if new_team != expected_team:
+                                        verify_err = f"更新包开发者团队签名不匹配或未正式签名（期望 {expected_team}，实际 {new_team}），已拒绝自动替换"
+                        except Exception as v_exc:
+                            verify_err = f"校验安装包异常：{v_exc}"
+
+                        if verify_err:
+                            shutil.rmtree(staged_app, ignore_errors=True)
+                            self._set_update_dl_progress(active=False, stage="error", message=verify_err)
+                            self._add_log("config", "warn", "拦截未通过签名校验的自动更新包", verify_err)
+                            return 502, {"ok": False, "error": f"{verify_err}（原应用未受任何改动，安装包保留在 ~/Downloads/{safe_name}）"}
+
+                        # 仅向当前服务自身 PID 与已确认身份的父级菜单栏进程发终止信号（绝不使用 pkill 批量误杀其他实例），并采用备份原子回滚替换
+                        my_pid = os.getpid()
+                        ppid = os.getppid()
+                        parent_kill_cmd = ""
+                        if ppid > 1:
+                            try:
+                                p_chk = subprocess.run(
+                                    ["ps", "-p", str(ppid), "-o", "comm="],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=3,
+                                    check=False,
+                                )
+                                if (p_chk.stdout or "").strip().endswith("/ShellKeep"):
+                                    parent_kill_cmd = f"kill -TERM {ppid} 2>/dev/null || true; "
+                            except Exception:
+                                pass
+                        backup_app = apps_dir / f".ShellKeep.app.bak.{my_pid}"
+                        t_q = shlex.quote(str(target_app))
+                        s_q = shlex.quote(str(staged_app))
+                        b_q = shlex.quote(str(backup_app))
+                        updater_script = (
+                            "sleep 0.6; "
+                            f"{parent_kill_cmd}"
+                            f"kill -TERM {my_pid} 2>/dev/null || true; "
+                            "sleep 0.9; "
+                            f"rm -rf {b_q} 2>/dev/null || true; "
+                            f"if [ -d {t_q} ]; then mv {t_q} {b_q}; fi; "
+                            f"if mv {s_q} {t_q}; then "
+                            f"  rm -rf {b_q} 2>/dev/null || true; "
+                            f"  open -a {t_q} --args --open-window; "
+                            f"else "
+                            f"  if [ -d {b_q} ] && [ ! -d {t_q} ]; then mv {b_q} {t_q}; fi; "
+                            f"  rm -rf {s_q} 2>/dev/null || true; "
+                            f"  open -a {t_q} --args --open-window; "
+                            f"fi"
+                        )
+                        self._add_log("config", "info", "已校验新版本签名，准备原子替换并重启", f"目标路径：{target_app}")
+                        subprocess.Popen(
+                            ["/bin/sh", "-c", updater_script],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            cwd=tempfile.gettempdir(),
+                            start_new_session=True,
+                        )
+                        self._set_update_dl_progress(
+                            active=False,
+                            stage="restarting",
+                            downloaded=final_size,
+                            total=max(expected_total, final_size),
+                            speed_bps=0,
+                            message="签名校验通过，正在原子替换并重启…",
+                        )
+                        return 200, {
+                            "ok": True,
+                            "auto_restarting": True,
+                            "downloaded_path": str(dest),
+                            "installed_path": str(target_app),
+                            "message": f"签名校验通过，正在替换为最新版本（{target_app}）并重启…",
+                        }
                     subprocess.run(["open", str(dest)], capture_output=True, timeout=5, check=False)
                 else:
                     subprocess.run(["open", "-R", str(dest)], capture_output=True, timeout=5, check=False)
@@ -2749,6 +3002,8 @@ class AgyKeepStateService:
                 except OSError:
                     pass
                 return 502, {"ok": False, "error": f"下载更新包失败：{exc}"}
+            finally:
+                upd_lock.release()
 
         webbrowser.open(raw_url)
         return 200, {"ok": True, "opened_browser": True, "message": "已在浏览器打开 GitHub Release 页面。"}
@@ -2971,18 +3226,29 @@ class AgyKeepStateService:
             "message": detail or f"已复制定位路径（{app} · {safe_tty or project}）",
         }
 
-    def _cleanup_login_proc(self, remove_temp_home: bool = True) -> None:
-        """安全终止用于独立模式 OAuth 的临时子进程，并按需清理隔离 HOME 目录。"""
+    def _cleanup_login_proc(
+        self,
+        remove_temp_home: bool = True,
+        *,
+        expected_seq: int | None = None,
+        rollback_stash: bool = False,
+    ) -> None:
+        """安全终止用于独立模式 OAuth 的临时子进程，按需清理隔离 HOME 并回滚未完成的暂存原号。"""
         with self._login_lock:
+            if expected_seq is not None and self._login_session_seq != expected_seq:
+                return
             proc = self._login_proc
             fd = self._login_master_fd
             stdin_pipe = getattr(self, "_login_stdin", None)
             temp_home = getattr(self, "_login_temp_home", None) if remove_temp_home else None
+            stashed_ag = getattr(self, "_login_stashed_agent", "") if rollback_stash else ""
             self._login_proc = None
             self._login_master_fd = None
             self._login_stdin = None
             if remove_temp_home:
                 self._login_temp_home = None
+            if rollback_stash:
+                self._login_stashed_agent = ""
         if stdin_pipe is not None:
             try:
                 stdin_pipe.close()
@@ -2990,14 +3256,32 @@ class AgyKeepStateService:
                 pass
         if proc is not None:
             try:
+                use_pgrp = fd is None
+                pgid: int | None = None
+                if use_pgrp:
+                    try:
+                        pgid = os.getpgid(proc.pid)
+                    except OSError:
+                        pgid = None
                 if proc.poll() is None:
-                    proc.terminate()
+                    if pgid and pgid > 1:
+                        try:
+                            os.killpg(pgid, signal.SIGTERM)
+                        except OSError:
+                            proc.terminate()
+                    else:
+                        proc.terminate()
                 try:
-                    proc.wait(timeout=2.5)
+                    proc.wait(timeout=1.2)
                 except subprocess.TimeoutExpired:
+                    if pgid and pgid > 1:
+                        try:
+                            os.killpg(pgid, signal.SIGKILL)
+                        except OSError:
+                            pass
                     proc.kill()
                     try:
-                        proc.wait(timeout=1.0)
+                        proc.wait(timeout=0.6)
                     except Exception:
                         pass
             except Exception:
@@ -3018,6 +3302,11 @@ class AgyKeepStateService:
                 shutil.rmtree(temp_home, ignore_errors=True)
             except Exception:
                 pass
+        if stashed_ag:
+            try:
+                NativeProvider().cancel_add_new_account(agent=stashed_ag)
+            except Exception:
+                pass
 
     def save_standalone_account(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         user = str(body.get("user") or "").strip()
@@ -3029,16 +3318,18 @@ class AgyKeepStateService:
         ag = normalize_agent_id(body.get("agent") or "agy")
         api_key = str(body.get("api_key") or "").strip()
 
-        # AGY 官方 OAuth / 现有登录态导入支持自动从 OAuth 凭据或 agy login --status 提取真实邮箱，允许留空
         if not user and not (ag == "agy" and capture_kc and not api_key):
             return 400, {"ok": False, "error": "请输入要添加的账号邮箱或标识。"}
 
         isolated_temp_home: Path | None = None
+        my_seq: int | None = None
         if auth_code:
-            clean_code = auth_code.splitlines()[0].strip()
+            clean_code = auth_code.splitlines()[0].strip()[:4096]
             if not clean_code:
                 return 400, {"ok": False, "error": "授权码为空，请复制浏览器显示的授权码后重试。"}
             with self._login_lock:
+                my_seq = self._login_session_seq
+                login_ag = getattr(self, "_login_agent", "") or "agy"
                 proc = self._login_proc
                 stdin_pipe = getattr(self, "_login_stdin", None)
                 fd = self._login_master_fd
@@ -3046,31 +3337,41 @@ class AgyKeepStateService:
                 out_box = getattr(self, "_login_output_box", None)
                 if not isinstance(out_box, list) or not out_box:
                     out_box = [""]
-                already_captured = bool(temp_home and _read_isolated_agy_credential(temp_home)[0])
-                if proc is None or (proc.poll() is not None and not already_captured):
+                if login_ag != ag:
                     return 400, {
                         "ok": False,
                         "session_ended": True,
-                        "error": "登录会话已结束或已超时，请重新点击「跳转浏览器登录并添加」。",
+                        "error": "当前登录会话平台已切换，请重新点击「跳转浏览器登录并添加」。",
                     }
+                already_captured = bool(temp_home and _read_isolated_agy_credential(temp_home)[0])
+                session_dead = proc is None or (proc.poll() is not None and not already_captured)
                 out_before = len(out_box[0])
-                if not already_captured:
-                    try:
-                        if stdin_pipe is not None:
-                            stdin_pipe.write((clean_code + "\n").encode("utf-8"))
-                            stdin_pipe.flush()
-                        elif fd is not None:
-                            os.write(fd, clean_code.encode("utf-8"))
-                            time.sleep(0.15)
-                            os.write(fd, b"\r")
-                        else:
-                            return 400, {
-                                "ok": False,
-                                "session_ended": True,
-                                "error": "登录会话输入通道已关闭，请重新点击「跳转浏览器登录并添加」。",
-                            }
-                    except OSError as exc:
-                        return 500, {"ok": False, "error": f"向官方 agy 提交授权码失败：{exc}"}
+            if session_dead:
+                self._cleanup_login_proc(remove_temp_home=True, expected_seq=my_seq, rollback_stash=(temp_home is None))
+                return 400, {
+                    "ok": False,
+                    "session_ended": True,
+                    "error": "登录会话已结束或已超时，请重新点击「跳转浏览器登录并添加」。",
+                }
+            if not already_captured:
+                try:
+                    if stdin_pipe is not None:
+                        stdin_pipe.write((clean_code + "\n").encode("utf-8"))
+                        stdin_pipe.flush()
+                    elif fd is not None:
+                        os.write(fd, clean_code.encode("utf-8"))
+                        time.sleep(0.15)
+                        os.write(fd, b"\r")
+                    else:
+                        self._cleanup_login_proc(remove_temp_home=True, expected_seq=my_seq, rollback_stash=(temp_home is None))
+                        return 400, {
+                            "ok": False,
+                            "session_ended": True,
+                            "error": "登录会话输入通道已关闭，请重新点击「跳转浏览器登录并添加」。",
+                        }
+                except OSError as exc:
+                    self._cleanup_login_proc(remove_temp_home=True, expected_seq=my_seq, rollback_stash=(temp_home is None))
+                    return 500, {"ok": False, "session_ended": True, "error": f"向官方 agy 提交授权码失败：{exc}"}
             isolated_temp_home = temp_home
 
             # 轮询隔离 HOME（或回退到全局登录态）等待 agy 完成 OAuth 令牌换取（最长 45 秒，兼容慢网络代理）
@@ -3119,9 +3420,7 @@ class AgyKeepStateService:
                         continue
                     err_lines.append(ln)
                 detail_tail = err_lines[-1] if err_lines else ""
-                self._cleanup_login_proc(remove_temp_home=True)
-                if isolated_temp_home is None:
-                    NativeProvider().cancel_add_new_account(agent=ag)
+                self._cleanup_login_proc(remove_temp_home=True, expected_seq=my_seq, rollback_stash=(isolated_temp_home is None))
                 if "invalid_grant" in tail_out.lower():
                     err_msg = "授权码已失效或已被使用（Google OAuth 一次性授权码只能提交一次，也可能粘贴了旧链接的授权码）。请重新点击「跳转浏览器登录并添加」获取新链接。"
                 elif detail_tail:
@@ -3142,16 +3441,27 @@ class AgyKeepStateService:
         )
         if not ok:
             with self._login_lock:
-                still_waiting = self._login_proc is not None and self._login_proc.poll() is None
+                if my_seq is None:
+                    my_seq = self._login_session_seq
+                still_waiting = (
+                    self._login_session_seq == my_seq
+                    and self._login_proc is not None
+                    and self._login_proc.poll() is None
+                )
             if isolated_temp_home is not None:
-                self._cleanup_login_proc(remove_temp_home=True)
+                self._cleanup_login_proc(remove_temp_home=True, expected_seq=my_seq)
                 return 400, {"ok": False, "session_ended": True, "error": msg}
             if auth_code or not still_waiting:
-                self._cleanup_login_proc(remove_temp_home=True)
+                self._cleanup_login_proc(remove_temp_home=True, expected_seq=my_seq, rollback_stash=True)
                 NativeProvider().cancel_add_new_account(agent=ag)
             return 400, {"ok": False, "error": msg}
 
-        self._cleanup_login_proc(remove_temp_home=True)
+        with self._login_lock:
+            if my_seq is None:
+                my_seq = self._login_session_seq
+            if getattr(self, "_login_stashed_agent", "") == ag and self._login_session_seq == my_seq:
+                self._login_stashed_agent = ""
+        self._cleanup_login_proc(remove_temp_home=True, expected_seq=my_seq, rollback_stash=False)
         self._refresh_accounts_after_local_change(ag)
         if body.get("resume_terminals"):
             engine.wake_all_instances(reason="standalone_add_complete", agent=ag)
@@ -3173,7 +3483,8 @@ class AgyKeepStateService:
         if ag in ("kimi", "deepseek"):
             return 400, {"ok": False, "error": f"{ag.upper()} 仅支持 API Key 认证，请切换到「API Key / Token」标签页添加。"}
 
-        self._cleanup_login_proc(remove_temp_home=True)
+        # 启动新登录会话前：不仅要终止旧登录进程，若上一轮（如 Codex/Claude）曾暂存清空了原号且尚未保存，必须一并无损还原原号！
+        self._cleanup_login_proc(remove_temp_home=True, rollback_stash=True)
 
         if ag == "agy":
             temp_home: Path | None = None
@@ -3205,6 +3516,7 @@ class AgyKeepStateService:
                         stderr=subprocess.STDOUT,
                         cwd=str(temp_home),
                         env=iso_env,
+                        start_new_session=True,
                         close_fds=True,
                     )
                 except Exception as exc_spawn:
@@ -3273,7 +3585,12 @@ class AgyKeepStateService:
                                 if temp_home is not None:
                                     shutil.rmtree(temp_home, ignore_errors=True)
 
+                def _session_watchdog(bound_seq: int = seq_now) -> None:
+                    time.sleep(900.0)
+                    self._cleanup_login_proc(remove_temp_home=True, expected_seq=bound_seq)
+
                 threading.Thread(target=_pipe_reader, daemon=True).start()
+                threading.Thread(target=_session_watchdog, daemon=True).start()
                 browser_ev.wait(timeout=14.0)
                 return p, url_holder[0], out_holder, ""
 
@@ -3378,6 +3695,7 @@ class AgyKeepStateService:
             self._login_stdin = None
             self._login_temp_home = None
             self._login_agent = ag
+            self._login_stashed_agent = ag
             self._login_output_box = [""]
 
         url_re = re.compile(r"(https://(?:auth\.openai\.com|claude\.ai|console\.anthropic\.com)[^\s\r\n\"'<>]+)")
@@ -3427,6 +3745,7 @@ class AgyKeepStateService:
                         old_fd = self._login_master_fd
                         self._login_proc = None
                         self._login_master_fd = None
+                        self._login_stashed_agent = ""
                         should_rollback = True
                     else:
                         old_fd = None
@@ -3471,13 +3790,18 @@ class AgyKeepStateService:
         """取消添加新账号：终止临时 OAuth 进程并清理隔离环境（若有暂存原号则无损还原）。"""
         req_body = body if isinstance(body, dict) else {}
         ag = normalize_agent_id(req_body.get("agent") or "agy")
-        had_temp_home = getattr(self, "_login_temp_home", None) is not None
-        self._cleanup_login_proc(remove_temp_home=True)
-        if had_temp_home and ag == "agy":
+        with self._login_lock:
+            had_temp_home = getattr(self, "_login_temp_home", None) is not None
+            stashed_ag = getattr(self, "_login_stashed_agent", "")
+        self._cleanup_login_proc(remove_temp_home=True, rollback_stash=False)
+        if had_temp_home and ag == "agy" and not stashed_ag:
             msg = "已取消添加新账号（隔离登录沙箱已清理，当前活跃账号全程未变动）。"
             ok = True
         else:
-            ok, msg = NativeProvider().cancel_add_new_account(agent=ag)
+            target_rollback = stashed_ag or ag
+            with self._login_lock:
+                self._login_stashed_agent = ""
+            ok, msg = NativeProvider().cancel_add_new_account(agent=target_rollback)
         self._refresh_accounts_after_local_change(ag)
         self._add_log("account", "info", f"取消添加 {ag.upper()} 独立新账号", msg)
         return (200 if ok else 500), {"ok": ok, "message": msg}
@@ -3627,18 +3951,33 @@ class AgyKeepStateService:
                             fail_msgs.append(f"{user}：{msg_u}")
                     except Exception as exc:
                         fail_msgs.append(f"{user}：{exc}")
-                    self._invalidate_accounts_cache(drop_data=False)
-                    # 每轮重新读取最新配置，避免用户中途关闭自动切号被旧 cfg 快照忽略
-                    try:
-                        self._refresh_accounts_sync(ui_config.load_ui_config(), passive=False)
-                    except TypeError:
-                        self._refresh_accounts_sync(ui_config.load_ui_config())
+                    # 每账号刷新后仅局部合并当前平台 ag 的额度缓存并检查自动切号，绝不跨平台主动查询 Claude / Codex 等无关平台！
+                    if not is_native_target and provider.name == "magpie":
+                        with self._accounts_lock:
+                            cur_ag_items = list((self._cached_accounts_by_agent or {}).get(ag) or [])
+                            for item in cur_ag_items:
+                                if isinstance(item, dict):
+                                    magpie_provider_mod._merge_fresh_quota(ag, item)
+                            snap_map = dict(self._cached_accounts_by_agent or {})
+                            snap_errs = dict(self._cached_errors_by_agent or {})
+                        self._maybe_auto_switch(snap_map, snap_errs, ui_config.load_ui_config(), async_run=True)
+                    else:
+                        self._invalidate_accounts_cache(drop_data=False)
+                        try:
+                            self._refresh_accounts_sync(ui_config.load_ui_config(), passive=False, only_agent=ag)
+                        except TypeError:
+                            self._refresh_accounts_sync(ui_config.load_ui_config())
                     with self._manual_refresh_lock:
                         self._manual_refresh_state["done"] = idx + 1
                         self._manual_refresh_state["ok_count"] = ok_cnt
                         self._manual_refresh_state["fail_count"] = len(fail_msgs)
                     if idx < len(users) - 1:
                         time.sleep(random.uniform(3.0, 6.0))
+                if provider.name == "magpie":
+                    try:
+                        self._refresh_accounts_sync(ui_config.load_ui_config(), passive=False, only_agent=ag)
+                    except TypeError:
+                        self._refresh_accounts_sync(ui_config.load_ui_config())
             finally:
                 ms = int((time.time() - t_start) * 1000)
                 if fail_msgs:
@@ -3772,9 +4111,9 @@ class AgyKeepStateService:
                     self._auto_quota_user_backoff_until.pop(key, None)
                     self._auto_quota_user_last_at[key] = time.time()
             self._add_log("account", "ok", f"刷新 {ag.upper()} 账号额度", f"已更新 {user} 的实时额度", duration_ms=ms)
-        self._invalidate_accounts_cache()
+        self._invalidate_accounts_cache(drop_data=False)
         try:
-            self._refresh_accounts_sync(cfg, passive=False)
+            self._refresh_accounts_sync(cfg, passive=False, only_agent=ag)
         except TypeError:
             self._refresh_accounts_sync(cfg)
         return (200 if ok else 502), ({"ok": True, "message": msg} if ok else {"ok": False, "error": msg})
@@ -3886,7 +4225,7 @@ def create_http_server(
 
         def _check_auth(self) -> bool:
             provided = self.headers.get("X-AgyKeep-Token", "")
-            if not provided or not hmac.compare_digest(provided, token_box[0]):
+            if not provided or not hmac.compare_digest(provided, service.current_token):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "未授权访问（缺少或已失效的本地访问 Key）。"})
                 return False
             return True
@@ -4123,19 +4462,69 @@ def create_http_server(
     return server, auth_token, service
 
 
+def _try_acquire_ui_server_singleton_lock() -> Any | None:
+    """获取 STATE_ROOT/ui.server.lock 排他文件锁，杜绝多个 agy-keep ui 服务实例同时运行导致脑裂双倍探测。"""
+    engine.ensure_state_dirs()
+    lock_path = engine.STATE_ROOT / "ui.server.lock"
+    try:
+        fh = open(lock_path, "a+", encoding="utf-8")
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        return fh
+    except OSError:
+        try:
+            fh.close()  # type: ignore[possibly-undefined]
+        except Exception:
+            pass
+        return None
+
+
 def serve_ui(
     port: int | None = None,
     open_browser: bool = True,
     preferred_provider: str | None = None,
     lan: bool = False,
+    parent_pid: int | None = None,
 ) -> int:
-    # 服务进程强制切入安全临时目录（脱离 ~/Desktop / ~/Documents），从源头杜绝任何子进程继承受 TCC 保护的工作目录
-    try:
-        safe_srv_dir = Path(tempfile.gettempdir()) / "shellkeep-runtime-cwd"
-        safe_srv_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chdir(safe_srv_dir)
-    except OSError:
-        pass
+    # 在改变工作目录之前将所有状态目录、配置路径与二进制环境变量解析为绝对路径，避免相对路径语义分裂
+    engine.pin_paths_to_absolute()
+    # 服务进程强制切入非桌面安全临时目录（lstat 校验属主与非符号链接，零 realpath 触碰 ~/Desktop），杜绝子进程继承受 TCC 保护的工作目录
+    uid = os.getuid()
+    for cand_dir in (
+        Path(tempfile.gettempdir()) / f"shellkeep-runtime-{uid}",
+        Path("/tmp") / f"shellkeep-runtime-{uid}",
+    ):
+        try:
+            if _is_tcc_protected_user_path(str(cand_dir.parent)):
+                continue
+            cand_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            st = os.lstat(cand_dir)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+                continue
+            os.chmod(cand_dir, 0o700)
+            os.chdir(cand_dir)
+            break
+        except OSError:
+            continue
+
+    singleton_lock = _try_acquire_ui_server_singleton_lock()
+    if singleton_lock is None:
+        cfg_existing = ui_config.load_ui_config()
+        wa_ex = cfg_existing.get("web_access") or {}
+        ex_port = int(wa_ex.get("port") or 19527)
+        ex_tok = str(wa_ex.get("token") or "")
+        ex_url = f"http://127.0.0.1:{ex_port}/#token={ex_tok}" if ex_tok else f"http://127.0.0.1:{ex_port}/"
+        print(f"agy-keep 本地控制台已在运行中（单实例保护生效，复用已有服务）：\n  {ex_url}")
+        if open_browser and ex_tok:
+            try:
+                webbrowser.open(ex_url)
+            except Exception:
+                pass
+        return 0
 
     cfg = ui_config.load_ui_config()
     wa = cfg["web_access"]
@@ -4157,15 +4546,9 @@ def serve_ui(
                 allow_lan=allow_lan_now,
                 service=service,
             )
-        except OSError:
-            # 若默认端口被占用，自动回退随机端口并提示
-            server, auth_token, service = create_http_server(
-                host=host,
-                port=0,
-                preferred_provider=preferred_provider,
-                allow_lan=allow_lan_now,
-                service=service,
-            )
+        except OSError as bind_exc:
+            print(f"错误：无法绑定本地控制台端口 {host}:{target_port}（{bind_exc}）。请检查端口占用或使用 --port 指定其他端口。", file=sys.stderr)
+            return 1
 
         def _trigger_rebind(new_host: str, new_port: int, _srv: ThreadingHTTPServer = server) -> None:
             pending_rebind[0] = (new_host, new_port)
@@ -4175,6 +4558,8 @@ def serve_ui(
                 pass
 
         service._rebind_callback = _trigger_rebind
+        # 仅在端口成功绑定后启动后台预热与孤儿探针清理（幂等），避免端口冲突回退时启动两套后台探测线程
+        service.start_background_tasks()
 
         actual_port = server.server_address[1]
         url = f"http://127.0.0.1:{actual_port}/#token={auth_token}"
@@ -4184,14 +4569,33 @@ def serve_ui(
                 print(f"  局域网：http://{ip}:{actual_port}/#token={auth_token}")
         if first_start:
             print("按 Ctrl+C 停止控制台服务。")
+            def _handle_term_signal(_signum: int, _frame: Any) -> None:
+                if service is not None:
+                    service.shutdown_background_tasks()
+                raise SystemExit(0)
+            try:
+                signal.signal(signal.SIGTERM, _handle_term_signal)
+            except ValueError:
+                pass
+            if parent_pid is not None and parent_pid > 1:
+                def _watch_bound_parent(_ppid: int = parent_pid) -> None:
+                    while True:
+                        time.sleep(2.0)
+                        if os.getppid() != _ppid or not engine.is_pid_alive(_ppid):
+                            if service is not None:
+                                service.shutdown_background_tasks()
+                            os._exit(0)
+                threading.Thread(target=_watch_bound_parent, daemon=True).start()
             if open_browser:
                 webbrowser.open(url)
             first_start = False
 
         try:
             server.serve_forever()
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, SystemExit):
             print("\n已停止 agy-keep 本地控制台。")
+            if service is not None:
+                service.shutdown_background_tasks()
             server.server_close()
             break
         finally:
@@ -4204,5 +4608,7 @@ def serve_ui(
             host, target_port = pending_rebind[0]
             pending_rebind[0] = None
             continue
+        if service is not None:
+            service.shutdown_background_tasks()
         break
     return 0

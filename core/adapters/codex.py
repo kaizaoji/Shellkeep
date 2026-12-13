@@ -30,8 +30,10 @@ class CodexAdapter(AgentAdapter):
 
     def resolve_binary(self) -> str:
         env_bin = os.environ.get("CODEX_BIN")
-        if env_bin and Path(env_bin).is_file():
-            return env_bin
+        if env_bin:
+            p = Path(env_bin).expanduser()
+            if p.is_file():
+                return str(p.resolve())
         for candidate in (
             shutil.which("codex"),
             "/opt/homebrew/bin/codex",
@@ -39,28 +41,62 @@ class CodexAdapter(AgentAdapter):
             str(HOME / ".local/bin/codex"),
         ):
             if candidate and Path(candidate).exists():
-                return candidate
+                return str(Path(candidate).resolve())
         raise FileNotFoundError("未找到 codex 命令，请确认已安装 Codex CLI 并在 PATH 中。")
+
+    @staticmethod
+    def _first_positional_subcmd(tokens: list[str]) -> str:
+        val_flags = {
+            "-m", "--model", "-c", "--config", "-p", "--profile", "-s", "--sandbox",
+            "-a", "--ask-for-approval", "-C", "--cd", "--add-dir", "--local-provider",
+            "--enable", "--disable", "--color", "-o", "--output-last-message",
+        }
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                return tokens[idx + 1] if idx + 1 < len(tokens) else ""
+            if tok in val_flags:
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            return tok
+        return ""
 
     def matches_process(self, comm: str, args: str) -> bool:
         comm_name = Path(comm).name
         parts = args.split()
         first_name = Path(parts[0]).name if parts else ""
-        # 仅排除包装器自身（argv[0] 或 python 宿主参数），避免用户 prompt 含 "codex-wrap" 误判
         if comm_name == "codex-wrap" or first_name == "codex-wrap":
             return False
         if first_name.startswith("python") and len(parts) > 1 and Path(parts[1]).name in ("codex-wrap", "agy_keep.py"):
             return False
-        # 排除 Codex CLI 内部常驻守护进程与非交互一次性任务（app-server / exec / --version）
-        if parts and ("/app-server-daemon/" in parts[0] or (len(parts) > 1 and parts[1] in ("app-server", "exec", "--version", "-V", "help"))):
+        if parts and "/app-server-daemon/" in parts[0]:
             return False
+
+        is_codex_exe = False
+        arg_start = 1
         if comm_name == "codex" or first_name == "codex":
-            return True
-        if comm_name in ("node", "nodejs") and len(parts) > 1:
+            is_codex_exe = True
+            arg_start = 1
+        elif comm_name in ("node", "nodejs") and len(parts) > 1:
             script_name = Path(parts[1]).name
             if script_name in ("codex", "codex.js", "codex.mjs"):
-                return True
-        return False
+                is_codex_exe = True
+                arg_start = 2
+        if not is_codex_exe:
+            return False
+
+        rest = parts[arg_start:]
+        if any(f in rest for f in ("--version", "-V", "-h", "--help")):
+            return False
+        subcmd = self._first_positional_subcmd(rest)
+        # 排除非交互一次性子命令与登录守护任务（支持带前置 -m / -c 参数的 `codex -m x exec ...`）
+        if subcmd in ("app-server", "exec", "login", "logout", "auth", "mcp", "mcp-server", "completion", "debug", "help", "cloud", "apply"):
+            return False
+        return True
 
     def extract_cid_from_argv(self, argv: list[str]) -> str | None:
         # 兼容 `codex resume <UUID>`
@@ -83,24 +119,47 @@ class CodexAdapter(AgentAdapter):
                     found.append(m.group(0))
         return found[-1] if found else None
 
+    @staticmethod
+    def _recent_session_files(sessions_root: Path, max_files: int = 30) -> list[Path]:
+        """按 ~/.codex/sessions/YYYY/MM/DD 日期目录倒序快速收集最新会话文件，避免对数千历史文件做全量 rglob + stat 风暴。"""
+        collected: list[Path] = []
+        try:
+            years = sorted([p for p in sessions_root.iterdir() if p.is_dir()], key=lambda x: x.name, reverse=True)
+            for y_dir in years[:3]:
+                months = sorted([p for p in y_dir.iterdir() if p.is_dir()], key=lambda x: x.name, reverse=True)
+                for m_dir in months[:4]:
+                    days = sorted([p for p in m_dir.iterdir() if p.is_dir()], key=lambda x: x.name, reverse=True)
+                    for d_dir in days[:10]:
+                        files = sorted(d_dir.glob("*.jsonl"), key=lambda x: x.name, reverse=True)
+                        for fp in files:
+                            collected.append(fp)
+                            if len(collected) >= max_files:
+                                return collected
+            for fp in sorted(sessions_root.glob("*.jsonl"), key=lambda x: x.name, reverse=True):
+                collected.append(fp)
+                if len(collected) >= max_files:
+                    break
+        except OSError:
+            pass
+        return collected
+
     def fallback_cid_from_disk(self, cwd: str | None = None, started_after: float = 0.0) -> str | None:
         """扫描 ~/.codex/sessions 最近修改的 rollout JSONL，按首行 session_meta 的 cwd 精准匹配会话 ID。"""
         sessions_root = CODEX_HOME / "sessions"
         if not sessions_root.is_dir():
             return None
+        recent = self._recent_session_files(sessions_root, max_files=30)
         raw_files: list[tuple[float, Path]] = []
-        try:
-            for fp in sessions_root.rglob("*.jsonl"):
-                try:
-                    raw_files.append((fp.stat().st_mtime, fp))
-                except OSError:
-                    continue
-        except OSError:
-            return None
+        for fp in recent:
+            try:
+                raw_files.append((fp.stat().st_mtime, fp))
+            except OSError:
+                continue
         raw_files.sort(key=lambda item: item[0], reverse=True)
         candidates = [fp for _, fp in raw_files[:15]]
 
-        target_cwd = str(Path(cwd).resolve()) if cwd else ""
+        # 严禁对其他终端的 cwd / scwd 调用 Path.resolve()/realpath()，仅做纯字符串路径规范化，彻底杜绝服务进程触碰 ~/Desktop 触发 TCC
+        target_cwd = os.path.normpath(os.path.expanduser(cwd)) if cwd else ""
         for fp in candidates:
             try:
                 st = fp.stat()
@@ -124,12 +183,8 @@ class CodexAdapter(AgentAdapter):
                 if target_cwd:
                     if not scwd:
                         continue
-                    try:
-                        if str(Path(scwd).resolve()) != target_cwd:
-                            continue
-                    except OSError:
-                        if scwd != cwd:
-                            continue
+                    if os.path.normpath(os.path.expanduser(scwd)) != target_cwd:
+                        continue
                 return sid
             except Exception:
                 continue
@@ -195,6 +250,7 @@ class CodexAdapter(AgentAdapter):
         return [*kept, *mapped]
 
     _session_path_cache: dict[str, Path] = {}
+    _session_miss_until: dict[str, float] = {}
 
     def detect_activity(self, conversation_id: str | None, active_window_sec: float = 5.0) -> str:
         if not conversation_id:
@@ -208,18 +264,26 @@ class CodexAdapter(AgentAdapter):
             except OSError:
                 pass
             self._session_path_cache.pop(conversation_id, None)
+        now_mono = time.monotonic()
+        if now_mono < self._session_miss_until.get(conversation_id, 0.0):
+            return "idle"
         sessions_root = CODEX_HOME / "sessions"
         if not sessions_root.is_dir():
             return "idle"
-        try:
-            for fp in sessions_root.rglob(f"*{conversation_id}.jsonl"):
+        for fp in self._recent_session_files(sessions_root, max_files=60):
+            if conversation_id in fp.name:
                 if len(self._session_path_cache) > 128:
                     self._session_path_cache.clear()
                 self._session_path_cache[conversation_id] = fp
-                age = time.time() - fp.stat().st_mtime
-                if 0 <= age <= active_window_sec:
-                    return "generating"
-                break
-        except OSError:
-            pass
+                self._session_miss_until.pop(conversation_id, None)
+                try:
+                    age = time.time() - fp.stat().st_mtime
+                    if 0 <= age <= active_window_sec:
+                        return "generating"
+                except OSError:
+                    pass
+                return "idle"
+        if len(self._session_miss_until) > 256:
+            self._session_miss_until.clear()
+        self._session_miss_until[conversation_id] = now_mono + 20.0
         return "idle"

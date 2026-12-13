@@ -34,8 +34,10 @@ class ClaudeAdapter(AgentAdapter):
 
     def resolve_binary(self) -> str:
         env_bin = os.environ.get("CLAUDE_BIN")
-        if env_bin and Path(env_bin).is_file():
-            return env_bin
+        if env_bin:
+            p = Path(env_bin).expanduser()
+            if p.is_file():
+                return str(p.resolve())
         for candidate in (
             shutil.which("claude"),
             str(HOME / ".local/bin/claude"),
@@ -43,32 +45,63 @@ class ClaudeAdapter(AgentAdapter):
             "/usr/local/bin/claude",
         ):
             if candidate and Path(candidate).exists():
-                return candidate
+                return str(Path(candidate).resolve())
         raise FileNotFoundError("未找到 claude 命令，请确认已安装 Claude Code CLI 并在 PATH 中。")
+
+    @staticmethod
+    def _first_positional_subcmd(tokens: list[str]) -> str:
+        val_flags = {
+            "--model", "--effort", "--resume", "-r", "--session-id", "--permission-mode",
+            "--output-format", "--input-format", "--add-dir", "--settings", "--setting-sources",
+            "--system-prompt", "--system-prompt-file", "--append-system-prompt", "--append-system-prompt-file",
+        }
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                return tokens[idx + 1] if idx + 1 < len(tokens) else ""
+            if tok in val_flags:
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            return tok
+        return ""
 
     def matches_process(self, comm: str, args: str) -> bool:
         comm_name = Path(comm).name
         parts = args.split()
         first_name = Path(parts[0]).name if parts else ""
-        # 仅排除包装器自身以及桌面应用 Claude.app，避免用户 prompt 含 "claude-wrap" 误判
         if comm_name == "claude-wrap" or first_name == "claude-wrap":
             return False
         if first_name.startswith("python") and len(parts) > 1 and Path(parts[1]).name in ("claude-wrap", "agy_keep.py"):
             return False
         if "Claude.app" in comm or (parts and "Claude.app" in parts[0]):
             return False
-        # 排除 Claude Code 内部后台守护/空闲 PTY 池进程及非交互探针（-p / --print / --no-session-persistence / /usage）
-        if first_name in ("bg-pty-ho", "bg-spare") or (len(parts) > 1 and parts[1] in ("daemon", "bg-pty-host", "bg-spare", "--version", "-v")):
+        if first_name in ("bg-pty-ho", "bg-spare"):
             return False
-        if any(flag in parts[1:] for flag in ("--bg-pty-host", "--bg-spare", "-p", "--print", "--no-session-persistence", "/usage")):
-            return False
+
+        is_claude_exe = False
+        arg_start = 1
         if comm_name == "claude" or first_name == "claude":
-            return True
-        if comm_name in ("node", "nodejs") and len(parts) > 1:
+            is_claude_exe = True
+            arg_start = 1
+        elif comm_name in ("node", "nodejs") and len(parts) > 1:
             script_name = Path(parts[1]).name
             if script_name in ("claude", "cli.js", "claude.js", "claude.mjs") and "claude" in parts[1].lower():
-                return True
-        return False
+                is_claude_exe = True
+                arg_start = 2
+        if not is_claude_exe:
+            return False
+
+        rest = parts[arg_start:]
+        if any(flag in rest for flag in ("--bg-pty-host", "--bg-spare", "-p", "--print", "--no-session-persistence", "/usage", "--version", "-v", "-V", "--help", "-h")):
+            return False
+        subcmd = self._first_positional_subcmd(rest)
+        if subcmd in ("daemon", "bg-pty-host", "bg-spare", "auth", "login", "logout", "mcp", "plugin", "config", "update", "doctor", "install-ripgrep", "help"):
+            return False
+        return True
 
     def extract_cid_from_argv(self, argv: list[str]) -> str | None:
         idx = 0
@@ -95,14 +128,13 @@ class ClaudeAdapter(AgentAdapter):
         return found[-1] if found else None
 
     def fallback_cid_from_disk(self, cwd: str | None = None, started_after: float = 0.0) -> str | None:
-        """从 ~/.claude/projects/<encoded-cwd>/<UUID>.jsonl 定位最近活跃的会话 UUID。"""
+        """从 ~/.claude/projects/<encoded-cwd>/<UUID>.jsonl 定位最近活跃的会话 UUID。
+        注意：严禁在此对其他终端的 cwd 调用 Path.resolve()/realpath()，避免当 cwd 位于 ~/Desktop 等目录时由服务进程触发 macOS TCC 校验！
+        """
         projects_root = CLAUDE_HOME / "projects"
         if not projects_root.is_dir() or not cwd:
             return None
-        try:
-            resolved = str(Path(cwd).resolve())
-        except OSError:
-            resolved = cwd
+        resolved = os.path.normpath(os.path.expanduser(cwd))
         proj_dir = projects_root / _encode_claude_project_dir(resolved)
         if not proj_dir.is_dir():
             return None

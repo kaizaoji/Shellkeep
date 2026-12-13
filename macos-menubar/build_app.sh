@@ -52,9 +52,9 @@ cat > "${PLIST_PATH}" <<'EOF'
   <key>CFBundleIdentifier</key>
   <string>dev.shellkeep.menubar</string>
   <key>CFBundleVersion</key>
-  <string>0.2.16</string>
+  <string>0.2.17</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.16</string>
+  <string>0.2.17</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleExecutable</key>
@@ -65,14 +65,22 @@ cat > "${PLIST_PATH}" <<'EOF'
   <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>ShellKeep 需要向 Terminal 或 iTerm2 发送 AppleEvents 以定位和拉起受管终端窗口。</string>
 </dict>
 </plist>
 EOF
 
 chmod +x "${MACOS_DIR}/ShellKeep"
 
-# 正式代码签名（绑定 Info.plist、固定 Bundle Identifier 与 Sealed Resources）：
-# 彻底消除 ad-hoc linker-signed 的 MacOS error: -67062 (errSecCSUnsigned)，防止子进程触发 macOS tccd / sandboxd 校验风暴！
+# 正式代码签名（强制要求开发者证书绑定 Info.plist、固定 TeamIdentifier 与 Sealed Resources）：
+# 彻底消除 ad-hoc 签名引发的 MacOS error: -67062 (errSecCSUnsigned) 及跨构建 cdhash 漂移导致的 macOS tccd / sandboxd 校验风暴！
+ALLOW_ADHOC=0
+for arg in "$@"; do
+  if [[ "${arg}" == "--allow-adhoc" ]]; then
+    ALLOW_ADHOC=1
+  fi
+done
 SIGN_IDENTITY="${SHELLKEEP_CODESIGN_IDENTITY:-}"
 if [[ -z "${SIGN_IDENTITY}" ]]; then
   SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ {print $2; exit}')"
@@ -82,11 +90,15 @@ if [[ -z "${SIGN_IDENTITY}" ]]; then
 fi
 xattr -cr "${APP_BUNDLE}" 2>/dev/null || true
 if [[ -n "${SIGN_IDENTITY}" ]]; then
-  echo "正在使用证书签名应用包：${SIGN_IDENTITY}"
-  codesign --force --deep --sign "${SIGN_IDENTITY}" --identifier "dev.shellkeep.menubar" "${APP_BUNDLE}"
-else
-  echo "未检测到钥匙串开发者证书，使用绑定 Info.plist 与 Sealed Resources 的完整 Bundle 签名..."
+  echo "正在使用开发者证书正式签名应用包：${SIGN_IDENTITY}"
+  codesign --force --deep --options runtime --sign "${SIGN_IDENTITY}" --identifier "dev.shellkeep.menubar" "${APP_BUNDLE}"
+elif [[ "${ALLOW_ADHOC}" == "1" ]]; then
+  echo "警告：显式指定了 --allow-adhoc，使用无证书 Bundle 签名（仅限本地临时调试，勿用于正式安装或发布）..." >&2
   codesign --force --deep --sign - --identifier "dev.shellkeep.menubar" "${APP_BUNDLE}"
+else
+  echo "错误：钥匙串中未检测到可用的 Apple 代码签名证书（Developer ID Application 或 Apple Development）。" >&2
+  echo "无证书 ad-hoc 签名会导致 macOS TCC 无法跨版本持久化缓存权限并可能引发 tccd 校验风暴；若仅做临时调试请显式传入 --allow-adhoc。" >&2
+  exit 1
 fi
 codesign --verify --deep --strict "${APP_BUNDLE}"
 echo "编译与代码签名验证完成：${APP_BUNDLE}"
@@ -104,16 +116,18 @@ for arg in "$@"; do
       echo "已安装至：${HOME}/Applications/ShellKeep.app"
     fi
   elif [[ "${arg}" == "--dmg" ]]; then
-    VERSION="0.2.16"
+    VERSION="0.2.17"
     DIST_DIR="${PROJECT_ROOT}/dist"
-    DMG_STAGE="$(mktemp -d)"
     DMG_PATH="${DIST_DIR}/ShellKeep-v${VERSION}-macOS.dmg"
     mkdir -p "${DIST_DIR}"
     rm -f "${DMG_PATH}"
-    cp -R "${APP_BUNDLE}" "${DMG_STAGE}/ShellKeep.app"
-    ln -s /Applications "${DMG_STAGE}/Applications"
-    hdiutil create -volname "ShellKeep v${VERSION}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}" >/dev/null
-    rm -rf "${DMG_STAGE}"
+    (
+      DMG_STAGE="$(mktemp -d)"
+      trap 'rm -rf "${DMG_STAGE}"' EXIT
+      cp -R "${APP_BUNDLE}" "${DMG_STAGE}/ShellKeep.app"
+      ln -s /Applications "${DMG_STAGE}/Applications"
+      hdiutil create -volname "ShellKeep v${VERSION}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}" >/dev/null
+    )
     echo "已生成 DMG 安装包：${DMG_PATH}"
   fi
 done

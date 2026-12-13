@@ -76,16 +76,19 @@ final class AgyKeepBridge {
                 completion(false)
                 return
             }
-            self.launchLocalServer()
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
-                self.fetchStatus { summary2 in
-                    if summary2.connected {
-                        completion(true)
-                        return
-                    }
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) {
-                        self.fetchStatus { summary3 in
-                            completion(summary3.connected)
+            // 在后台队列拉起与自检本地服务，绝不在 AppKit 主线程同步执行文件检查或 waitUntilExit()
+            DispatchQueue.global(qos: .userInitiated).async {
+                self.launchLocalServer()
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
+                    self.fetchStatus { summary2 in
+                        if summary2.connected {
+                            completion(true)
+                            return
+                        }
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) {
+                            self.fetchStatus { summary3 in
+                                completion(summary3.connected)
+                            }
                         }
                     }
                 }
@@ -110,13 +113,24 @@ final class AgyKeepBridge {
                 let installProc = Process()
                 installProc.executableURL = URL(fileURLWithPath: pyBin)
                 installProc.arguments = ["-B", bundled, "install"]
+                installProc.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
                 var instEnv = ProcessInfo.processInfo.environment
                 instEnv["PYTHONDONTWRITEBYTECODE"] = "1"
                 installProc.environment = instEnv
                 installProc.standardOutput = FileHandle.nullDevice
                 installProc.standardError = FileHandle.nullDevice
-                try? installProc.run()
-                installProc.waitUntilExit()
+                do {
+                    try installProc.run()
+                    let deadline = Date().addingTimeInterval(3.0)
+                    while installProc.isRunning && Date() < deadline {
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
+                    if installProc.isRunning {
+                        installProc.terminate()
+                    }
+                } catch {
+                    // 忽略软链接安装异常，继续使用包内 runtime 启动服务
+                }
             }
             return bundled
         }
@@ -157,7 +171,8 @@ final class AgyKeepBridge {
         let pyBin = resolvePython311Binary()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pyBin)
-        proc.arguments = ["-B", agyKeepBin, "ui", "--no-open"]
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        proc.arguments = ["-B", agyKeepBin, "ui", "--no-open", "--parent-pid", "\(myPid)"]
         proc.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         var env = ProcessInfo.processInfo.environment
         env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -174,11 +189,24 @@ final class AgyKeepBridge {
         }
     }
 
-    func shutdownManagedServer() {
+    var hasRunningManagedServer: Bool {
+        serverLock.lock()
+        defer { serverLock.unlock() }
+        return managedServerProcess?.isRunning == true
+    }
+
+    func shutdownManagedServer(maxWaitSec: TimeInterval = 5.0) {
         serverLock.lock()
         defer { serverLock.unlock() }
         if let proc = managedServerProcess, proc.isRunning {
             proc.terminate()
+            let deadline = Date().addingTimeInterval(maxWaitSec)
+            while proc.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
         }
         managedServerProcess = nil
     }
@@ -445,7 +473,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
         let config = WKWebViewConfiguration()
         config.processPool = sharedWebProcessPool
         config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeepDesktop")
-        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.16"
+        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.17"
         let container = NSView(frame: window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1120, height: 780))
         container.autoresizingMask = [.width, .height]
 
@@ -649,13 +677,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return true
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        pollTimer?.invalidate()
+        if !bridge.hasRunningManagedServer {
+            return .terminateNow
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.bridge.shutdownManagedServer(maxWaitSec: 5.0)
+            DispatchQueue.main.async {
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         DistributedNotificationCenter.default().removeObserver(self)
         pollTimer?.invalidate()
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
         }
-        bridge.shutdownManagedServer()
+        bridge.shutdownManagedServer(maxWaitSec: 0.5)
     }
 
     private func setupMainMenu() {
@@ -740,10 +782,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private var lastAutoHealTime: TimeInterval = 0
+    private var badgeFetchInFlight: Bool = false
 
     private func refreshBadge() {
+        if badgeFetchInFlight { return }
+        badgeFetchInFlight = true
         bridge.fetchStatus { [weak self] summary in
             guard let self else { return }
+            self.badgeFetchInFlight = false
             self.configureButton(summary)
             // 自愈：若本地 19527 服务因外部重启/休眠断开，AgyKeep.app 自动重新拉起并刷新已开窗口
             if !summary.connected {

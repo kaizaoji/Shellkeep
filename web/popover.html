@@ -463,18 +463,29 @@
     }
   }
 
-  async function api(path, method = 'GET', body = null) {
-    const opts = { method, headers: { 'X-AgyKeep-Token': TOKEN, 'Content-Type': 'application/json' } };
-    if (body !== null) opts.body = JSON.stringify(body);
-    const r = await fetch(path, opts);
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      const err = new Error(d.error || `请求失败 (${r.status})`);
-      err.status = r.status;
-      err.data = d;
-      throw err;
+  async function api(path, method = 'GET', body = null, timeoutMs = 15000) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const opts = {
+        method,
+        headers: { 'X-AgyKeep-Token': TOKEN, 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        ...(controller ? { signal: controller.signal } : {}),
+      };
+      if (body !== null) opts.body = JSON.stringify(body);
+      const r = await fetch(path, opts);
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        const err = new Error(d.error || `请求失败 (${r.status})`);
+        err.status = r.status;
+        err.data = d;
+        throw err;
+      }
+      return d;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    return d;
   }
 
   function postNative(action, payload = {}) {
@@ -816,15 +827,24 @@
   }
 
   let loadedUiVersion = '';
+  let loadInFlight = false;
+  let loadSeq = 0;
   async function load(force = false, forceProcs = false) {
+    const forceAcc = force === true;
+    const forcePr = forceProcs === true;
+    if (loadInFlight && !forceAcc && !forcePr) return;
+    const mySeq = ++loadSeq;
+    loadInFlight = true;
     try {
       const bodyEl = document.getElementById('mainBody');
       const prevScroll = bodyEl ? bodyEl.scrollTop : 0;
       const agQs = `agent=${encodeURIComponent(activeAgent || 'agy')}`;
-      const statusUrl = force
+      const statusUrl = forceAcc
         ? `/api/status?force=1&${agQs}`
-        : (forceProcs ? `/api/status?force_procs=1&${agQs}` : `/api/status?${agQs}`);
-      statusData = await api(statusUrl);
+        : (forcePr ? `/api/status?force_procs=1&${agQs}` : `/api/status?${agQs}`);
+      const nextData = await api(statusUrl, 'GET', null, forceAcc ? 45000 : 12000);
+      if (mySeq !== loadSeq) return;
+      statusData = nextData;
       // 服务端页面更新后自动重载（菜单栏弹窗只加载一次页面）；切号进行中不打断
       if (statusData && statusData.ui_version) {
         if (!loadedUiVersion) loadedUiVersion = statusData.ui_version;
@@ -837,7 +857,10 @@
       render();
       if (bodyEl) bodyEl.scrollTop = prevScroll;
     } catch (e) {
+      if (e && e.name === 'AbortError') return;
       showToast(e.message);
+    } finally {
+      if (mySeq === loadSeq) loadInFlight = false;
     }
   }
   window.fetchStatus = load;

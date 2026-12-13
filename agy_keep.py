@@ -122,7 +122,12 @@ def wait_for_gui_account_change(provider: Any, before_active: str | None) -> str
 def install_commands() -> int:
     engine.BIN_DIR.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).resolve()
-    os.chmod(source, 0o755)
+    # 若从已签名的 ShellKeep.app 包内执行安装，绝不修改包内文件权限元数据，确保 Sealed Resources 完整
+    if ".app/Contents/" not in str(source):
+        try:
+            os.chmod(source, 0o755)
+        except OSError:
+            pass
     for name in ("shellkeep", "agy-wrap", "codex-wrap", "claude-wrap", "agy-keep", "agy-switch"):
         link_path = engine.BIN_DIR / name
         if link_path.is_symlink() or link_path.exists():
@@ -204,13 +209,18 @@ def run_keep(argv: list[str]) -> int:
         return 0
     if cmd in ("ui", "--ui"):
         port: int | None = None
+        parent_pid: int | None = None
         open_browser = "--no-open" not in argv
         lan = "--lan" in argv
         if "--port" in argv:
             idx = argv.index("--port")
             if idx + 1 < len(argv) and argv[idx + 1].isdigit():
                 port = int(argv[idx + 1])
-        return serve_ui(port=port, open_browser=open_browser, lan=lan)
+        if "--parent-pid" in argv:
+            idx_p = argv.index("--parent-pid")
+            if idx_p + 1 < len(argv) and argv[idx_p + 1].isdigit():
+                parent_pid = int(argv[idx_p + 1])
+        return serve_ui(port=port, open_browser=open_browser, lan=lan, parent_pid=parent_pid)
 
     provider = get_provider()
     pick_mode = "--pick" in argv or "-p" in argv
@@ -251,8 +261,17 @@ def run_keep(argv: list[str]) -> int:
                 print(f"  [{idx}] {inst.get('resume_command')}")
 
         warned_unmanaged = False
+        ps_fail_streak = 0
         while True:
-            remaining = engine.list_live_agy_processes()
+            scan_ok, remaining = engine.list_live_processes_checked("agy")
+            if not scan_ok:
+                ps_fail_streak += 1
+                if ps_fail_streak >= 4:
+                    print("错误：系统进程表扫描连续超时，为保护凭据安全已中止切号并自动恢复受管终端。")
+                    return 1
+                time.sleep(0.6)
+                continue
+            ps_fail_streak = 0
             if not remaining:
                 break
             if not warned_unmanaged:
@@ -294,8 +313,29 @@ def render_shell_init() -> str:
 _agy_keep_should_wrap() {
   [ -t 0 ] && [ -t 1 ] || return 1
   [ -z "${AGY_KEEP_WRAPPED:-}" ] && [ -z "${AGY_KEEP_NO_WRAP:-}" ] || return 1
-  case "${1:-}" in
-    -h|--help|-V|-v|--version|usage|exec|-p|--print|login|logout|auth|app|app-server|update|upgrade|--gateway-check|--gateway-models|--agux-app-server)
+  local prev_val_flag=0 arg first_pos=""
+  for arg in "$@"; do
+    if [ "$prev_val_flag" -eq 1 ]; then
+      prev_val_flag=0
+      continue
+    fi
+    case "$arg" in
+      -h|--help|-V|-v|--version|-p|--print|--no-session-persistence|--gateway-check|--gateway-models|--agux-app-server)
+        return 1 ;;
+      -m|--model|-c|--config|--profile|-s|--sandbox|-a|--ask-for-approval|-C|--cd|--add-dir|--mode|--effort|--conversation|--resume|-r|--session-id|--permission-mode|--output-format|--input-format)
+        prev_val_flag=1 ;;
+      --)
+        break ;;
+      -*)
+        ;;
+      *)
+        if [ -z "$first_pos" ]; then
+          first_pos="$arg"
+        fi ;;
+    esac
+  done
+  case "$first_pos" in
+    help|usage|acp|exec|login|logout|auth|app|app-server|daemon|mcp|mcp-server|plugin|config|status|doctor|completion|cloud|apply|update|upgrade)
       return 1 ;;
   esac
   return 0

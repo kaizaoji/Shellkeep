@@ -2062,7 +2062,7 @@ print(json.dumps([{{"agent": "claude", "user": "c1@anthropic.com", "active": Tru
                 # 4. 验证连续失败指数退避（60s -> 120s）与单飞锁（Single-Flight）不阻塞
                 with self.assertRaises(RuntimeError):
                     mp.list_accounts("codex", passive=True)
-                self.assertEqual(magpie_mod._AGENT_FAIL_STREAK.get("codex"), 1)
+                self.assertEqual(magpie_mod._AGENT_LIST_FAIL_STREAK.get("codex"), 1)
                 calls_after_fail = len(call_counter.read_text(encoding="utf-8").splitlines())
                 # 退避期内再次 passive 查询直接触发退避拦截，绝不再拉起新的 magpie 子进程
                 with self.assertRaises(RuntimeError) as ctx_bo:
@@ -2073,6 +2073,762 @@ print(json.dumps([{{"agent": "claude", "user": "c1@anthropic.com", "active": Tru
                 magpie_mod.reset_magpie_runtime_guards_for_tests()
                 magpie_mod.inspect_or_reap_claude_usage_probes = orig_inspect  # type: ignore[assignment]
                 magpie_mod.resolve_magpie_binary = orig_magpie_bin  # type: ignore[assignment]
+                restore()
+
+    def test_codex_astra_audit_regressions(self) -> None:
+        """Codex gpt-6.3-astra 深度复盘与举一反三审计专项回归测试：
+        覆盖 P0-01（native 进程组信号清理与全库未定义符号门禁）、
+        P0-02（Claude /usage 孤儿收割零误伤 + lstart PID 复用二次校验 + 严格命令匹配）、
+        P0-03（ps 失败 fail-closed、无缓存主动查询避让、单平台刷新零跨端查询、前端日志刷新不发 ?force=1）、
+        P0-04（应用自更新签名校验与异常卸载回滚）、
+        P1-03/P2-06（构造函数零后台线程与 HTTP 服务重绑 token_box 修复）、
+        P1-08/P1-09/P1-12/P2-04（钥匙串超时脱敏、3s 额度缓存绑定身份、ps 失败阻断切号、前置 flag 子命令过滤）。
+        """
+        import ast
+        import builtins
+        import shlex
+        import shutil
+        import urllib.request
+        from core.adapters import get_adapter
+        from core.providers import magpie as magpie_mod
+        from core.providers import native as native_mod
+
+        project_root = Path(__file__).resolve().parent.parent
+
+        # 0. 全库 AST 静态符号检查：彻底杜绝漏 import（如 native.py 漏 import signal 或 server.py 未绑定 token_box）
+        builtin_names = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__package__", "__annotations__"}
+        py_files = (
+            [project_root / "agy_keep.py"]
+            + sorted((project_root / "core").glob("*.py"))
+            + sorted((project_root / "core" / "providers").glob("*.py"))
+            + sorted((project_root / "core" / "adapters").glob("*.py"))
+        )
+
+        def _collect_unbound_globals(py_path: Path) -> set[str]:
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            module_defs: set[str] = set(builtin_names)
+
+            def _record_target(t: ast.AST, dest: set[str]) -> None:
+                if isinstance(t, ast.Name):
+                    dest.add(t.id)
+                elif isinstance(t, (ast.Tuple, ast.List)):
+                    for elt in t.elts:
+                        _record_target(elt, dest)
+                elif isinstance(t, ast.Starred):
+                    _record_target(t.value, dest)
+
+            def _scan_scope(nodes: list[ast.stmt], inherited: set[str]) -> set[str]:
+                local_defs: set[str] = set()
+                for n in nodes:
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        local_defs.add(n.name)
+                    elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                        for alias in n.names:
+                            if alias.name != "*":
+                                local_defs.add(alias.asname or alias.name.split(".")[0])
+                    elif isinstance(n, ast.Assign):
+                        for t in n.targets:
+                            _record_target(t, local_defs)
+                    elif isinstance(n, ast.AnnAssign):
+                        _record_target(n.target, local_defs)
+                    elif isinstance(n, ast.AugAssign):
+                        _record_target(n.target, local_defs)
+                    elif isinstance(n, (ast.For, ast.AsyncFor)):
+                        _record_target(n.target, local_defs)
+                    elif isinstance(n, (ast.With, ast.AsyncWith)):
+                        for item in n.items:
+                            if item.optional_vars:
+                                _record_target(item.optional_vars, local_defs)
+                    elif isinstance(n, ast.Try):
+                        for h in n.handlers:
+                            if h.name:
+                                local_defs.add(h.name)
+
+                visible = inherited | local_defs
+                missing: set[str] = set()
+
+                class Visitor(ast.NodeVisitor):
+                    def visit_Name(self, node: ast.Name) -> None:
+                        if isinstance(node.ctx, ast.Load) and node.id not in visible:
+                            missing.add(node.id)
+
+                    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                        fn_defs = set(visible)
+                        for a in (
+                            node.args.posonlyargs
+                            + node.args.args
+                            + node.args.kwonlyargs
+                            + ([node.args.vararg] if node.args.vararg else [])
+                            + ([node.args.kwarg] if node.args.kwarg else [])
+                        ):
+                            fn_defs.add(a.arg)
+                        for d in node.decorator_list:
+                            self.visit(d)
+                        for d in node.args.defaults + [x for x in node.args.kw_defaults if x is not None]:
+                            self.visit(d)
+                        missing.update(_scan_scope(node.body, fn_defs))
+
+                    visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
+
+                    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                        for b in node.bases:
+                            self.visit(b)
+                        for d in node.decorator_list:
+                            self.visit(d)
+                        missing.update(_scan_scope(node.body, visible))
+
+                    def _visit_comp(self, generators: list[ast.comprehension], *exprs: ast.AST) -> None:
+                        comp_defs = set(visible)
+                        for g in generators:
+                            _record_target(g.target, comp_defs)
+                        sub_missing: set[str] = set()
+                        for g in generators:
+                            for sub in ast.walk(g.iter):
+                                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in comp_defs:
+                                    sub_missing.add(sub.id)
+                            for cond in g.ifs:
+                                for sub in ast.walk(cond):
+                                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in comp_defs:
+                                        sub_missing.add(sub.id)
+                        for ex in exprs:
+                            for sub in ast.walk(ex):
+                                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in comp_defs:
+                                    sub_missing.add(sub.id)
+                        missing.update(sub_missing)
+
+                    def visit_ListComp(self, node: ast.ListComp) -> None:
+                        self._visit_comp(node.generators, node.elt)
+
+                    def visit_SetComp(self, node: ast.SetComp) -> None:
+                        self._visit_comp(node.generators, node.elt)
+
+                    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+                        self._visit_comp(node.generators, node.elt)
+
+                    def visit_DictComp(self, node: ast.DictComp) -> None:
+                        self._visit_comp(node.generators, node.key, node.value)
+
+                    def visit_Lambda(self, node: ast.Lambda) -> None:
+                        lam_defs = set(visible)
+                        for a in (
+                            node.args.posonlyargs
+                            + node.args.args
+                            + node.args.kwonlyargs
+                            + ([node.args.vararg] if node.args.vararg else [])
+                            + ([node.args.kwarg] if node.args.kwarg else [])
+                        ):
+                            lam_defs.add(a.arg)
+                        for sub in ast.walk(node.body):
+                            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in lam_defs:
+                                missing.add(sub.id)
+
+                    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+                        _record_target(node.target, visible)
+                        self.visit(node.value)
+
+                v = Visitor()
+                def _collect_local_bindings(stmts: list[ast.stmt]) -> None:
+                    for st in stmts:
+                        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            visible.add(st.name)
+                            continue
+                        if isinstance(st, ast.Assign):
+                            for t in st.targets:
+                                _record_target(t, visible)
+                        elif isinstance(st, ast.AnnAssign):
+                            _record_target(st.target, visible)
+                        elif isinstance(st, ast.AugAssign):
+                            _record_target(st.target, visible)
+                        elif isinstance(st, (ast.Import, ast.ImportFrom)):
+                            for al in st.names:
+                                if al.name != "*":
+                                    visible.add(al.asname or al.name.split(".")[0])
+                        elif isinstance(st, (ast.For, ast.AsyncFor)):
+                            _record_target(st.target, visible)
+                            _collect_local_bindings(st.body)
+                            _collect_local_bindings(st.orelse)
+                        elif isinstance(st, ast.While):
+                            _collect_local_bindings(st.body)
+                            _collect_local_bindings(st.orelse)
+                        elif isinstance(st, ast.If):
+                            _collect_local_bindings(st.body)
+                            _collect_local_bindings(st.orelse)
+                        elif isinstance(st, (ast.With, ast.AsyncWith)):
+                            for it in st.items:
+                                if it.optional_vars:
+                                    _record_target(it.optional_vars, visible)
+                            _collect_local_bindings(st.body)
+                        elif isinstance(st, ast.Try):
+                            _collect_local_bindings(st.body)
+                            _collect_local_bindings(st.orelse)
+                            _collect_local_bindings(st.finalbody)
+                            for h in st.handlers:
+                                if h.name:
+                                    visible.add(h.name)
+                                _collect_local_bindings(h.body)
+
+                _collect_local_bindings(nodes)
+                for stmt in nodes:
+                    v.visit(stmt)
+                return missing
+
+            return _scan_scope(tree.body, module_defs)
+
+        for py_file in py_files:
+            unbound = _collect_unbound_globals(py_file)
+            self.assertEqual(unbound, set(), f"{py_file.name} 存在未定义全局符号: {unbound}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            tmp_path = Path(tmp)
+            try:
+                # 1. P0-01: NativeProvider _query_current_usage 超时与 detect_current_account_tier PTY 退出均整组清理孙进程
+                usage_gc_file = tmp_path / "native_usage_gc.txt"
+                tier_gc_file = tmp_path / "native_tier_gc.txt"
+                fake_agy_hang = tmp_path / "fake_agy_hang.sh"
+                fake_agy_hang.write_text(
+                    f"""#!/bin/sh
+if [ "$1" = "usage" ]; then
+  /bin/sleep 60 &
+  echo $! > {shlex.quote(str(usage_gc_file))}
+  /bin/sleep 60
+fi
+/bin/sleep 60 &
+echo $! > {shlex.quote(str(tier_gc_file))}
+echo "Welcome to Antigravity (Google AI Ultra)"
+/bin/sleep 60
+""",
+                    encoding="utf-8",
+                )
+                os.chmod(fake_agy_hang, 0o755)
+                agy_adapter = get_adapter("agy")
+                orig_agy_res = agy_adapter.resolve_binary
+                orig_eng_res = engine.resolve_agy_binary
+                try:
+                    agy_adapter.resolve_binary = lambda: str(fake_agy_hang)  # type: ignore[method-assign]
+                    engine.resolve_agy_binary = lambda: str(fake_agy_hang)  # type: ignore[assignment]
+                    native_mod.NativeProvider.invalidate_recent_usage_cache()
+                    np = native_mod.NativeProvider()
+                    windows, err_msg = np._query_current_usage(allow_recent=False, timeout_sec=1.5)
+                    self.assertEqual(windows, [])
+                    self.assertIn("超时", err_msg)
+                    time.sleep(0.15)
+                    usage_gc_pid = int(usage_gc_file.read_text(encoding="utf-8").strip())
+                    self.assertFalse(engine.is_pid_alive(usage_gc_pid), "native _query_current_usage 超时必须整组清理孙进程")
+
+                    tier = native_mod.detect_current_account_tier(timeout_sec=2.0)
+                    self.assertEqual(tier, "Google AI Ultra")
+                    time.sleep(0.15)
+                    tier_gc_pid = int(tier_gc_file.read_text(encoding="utf-8").strip())
+                    self.assertFalse(engine.is_pid_alive(tier_gc_pid), "detect_current_account_tier 返回后必须整组清理 PTY 子/孙进程")
+                finally:
+                    agy_adapter.resolve_binary = orig_agy_res  # type: ignore[method-assign]
+                    engine.resolve_agy_binary = orig_eng_res  # type: ignore[assignment]
+
+                # 2. P0-02: 严格命令匹配 + 零误伤收割（不杀活父进程、不杀非 Magpie cwd、PID 复用 lstart 变化立即中止 SIGKILL）
+                self.assertFalse(
+                    magpie_mod._is_claude_usage_probe_cmdline(
+                        "claude -p fix bug in /usage docs --no-session-persistence"
+                    )
+                )
+                self.assertFalse(
+                    magpie_mod._is_claude_usage_probe_cmdline(
+                        "/usr/local/bin/claude-job --print /usage --no-session-persistence"
+                    )
+                )
+                self.assertTrue(
+                    magpie_mod._is_claude_usage_probe_cmdline(
+                        "node /opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js -p /usage --output-format json --no-session-persistence"
+                    )
+                )
+
+                fake_ps_out = "\n".join([
+                    # 列顺序: pid ppid pgid tty etime lstart(5列) command
+                    # 1001: ppid=5555（父进程 Magpie.app 仍存活），即使跑了 45s 也绝不能越俎代庖误杀
+                    "1001 5555 1001 ?? 00:45 Mon Dec 13 10:00:00 2026 claude -p /usage --output-format json --no-session-persistence",
+                    # 1002: ppid=1 但 cwd 是用户项目目录，绝不能误杀
+                    "1002 1 1002 ?? 05:00 Mon Dec 13 10:00:00 2026 claude -p /usage --output-format json --no-session-persistence",
+                    # 1003: ppid=1 + cwd=/var/folders/xx/T/magpie-claude-abc + 属于本轮超时窗口内新增孤儿 -> 精准收割；模拟 SIGTERM 后 PID 被新进程复用（lstart 变化），不得发 SIGKILL
+                    "1003 1 1003 ?? 00:15 Mon Dec 13 10:00:05 2026 claude -p /usage --output-format json --no-session-persistence",
+                ])
+                sent_signals: list[tuple[int, int]] = []
+                lstart_check_calls = {"1003": 0}
+                orig_sub_run = magpie_mod.subprocess.run
+                orig_os_kill = magpie_mod.os.kill
+                try:
+                    def _fake_probe_run(cmd, *a, **kw):
+                        if cmd and cmd[0] == "ps" and "-U" in cmd:
+                            return subprocess.CompletedProcess(cmd, 0, stdout=fake_ps_out, stderr="")
+                        if cmd and cmd[0] == "ps" and "-p" in cmd:
+                            pid_arg = cmd[cmd.index("-p") + 1]
+                            if pid_arg == "1003":
+                                lstart_check_calls["1003"] += 1
+                                # 第一次（SIGTERM 前）lstart 一致；第二次（SIGKILL 前）模拟 PID 已被复用为新时间
+                                lst = (
+                                    "Mon Dec 13 10:00:05 2026"
+                                    if lstart_check_calls["1003"] == 1
+                                    else "Mon Dec 13 10:09:59 2026"
+                                )
+                                return subprocess.CompletedProcess(cmd, 0, stdout=lst + "\n", stderr="")
+                            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+                        if cmd and cmd[0] == "lsof":
+                            pid_csv = cmd[cmd.index("-p") + 1]
+                            out_chunks: list[str] = []
+                            for pid_item in pid_csv.split(","):
+                                cwd_val = (
+                                    "/Users/u/my-repo"
+                                    if pid_item == "1002"
+                                    else "/private/var/folders/zz/T/magpie-claude-99"
+                                )
+                                out_chunks.append(f"p{pid_item}\nfcwd\nn{cwd_val}")
+                            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(out_chunks) + "\n", stderr="")
+                        return orig_sub_run(cmd, *a, **kw)
+
+                    magpie_mod.subprocess.run = _fake_probe_run  # type: ignore[assignment]
+                    magpie_mod.os.kill = lambda pid, sig: sent_signals.append((pid, int(sig)))  # type: ignore[assignment]
+
+                    pre_snaps = {(1001, "Mon Dec 13 10:00:00 2026"), (1002, "Mon Dec 13 10:00:00 2026")}
+                    res_reap = magpie_mod.inspect_or_reap_claude_usage_probes(
+                        reap_older_than_sec=0.0,
+                        owned_only_not_in=pre_snaps,
+                    )
+                    self.assertFalse(res_reap["scan_failed"])
+                    self.assertEqual(res_reap["killed"], [1003])
+                    self.assertEqual(sent_signals, [(1003, int(signal.SIGTERM))], "只允许对归属确认的 1003 发 SIGTERM，且 lstart 变更后严禁补发 SIGKILL")
+                finally:
+                    magpie_mod.subprocess.run = orig_sub_run  # type: ignore[assignment]
+                    magpie_mod.os.kill = orig_os_kill  # type: ignore[assignment]
+
+                # 3. P0-03: ps 扫描失败 fail-closed + passive=False 空缓存遇到活跃探针同样 fail-closed + 单平台刷新零跨端查询 + 前端无 fetchStatus({})
+                orig_inspect = magpie_mod.inspect_or_reap_claude_usage_probes
+                orig_magpie_bin = magpie_mod.resolve_magpie_binary
+                magpie_mod.reset_magpie_runtime_guards_for_tests()
+                try:
+                    spawn_calls: list[list[str]] = []
+                    magpie_mod.resolve_magpie_binary = lambda: "/tmp/fake-magpie-never-called"  # type: ignore[assignment]
+                    orig_pgrp = magpie_mod._run_cmd_in_pgrp
+                    magpie_mod._run_cmd_in_pgrp = lambda cmd, **kw: (spawn_calls.append(cmd), subprocess.CompletedProcess(cmd, 0, "[]", ""))[1]  # type: ignore[assignment]
+                    try:
+                        mp_guard = magpie_mod.MagpieProvider()
+                        # (a) scan_failed=True 时 fail-closed
+                        magpie_mod.inspect_or_reap_claude_usage_probes = lambda **kw: {"active": [], "killed": [], "snapshots": set(), "scan_failed": True}  # type: ignore[assignment]
+                        with self.assertRaises(RuntimeError):
+                            mp_guard.list_accounts("claude", passive=False)
+                        ok_sf, msg_sf = mp_guard.refresh_quota("claude", "c@anthropic.com")
+                        self.assertFalse(ok_sf)
+                        self.assertIn("进程扫描", msg_sf)
+                        self.assertEqual(spawn_calls, [])
+
+                        # (b) passive=False 且缓存为空，但存在活跃探针时，同样绝不叠加新探针！
+                        magpie_mod.inspect_or_reap_claude_usage_probes = lambda **kw: {"active": [77777], "killed": [], "snapshots": set(), "scan_failed": False}  # type: ignore[assignment]
+                        with self.assertRaises(RuntimeError):
+                            mp_guard.list_accounts("claude", passive=False)
+                        self.assertEqual(spawn_calls, [])
+                    finally:
+                        magpie_mod._run_cmd_in_pgrp = orig_pgrp  # type: ignore[assignment]
+                finally:
+                    magpie_mod.reset_magpie_runtime_guards_for_tests()
+                    magpie_mod.inspect_or_reap_claude_usage_probes = orig_inspect  # type: ignore[assignment]
+                    magpie_mod.resolve_magpie_binary = orig_magpie_bin  # type: ignore[assignment]
+
+                index_html = (project_root / "web" / "index.html").read_text(encoding="utf-8")
+                popover_html = (project_root / "web" / "popover.html").read_text(encoding="utf-8")
+                self.assertNotIn("fetchStatus({", index_html, "禁止把配置对象传给 fetchStatus 第一个布尔参数导致误发 ?force=1")
+                self.assertIn("loadInFlight", popover_html)
+                self.assertIn("AbortController", popover_html)
+
+                # (c) P1-03 / Sec 9.2 + P0-03 单平台刷新隔离 + P2-06 HTTP 重绑鉴权
+                svc = server.AgyKeepStateService()
+                self.assertFalse(svc._bg_started, "构造函数在单元测试或绑定端口前不得偷跑后台守护线程")
+
+                queried_agents: list[str] = []
+
+                class TrackingProvider:
+                    name = "magpie"
+                    supports_direct_switch = True
+
+                    def info(self):
+                        return {"name": "magpie", "supports_direct_switch": True, "supports_quota": True, "binary": "/tmp/fake"}
+
+                    def list_accounts(self, agent: str = "agy", passive: bool = False):
+                        queried_agents.append(f"list:{agent}:{passive}")
+                        return [{"agent": agent, "user": f"u1@{agent}.com", "active": True, "on": True, "windows": [{"name": "5h", "remaining": 80}]}]
+
+                    def refresh_quota(self, agent: str = "agy", user: str | None = None):
+                        queried_agents.append(f"refresh:{agent}:{user}")
+                        return True, "ok"
+
+                orig_get_prov = server.get_provider
+                try:
+                    server.get_provider = lambda mode="auto": TrackingProvider()  # type: ignore[assignment]
+                    svc._cached_accounts_by_agent = {
+                        "agy": [{"user": "u1@agy.com", "active": True, "on": True, "windows": [{"name": "5h", "remaining": 80}]}],
+                        "claude": [{"user": "u1@claude.com", "active": True, "on": True, "windows": [{"name": "5h", "remaining": 80}]}],
+                    }
+                    svc._cached_accounts_at = time.time()
+                    code_rq, _ = svc.refresh_account_quota({"agent": "agy", "user": "u1@agy.com"})
+                    self.assertEqual(code_rq, 200)
+                    self.assertTrue(all("claude" not in item and "codex" not in item for item in queried_agents), f"刷新 AGY 单账号严禁连带查询 Claude/Codex: {queried_agents}")
+                finally:
+                    server.get_provider = orig_get_prov  # type: ignore[assignment]
+
+                # P2-06: create_http_server 传入已有 service 实例（模拟端口/局域网重绑）时 _check_auth 不得抛 NameError: token_box
+                httpd, rebound_tok, rebound_svc = server.create_http_server("127.0.0.1", 0, allow_lan=False, service=svc)
+                self.assertIs(rebound_svc, svc)
+                port = httpd.server_address[1]
+                srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+                srv_thread.start()
+                try:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/progress",
+                        headers={"X-AgyKeep-Token": rebound_tok},
+                    )
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+                # 4. P1-08: _write_keychain_secret 发生 TimeoutExpired 时绝不把 `-w <secret>` 泄露到返回值或异常中
+                orig_native_run = native_mod.subprocess.run
+                try:
+                    def _timeout_security_run(cmd, *a, **kw):
+                        raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+
+                    native_mod.subprocess.run = _timeout_security_run  # type: ignore[assignment]
+                    ok_kc, err_kc = native_mod._write_keychain_secret("svc-test", "acc-test", "SUPER_SECRET_OAUTH_TOKEN_XYZ_999")
+                    self.assertFalse(ok_kc)
+                    self.assertNotIn("SUPER_SECRET_OAUTH_TOKEN_XYZ_999", err_kc)
+                finally:
+                    native_mod.subprocess.run = orig_native_run  # type: ignore[assignment]
+
+                # 5. P1-09: NativeProvider 3s 额度缓存在切号后立即失效，绝不把旧号 A 的额度串写到新号 B
+                native_mod.NativeProvider._RECENT_USAGE_AT = time.monotonic()
+                native_mod.NativeProvider._RECENT_USAGE_RESULT = (
+                    [{"name": "5h", "remaining": 5}],
+                    "raw-A",
+                )
+                native_mod.NativeProvider._RECENT_USAGE_IDENTITY = "fingerprint-account-A"
+                native_mod.NativeProvider.invalidate_recent_usage_cache()
+                self.assertEqual(native_mod.NativeProvider._RECENT_USAGE_AT, 0.0)
+                self.assertEqual(native_mod.NativeProvider._RECENT_USAGE_RESULT, ([], ""))
+                self.assertEqual(native_mod.NativeProvider._RECENT_USAGE_IDENTITY, "")
+
+                # 6. P1-12: ps 进程扫描失败时 switch_account 必须以 503 阻断，绝不当成“0 个活跃进程”盲切
+                orig_checked = engine.list_live_processes_checked
+                orig_get_prov2 = server.get_provider
+                try:
+                    server.get_provider = lambda mode="auto": TrackingProvider()  # type: ignore[assignment]
+                    engine.list_live_processes_checked = lambda agent="agy": (False, [])  # type: ignore[assignment]
+                    code_ps_fail, res_ps_fail = svc.switch_account(target="u1@agy.com", agent="agy")
+                    self.assertEqual(code_ps_fail, 503)
+                    self.assertIn("超时", res_ps_fail.get("error", ""))
+                finally:
+                    engine.list_live_processes_checked = orig_checked  # type: ignore[assignment]
+                    server.get_provider = orig_get_prov2  # type: ignore[assignment]
+
+                # 7. P2-04: 带前置 flag 的非交互/登录子命令（agy --model x acp --login / codex -m o3 exec / codex login / claude auth login / 编辑器打开 copilot 文件）全部过滤
+                self.assertFalse(get_adapter("agy").matches_process("agy", "agy --model gemini-2.5-pro acp --login"))
+                self.assertFalse(get_adapter("agy").matches_process("agy", "agy --profile dev usage"))
+                self.assertFalse(get_adapter("codex").matches_process("codex", "codex -m o3 exec 'audit repo'"))
+                self.assertFalse(get_adapter("codex").matches_process("codex", "codex login"))
+                self.assertFalse(get_adapter("codex").matches_process("node", "node /opt/homebrew/bin/codex -c foo=1 exec 'task'"))
+                self.assertFalse(get_adapter("claude").matches_process("claude", "claude auth login"))
+                self.assertFalse(get_adapter("copilot").matches_process("vim", "vim docs/copilot-cli-notes.md"))
+                self.assertFalse(get_adapter("kimi").matches_process("kimi", "kimi --help"))
+
+                # 8. P0-04: download_app_update 对签名校验不通过的安装包必须拒绝覆盖原 App、不跑 pkill 且自动卸载 DMG 挂载卷
+                fake_apps_dir = tmp_path / "FakeApplications"
+                fake_dl_dir = tmp_path / "FakeDownloads"
+                target_app = fake_apps_dir / "ShellKeep.app"
+                (target_app / "Contents" / "MacOS").mkdir(parents=True)
+                marker_bin = target_app / "Contents" / "MacOS" / "ShellKeep"
+                marker_bin.write_text("ORIGINAL_SAFE_BINARY", encoding="utf-8")
+                fake_dmg_src = tmp_path / "fake_dmg_source"
+                bad_staged = fake_dmg_src / "ShellKeep.app"
+                (bad_staged / "Contents" / "MacOS").mkdir(parents=True)
+                (bad_staged / "Contents" / "MacOS" / "ShellKeep").write_text("TAMPERED", encoding="utf-8")
+                (bad_staged / "Contents" / "Info.plist").write_text(
+                    """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.shellkeep.menubar</string>
+<key>CFBundleExecutable</key><string>ShellKeep</string>
+</dict></plist>""",
+                    encoding="utf-8",
+                )
+                os.chmod(bad_staged / "Contents" / "MacOS" / "ShellKeep", 0o755)
+
+                detached_mounts: list[str] = []
+                ran_cmds: list[list[str]] = []
+                test_dmg_name = f"ShellKeep-unit-test-{os.getpid()}.dmg"
+                import urllib.request as _ureq
+                orig_urlopen = _ureq.urlopen
+                orig_srv_run = server.subprocess.run
+                orig_res_apps = svc._resolve_install_apps_dir
+                orig_res_dl = svc._resolve_downloads_dir
+                try:
+                    svc._resolve_install_apps_dir = lambda: fake_apps_dir  # type: ignore[method-assign]
+                    svc._resolve_downloads_dir = lambda: fake_dl_dir  # type: ignore[method-assign]
+
+                    class _FakeHttpResp:
+                        headers: dict[str, str] = {}
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *exc):
+                            return False
+
+                        def read(self, n=-1):
+                            if getattr(self, "_done", False):
+                                return b""
+                            self._done = True
+                            return b"FAKE_DMG_BYTES"
+
+                    _ureq.urlopen = lambda *a, **kw: _FakeHttpResp()  # type: ignore[assignment]
+
+                    def _fake_upd_run(cmd, *a, **kw):
+                        ran_cmds.append(list(cmd))
+                        if cmd[:2] == ["hdiutil", "attach"]:
+                            mnt_idx = cmd.index("-mountpoint")
+                            mnt_point = Path(cmd[mnt_idx + 1])
+                            shutil.copytree(bad_staged, mnt_point / "ShellKeep.app")
+                            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                        if cmd[:2] == ["hdiutil", "detach"]:
+                            mnt_point = Path(cmd[-1])
+                            detached_mounts.append(str(mnt_point))
+                            shutil.rmtree(mnt_point / "ShellKeep.app", ignore_errors=True)
+                            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                        if cmd and cmd[0] == "ditto":
+                            shutil.copytree(cmd[1], cmd[2])
+                            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                        if cmd[:2] == ["codesign", "--verify"]:
+                            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="code object is not signed at all")
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                    server.subprocess.run = _fake_upd_run  # type: ignore[assignment]
+                    code_upd, res_upd = svc.download_app_update(
+                        {"download_url": f"https://github.com/kaizaoji/Shellkeep/releases/download/v9.9.9/{test_dmg_name}"}
+                    )
+                    self.assertEqual(code_upd, 502)
+                    self.assertIn("代码签名或资源封印校验未通过", res_upd.get("error", ""))
+                    self.assertEqual(len(detached_mounts), 1, "校验失败也必须在 finally 中卸载 DMG 挂载卷")
+                    self.assertTrue(all(cmd[0] != "pkill" for cmd in ran_cmds), "任何情况下均不得执行宽泛 pkill")
+                    self.assertTrue(all("-noverify" not in cmd for cmd in ran_cmds), "hdiutil attach 严禁携带 -noverify")
+                    self.assertTrue(all(cmd[0] != "open" for cmd in ran_cmds), "签名或镜像校验失败时严禁自动 open 挂载该镜像")
+                    self.assertEqual(marker_bin.read_text(encoding="utf-8"), "ORIGINAL_SAFE_BINARY")
+                finally:
+                    svc._resolve_install_apps_dir = orig_res_apps  # type: ignore[method-assign]
+                    svc._resolve_downloads_dir = orig_res_dl  # type: ignore[method-assign]
+                    _ureq.urlopen = orig_urlopen  # type: ignore[assignment]
+                    server.subprocess.run = orig_srv_run  # type: ignore[assignment]
+            finally:
+                restore()
+
+    def test_claude_opus55_audit_regressions(self) -> None:
+        """Claude Opus 5.5 独立复盘与全库举一反三审计专项回归测试：
+        1) 真实 `os.setsid()` 脱离进程组孙进程：在 `_run_cmd_in_pgrp` 超时与服务关闭 `shutdown_active_magpie_probes` 两条路径下均经血统快照 100% 彻底收割；
+        2) `LC_ALL=zh_CN.UTF-8` + `COLUMNS=36` 本地化/窄列环境下，`inspect_or_reap_claude_usage_probes` 与 `list_live_processes_checked` 正常解析不失明；当 ps 输出无法解析行时自检返回 Fail-Closed；
+        3) TCC 零系统调用不变量：服务进程处理 `~/Desktop` / `~/Documents` / `~/Downloads` 下的终端 cwd（`claude.py`/`codex.py` 会话回退、`launch_terminal`）与更新包下载目录绝不触发受保护目录的 `Path.resolve()` / `Path.is_dir()`；
+        4) 服务关闭回滚已暂停状态 + 受管 `wrap` 控制端死亡租约到期自愈；
+        5) `ui.server.lock` 单实例排他文件锁防多服务脑裂；
+        6) 在线更新严苛信任锚（仅允许本仓库 GitHub Releases URL、拒绝非目标 TeamIdentifier）与 `upgrade_agy` 超时捕获清理。
+        """
+        import shlex
+        from core.adapters import get_adapter
+        from core.providers import magpie as magpie_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            tmp_path = Path(tmp)
+            try:
+                # 1. 真实 os.setsid() 跨会话孙进程在「超时」与「服务关闭」两条路径下均被血统快照彻底收割
+                setsid_pid_file = tmp_path / "setsid_grandchild.pid"
+                setsid_spawner = tmp_path / "fake_setsid_magpie.py"
+                setsid_spawner.write_text(
+                    f"""#!/usr/bin/env python3
+import os, subprocess, sys, time
+from pathlib import Path
+gc = subprocess.Popen(
+    [sys.executable, "-c", "import os, time; os.setsid(); Path({str(setsid_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)"],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    preexec_fn=None,
+)
+from pathlib import Path as _P
+# 由孙进程自身在 os.setsid() 后写 PID
+deadline = time.time() + 5.0
+while time.time() < deadline and not _P({str(setsid_pid_file)!r}).exists():
+    time.sleep(0.03)
+time.sleep(60)
+""".replace("Path(", "__import__('pathlib').Path("),
+                    encoding="utf-8",
+                )
+                os.chmod(setsid_spawner, 0o755)
+
+                # (a) 超时路径：孙进程已调用 os.setsid()，普通 os.killpg 无法触及，血统快照必须将其杀死
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    magpie_mod._run_cmd_in_pgrp([sys.executable, str(setsid_spawner)], timeout=1.2)
+                gc_setsid_pid = int(setsid_pid_file.read_text(encoding="utf-8").strip())
+                time.sleep(0.2)
+                self.assertFalse(
+                    engine.is_pid_alive(gc_setsid_pid),
+                    "孙进程调用 os.setsid() 逃出进程组后，超时收割仍必须通过 ppid 血统快照将其彻底终止",
+                )
+
+                # (b) 服务关闭路径（shutdown_active_magpie_probes）：探测进行中收到关闭指令，同样零残留收割 setsid 孙进程
+                setsid_pid_file.unlink(missing_ok=True)
+                bg_err: list[BaseException] = []
+
+                def _run_bg_probe() -> None:
+                    try:
+                        magpie_mod._run_cmd_in_pgrp([sys.executable, str(setsid_spawner)], timeout=30.0)
+                    except BaseException as exc:
+                        bg_err.append(exc)
+
+                t_probe = threading.Thread(target=_run_bg_probe, daemon=True)
+                t_probe.start()
+                wait_dl = time.time() + 4.0
+                while time.time() < wait_dl and not setsid_pid_file.exists():
+                    time.sleep(0.05)
+                self.assertTrue(setsid_pid_file.exists(), "测试预置 setsid 孙进程应已启动")
+                gc_shutdown_pid = int(setsid_pid_file.read_text(encoding="utf-8").strip())
+                self.assertTrue(engine.is_pid_alive(gc_shutdown_pid))
+                magpie_mod.shutdown_active_magpie_probes(grace_sec=0.2)
+                t_probe.join(timeout=2.0)
+                time.sleep(0.2)
+                self.assertFalse(
+                    engine.is_pid_alive(gc_shutdown_pid),
+                    "服务关闭调用 shutdown_active_magpie_probes 时必须一并收割 setsid 孙进程",
+                )
+
+                # 2. 中文 Locale (`LC_ALL=zh_CN.UTF-8`) + `COLUMNS=36` 免疫与无法解析行时的 Fail-Closed 自检
+                old_lc = os.environ.get("LC_ALL")
+                old_cols = os.environ.get("COLUMNS")
+                try:
+                    os.environ["LC_ALL"] = "zh_CN.UTF-8"
+                    os.environ["COLUMNS"] = "36"
+                    scan_res = magpie_mod.inspect_or_reap_claude_usage_probes()
+                    self.assertFalse(scan_res["scan_failed"], "中文 LC_ALL 与窄 COLUMNS 下 ps 扫描不得失明报错")
+                    orig_llp = engine.list_live_processes
+                    try:
+                        engine.list_live_processes = engine._DEFAULT_LIST_LIVE_PROCESSES
+                        ok_ps_zh, _ = engine.list_live_processes_checked("agy")
+                        self.assertTrue(ok_ps_zh, "中文 LC_ALL 下 list_live_processes_checked 必须正常解析系统进程表")
+                    finally:
+                        engine.list_live_processes = orig_llp
+                finally:
+                    if old_lc is None:
+                        os.environ.pop("LC_ALL", None)
+                    else:
+                        os.environ["LC_ALL"] = old_lc
+                    if old_cols is None:
+                        os.environ.pop("COLUMNS", None)
+                    else:
+                        os.environ["COLUMNS"] = old_cols
+
+                # 自检门禁：模拟未知系统输出非空但 0 行匹配正则 -> 必须返回 scan_failed=True（Fail-Closed）
+                orig_mp_run = magpie_mod.subprocess.run
+                try:
+                    magpie_mod.subprocess.run = lambda cmd, *a, **kw: subprocess.CompletedProcess(cmd, 0, stdout="GARBAGE UNPARSABLE PS LINE\n", stderr="")  # type: ignore[assignment]
+                    bad_scan = magpie_mod.inspect_or_reap_claude_usage_probes()
+                    self.assertTrue(bad_scan["scan_failed"], "ps 返回非空但 0 行可解析时必须触发 Fail-Closed")
+                finally:
+                    magpie_mod.subprocess.run = orig_mp_run  # type: ignore[assignment]
+
+                # 3. TCC 零系统调用不变量：对 ~/Desktop / ~/Documents / ~/Downloads 下的终端工作目录零 resolve() / is_dir() 系统调用
+                svc = server.AgyKeepStateService()
+                dl_dir_str = str(svc._resolve_downloads_dir())
+                self.assertNotIn("/Downloads", dl_dir_str, "自动更新缓存目录不得位于受 TCC 保护的 ~/Downloads")
+                self.assertIn("/Library/Caches/", dl_dir_str)
+
+                desktop_proj = str(Path.home() / "Desktop" / "tcc-canary-project")
+                orig_resolve = Path.resolve
+                orig_is_dir = Path.is_dir
+
+                def _guarded_resolve(self_p: Path, *a, **kw):
+                    s = str(self_p)
+                    if "/Desktop/" in s or s.endswith("/Desktop") or "/Documents/" in s or "/Downloads/" in s:
+                        raise AssertionError(f"检测到服务进程对受 TCC 保护路径调用了 Path.resolve(): {s}")
+                    return orig_resolve(self_p, *a, **kw)
+
+                def _guarded_is_dir(self_p: Path):
+                    s = str(self_p)
+                    if "/Desktop/" in s or s.endswith("/Desktop") or "/Documents/" in s or "/Downloads/" in s:
+                        raise AssertionError(f"检测到服务进程对受 TCC 保护路径调用了 Path.is_dir(): {s}")
+                    return orig_is_dir(self_p)
+
+                Path.resolve = _guarded_resolve  # type: ignore[method-assign]
+                Path.is_dir = _guarded_is_dir  # type: ignore[method-assign]
+                try:
+                    get_adapter("claude").fallback_cid_from_disk(cwd=desktop_proj)
+                    get_adapter("codex").fallback_cid_from_disk(cwd=desktop_proj)
+                    code_lt, res_lt = svc.launch_terminal({"cwd": desktop_proj, "app": "iGhostVT", "agent": "agy"})
+                    self.assertEqual(code_lt, 200)
+                    self.assertIn(shlex.quote(desktop_proj), res_lt.get("command", ""))
+                finally:
+                    Path.resolve = orig_resolve  # type: ignore[method-assign]
+                    Path.is_dir = orig_is_dir  # type: ignore[method-assign]
+
+                # 4. 服务关闭时自动回滚本进程持有的非 idle 切号状态 + 单实例文件锁保护
+                engine.write_switch_state("switching", 7, reason="switching_account", agent="agy")
+                svc.shutdown_background_tasks()
+                sw_after_shutdown = engine.read_switch_state("agy")
+                self.assertEqual(sw_after_shutdown.get("state"), "idle")
+                self.assertEqual(sw_after_shutdown.get("reason"), "ui_switch_rollback")
+                self.assertEqual(sw_after_shutdown.get("generation"), 8)
+
+                lock1 = server._try_acquire_ui_server_singleton_lock()
+                self.assertIsNotNone(lock1)
+                try:
+                    lock2 = server._try_acquire_ui_server_singleton_lock()
+                    self.assertIsNone(lock2, "第二个服务实例尝试获取 ui.server.lock 必须立即被单实例锁拒绝")
+                finally:
+                    lock1.close()
+
+                # 5. 在线更新信任锚加固（拒绝非本仓库 URL）+ upgrade_agy 超时捕获整组清理（返回 504 而非崩溃）
+                code_bad_host, _ = svc.download_app_update(
+                    {"download_url": "https://objects.githubusercontent.com/github-production-release-asset/evil.dmg"}
+                )
+                self.assertEqual(code_bad_host, 400)
+                code_bad_repo, _ = svc.download_app_update(
+                    {"download_url": "https://github.com/evil-org/Shellkeep/releases/download/v9.9.9/ShellKeep.dmg"}
+                )
+                self.assertEqual(code_bad_repo, 400)
+
+                upg_gc_file = tmp_path / "upg_gc.pid"
+                fake_agy_upg = tmp_path / "fake_agy_upg.sh"
+                fake_agy_upg.write_text(
+                    f"""#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "1.5.30"
+  exit 0
+fi
+/bin/sleep 60 &
+echo $! > {shlex.quote(str(upg_gc_file))}
+/bin/sleep 60
+""",
+                    encoding="utf-8",
+                )
+                os.chmod(fake_agy_upg, 0o755)
+                orig_eng_agy = engine.resolve_agy_binary
+                orig_pgrp_fn = magpie_mod._run_cmd_in_pgrp
+                orig_llp_upg = engine.list_live_processes
+                try:
+                    engine.list_live_processes = lambda agent="agy": []  # type: ignore[assignment]
+                    engine.resolve_agy_binary = lambda: str(fake_agy_upg)  # type: ignore[assignment]
+                    magpie_mod._run_cmd_in_pgrp = lambda cmd, **kw: orig_pgrp_fn(cmd, timeout=1.2)  # type: ignore[assignment]
+                    code_upg_to, res_upg_to = svc.upgrade_agy()
+                    self.assertEqual(code_upg_to, 504)
+                    self.assertIn("超时", res_upg_to.get("error", ""))
+                    time.sleep(0.2)
+                    upg_gc_pid = int(upg_gc_file.read_text(encoding="utf-8").strip())
+                    self.assertFalse(engine.is_pid_alive(upg_gc_pid), "agy update 超时后升级子/孙进程必须被整组清理")
+                finally:
+                    engine.list_live_processes = orig_llp_upg  # type: ignore[assignment]
+                    magpie_mod._run_cmd_in_pgrp = orig_pgrp_fn  # type: ignore[assignment]
+                    engine.resolve_agy_binary = orig_eng_agy  # type: ignore[assignment]
+            finally:
                 restore()
 
 

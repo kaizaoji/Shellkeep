@@ -19,16 +19,77 @@ import pty
 import re
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
 import termios
+import threading
 import time
 from typing import Any
 
 from .. import config as ui_config, engine
 from ..adapters import AGENT_ORDER, normalize_agent_id
 from .base import AccountProvider
+
+
+_ACTIVE_NATIVE_LOCK = threading.Lock()
+_ACTIVE_NATIVE_PROCS: set[subprocess.Popen[Any]] = set()
+
+
+def _terminate_native_pgrp_safely(proc: subprocess.Popen[Any], grace_sec: float = 1.5) -> None:
+    """整组安全终止 start_new_session=True 的 Native 探测子进程组（SIGTERM -> 等待 -> 整组 SIGKILL -> wait + 关管道）。"""
+    pgid: int | None = None
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = proc.pid
+    if pgid and pgid > 1:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    # 在补发整组 SIGKILL 前不调用 proc.poll()/wait() 回收组长僵尸态，用未回收的组长在内核中钉住 PGID 防止被新进程复用
+    if proc.returncode is None:
+        time.sleep(min(max(0.1, grace_sec), 0.35))
+        if pgid and pgid > 1:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.5)
+    except Exception:
+        pass
+    for pipe_obj in (proc.stdout, proc.stderr, proc.stdin):
+        if pipe_obj is not None:
+            try:
+                pipe_obj.close()
+            except Exception:
+                pass
+
+
+def shutdown_active_native_probes(grace_sec: float = 0.25) -> int:
+    """服务退出时终止所有仍在运行的 Native 探测进程组。"""
+    with _ACTIVE_NATIVE_LOCK:
+        procs = list(_ACTIVE_NATIVE_PROCS)
+        _ACTIVE_NATIVE_PROCS.clear()
+    for p in procs:
+        _terminate_native_pgrp_safely(p, grace_sec=grace_sec)
+    return len(procs)
 
 
 AGY_KEYCHAIN_SERVICE = "gemini"
@@ -267,26 +328,46 @@ def detect_live_agy_email(timeout_sec: float = 4.0, home_dir: Path | None = None
                 if em:
                     return em
 
+    p_stat: subprocess.Popen[str] | None = None
     try:
         agy_bin = engine.resolve_agy_binary()
         env = _isolated_agy_env(home_dir) if home_dir is not None else None
         safe_cwd = str(home_dir) if home_dir is not None else tempfile.gettempdir()
-        proc = subprocess.run(
+        p_stat = subprocess.Popen(
             [agy_bin, "login", "--status"],
-            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_sec,
             env=env,
             cwd=safe_cwd,
-            stdin=subprocess.DEVNULL,
-            check=False,
+            start_new_session=True,
+            close_fds=True,
         )
-        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        with _ACTIVE_NATIVE_LOCK:
+            _ACTIVE_NATIVE_PROCS.add(p_stat)
+        try:
+            out_s, err_s = p_stat.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            _terminate_native_pgrp_safely(p_stat, grace_sec=0.4)
+            return ""
+        out = (out_s or "") + "\n" + (err_s or "")
         m = re.search(r"Signed in as\s+([^\s()]+@[^\s()]+)", out, re.I)
         if m:
             return m.group(1).strip().rstrip(".")
     except Exception:
-        pass
+        if p_stat is not None:
+            _terminate_native_pgrp_safely(p_stat, grace_sec=0.3)
+    finally:
+        if p_stat is not None:
+            with _ACTIVE_NATIVE_LOCK:
+                _ACTIVE_NATIVE_PROCS.discard(p_stat)
+            for pipe_obj in (p_stat.stdout, p_stat.stderr):
+                if pipe_obj is not None:
+                    try:
+                        pipe_obj.close()
+                    except Exception:
+                        pass
     return ""
 
 
@@ -304,6 +385,9 @@ def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None
         else:
             env = os.environ.copy()
             env["TERM"] = "xterm-256color"
+            env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+            env.pop("PWD", None)
+            env.pop("OLDPWD", None)
         proc = subprocess.Popen(
             [agy_bin],
             stdin=slave_fd,
@@ -319,12 +403,14 @@ def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None
         os.close(master_fd)
         return ""
     os.close(slave_fd)
+    with _ACTIVE_NATIVE_LOCK:
+        _ACTIVE_NATIVE_PROCS.add(proc)
 
     buf = b""
     detected = ""
-    t0 = time.time()
+    t0 = time.monotonic()
     try:
-        while time.time() - t0 < timeout_sec:
+        while time.monotonic() - t0 < timeout_sec:
             if proc.poll() is not None:
                 break
             rlist, _, _ = select.select([master_fd], [], [], 0.25)
@@ -350,22 +436,9 @@ def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None
                     detected = "Google AI Free"
                 break
     finally:
-        try:
-            if proc.poll() is None:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                except OSError:
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    except OSError:
-                        pass
-                    proc.kill()
-        except Exception:
-            pass
+        with _ACTIVE_NATIVE_LOCK:
+            _ACTIVE_NATIVE_PROCS.discard(proc)
+        _terminate_native_pgrp_safely(proc, grace_sec=1.5)
         try:
             os.close(master_fd)
         except OSError:
@@ -414,12 +487,25 @@ def _slot_keychain_service(user: str, agent: str = "agy") -> str:
 
 
 def _read_keychain_secret(service: str, account: str = "") -> tuple[bool, str]:
-    """通过 macOS 原生 security CLI 读取 Keychain 项（仅存于内存，不写盘不打印）。"""
+    """通过 macOS 原生 security CLI 读取 Keychain 项（捕获并脱敏所有子进程异常，不暴露任何参数）。"""
     cmd = ["security", "find-generic-password", "-s", service]
     if account:
         cmd.extend(["-a", account])
     cmd.append("-w")
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            cwd=tempfile.gettempdir(),
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "读取 macOS Keychain 超时（5 秒）"
+    except Exception:
+        return False, "调用 macOS Keychain 异常"
     if proc.returncode != 0:
         return False, (proc.stderr or "未找到 Keychain 条目").strip()
     return True, proc.stdout.rstrip("\r\n")
@@ -544,16 +630,22 @@ def _write_live_credential(agent: str, secret_value: str) -> tuple[bool, str]:
                         u_oauth_path.unlink()
                     except OSError:
                         pass
-                _atomic_write_secret_file(home_u_flag, "")
-                # 若原 bundle 同时携带了经典槽位则同步还原，否则清空旧经典槽位防串号
+                flag_ok, flag_err = _atomic_write_secret_file(home_u_flag, "")
+                if not flag_ok:
+                    return False, flag_err
+                # 若原 bundle 同时携带了经典槽位则同步还原并校验返回值，否则清空旧经典槽位防串号
                 c_oauth = str(parsed.get("oauth_file") or "")
                 c_kc = str(parsed.get("keychain") or "")
                 if c_kc:
-                    _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, c_kc)
+                    ck_ok, ck_err = _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, c_kc)
+                    if not ck_ok:
+                        return False, ck_err
                 else:
                     _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
                 if c_oauth:
-                    _atomic_write_secret_file(AGY_OAUTH_TOKEN_FILE, c_oauth)
+                    cf_ok, cf_err = _atomic_write_secret_file(AGY_OAUTH_TOKEN_FILE, c_oauth)
+                    if not cf_ok:
+                        return False, cf_err
                 elif AGY_OAUTH_TOKEN_FILE.exists():
                     try:
                         AGY_OAUTH_TOKEN_FILE.unlink()
@@ -612,27 +704,42 @@ def _write_live_credential(agent: str, secret_value: str) -> tuple[bool, str]:
 
 
 def _write_keychain_secret(service: str, account: str, secret_value: str) -> tuple[bool, str]:
-    """通过 macOS 原生 security CLI 写入/更新 Keychain 项（stdin/参数安全处理）。"""
-    proc = subprocess.run(
-        ["security", "add-generic-password", "-U", "-s", service, "-a", account, "-w", secret_value],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
+    """通过 macOS 原生 security CLI 写入/更新 Keychain 项。
+    安全红线：必须在函数边界内吞掉 TimeoutExpired / SubprocessError 的原始异常对象（其 self.cmd 含 secret_value），
+    仅返回脱敏错误描述，绝不让凭据通过异常传播进运行日志或 HTTP 响应！
+    """
+    try:
+        proc = subprocess.run(
+            ["security", "add-generic-password", "-U", "-s", service, "-a", account, "-w", secret_value],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            cwd=tempfile.gettempdir(),
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "写入 macOS Keychain 超时（5 秒，请检查钥匙串是否处于锁定弹窗状态）"
+    except Exception:
+        return False, "调用 macOS Keychain 写入接口失败"
     if proc.returncode != 0:
         return False, (proc.stderr or "写入 Keychain 失败").strip()
     return True, "ok"
 
 
 def _delete_keychain_secret(service: str, account: str) -> None:
-    subprocess.run(
-        ["security", "delete-generic-password", "-s", service, "-a", account],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
+    try:
+        subprocess.run(
+            ["security", "delete-generic-password", "-s", service, "-a", account],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            cwd=tempfile.gettempdir(),
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except Exception:
+        pass
 
 
 class NativeProvider(AccountProvider):
@@ -653,16 +760,43 @@ class NativeProvider(AccountProvider):
         return False
 
     _RECENT_USAGE_AT: float = 0.0
+    _RECENT_USAGE_IDENTITY: str = ""
     _RECENT_USAGE_RESULT: tuple[list[dict[str, Any]], str] = ([], "")
+
+    @classmethod
+    def invalidate_recent_usage_cache(cls) -> None:
+        cls._RECENT_USAGE_AT = 0.0
+        cls._RECENT_USAGE_IDENTITY = ""
+        cls._RECENT_USAGE_RESULT = ([], "")
+
+    @staticmethod
+    def _current_live_agy_identity() -> str:
+        ok_live, live_sec = _read_live_credential("agy")
+        if not ok_live or not live_sec:
+            return ""
+        return _agy_credential_fingerprint(live_sec)
 
     def __init__(self) -> None:
         pass
 
     def _query_current_usage(
-        self, allow_recent: bool = False, home_dir: Path | None = None
+        self,
+        allow_recent: bool = False,
+        home_dir: Path | None = None,
+        timeout_sec: float | None = None,
     ) -> tuple[list[dict[str, Any]], str]:
-        if home_dir is None and allow_recent and (time.time() - NativeProvider._RECENT_USAGE_AT) < 3.0:
-            return NativeProvider._RECENT_USAGE_RESULT
+        cur_ident = ""
+        if home_dir is None:
+            cur_ident = self._current_live_agy_identity()
+            if (
+                allow_recent
+                and NativeProvider._RECENT_USAGE_AT > 0
+                and (time.monotonic() - NativeProvider._RECENT_USAGE_AT) < 3.0
+                and cur_ident
+                and cur_ident == NativeProvider._RECENT_USAGE_IDENTITY
+            ):
+                return NativeProvider._RECENT_USAGE_RESULT
+        p: subprocess.Popen[str] | None = None
         try:
             agy_bin = engine.resolve_agy_binary()
             env = _isolated_agy_env(home_dir) if home_dir is not None else None
@@ -678,26 +812,38 @@ class NativeProvider(AccountProvider):
                 start_new_session=True,
                 close_fds=True,
             )
+            with _ACTIVE_NATIVE_LOCK:
+                _ACTIVE_NATIVE_PROCS.add(p)
+            eff_timeout = timeout_sec if timeout_sec is not None else (12 if home_dir is not None else 8)
             try:
-                out_s, err_s = p.communicate(timeout=12 if home_dir is not None else 8)
+                out_s, err_s = p.communicate(timeout=eff_timeout)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-                except OSError:
-                    p.kill()
-                try:
-                    p.wait(timeout=0.5)
-                except Exception:
-                    pass
+                _terminate_native_pgrp_safely(p, grace_sec=0.4)
                 return [], "读取 agy usage 超时，可稍后点击刷新重试。"
             raw = (out_s or err_s or "").strip()
             res = (parse_agy_usage_output(raw), raw)
-            if home_dir is None and res[0]:
-                NativeProvider._RECENT_USAGE_AT = time.time()
-                NativeProvider._RECENT_USAGE_RESULT = res
+            if home_dir is None and res[0] and cur_ident:
+                # 写缓存前二次确认期间账号未发生切换
+                after_ident = self._current_live_agy_identity()
+                if after_ident == cur_ident:
+                    NativeProvider._RECENT_USAGE_AT = time.monotonic()
+                    NativeProvider._RECENT_USAGE_IDENTITY = cur_ident
+                    NativeProvider._RECENT_USAGE_RESULT = res
             return res
         except Exception as exc:
+            if p is not None:
+                _terminate_native_pgrp_safely(p, grace_sec=0.3)
             return [], f"无法读取 agy usage：{exc}"
+        finally:
+            if p is not None:
+                with _ACTIVE_NATIVE_LOCK:
+                    _ACTIVE_NATIVE_PROCS.discard(p)
+                for pipe_obj in (p.stdout, p.stderr, p.stdin):
+                    if pipe_obj is not None:
+                        try:
+                            pipe_obj.close()
+                        except Exception:
+                            pass
 
     def _query_slot_usage_isolated(self, slot_user: str) -> tuple[list[dict[str, Any]], str]:
         """在 0700 临时隔离 HOME 中执行官方 `agy usage` 查询指定本地槽位额度，无需切号且零触碰本机活跃 Keychain。"""
@@ -715,9 +861,13 @@ class NativeProvider(AccountProvider):
             cli_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             tok_name = "antigravity-oauth-token-unified" if is_unified else "antigravity-oauth-token"
             tok_path = cli_dir / tok_name
-            _atomic_write_secret_file(tok_path, oauth_json)
+            w_ok, w_err = _atomic_write_secret_file(tok_path, oauth_json)
+            if not w_ok:
+                return [], f"准备隔离查额凭据失败：{w_err}"
             if is_unified:
-                _atomic_write_secret_file(tmp_home / ".gemini" / "antigravity-unified-session", "")
+                uf_ok, uf_err = _atomic_write_secret_file(tmp_home / ".gemini" / "antigravity-unified-session", "")
+                if not uf_ok:
+                    return [], f"准备 Unified 查额标记失败：{uf_err}"
             windows, raw = self._query_current_usage(allow_recent=False, home_dir=tmp_home)
             # 若官方 agy usage 自动续期了 access_token，同步回写至该槽位 Keychain
             if windows and tok_path.is_file():
@@ -825,12 +975,22 @@ class NativeProvider(AccountProvider):
             ]
 
         active_map = cfg.get("standalone_active_users") or {}
-        active_user = str(
-            (active_map.get(ag) if isinstance(active_map, dict) else "")
-            or (cfg.get("standalone_active_user") if ag == "agy" else "")
-            or slots[0].get("user")
-            or ""
+        has_explicit_key = isinstance(active_map, dict) and ag in active_map
+        active_user = (
+            str(active_map.get(ag) or "")
+            if has_explicit_key
+            else str(
+                (cfg.get("standalone_active_user") if ag == "agy" else "")
+                or slots[0].get("user")
+                or ""
+            )
         )
+        if not active_user and ag == "agy":
+            live_fp = self._current_live_agy_identity()
+            if live_fp:
+                matched_slot = next((s for s in slots if s.get("cred_fingerprint") and s.get("cred_fingerprint") == live_fp), None)
+                if matched_slot:
+                    active_user = str(matched_slot.get("user") or "")
         active_low = active_user.strip().lower()
         result: list[dict[str, Any]] = []
         should_persist = False
@@ -941,16 +1101,15 @@ class NativeProvider(AccountProvider):
                         {},
                     )
             w_ok, w_err = _write_keychain_secret(_slot_keychain_service(email, ag), email, raw_api_key)
-            if w_ok:
-                has_kc = True
-                # 仅对原生 API Key 平台（kimi/deepseek）初始化激活位；绝不用裸 API Key 覆盖 OAuth 平台的 ~/.codex/auth.json 或 Keychain！
-                if ag in ("kimi", "deepseek") and not any(
-                    normalize_agent_id(s.get("cli_agent") or "agy") == ag
-                    for s in (cfg_check.get("standalone_slots") or [])
-                ):
-                    _write_live_credential(ag, raw_api_key)
-            else:
-                kc_note = f"（Keychain 槽位写入未完成：{w_err}）"
+            if not w_ok:
+                return False, f"写入本机 macOS Keychain 槽位失败：{w_err}", {}
+            has_kc = True
+            # 仅对原生 API Key 平台（kimi/deepseek）初始化激活位；绝不用裸 API Key 覆盖 OAuth 平台的 ~/.codex/auth.json 或 Keychain！
+            if ag in ("kimi", "deepseek") and not any(
+                normalize_agent_id(s.get("cli_agent") or "agy") == ag
+                for s in (cfg_check.get("standalone_slots") or [])
+            ):
+                _write_live_credential(ag, raw_api_key)
         elif capture_keychain:
             if ag == "agy":
                 real_email = detect_live_agy_email(home_dir=isolated_home)
@@ -991,10 +1150,9 @@ class NativeProvider(AccountProvider):
                             {},
                         )
                 w_ok, w_err = _write_keychain_secret(_slot_keychain_service(email, ag), email, secret_val)
-                if w_ok:
-                    has_kc = True
-                else:
-                    kc_note = f"（Keychain 槽位写入未完成：{w_err}）"
+                if not w_ok:
+                    return False, f"写入本机 macOS Keychain 槽位失败：{w_err}", {}
+                has_kc = True
             else:
                 return (
                     False,
@@ -1035,14 +1193,18 @@ class NativeProvider(AccountProvider):
             and ag in ("agy", "codex", "claude", "copilot")
         )
         activate_first_isolated = False
+        has_live_now = False
         if isolated_home is not None and ag == "agy" and not use_magpie_mode and captured_secret:
             has_live_now, _ = _read_live_credential("agy")
             existing_ag_slots = [
                 s for s in (cfg_before.get("standalone_slots") or []) if normalize_agent_id(s.get("cli_agent") or "agy") == "agy"
             ]
             if not has_live_now and not existing_ag_slots:
-                _write_live_credential("agy", captured_secret)
+                act_ok, act_err = _write_live_credential("agy", captured_secret)
+                if not act_ok:
+                    return False, f"激活首个本地 AGY 账号失败：{act_err}", {}
                 activate_first_isolated = True
+                self.invalidate_recent_usage_cache()
 
         slot_obj_box: list[dict[str, Any]] = []
 
@@ -1082,10 +1244,14 @@ class NativeProvider(AccountProvider):
             if not use_magpie_mode and not has_stashed_original:
                 active_users = cfg.setdefault("standalone_active_users", {})
                 if isolated_home is not None:
-                    if activate_first_isolated or not active_users.get(ag):
+                    # 若本机已有其他登录账号（has_live_now=True 且未激活新槽位），即使之前未登记过任何槽位，
+                    # 也必须将 standalone_active_users[ag] 显式置为空串（未绑定槽位），绝不能把未切入的备用号误标为 active！
+                    if activate_first_isolated:
                         active_users[ag] = email
-                    if ag == "agy" and (activate_first_isolated or not cfg.get("standalone_active_user")):
-                        cfg["standalone_active_user"] = email
+                        if ag == "agy":
+                            cfg["standalone_active_user"] = email
+                    elif ag not in active_users:
+                        active_users[ag] = ""
                 else:
                     if (capture_keychain and not raw_api_key) or not active_users.get(ag):
                         active_users[ag] = email
@@ -1104,9 +1270,15 @@ class NativeProvider(AccountProvider):
         ui_config.update_ui_config_atomic(_commit)
 
         if has_stashed_original and stashed_secret:
-            r_ok, _ = _write_live_credential(ag, stashed_secret)
-            if r_ok:
-                _delete_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
+            r_ok, r_err = _write_live_credential(ag, stashed_secret)
+            if not r_ok:
+                return (
+                    False,
+                    f"新槽位 {email} 已写入，但还原原 {ag.upper()} 登录态失败（{r_err}），原凭据仍安全保留在暂存区，请点击取消/重试恢复。",
+                    slot_obj_box[0] if slot_obj_box else {},
+                )
+            _delete_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
+        self.invalidate_recent_usage_cache()
         tier_note = f" · 实测套餐：{detected_tier}" if detected_tier else ""
         return (
             True,
@@ -1145,6 +1317,7 @@ class NativeProvider(AccountProvider):
                     CODEX_AUTH_FILE.unlink()
             except OSError:
                 pass
+        self.invalidate_recent_usage_cache()
         return True, f"已安全暂存原 {ag.upper()} 账号并准备拉起官方浏览器登录新账号。"
 
     def cancel_add_new_account(self, agent: str = "agy") -> tuple[bool, str]:
@@ -1157,7 +1330,9 @@ class NativeProvider(AccountProvider):
             if not w_ok:
                 return False, f"还原原 {ag.upper()} 账号凭据失败：{w_err}"
             _delete_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
+            self.invalidate_recent_usage_cache()
             return True, f"已取消添加，并无损还原原 {ag.upper()} 账号登录态。"
+        self.invalidate_recent_usage_cache()
         return True, "已取消添加。"
 
     def delete_slot(self, user: str, agent: str = "agy") -> tuple[bool, str]:
@@ -1165,6 +1340,7 @@ class NativeProvider(AccountProvider):
         email = user.strip()
         email_low = email.lower()
         canonical_box = [email]
+        live_fp = self._current_live_agy_identity() if ag == "agy" else ""
 
         def _del(cfg: dict[str, Any]) -> None:
             kept: list[dict[str, Any]] = []
@@ -1178,17 +1354,23 @@ class NativeProvider(AccountProvider):
                 kept.append(s)
             cfg["standalone_slots"] = kept
             same_ag = [s for s in kept if normalize_agent_id(s.get("cli_agent") or "agy") == ag]
-            next_active = str(same_ag[0].get("user") or "") if same_ag else ""
+            # 删除当前激活槽位时，由于并未切换底层官方登录凭据，仅当剩余槽位指纹确实匹配当前真实登录态时才标为激活，否则置空（防虚假激活与额度串写）
+            matched_live_user = ""
+            if live_fp:
+                hit = next((s for s in same_ag if s.get("cred_fingerprint") and s.get("cred_fingerprint") == live_fp), None)
+                if hit:
+                    matched_live_user = str(hit.get("user") or "")
             active_users = cfg.setdefault("standalone_active_users", {})
             if str(active_users.get(ag) or "").strip().lower() == email_low:
-                active_users[ag] = next_active
+                active_users[ag] = matched_live_user
             if ag == "agy" and str(cfg.get("standalone_active_user") or "").strip().lower() == email_low:
-                cfg["standalone_active_user"] = next_active
+                cfg["standalone_active_user"] = matched_live_user
 
         ui_config.update_ui_config_atomic(_del)
         _delete_keychain_secret(_slot_keychain_service(canonical_box[0], ag), canonical_box[0])
         if canonical_box[0] != email:
             _delete_keychain_secret(_slot_keychain_service(email, ag), email)
+        self.invalidate_recent_usage_cache()
         return True, f"已移除 {ag.upper()} 独立账号槽位 {canonical_box[0]}"
 
     def switch_account(self, target: str, agent: str = "agy") -> tuple[bool, str]:
@@ -1212,9 +1394,12 @@ class NativeProvider(AccountProvider):
                 False,
                 f"槽位 {slot_user} 未保存本机 Keychain 凭据，请先用该账号登录官方 {ag.upper()} 后点击「录入当前已登录号」。",
             )
+        # 切号前后强制清空 3 秒实时额度缓存，杜绝前一个账号的额度在切号后被误写入新账号
+        self.invalidate_recent_usage_cache()
         w_ok, w_err = _write_live_credential(ag, secret_val)
         if not w_ok:
             return False, f"写入 {ag.upper()} 官方登录槽位失败：{w_err}"
+        self.invalidate_recent_usage_cache()
 
         def _mark_active(c: dict[str, Any]) -> None:
             c.setdefault("standalone_active_users", {})[ag] = slot_user

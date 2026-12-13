@@ -36,6 +36,23 @@ BIN_DIR = Path(
     or str(HOME / ".local/bin")
 )
 
+
+def pin_paths_to_absolute() -> None:
+    """在服务执行 os.chdir() 切入安全临时目录前，将所有状态路径与环境变量指定的二进制路径固定为绝对路径。"""
+    global STATE_ROOT, INSTANCES_DIR, SWITCH_STATE_FILE, SNAPSHOT_FILE, BIN_DIR
+    STATE_ROOT = STATE_ROOT.expanduser().resolve()
+    INSTANCES_DIR = INSTANCES_DIR.expanduser().resolve()
+    SWITCH_STATE_FILE = SWITCH_STATE_FILE.expanduser().resolve()
+    SNAPSHOT_FILE = SNAPSHOT_FILE.expanduser().resolve()
+    BIN_DIR = BIN_DIR.expanduser().resolve()
+    for env_key in ("AGY_REAL_BIN", "AGY_BIN", "CODEX_BIN", "CLAUDE_BIN", "MAGPIE_BIN", "AGY_KEEP_STATE_DIR", "AGY_SWITCH_STATE_DIR"):
+        raw_val = os.environ.get(env_key)
+        if raw_val:
+            try:
+                os.environ[env_key] = str(Path(raw_val).expanduser().resolve())
+            except OSError:
+                pass
+
 PRESENCE_LOCK_RE = re.compile(
     r"presence/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.lock$"
 )
@@ -102,8 +119,10 @@ def is_pid_alive(pid: int) -> bool:
 
 def resolve_agy_binary() -> str:
     env_bin = os.environ.get("AGY_REAL_BIN")
-    if env_bin and Path(env_bin).is_file():
-        return env_bin
+    if env_bin:
+        p = Path(env_bin).expanduser()
+        if p.is_file():
+            return str(p.resolve())
 
     candidates = [
         HOME / ".local/bin/agy",
@@ -115,7 +134,7 @@ def resolve_agy_binary() -> str:
 
     for candidate in candidates:
         if candidate.exists():
-            return str(candidate)
+            return str(candidate.resolve())
     raise FileNotFoundError("未找到可用的 agy 可执行文件，请确认 ~/.local/bin/agy 存在或设置 AGY_REAL_BIN。")
 
 
@@ -326,27 +345,49 @@ def format_resume_command(argv: list[str], agent: str = "agy") -> str:
     return get_adapter(agent).format_resume_command(argv)
 
 
-def list_live_processes(agent: str | None = "agy") -> list[dict[str, Any]]:
-    """扫描当前活跃的 CLI 进程（含 ppid，自动过滤僵尸进程 Z）；agent=None 时一次 ps 扫描全部三端。"""
+def _clean_ps_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("COLUMNS", None)
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    return env
+
+
+def list_live_processes_checked(agent: str | None = "agy") -> tuple[bool, list[dict[str, Any]]]:
+    """扫描当前活跃的 CLI 进程并返回 `(scan_ok, processes)` 三态语义，避免 ps 超时被切号/升级误判为 0 活跃进程。"""
+    if list_live_processes is not _DEFAULT_LIST_LIVE_PROCESSES:
+        try:
+            return True, list_live_processes(agent=agent)
+        except TypeError:
+            return True, list_live_processes()  # type: ignore[call-arg]
+        except (OSError, subprocess.SubprocessError, RuntimeError):
+            return False, []
     try:
         proc = subprocess.run(
-            ["ps", "-axo", "pid=,ppid=,stat=,tty=,comm=,args="],
+            ["ps", "-ww", "-axo", "pid=,ppid=,stat=,tty=,comm=,args="],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            env=_clean_ps_env(),
+            stdin=subprocess.DEVNULL,
             check=False,
         )
+        if proc.returncode != 0 and not (proc.stdout or "").strip():
+            return False, []
     except (OSError, subprocess.SubprocessError):
-        return []
+        return False, []
 
     target_adapters = list_adapters() if agent is None else [get_adapter(agent)]
     found: list[dict[str, Any]] = []
+    non_empty_lines = 0
+    parsed_rows = 0
     for line in proc.stdout.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
+        non_empty_lines += 1
         parts = stripped.split(None, 5)
         if len(parts) < 6:
             continue
@@ -355,6 +396,7 @@ def list_live_processes(agent: str | None = "agy") -> list[dict[str, Any]]:
             ppid = int(parts[1])
         except ValueError:
             continue
+        parsed_rows += 1
         stat, tty, comm, args = parts[2], parts[3], parts[4], parts[5]
         # 跳过僵尸进程 Z 与无终端（tty 为 ?? / ?）的后台探针/无头子进程，不误拦交互式切号
         if stat.startswith("Z") or tty in ("??", "?"):
@@ -363,7 +405,18 @@ def list_live_processes(agent: str | None = "agy") -> list[dict[str, Any]]:
             if adapter.matches_process(comm, args):
                 found.append({"pid": pid, "ppid": ppid, "tty": tty, "comm": comm, "args": args, "agent": adapter.agent_id})
                 break
+    if non_empty_lines > 0 and parsed_rows == 0:
+        return False, []
+    return True, found
+
+
+def list_live_processes(agent: str | None = "agy") -> list[dict[str, Any]]:
+    """扫描当前活跃的 CLI 进程（含 ppid，自动过滤僵尸进程 Z）；agent=None 时一次 ps 扫描全部三端。"""
+    _, found = list_live_processes_checked(agent=agent)
     return found
+
+
+_DEFAULT_LIST_LIVE_PROCESSES = list_live_processes
 
 
 def list_live_agy_processes() -> list[dict[str, Any]]:
@@ -549,10 +602,12 @@ def get_unmanaged_processes(
     if managed_tree_pids:
         try:
             ps_tree = subprocess.run(
-                ["ps", "-axo", "pid=,ppid="],
+                ["ps", "-ww", "-axo", "pid=,ppid="],
                 capture_output=True,
                 text=True,
                 timeout=3,
+                env=_clean_ps_env(),
+                stdin=subprocess.DEVNULL,
                 check=False,
             )
             for ln in ps_tree.stdout.splitlines():
@@ -726,6 +781,8 @@ def pause_single_instance(wrap_pid: int, timeout: float = 12.0) -> dict[str, Any
     while time.time() < deadline:
         data = read_json(inst_file)
         if data.get("state") == "paused":
+            return data
+        if data.get("state") == "stop_failed":
             return data
         time.sleep(0.15)
     return read_json(inst_file)
@@ -1001,6 +1058,27 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                 if resume_signaled:
                     break
                 if cur_state == "idle" and cur_gen > paused_gen:
+                    break
+                # 控制端租约自愈：若发起暂停的控制端进程意外崩溃/被杀且状态超期停留在非 idle，自行回滚恢复，绝不无限挂起用户终端
+                ctrl_pid = int(cur_sw.get("controller_pid") or 0)
+                updated_at = float(cur_sw.get("updated_at") or 0.0)
+                if (
+                    cur_state != "idle"
+                    and ctrl_pid > 1
+                    and not is_pid_alive(ctrl_pid)
+                    and updated_at > 0
+                    and (time.time() - updated_at) > 5.0
+                ):
+                    write_switch_state(
+                        "idle",
+                        max(cur_gen, paused_gen) + 1,
+                        reason="ui_switch_rollback",
+                        agent=adapter.agent_id,
+                    )
+                    sys.stderr.write(
+                        f"\n[{project_name} · {adapter.short_label}] 检测到切号控制端已退出（PID {ctrl_pid}），正在自动原位恢复当前会话...\n"
+                    )
+                    sys.stderr.flush()
                     break
                 time.sleep(0.2)
 
