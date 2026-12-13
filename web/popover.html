@@ -82,9 +82,9 @@
   html[data-theme="dark"] .seg-btn.active { border-color: rgba(255, 255, 255, 0.96); color: #1d4ed8; }
   .ico { width: 15px; height: 15px; flex-shrink: 0; shape-rendering: geometricPrecision; }
   .ico-xs { width: 13px; height: 13px; flex-shrink: 0; shape-rendering: geometricPrecision; }
-  .cli-bar { display: grid; grid-template-columns: 1.12fr 0.84fr 1.04fr; gap: 4px; padding: 3px; border-radius: 11px; background: var(--seg-bg); border: 1px solid rgba(0, 0, 0, 0.06); flex-shrink: 0; }
-  .cli-pill { appearance: none; border: none; background: transparent; color: var(--text-2); font-family: inherit; font-size: 11px; font-weight: 700; padding: 5px 4px; border-radius: 8px; cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; transition: all .14s; white-space: nowrap; }
-  .cli-pill-row { display: inline-flex; align-items: center; gap: 4px; line-height: 1.15; }
+  .cli-bar { display: grid; grid-template-columns: 1.15fr 0.85fr 0.95fr 0.95fr; gap: 4px; padding: 3px; border-radius: 11px; background: var(--seg-bg); border: 1px solid rgba(0, 0, 0, 0.06); flex-shrink: 0; }
+  .cli-pill { appearance: none; border: none; background: transparent; color: var(--text-2); font-family: inherit; font-size: 10.5px; font-weight: 700; padding: 5px 3px; border-radius: 8px; cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; transition: all .14s; white-space: nowrap; }
+  .cli-pill-row { display: inline-flex; align-items: center; gap: 3.5px; line-height: 1.15; }
   .cli-brand-logo { width: 13px; height: 13px; flex-shrink: 0; stroke: none !important; shape-rendering: geometricPrecision; }
   .cli-pill.active { background: var(--seg-active); color: var(--blue-deep); box-shadow: 0 2px 5px rgba(30,58,138,.12); }
   .cli-pill .pct { font-size: 9.5px; font-weight: 700; opacity: .88; font-variant-numeric: tabular-nums; }
@@ -92,6 +92,7 @@
   .cli-tag.agy { background: rgba(63,110,232,.13); color: #1d4ed8; }
   .cli-tag.codex { background: rgba(16,185,129,.15); color: #047857; }
   .cli-tag.claude { background: rgba(245,158,11,.17); color: #b45309; }
+  .cli-tag.copilot { background: rgba(15,23,42,.11); color: #1e293b; }
   @media (max-resolution: 1.49dppx), (-webkit-max-device-pixel-ratio: 1.49) {
     :root { --text-2: #334155; --muted: #4b5568; }
     html[data-theme="dark"] { --text-2: #1e3a66; --muted: #3b5988; }
@@ -318,8 +319,12 @@
       <span class="pct" data-cli-pct="codex">-</span>
     </button>
     <button type="button" class="cli-pill" data-cli="claude">
-      <span class="cli-pill-row"><svg class="cli-brand-logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="#D97757" d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.522.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg><span>Claude Code</span></span>
+      <span class="cli-pill-row"><svg class="cli-brand-logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="#D97757" d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.522.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg><span>Claude</span></span>
       <span class="pct" data-cli-pct="claude">-</span>
+    </button>
+    <button type="button" class="cli-pill" data-cli="copilot">
+      <span class="cli-pill-row"><svg class="cli-brand-logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg><span>Copilot</span></span>
+      <span class="pct" data-cli-pct="copilot">-</span>
     </button>
   </div>
 
@@ -410,8 +415,15 @@
   function freshNoteHtml(acc) {
     const readAt = acc.quota_read_at || '';
     const ago = fmtAgo(readAt);
+    const readErr = String(acc.read_error || acc.readError || '').trim();
     if (acc.sign_in_expired) {
+      if (acc.source === 'native') {
+        return `<div class="fresh-note expired">该本地账号登录凭据已过期${ago ? `（额度更新于 ${esc(ago)}）` : ''}，请打开桌面主窗口重新授权或更新凭据。</div>`;
+      }
       return `<div class="fresh-note expired">Magpie 提示这个账号的登录已过期${ago ? `（额度更新于 ${esc(ago)}）` : ''}，建议在终端运行 ${esc(acc.relogin_command || 'magpie 重新登录')} 用这个账号重新登录。</div>`;
+    }
+    if (readErr) {
+      return `<div class="fresh-note expired">额度读取异常：${esc(readErr)}</div>`;
     }
     const t = new Date(readAt).getTime();
     if (readAt && !isNaN(t) && Date.now() - t > 2 * 3600 * 1000) {
@@ -536,7 +548,13 @@
     const ag = (acc && acc.cli_agent) || activeAgent || 'agy';
     (acc.windows || []).forEach(w => {
       const low = String(w.name || '').toLowerCase();
-      const k = w.pool || (low.includes('gemini') ? 'Gemini' : (low.includes('gpt') ? 'Claude & GPT' : (ag === 'codex' ? 'Codex 配额' : (ag === 'claude' ? 'Claude 配额' : '配额窗口'))));
+      const k = w.pool || (
+        low.includes('gemini') ? 'Gemini'
+        : ((low.includes('claude') || low.includes('gpt')) ? 'Claude & GPT'
+        : (ag === 'codex' ? 'Codex 配额'
+        : (ag === 'claude' ? 'Claude 配额'
+        : (ag === 'copilot' ? 'GitHub Copilot' : '配额窗口'))))
+      );
       if (!map.has(k)) map.set(k, []);
       map.get(k).push(w);
     });
@@ -552,7 +570,9 @@
     const sp = s => (/7\s*d/i.test(s) ? '7d' : (/5\s*h/i.test(s) ? '5h' : s));
     if (parts.length >= 2) {
       const a = sp(parts[0]), b = sp(parts[1]);
-      return (a === '7d' || a === '5h') ? `${a}·${b}` : b;
+      if (a === '7d' || a === '5h') return `${a}·${b}`;
+      if (/^monthly$/i.test(b) && !/^copilot$/i.test(a)) return a;
+      return b;
     }
     return sp(name) || '窗口';
   }
@@ -583,7 +603,7 @@
     const agentsMap = d.agents || {};
     const curWildList = (d.unmanaged || []).filter(u => (u.agent || 'agy') === activeAgent);
     if (curWildList.length > 0) {
-      const agNm = activeAgent === 'codex' ? 'Codex' : (activeAgent === 'claude' ? 'Claude Code' : 'Antigravity');
+      const agNm = activeAgent === 'codex' ? 'Codex' : (activeAgent === 'claude' ? 'Claude Code' : (activeAgent === 'copilot' ? 'GitHub Copilot' : 'Antigravity'));
       wildEl.innerHTML = `<span>当前 ${agNm} 有 ${curWildList.length} 个未纳管进程</span><button class="pill-btn neutral" style="padding:2px 8px;font-size:10.5px;" id="wildCopyBtn">复制纳管命令</button>`;
       wildEl.classList.add('show');
       const wb = document.getElementById('wildCopyBtn');
@@ -593,7 +613,7 @@
     }
 
     const canSwitch = d.provider && d.provider.supports_direct_switch && !d.busy;
-    ['agy', 'codex', 'claude'].forEach(k => {
+    ['agy', 'codex', 'claude', 'copilot'].forEach(k => {
       const info = agentsMap[k];
       const el = document.querySelector(`[data-cli-pct="${k}"]`);
       if (el) {
@@ -656,7 +676,7 @@
                 const vals = wins.map(w => typeof w.remaining === 'number' ? Math.round(w.remaining) : 0);
                 const eff = vals.length ? Math.min(...vals) : 0;
                 const cls = eff <= 15 ? 'low' : (eff <= 45 ? 'warn' : '');
-                const shortPool = pool.replace(' 配额', '').replace('Claude & GPT', 'Claude/GPT');
+                const shortPool = pool.replace(' 配额', '').replace('Claude & GPT', 'Claude/GPT').replace('GitHub Copilot', 'Copilot');
                 return `<span class="sum-chip ${cls}"><span class="sdot"></span>${esc(shortPool)} ${eff}%</span>`;
               }).join('')}</div>`
             : `<div class="collapse-sum" data-toggle-acc="${esc(accKey)}"><span class="acc-sub">暂无额度窗口数据</span></div>`;
@@ -669,19 +689,25 @@
           const foldBtn = `<button type="button" class="fold-btn" data-toggle-acc="${esc(accKey)}" title="${isExpanded ? '收起额度明细' : '展开额度明细'}"><svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="transform:rotate(${isExpanded ? '180deg' : '0deg'});transition:transform .15s;"><polyline points="6 9 12 15 18 9"/></svg></button>`;
           const ag = acc.cli_agent || activeAgent || 'agy';
           const isNative = acc.source === 'native' || String(acc.agent || '').endsWith('-native');
-          const canRefreshOne = (!isNative && d.provider && d.provider.name === 'magpie') || (ag === 'agy' && (isAct || acc.has_keychain_slot !== false));
+          const isQuotaAg = ['agy', 'codex', 'claude', 'copilot'].includes(ag);
+          const isDefOfficial = String(acc.user || '').startsWith('当前官方登录账号');
+          const canRefreshOne = isQuotaAg && ((!isNative && d.provider && d.provider.name === 'magpie') || isDefOfficial || acc.has_keychain_slot !== false);
           const refBusy = refreshingUsers.has(accKey);
           const refBtn = canRefreshOne
-            ? `<button type="button" class="fold-btn" data-refresh-one="${esc(acc.user)}" ${refBusy || d.busy ? 'disabled' : ''} title="${isNative && !isAct ? '在隔离环境中刷新该本地账号额度（不影响当前运行账号）' : '立即刷新该账号额度'}"><svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="${refBusy ? 'opacity:0.45;' : ''}"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>`
+            ? `<button type="button" class="fold-btn" data-refresh-one="${esc(acc.user)}" ${refBusy || d.busy ? 'disabled' : ''} title="${isNative && !isAct ? '独立读取该非激活本地槽位实时配额（不影响当前运行账号）' : '立即刷新该账号额度'}"><svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="${refBusy ? 'opacity:0.45;' : ''}"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>`
             : '';
           let rawTier = String(acc.tier || '').trim();
           if (ag !== 'agy' && rawTier.toLowerCase().startsWith('google ai')) rawTier = '';
           if (!rawTier) rawTier = String(acc.plan || '').trim();
           const lowT = rawTier.toLowerCase();
           const fmtTier = lowT === 'plus' ? 'ChatGPT Plus'
-            : (lowT === 'pro' ? (ag === 'claude' ? 'Claude Pro' : (ag === 'codex' ? 'ChatGPT Pro' : 'Google AI Pro'))
+            : ((lowT === 'pro+' || lowT === 'pro_plus') ? 'Copilot Pro+'
+            : (lowT === 'pro' ? (ag === 'claude' ? 'Claude Pro' : (ag === 'codex' ? 'ChatGPT Pro' : (ag === 'copilot' ? 'Copilot Pro' : 'Google AI Pro')))
+            : (lowT === 'business' ? (ag === 'copilot' ? 'Copilot Business' : 'Business')
+            : (lowT === 'enterprise' ? (ag === 'copilot' ? 'Copilot Enterprise' : 'Enterprise')
             : (lowT === 'max' || (lowT === 'ultra' && ag === 'claude') ? 'Claude Max'
-            : (lowT === 'ultra' ? 'Google AI Ultra' : rawTier)));
+            : (lowT === 'ultra' ? 'Google AI Ultra'
+            : (lowT === 'free' && ag === 'copilot' ? 'Copilot Free' : rawTier)))))));
           return `<article class="acc-card ${isAct ? 'active' : ''}">
             <div class="acc-head">
               <div style="min-width:0; flex:1;">
@@ -980,7 +1006,45 @@
     localStorage.setItem('agy_keep_show_emails', showEmails ? '1' : '0');
     render();
   });
-  document.getElementById('btnRefresh').addEventListener('click', () => load(true));
+  let popStaggerTimer = null;
+  let popStaggerInFlight = false;
+  function clearPopStaggerTimer() {
+    if (popStaggerTimer) {
+      clearInterval(popStaggerTimer);
+      popStaggerTimer = null;
+    }
+    popStaggerInFlight = false;
+  }
+  document.getElementById('btnRefresh').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/accounts/refresh-all', 'POST', { agent: activeAgent || 'agy' }, 25000);
+      showToast(res.message || '正在刷新账号额度…');
+      await load(false, true);
+      if (res && res.staggered) {
+        clearPopStaggerTimer();
+        let ticks = 0;
+        popStaggerTimer = setInterval(async () => {
+          if (popStaggerInFlight) return;
+          popStaggerInFlight = true;
+          ticks += 1;
+          try {
+            await load(false);
+            const mp = statusData && statusData.manual_refresh_progress;
+            if (!mp || !mp.active || ticks >= 40) {
+              clearPopStaggerTimer();
+              postNative('refreshBadge');
+            }
+          } finally {
+            popStaggerInFlight = false;
+          }
+        }, 2500);
+      } else {
+        postNative('refreshBadge');
+      }
+    } catch (err) {
+      showToast(err.message || '刷新失败');
+    }
+  });
   document.getElementById('btnOpenApp').addEventListener('click', () => {
     if (!postNative('openAppWindow')) window.open(`/#token=${TOKEN}`, '_blank');
   });
@@ -1034,6 +1098,7 @@
       clearInterval(popPollTimer);
       popPollTimer = null;
     }
+    clearPopStaggerTimer();
   }
   window.__skSetVisible = function (visible) {
     if (visible) {

@@ -1315,9 +1315,9 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
         cli_bin = resolved_override
     else:
         cli_bin = resolve_agy_binary() if adapter.agent_id == "agy" else adapter.resolve_binary()
-    child_env = os.environ.copy()
-    child_env["AGY_KEEP_WRAPPED"] = "1"
-    child_env.pop("AGY_KEEP_WRAP_BIN", None)
+    base_child_env = os.environ.copy()
+    base_child_env["AGY_KEEP_WRAPPED"] = "1"
+    base_child_env.pop("AGY_KEEP_WRAP_BIN", None)
     wrap_pid = os.getpid()
     instance_file = INSTANCES_DIR / f"{wrap_pid}.json"
     cwd = os.getcwd()
@@ -1391,7 +1391,47 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
             resume_signaled = False
             launch_ts = time.time()
             set_terminal_title(f"{project_name} · {adapter.bin_name}")
-            child = subprocess.Popen([cli_bin, *current_argv], cwd=cwd, env=child_env)
+            iter_env = dict(base_child_env)
+            launch_argv = list(current_argv)
+            if adapter.agent_id == "copilot":
+                bin_base = os.path.basename(cli_bin).lower()
+                if bin_base == "gh" and (not launch_argv or launch_argv[0] != "copilot"):
+                    launch_argv = ["copilot", *launch_argv]
+                elif bin_base != "gh" and launch_argv and launch_argv[0] == "copilot":
+                    launch_argv = launch_argv[1:]
+                if adapter.keychain_service:
+                    from . import config as _ui_cfg
+                    from .providers import magpie as _mp_mod
+                    from .providers import native as _nat_mod
+
+                    cfg_now = _ui_cfg.load_ui_config(readonly=True)
+                    sa_map = cfg_now.get("standalone_active_users") or {}
+                    sa_cop = str(sa_map.get("copilot") or "").strip() if isinstance(sa_map, dict) else ""
+                    is_native_mode = (
+                        str(cfg_now.get("provider_mode") or "auto") == "native"
+                        or _mp_mod.resolve_magpie_binary() is None
+                    )
+                    if sa_cop or (is_native_mode and not base_child_env.get("COPILOT_GITHUB_TOKEN")):
+                        ok_kc, raw_cop = _nat_mod._read_keychain_secret(
+                            adapter.keychain_service,
+                            adapter.keychain_account or "default",
+                        )
+                        dec_cop = _nat_mod._decode_raw_copilot_token(raw_cop) if ok_kc else ""
+                        tok_valid, tok_err = _nat_mod._validate_copilot_token_format(dec_cop) if dec_cop else (False, "")
+                        if tok_valid and dec_cop:
+                            iter_env["COPILOT_GITHUB_TOKEN"] = dec_cop
+                            if bin_base == "gh":
+                                iter_env["GH_TOKEN"] = dec_cop
+                            else:
+                                iter_env.pop("GH_TOKEN", None)
+                            iter_env.pop("GITHUB_TOKEN", None)
+                        elif sa_cop:
+                            safe_reason = tok_err or (raw_cop if not ok_kc else "") or "凭据缺失或格式无效"
+                            sys.stderr.write(
+                                f"[ShellKeep] 读取或校验本地 Copilot 槽位「{sa_cop}」令牌失败（{safe_reason}），已中止启动以防身份漂移。\n"
+                            )
+                            return 1
+            child = subprocess.Popen([cli_bin, *launch_argv], cwd=cwd, env=iter_env)
             update_instance("running", child.pid, last_conversation_id)
             watching_child = mux.watch_proc_exit(child.pid)
 

@@ -25,7 +25,7 @@ class CopilotAdapter(AgentAdapter):
         )
 
     def resolve_binary(self) -> str:
-        return shutil.which("gh") or "gh"
+        return shutil.which("copilot") or shutil.which("gh") or "gh"
 
     def matches_process(self, comm: str, args: str) -> bool:
         parts = (args or "").split()
@@ -35,8 +35,18 @@ class CopilotAdapter(AgentAdapter):
         first_base = os.path.basename(parts[0]).lower()
         if comm_base in ("copilot-wrap",) or first_base in ("copilot-wrap",):
             return False
-        if comm_base in ("copilot-cli", "github-copilot-cli") or first_base in ("copilot-cli", "github-copilot-cli"):
-            return not any(f in parts[1:] for f in ("-h", "--help", "-v", "-V", "--version"))
+        is_help_or_ver = any(f in parts[1:] for f in ("-h", "--help", "-v", "-V", "--version"))
+        if comm_base in ("copilot", "copilot-cli", "github-copilot-cli") or first_base in ("copilot", "copilot-cli", "github-copilot-cli"):
+            return not is_help_or_ver
+        if comm_base == "node" or first_base == "node":
+            for idx, tok in enumerate(parts[1:], start=1):
+                if tok.startswith("-"):
+                    continue
+                low_tok = tok.lower()
+                b_tok = os.path.basename(low_tok)
+                if b_tok in ("copilot", "copilot.js", "copilot-cli", "github-copilot-cli") or "/@github/copilot/" in low_tok or "/github-copilot-cli/" in low_tok:
+                    return not any(f in parts[idx + 1 :] for f in ("-h", "--help", "-v", "-V", "--version"))
+                break
         if comm_base == "gh" or first_base == "gh":
             return len(parts) > 1 and parts[1] == "copilot" and not any(f in parts[2:] for f in ("-h", "--help", "--version"))
         return False

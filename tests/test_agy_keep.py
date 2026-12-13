@@ -1407,12 +1407,15 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
                 magpie_mod._merge_fresh_quota("agy", stale_item)
                 self.assertEqual(stale_item["windows"][0]["remaining"], 0)
 
-                # 3. 非 AGY 平台（如 Codex）的非活跃本地独立槽位点单号刷新仍必须拒绝，防止串读当前活跃账号额度；
-                #    而 AGY 本地槽位现已支持通过 0700 隔离 HOME 独立查额，无保存在 Keychain 凭据时返回明确缺失错误
+                # 3. 四大配额平台（如 Codex）的非活跃本地独立槽位现已支持独立查额（绝不串读当前活跃账号）：
+                #    当槽位未在 Keychain 中存入真实凭据时返回 502 缺失提示；而纯 API Key 平台（如 Kimi）无配额窗口返回 400
                 ui_config.update_ui_config_atomic(
                     lambda c: c.__setitem__(
                         "standalone_slots",
-                        [{"user": "inactive_local@openai.com", "cli_agent": "codex", "has_keychain_slot": True}],
+                        [
+                            {"user": "inactive_local@openai.com", "cli_agent": "codex", "has_keychain_slot": True},
+                            {"user": "key1@kimi", "cli_agent": "kimi", "has_keychain_slot": True},
+                        ],
                     )
                 )
                 dummy = DummyProvider()
@@ -1421,8 +1424,11 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
                 svc._resolve_provider = lambda _cfg: dummy  # type: ignore[method-assign]
                 svc._cached_accounts_by_agent = {"agy": dummy.list_accounts("agy"), "codex": [], "claude": [], "copilot": [], "kimi": [], "deepseek": []}
                 code_ref, res_ref = svc.refresh_account_quota({"user": "inactive_local@openai.com", "agent": "codex"})
-                self.assertEqual(code_ref, 400)
-                self.assertIn("未激活", res_ref.get("error", ""))
+                self.assertEqual(code_ref, 502)
+                self.assertIn("Keychain", res_ref.get("error", ""))
+                code_kimi_ref, res_kimi_ref = svc.refresh_account_quota({"user": "key1@kimi", "agent": "kimi"})
+                self.assertEqual(code_kimi_ref, 400)
+                self.assertIn("无订阅窗口配额", res_kimi_ref.get("error", ""))
 
                 # 4. Copilot / Kimi / DeepSeek 不支持本地浏览器 OAuth，必须明确拒绝而非占位
                 c_cop, r_cop = svc.begin_standalone_login({"agent": "copilot"})
@@ -3037,6 +3043,1059 @@ echo $! > {shlex.quote(str(upg_gc_file))}
                     svc.shutdown_background_tasks()
                     engine.list_live_processes = orig_llp  # type: ignore[assignment]
                     ui_config.CONFIG_FILE = old_cfg_file2
+            finally:
+                restore()
+
+    def test_four_platforms_local_inactive_quota_refresh_and_rotation(self) -> None:
+        """四大配额平台（AGY / Codex / Claude Code / GitHub Copilot）本地激活与非激活槽位独立查额、OAuth 旋转续期回写与混合池联动回归测试。"""
+        import base64
+        from unittest import mock
+        from core.providers import native as native_mod
+
+        def _make_fake_jwt(payload_obj: dict) -> str:
+            raw = base64.urlsafe_b64encode(json.dumps(payload_obj).encode("utf-8")).decode("ascii").rstrip("=")
+            return f"eyJhbGciOiJSUzI1NiJ9.{raw}.sig"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                tmp_path = Path(tmp)
+                fake_codex_auth = tmp_path / "codex_auth.json"
+                fake_agy_oauth = tmp_path / "antigravity-oauth-token"
+                kc_store: dict[tuple[str, str], str] = {}
+                kc_acct_by_svc: dict[str, str] = {}
+                seen_security_argvs: list[list[str]] = []
+
+                # 1. 验证 _write_keychain_secret 通过 `security -i` stdin 传密（argv 零明文）且多行/Unicode 无损往返
+                def _fake_security_run(cmd, **kwargs):
+                    seen_security_argvs.append([str(x) for x in cmd])
+                    if len(cmd) >= 2 and cmd[1] == "-i":
+                        inp = str(kwargs.get("input") or "")
+                        import shlex as _shlex
+                        for ln in inp.splitlines():
+                            ln = ln.strip()
+                            if not ln:
+                                continue
+                            toks = _shlex.split(ln)
+                            if toks and toks[0] == "add-generic-password":
+                                s_v = toks[toks.index("-s") + 1]
+                                a_v = toks[toks.index("-a") + 1]
+                                if "-X" in toks:
+                                    hx = toks[toks.index("-X") + 1]
+                                    raw_b = bytes.fromhex(hx)
+                                    # 模拟 macOS security CLI：含非打印字符或换行时 find -w 输出 hex，否则输出 UTF-8
+                                    w_stored = hx if any(b < 0x20 or b >= 0x7F for b in raw_b) else raw_b.decode("utf-8")
+                                else:
+                                    w_stored = toks[toks.index("-w") + 1]
+                                kc_store[(s_v, a_v)] = w_stored
+                                kc_acct_by_svc[s_v] = a_v
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if len(cmd) >= 2 and cmd[1] == "find-generic-password":
+                        s_v = cmd[cmd.index("-s") + 1]
+                        has_w = "-w" in cmd
+                        a_v = cmd[cmd.index("-a") + 1] if "-a" in cmd else kc_acct_by_svc.get(s_v, "")
+                        if not has_w:
+                            if s_v in kc_acct_by_svc:
+                                return subprocess.CompletedProcess(cmd, 0, f'    "acct"<blob>="{kc_acct_by_svc[s_v]}"\n', "")
+                            return subprocess.CompletedProcess(cmd, 44, "", "not found")
+                        if (s_v, a_v) in kc_store:
+                            return subprocess.CompletedProcess(cmd, 0, kc_store[(s_v, a_v)] + "\n", "")
+                        for (ks, ka), kv in kc_store.items():
+                            if ks == s_v and "-a" not in cmd:
+                                return subprocess.CompletedProcess(cmd, 0, kv + "\n", "")
+                        return subprocess.CompletedProcess(cmd, 44, "", "not found")
+                    if len(cmd) >= 2 and cmd[1] == "delete-generic-password":
+                        s_v = cmd[cmd.index("-s") + 1]
+                        for k in [k for k in kc_store if k[0] == s_v]:
+                            kc_store.pop(k, None)
+                        kc_acct_by_svc.pop(s_v, None)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                # 2. 模拟 HTTPS JSON 端点（Codex wham/usage + OAuth rotate、Claude oauth/usage + platform.claude.com rotate、Copilot internal/user）
+                https_calls: list[tuple[str, str, dict, Any]] = []
+                claude_mode = {"state": "expired_rotatable"}
+
+                def _fake_https_json(url: str, *, method: str = "GET", headers=None, body_bytes: bytes | None = None, timeout_sec: float = 12.0, **kwargs):
+                    hdrs = dict(headers or {})
+                    json_body = json.loads(body_bytes.decode("utf-8")) if body_bytes else None
+                    https_calls.append((method, url, hdrs, json_body))
+                    auth = hdrs.get("Authorization") or ""
+                    # Codex
+                    if url == native_mod.CODEX_WHAM_USAGE_URL:
+                        if "expired-codex-at" in auth:
+                            return 401, {"detail": "token expired"}, {}, "HTTP 401"
+                        if "rotated-codex-at" in auth:
+                            self.assertEqual(hdrs.get("ChatGPT-Account-Id"), "acc-backup-codex")
+                            return 200, {
+                                "plan_type": "plus",
+                                "rate_limit": {
+                                    "primary_window": {"used_percent": 22, "limit_window_seconds": 18000, "reset_at": 1893456000},
+                                    "secondary_window": {"used_percent": 35, "limit_window_seconds": 604800, "reset_at": 1893542400},
+                                },
+                            }, {}, ""
+                        if "active-codex-at" in auth:
+                            return 200, {
+                                "plan_type": "pro",
+                                "rate_limit": {
+                                    "primary_window": {"used_percent": 95, "limit_window_seconds": 18000, "reset_at": 1893456000},
+                                },
+                            }, {}, ""
+                    if url == native_mod.CODEX_OAUTH_TOKEN_URL:
+                        self.assertEqual((json_body or {}).get("client_id"), native_mod.CODEX_OAUTH_CLIENT_ID)
+                        if (json_body or {}).get("refresh_token") == "backup-codex-rt-1":
+                            new_id = _make_fake_jwt({
+                                "email": "backup@openai.com",
+                                "https://api.openai.com/auth": {"chatgpt_account_id": "acc-backup-codex", "chatgpt_plan_type": "plus"},
+                            })
+                            return 200, {
+                                "access_token": "rotated-codex-at",
+                                "refresh_token": "backup-codex-rt-2",
+                                "id_token": new_id,
+                            }, {}, ""
+                        return 400, {"error": "invalid_grant"}, {}, "HTTP 400"
+
+                    # Claude
+                    if url == native_mod.CLAUDE_OAUTH_USAGE_URL:
+                        self.assertEqual(hdrs.get("anthropic-beta"), "oauth-2025-04-20")
+                        st_mode = claude_mode["state"]
+                        if st_mode == "forbidden":
+                            return 403, {"error": {"message": "scope not permitted"}}, {}, "HTTP 403"
+                        if "expired-claude-at" in auth:
+                            return 401, {"error": {"message": "expired"}}, {}, "HTTP 401"
+                        if "rotated-claude-at" in auth or "fresh-claude-at" in auth:
+                            return 200, {
+                                "five_hour": {"utilization_precise": 12.5, "resets_at": "2026-12-14T02:00:00Z"},
+                                "seven_day": {"utilization_precise": 40.0, "resets_at": "2026-12-19T02:00:00Z"},
+                                "seven_day_opus": {"utilization": 30, "resets_at": "2026-12-19T02:00:00Z"},
+                            }, {}, ""
+                    if url == native_mod.CLAUDE_OAUTH_TOKEN_URL:
+                        self.assertEqual(url, "https://platform.claude.com/v1/oauth/token")
+                        self.assertEqual((json_body or {}).get("client_id"), native_mod.CLAUDE_OAUTH_CLIENT_ID)
+                        if claude_mode["state"] == "lapsed_grant":
+                            return 400, {"error": "invalid_grant"}, {}, "HTTP 400"
+                        return 200, {
+                            "access_token": "rotated-claude-at",
+                            "refresh_token": "backup-claude-rt-2",
+                            "expires_in": 28800,
+                        }, {}, ""
+
+                    # Copilot
+                    if url == native_mod.COPILOT_INTERNAL_USER_URL:
+                        if "gho_valid_copilot_backup" in auth or "github_pat_valid_2" in auth:
+                            is_second = "github_pat_valid_2" in auth
+                            if is_second:
+                                self.assertTrue(auth.startswith("Bearer "))
+                            else:
+                                self.assertTrue(auth.startswith("token "))
+                            return 200, {
+                                "login": "octo-pat" if is_second else "octo-backup",
+                                "copilot_plan": "individual_pro",
+                                "quota_reset_date_utc": "2027-01-01T00:00:00Z",
+                                "quota_snapshots": {
+                                    "premium_interactions": {"percent_remaining": 84.0, "has_quota": True, "unlimited": False, "entitlement": 300},
+                                    "chat": {"percent_remaining": 100.0, "has_quota": True, "unlimited": True},
+                                    "completions": {"percent_remaining": 100.0, "has_quota": True, "unlimited": True},
+                                },
+                            }, {}, ""
+                        return 401, {"message": "Bad credentials"}, {}, "HTTP 401"
+                    return 500, {}, {}, f"unexpected url: {url}"
+
+                # 验证 AGY JSON 结构化解析器
+                parsed_agy_json = native_mod.parse_agy_usage_json(json.dumps({
+                    "status": "ok",
+                    "command": {
+                        "data": {
+                            "groups": [
+                                {
+                                    "category": "Gemini",
+                                    "buckets": [
+                                        {"window": "5 hours", "remaining_fraction": 0.76, "reset_time": "2026-12-14T01:00:00Z"},
+                                        {"window": "7 days", "remaining_fraction": 0.52, "reset_time": "2026-12-20T01:00:00Z"},
+                                    ],
+                                },
+                                {
+                                    "category": "Claude & GPT",
+                                    "buckets": [
+                                        {"window": "5 hours", "remaining_fraction": 0.88, "reset_time": "2026-12-14T01:00:00Z"},
+                                    ],
+                                },
+                            ]
+                        }
+                    },
+                }))
+                self.assertEqual(len(parsed_agy_json), 3)
+                self.assertEqual(parsed_agy_json[0]["name"], "Gemini · 5 hours")
+                self.assertEqual(parsed_agy_json[0]["remaining"], 76.0)
+
+                with (
+                    mock.patch.object(native_mod.subprocess, "run", side_effect=_fake_security_run),
+                    mock.patch.object(native_mod, "_secure_https_json", side_effect=_fake_https_json),
+                    mock.patch.object(native_mod, "CODEX_AUTH_FILE", fake_codex_auth),
+                    mock.patch.object(native_mod, "AGY_OAUTH_TOKEN_FILE", fake_agy_oauth),
+                    mock.patch.object(engine, "list_live_processes_checked", return_value=(True, [])),
+                    mock.patch.object(engine, "list_live_processes", return_value=[]),
+                ):
+                    # (a) 验证 Keychain 写入零 argv 泄密 + 多行/非 ASCII 往返无损
+                    multiline_sec = '{"token":"secret-val-123",\n"note":"中文多行测试"}\n'
+                    w_ok, w_err = native_mod._write_keychain_secret("test.svc", "u@test.com", multiline_sec)
+                    self.assertTrue(w_ok, w_err)
+                    for argv_item in seen_security_argvs:
+                        self.assertNotIn("secret-val-123", " ".join(argv_item), "Keychain 密钥严禁出现在子进程命令行参数中")
+                    r_ok, r_val = native_mod._read_keychain_secret("test.svc", "u@test.com")
+                    self.assertTrue(r_ok)
+                    self.assertEqual(r_val, multiline_sec)
+
+                    svc = server.AgyKeepStateService(preferred_provider="native")
+
+                    # (b) Codex：录入当前激活账号（留空 user 自动从 JWT 提取邮箱）+ 非激活备用槽位 401 自动旋转续期且零触碰活跃 auth.json
+                    active_codex_doc = json.dumps({
+                        "auth_mode": "chatgpt",
+                        "tokens": {
+                            "access_token": "active-codex-at",
+                            "refresh_token": "active-codex-rt",
+                            "account_id": "acc-active-codex",
+                            "id_token": _make_fake_jwt({
+                                "email": "active@openai.com",
+                                "https://api.openai.com/auth": {"chatgpt_account_id": "acc-active-codex", "chatgpt_plan_type": "pro"},
+                            }),
+                        },
+                    })
+                    fake_codex_auth.write_text(active_codex_doc, encoding="utf-8")
+                    c_cx1, r_cx1 = svc.save_standalone_account({"agent": "codex", "user": "", "capture_keychain": True})
+                    self.assertEqual(c_cx1, 200, r_cx1)
+                    self.assertEqual(r_cx1["slot"]["user"], "active@openai.com")
+                    self.assertEqual(r_cx1["slot"]["detected_tier"], "ChatGPT Pro")
+
+                    # 写入非激活备用 Codex 槽位（access_token 已过期，需走 OAuth refresh_token 旋转续期）
+                    backup_codex_doc = json.dumps({
+                        "auth_mode": "chatgpt",
+                        "tokens": {
+                            "access_token": "expired-codex-at",
+                            "refresh_token": "backup-codex-rt-1",
+                            "account_id": "acc-backup-codex",
+                            "id_token": _make_fake_jwt({"email": "backup@openai.com"}),
+                        },
+                    })
+                    cx_slot_svc = native_mod._slot_keychain_service("backup@openai.com", "codex")
+                    native_mod._write_keychain_secret(cx_slot_svc, "backup@openai.com", backup_codex_doc)
+                    ui_config.update_ui_config_atomic(
+                        lambda c: (
+                            c["standalone_slots"].append({
+                                "user": "backup@openai.com",
+                                "cli_agent": "codex",
+                                "has_keychain_slot": True,
+                                "cached_windows": [],
+                                "updated_at": 0,
+                            }),
+                            c["standalone_active_users"].__setitem__("codex", "active@openai.com"),
+                        )
+                    )
+                    c_ref_cx, r_ref_cx = svc.refresh_account_quota({"agent": "codex", "user": "backup@openai.com"})
+                    self.assertEqual(c_ref_cx, 200, r_ref_cx)
+                    # 验证活跃 auth.json 完全未被篡改
+                    self.assertEqual(fake_codex_auth.read_text(encoding="utf-8"), active_codex_doc)
+                    # 验证槽位 Keychain 已 CAS 回写旋转后的新 refresh_token
+                    _, rotated_cx_raw = native_mod._read_keychain_secret(cx_slot_svc, "backup@openai.com")
+                    self.assertEqual(json.loads(rotated_cx_raw)["tokens"]["refresh_token"], "backup-codex-rt-2")
+                    cx_slots_now = [s for s in ui_config.load_ui_config()["standalone_slots"] if s.get("cli_agent") == "codex"]
+                    bx_slot = next(s for s in cx_slots_now if s["user"] == "backup@openai.com")
+                    self.assertEqual(bx_slot["detected_tier"], "ChatGPT Plus")
+                    self.assertEqual(bx_slot["cached_windows"][0]["remaining"], 78.0)
+
+                    # 验证当活跃账号或 Magpie 共管账号遇到 401 时，绝不抢跑轮换 refresh_token！
+                    oauth_calls_before = sum(1 for _, u, _, _ in https_calls if u == native_mod.CODEX_OAUTH_TOKEN_URL)
+                    expired_active_doc = json.dumps({
+                        "tokens": {"access_token": "expired-codex-at", "refresh_token": "backup-codex-rt-1", "account_id": "acc-active-codex"}
+                    })
+                    fake_codex_auth.write_text(expired_active_doc, encoding="utf-8")
+                    native_mod._write_keychain_secret(
+                        native_mod._slot_keychain_service("active@openai.com", "codex"),
+                        "active@openai.com",
+                        expired_active_doc,
+                    )
+                    ok_no_rot, _ = native_mod.NativeProvider().refresh_quota("codex", "active@openai.com")
+                    self.assertFalse(ok_no_rot)
+                    oauth_calls_after = sum(1 for _, u, _, _ in https_calls if u == native_mod.CODEX_OAUTH_TOKEN_URL)
+                    self.assertEqual(oauth_calls_after, oauth_calls_before, "当前活跃槽位严禁后台抢跑轮换 refresh_token")
+                    fake_codex_auth.write_text(active_codex_doc, encoding="utf-8")
+
+                    # (c) Claude Code：剥离 mcpOAuth 入槽、切号保留本机 mcpOAuth、非激活槽位 401 走 platform.claude.com 续期查额、lapsed 与 403 区分及自愈
+                    live_claude_with_mcp = json.dumps({
+                        "claudeAiOauth": {
+                            "accessToken": "fresh-claude-at",
+                            "refreshToken": "live-claude-rt",
+                            "subscriptionType": "max",
+                            "rateLimitTier": "default_claude_max_5x",
+                        },
+                        "mcpOAuth": {"notion-mcp": {"accessToken": "keep-my-mcp-secret"}},
+                    })
+                    native_mod._write_keychain_secret(native_mod.CLAUDE_KEYCHAIN_SERVICE, "macgpt", live_claude_with_mcp)
+                    c_cl1, r_cl1 = svc.save_standalone_account({"agent": "claude", "user": "active@claude.ai", "capture_keychain": True})
+                    self.assertEqual(c_cl1, 200, r_cl1)
+                    _, saved_cl1_kc = native_mod._read_keychain_secret(
+                        native_mod._slot_keychain_service("active@claude.ai", "claude"),
+                        "active@claude.ai",
+                    )
+                    self.assertNotIn("mcpOAuth", json.loads(saved_cl1_kc), "槽位备份应剥离 mcpOAuth 避免跨账号污染")
+
+                    backup_cl_svc = native_mod._slot_keychain_service("backup@claude.ai", "claude")
+                    native_mod._write_keychain_secret(
+                        backup_cl_svc,
+                        "backup@claude.ai",
+                        json.dumps({
+                            "claudeAiOauth": {
+                                "accessToken": "expired-claude-at",
+                                "refreshToken": "backup-claude-rt-1",
+                                "subscriptionType": "max",
+                                "rateLimitTier": "default_claude_max_20x",
+                            }
+                        }),
+                    )
+                    ui_config.update_ui_config_atomic(
+                        lambda c: (
+                            c["standalone_slots"].append({
+                                "user": "backup@claude.ai",
+                                "cli_agent": "claude",
+                                "has_keychain_slot": True,
+                                "cached_windows": [],
+                                "updated_at": 0,
+                            }),
+                            c["standalone_active_users"].__setitem__("claude", "active@claude.ai"),
+                        )
+                    )
+                    c_ref_cl, r_ref_cl = svc.refresh_account_quota({"agent": "claude", "user": "backup@claude.ai"})
+                    self.assertEqual(c_ref_cl, 200, r_ref_cl)
+                    _, rot_cl_raw = native_mod._read_keychain_secret(backup_cl_svc, "backup@claude.ai")
+                    self.assertEqual(json.loads(rot_cl_raw)["claudeAiOauth"]["refreshToken"], "backup-claude-rt-2")
+                    cl_slot_now = next(
+                        s for s in ui_config.load_ui_config()["standalone_slots"]
+                        if s.get("cli_agent") == "claude" and s.get("user") == "backup@claude.ai"
+                    )
+                    self.assertEqual(cl_slot_now["detected_tier"], "Claude Max 20x")
+                    self.assertEqual(cl_slot_now["cached_windows"][0]["remaining"], 87.5)
+
+                    # 模拟 403（只写 read_error，不标 lapsed）
+                    svc._quota_refresh_at.clear()
+                    claude_mode["state"] = "forbidden"
+                    c_403, _ = svc.refresh_account_quota({"agent": "claude", "user": "backup@claude.ai"})
+                    self.assertEqual(c_403, 502)
+                    st_after_403 = svc.get_status(agent="claude")
+                    b_card_403 = next(a for a in st_after_403["accounts"] if a["user"] == "backup@claude.ai")
+                    self.assertFalse(b_card_403["sign_in_expired"])
+                    self.assertIn("权限受限", b_card_403["read_error"])
+
+                    # 模拟 invalid_grant（标 lapsed=True -> sign_in_expired=True），再恢复正常刷新后自动清零 lapsed 与 read_error
+                    native_mod._write_keychain_secret(
+                        backup_cl_svc,
+                        "backup@claude.ai",
+                        json.dumps({"claudeAiOauth": {"accessToken": "expired-claude-at", "refreshToken": "dead-rt"}}),
+                    )
+                    svc._quota_refresh_at.clear()
+                    claude_mode["state"] = "lapsed_grant"
+                    c_lap, _ = svc.refresh_account_quota({"agent": "claude", "user": "backup@claude.ai"})
+                    self.assertEqual(c_lap, 502)
+                    st_after_lap = svc.get_status(agent="claude")
+                    b_card_lap = next(a for a in st_after_lap["accounts"] if a["user"] == "backup@claude.ai")
+                    self.assertTrue(b_card_lap["sign_in_expired"])
+                    svc._quota_refresh_at.clear()
+                    claude_mode["state"] = "expired_rotatable"
+                    c_heal, _ = svc.refresh_account_quota({"agent": "claude", "user": "backup@claude.ai"})
+                    self.assertEqual(c_heal, 200)
+                    st_healed = svc.get_status(agent="claude")
+                    b_card_healed = next(a for a in st_healed["accounts"] if a["user"] == "backup@claude.ai")
+                    self.assertFalse(b_card_healed["sign_in_expired"])
+                    self.assertEqual(b_card_healed["read_error"], "")
+
+                    # 验证切入 backup@claude.ai 时本机 Claude Keychain 中的 mcpOAuth 完好保留且维持原 Keychain acct
+                    ok_sw_cl, msg_sw_cl = native_mod.NativeProvider().switch_account("backup@claude.ai", agent="claude")
+                    self.assertTrue(ok_sw_cl, msg_sw_cl)
+                    _, live_cl_after_sw = native_mod._read_keychain_secret(native_mod.CLAUDE_KEYCHAIN_SERVICE, "macgpt")
+                    self.assertEqual(json.loads(live_cl_after_sw)["mcpOAuth"]["notion-mcp"]["accessToken"], "keep-my-mcp-secret")
+
+                    # (d) GitHub Copilot：拦截经典 ghp_ 令牌、支持留空 user 自动识别 GitHub login 与月度配额、支持同邮箱 Magpie 过期时自动回退本地健康槽位
+                    c_ghp, r_ghp = svc.save_standalone_account({
+                        "agent": "copilot",
+                        "user": "",
+                        "api_key": "ghp_classicTokenShouldBeRejected12345",
+                        "capture_keychain": False,
+                    })
+                    self.assertEqual(c_ghp, 400)
+                    self.assertIn("ghp_", r_ghp.get("error", ""))
+
+                    c_cp1, r_cp1 = svc.save_standalone_account({
+                        "agent": "copilot",
+                        "user": "",
+                        "api_key": "gho_valid_copilot_backup",
+                        "capture_keychain": False,
+                    })
+                    self.assertEqual(c_cp1, 200, r_cp1)
+                    self.assertEqual(r_cp1["slot"]["user"], "octo-backup")
+                    self.assertEqual(r_cp1["slot"]["detected_tier"], "Copilot Pro")
+                    self.assertEqual(r_cp1["slot"]["cached_windows"][0]["remaining"], 84.0)
+
+                    c_cp2, r_cp2 = svc.save_standalone_account({
+                        "agent": "copilot",
+                        "user": "",
+                        "api_key": "github_pat_valid_2",
+                        "capture_keychain": False,
+                    })
+                    self.assertEqual(c_cp2, 200, r_cp2)
+                    self.assertEqual(r_cp2["slot"]["user"], "octo-pat")
+                    svc._quota_refresh_at.clear()
+                    c_ref_cp2, r_ref_cp2 = svc.refresh_account_quota({"agent": "copilot", "user": "octo-pat"})
+                    self.assertEqual(c_ref_cp2, 200, r_ref_cp2)
+
+                    # 同邮箱混合池回退：Magpie 中 octo-backup 登录已过期（lapsed），应自动回退展示并使用本地健康槽位
+                    hybrid_cp = svc._merge_hybrid_accounts(
+                        [{"user": "octo-backup", "active": True, "on": True, "lapsed": "token expired", "windows": [{"name": "Premium · Monthly", "remaining": 0}]}],
+                        ui_config.load_ui_config(),
+                        "copilot",
+                        "magpie",
+                    )
+                    self.assertEqual(len(hybrid_cp), 2)
+                    merged_octo = next(a for a in hybrid_cp if a["user"] == "octo-backup")
+                    self.assertEqual(merged_octo["source"], "native")
+                    self.assertFalse(merged_octo["lapsed"])
+                    self.assertEqual(merged_octo["windows"][0]["remaining"], 84.0)
+
+                    # (e) 手动一键智能切号（auto_best=True）对陈旧（>15m）本地槽位先实时刷新复核：剔除实测失效候选，精准切入健康备选
+                    stale_epoch = time.time() - 7200.0
+                    dead_cx_svc = native_mod._slot_keychain_service("stale_dead@openai.com", "codex")
+                    native_mod._write_keychain_secret(
+                        dead_cx_svc,
+                        "stale_dead@openai.com",
+                        json.dumps({"tokens": {"access_token": "expired-codex-at", "refresh_token": "dead-rt", "account_id": "acc-dead"}}),
+                    )
+                    ui_config.update_ui_config_atomic(
+                        lambda c: (
+                            c["standalone_slots"].append({
+                                "user": "stale_dead@openai.com",
+                                "cli_agent": "codex",
+                                "has_keychain_slot": True,
+                                "cached_windows": [{"name": "5 hours", "remaining": 99.0}],
+                                "updated_at": stale_epoch,
+                            }),
+                            [
+                                s.__setitem__("updated_at", stale_epoch)
+                                for s in c["standalone_slots"]
+                                if s.get("cli_agent") == "codex" and s.get("user") == "backup@openai.com"
+                            ],
+                            c["standalone_active_users"].__setitem__("codex", "active@openai.com"),
+                        )
+                    )
+                    c_sw_best, r_sw_best = svc.switch_account(auto_best=True, agent="codex")
+                    self.assertEqual(c_sw_best, 200, r_sw_best)
+                    self.assertEqual(r_sw_best["target"], "backup@openai.com", "陈旧失效槽位 stale_dead 实测失败后必须被排除，自动切入实测健康的 backup@openai.com")
+            finally:
+                restore()
+
+    def test_dual_model_audit_p0_p1_hardening_regressions(self) -> None:
+        """Claude Opus 5.5 + Codex GPT-6.3-Astra 交叉复审 P0/P1 全项加固回归测试：
+        1) 真实 macOS Security.framework 16KB+ 超长凭据写入/更新/回读无截断（P0-01 / Opus P1-6）；
+        2) _slot_file_lock 获取锁失败 fail-closed 且受保护块抛 OSError 不发生二次 yield（P1-01）；
+        3) OAuth 非幂等 POST (idempotent=False) 遇超时绝不换通道重放单次 refresh_token（P1-03 / Opus P1-1）；
+        4) OAuth 旋转成功后若 Keychain 写回失败，严禁伪报 200 成功（P1-02）；
+        5) Claude 混合池录入当前激活号后台巡检禁轮换（Opus P0-1）、Magpie 共管禁轮换（P1-06）、切出时回写最新 CLI 凭据（Opus P1-3）；
+        6) 智能切号 5 个陈旧候选全失败时强制 502 中止（绝不穿透切号），且复核后新榜首仍陈旧时继续复核新榜首（P1-07 / Opus P1-5）；
+        7) Claude 现有 Keychain 读取失败时 fail-closed 中止覆盖以保护 mcpOAuth（P1-08）；
+        8) Copilot hosts.yml 严格过滤企业私有主机仅认 github.com，且本机捕获手填用户名也拦截 ghp_（P1-09）。
+        """
+        import sys
+        import uuid
+        from unittest import mock
+        from core.providers import native as native_mod
+
+        # 1. 真实 macOS 分片 Base64 Keychain 引擎：短 JSON（含双引号与反斜杠）+ 16KB -> 20KB -> 1KB 跨代次无损读写回读与旧代次清理校验
+        self.assertFalse(hasattr(native_mod, "_use_native_security_framework"), "必须彻底移除 python3 Security.framework 直写路径（Opus P1-B）")
+        if sys.platform == "darwin" and not os.environ.get("CI"):
+            real_svc = f"shellkeep.unittest.{uuid.uuid4().hex[:12]}"
+            tp_svc = f"thirdparty.unittest.{uuid.uuid4().hex[:12]}"
+            real_acc = "large-cred@shellkeep.test"
+            try:
+                tp_tricky = json.dumps({"claudeAiOauth": {"accessToken": "tok", "quote": 'a"b\\c', "cn": "中文MCP"}}, ensure_ascii=True, separators=(",", ":"))
+                ok_wtp, err_wtp = native_mod._write_keychain_secret(tp_svc, real_acc, tp_tricky)
+                self.assertTrue(ok_wtp, err_wtp)
+                self.assertEqual(native_mod._read_keychain_secret(tp_svc, real_acc), (True, tp_tricky))
+
+                short_tricky = json.dumps({"claudeAiOauth": {"quote": 'a"b\\c', "cn": "中文MCP"}}, ensure_ascii=False)
+                ok_ws, err_ws = native_mod._write_keychain_secret(real_svc, real_acc, short_tricky)
+                self.assertTrue(ok_ws, err_ws)
+                ok_raw_s, val_raw_s = native_mod._read_single_keychain_raw(real_svc, real_acc)
+                self.assertTrue(ok_raw_s)
+                self.assertTrue(val_raw_s.startswith("__sk_b64_v1__:"), "自有短 JSON 必须统一套纯 ASCII Base64 防引号转义歧义（P2-4）")
+                ok_rs, val_rs = native_mod._read_keychain_secret(real_svc, real_acc)
+                self.assertTrue(ok_rs)
+                self.assertEqual(val_rs, short_tricky)
+
+                payload_16k = json.dumps({"note": "超长凭据测试\n多行", "jwt": "J" * 16500}, ensure_ascii=False)
+                ok_w1, err_w1 = native_mod._write_keychain_secret(real_svc, real_acc, payload_16k)
+                self.assertTrue(ok_w1, err_w1)
+                _, raw_m1 = native_mod._read_single_keychain_raw(real_svc, real_acc)
+                m1_obj = native_mod._parse_chunked_manifest(raw_m1)
+                self.assertIsNotNone(m1_obj)
+                v1_tag = str((m1_obj or {}).get("v") or "")
+                self.assertTrue(bool(v1_tag))
+                ok_r1, val_r1 = native_mod._read_keychain_secret(real_svc, real_acc)
+                self.assertTrue(ok_r1)
+                self.assertEqual(val_r1, payload_16k)
+
+                payload_20k = json.dumps({"note": "原位更新 20KB", "jwt": "K" * 20500}, ensure_ascii=False)
+                ok_w2, err_w2 = native_mod._write_keychain_secret(real_svc, real_acc, payload_20k)
+                self.assertTrue(ok_w2, err_w2)
+                ok_r2, val_r2 = native_mod._read_keychain_secret(real_svc, real_acc)
+                self.assertTrue(ok_r2)
+                self.assertEqual(val_r2, payload_20k)
+                ok_old_v1, _ = native_mod._read_single_keychain_raw(f"{real_svc}.__v{v1_tag}p0", real_acc)
+                self.assertFalse(ok_old_v1, "新代次分片清单落盘后必须自动清理上一代次分片（P2-1）")
+
+                ok_w3, err_w3 = native_mod._write_keychain_secret(real_svc, real_acc, short_tricky)
+                self.assertTrue(ok_w3, err_w3)
+                self.assertEqual(native_mod._read_keychain_secret(real_svc, real_acc), (True, short_tricky))
+            finally:
+                native_mod._delete_keychain_secret(tp_svc, real_acc)
+                native_mod._delete_keychain_secret(real_svc, real_acc)
+                ok_del, _ = native_mod._read_keychain_secret(real_svc, real_acc)
+                self.assertFalse(ok_del)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                tmp_path = Path(tmp)
+
+                # 2. _slot_file_lock：flock OSError 必须返回 False（fail-closed），且业务块抛 OSError 不触发 RuntimeError
+                with mock.patch.object(native_mod.fcntl, "flock", side_effect=OSError("flock broken")):
+                    with native_mod._slot_file_lock("codex", "lock@test.com", wait_sec=0.05) as got_l:
+                        self.assertFalse(got_l, "锁系统调用失败时必须 fail-closed 返回 False")
+
+                with self.assertRaises(FileNotFoundError):
+                    with native_mod._slot_file_lock("codex", "bodyerr@test.com", wait_sec=0.1) as got_l2:
+                        self.assertTrue(got_l2)
+                        raise FileNotFoundError("inner business OSError must not double-yield")
+
+                # 3. _secure_https_json(idempotent=False)：读超时后严禁二次重试或回退到 curl 重放 refresh_token
+                opener_attempts: list[int] = []
+                curl_attempts: list[int] = []
+
+                class _TimeoutOpener:
+                    def open(self, req, timeout=10.0):
+                        opener_attempts.append(1)
+                        raise TimeoutError("read timed out after sending POST")
+
+                with (
+                    mock.patch.object(native_mod.urllib.request, "build_opener", return_value=_TimeoutOpener()),
+                    mock.patch.object(native_mod.subprocess, "Popen", side_effect=lambda *a, **kw: curl_attempts.append(1)),
+                ):
+                    st_ni, _, _, _ = native_mod._secure_https_json(
+                        native_mod.CLAUDE_OAUTH_TOKEN_URL,
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                        body_bytes=b'{"grant_type":"refresh_token"}',
+                        idempotent=False,
+                    )
+                    self.assertEqual(st_ni, 0)
+                    self.assertEqual(len(opener_attempts), 1, "非幂等 OAuth POST 超时只能尝试 1 次")
+                    self.assertEqual(len(curl_attempts), 0, "非幂等 OAuth POST 超时严禁回退 curl 重发")
+
+                # 4~8. 内存 Keychain 模拟验证 P0-1 / P1-02 / P1-06 / P1-07 / P1-08 / P1-09
+                kc_mem: dict[tuple[str, str], str] = {}
+                kc_status_mode = {"claude_live": "normal", "fail_slot_write": False}
+
+                def _kc_read_stub(svc_n: str, acc_n: str = ""):
+                    if svc_n == native_mod.CLAUDE_KEYCHAIN_SERVICE and kc_status_mode["claude_live"] == "read_fail":
+                        return False, "macOS 钥匙串已锁定"
+                    for (ks, ka), kv in kc_mem.items():
+                        if ks == svc_n and (not acc_n or ka == acc_n):
+                            return True, kv
+                    return False, "未找到 Keychain 条目"
+
+                def _kc_write_stub(svc_n: str, acc_n: str, val_s: str):
+                    if kc_status_mode["fail_slot_write"] and ".slot." in svc_n:
+                        return False, "disk full"
+                    kc_mem[(svc_n, acc_n)] = val_s
+                    return True, "ok"
+
+                def _kc_status_stub(svc_n: str):
+                    if svc_n == native_mod.CLAUDE_KEYCHAIN_SERVICE and kc_status_mode["claude_live"] == "status_err":
+                        return "error", ""
+                    for (ks, ka) in kc_mem:
+                        if ks == svc_n:
+                            return "found", ka
+                    return "not_found", ""
+
+                oauth_rotate_hits: list[str] = []
+                codex_quotas_by_at = {
+                    "at-cand-1": 25.0,  # 原本缓存 99%，实测掉到 25%
+                    "at-cand-2": 0.0,   # 原本缓存 90%，实测已耗尽 0%
+                }
+
+                claude_profile_state = {"offline": False, "alice_family_revoked": False, "usage_429": False}
+
+                def _https_stub(url: str, *, method: str = "GET", headers=None, body_bytes=None, **kw):
+                    hdrs = dict(headers or {})
+                    auth = hdrs.get("Authorization") or ""
+                    if url == native_mod.CLAUDE_OAUTH_PROFILE_URL:
+                        if claude_profile_state["offline"]:
+                            return 0, {}, {}, "network unreachable"
+                        if "expired-" in auth:
+                            return 401, {}, {}, "HTTP 401"
+                        if ("cl-a-gen" in auth or "new-cl-at" in auth) and not claude_profile_state["alice_family_revoked"]:
+                            return 200, {
+                                "account": {"email": "alice@claude.ai", "uuid": "uuid-claude-alice"},
+                                "organization": {"uuid": "org-claude-alice"},
+                            }, {}, ""
+                        if "cl-b-gen" in auth:
+                            return 200, {
+                                "account": {"email": "bob@claude.ai", "uuid": "uuid-claude-bob"},
+                                "organization": {"uuid": "org-claude-bob"},
+                            }, {}, ""
+                        return 401, {}, {}, "HTTP 401"
+                    if url == native_mod.CLAUDE_OAUTH_USAGE_URL:
+                        if claude_profile_state["usage_429"]:
+                            return 429, {}, {}, "HTTP 429"
+                        if "expired-" in auth or (("cl-a-gen" in auth or "new-cl-at" in auth) and claude_profile_state["alice_family_revoked"]):
+                            return 401, {}, {}, "HTTP 401"
+                        return 200, {"five_hour": {"utilization_precise": 20.0, "resets_at": "2026-12-14T00:00:00Z"}}, {}, ""
+                    if url == native_mod.CLAUDE_OAUTH_TOKEN_URL:
+                        body_d = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+                        rt_in = str(body_d.get("refresh_token") or "")
+                        oauth_rotate_hits.append(rt_in)
+                        if "gen1" in rt_in:
+                            # 模拟服务端 refresh_token_reused 检测：一旦先重放已被消耗的旧 gen1，整条令牌链（含恢复区 gen4）立即连坐吊销！
+                            claude_profile_state["alice_family_revoked"] = True
+                            return 400, {"error": "invalid_grant"}, {}, "HTTP 400"
+                        if "rt-cl-a-exp-rec" in rt_in:
+                            return 200, {"access_token": "valid-cl-a-gen6-rot", "refresh_token": "rt-cl-a-gen6-rot", "expires_in": 28800}, {}, ""
+                        if "rt-cl-a-429-rec" in rt_in:
+                            return 200, {"access_token": "valid-cl-a-gen7-429ok", "refresh_token": "rt-cl-a-gen7-429ok", "expires_in": 28800}, {}, ""
+                        return 200, {"access_token": "new-cl-at", "refresh_token": "new-cl-rt", "expires_in": 28800}, {}, ""
+                    if url == native_mod.CODEX_WHAM_USAGE_URL:
+                        for k_at, rem_v in codex_quotas_by_at.items():
+                            if k_at in auth:
+                                return 200, {
+                                    "plan_type": "plus",
+                                    "rate_limit": {"primary_window": {"used_percent": 100.0 - rem_v, "limit_window_seconds": 18000}},
+                                }, {}, ""
+                        return 401, {"error": {"code": "token_expired"}}, {}, "HTTP 401"
+                    if url == native_mod.COPILOT_INTERNAL_USER_URL:
+                        if "gho_real_github_com_tok" in auth:
+                            return 200, {
+                                "login": "gh-user",
+                                "copilot_plan": "individual_pro",
+                                "quota_snapshots": {"premium_interactions": {"percent_remaining": 90.0, "has_quota": True}},
+                            }, {}, ""
+                        return 401, {}, {}, "HTTP 401"
+                    return 500, {}, {}, "unexpected"
+
+                def _kc_del_stub(svc_n: str, acc_n: str = "") -> None:
+                    for k_del in [k_d for k_d in kc_mem if k_d[0] == svc_n and (not acc_n or k_d[1] == acc_n)]:
+                        kc_mem.pop(k_del, None)
+
+                with (
+                    mock.patch.object(native_mod, "_read_keychain_secret", side_effect=_kc_read_stub),
+                    mock.patch.object(native_mod, "_write_keychain_secret", side_effect=_kc_write_stub),
+                    mock.patch.object(native_mod, "_delete_keychain_secret", side_effect=_kc_del_stub),
+                    mock.patch.object(native_mod, "_find_keychain_item_status", side_effect=_kc_status_stub),
+                    mock.patch.object(native_mod, "_secure_https_json", side_effect=_https_stub),
+                    mock.patch.object(native_mod, "CODEX_AUTH_FILE", tmp_path / "no_live_codex.json"),
+                    mock.patch.object(engine, "list_live_processes_checked", return_value=(True, [])),
+                    mock.patch.object(engine, "list_live_processes", return_value=[]),
+                ):
+                    np = native_mod.NativeProvider()
+
+                    # (a) Opus P0-1：混合池下「录入当前已登录号」(token_origin=captured_live, standalone_active_users 为空) 后台巡检严禁轮换 RT！
+                    cap_svc = native_mod._slot_keychain_service("live_cap@claude.ai", "claude")
+                    kc_mem[(cap_svc, "live_cap@claude.ai")] = json.dumps({
+                        "claudeAiOauth": {"accessToken": "expired-cap-at", "refreshToken": "rt-captured-live"}
+                    })
+                    magpie_shared_svc = native_mod._slot_keychain_service("shared_mp@claude.ai", "claude")
+                    kc_mem[(magpie_shared_svc, "shared_mp@claude.ai")] = json.dumps({
+                        "claudeAiOauth": {"accessToken": "expired-mp-at", "refreshToken": "rt-magpie-shared"}
+                    })
+                    iso_svc = native_mod._slot_keychain_service("iso@claude.ai", "claude")
+                    kc_mem[(iso_svc, "iso@claude.ai")] = json.dumps({
+                        "claudeAiOauth": {"accessToken": "expired-iso-at", "refreshToken": "rt-isolated-ok"}
+                    })
+                    ui_config.update_ui_config_atomic(
+                        lambda c: (
+                            c.__setitem__("standalone_slots", [
+                                {"user": "live_cap@claude.ai", "cli_agent": "claude", "has_keychain_slot": True, "token_origin": "captured_live"},
+                                {"user": "shared_mp@claude.ai", "cli_agent": "claude", "has_keychain_slot": True, "token_origin": "captured_live"},
+                                {"user": "iso@claude.ai", "cli_agent": "claude", "has_keychain_slot": True, "token_origin": "isolated_oauth"},
+                            ]),
+                            c.__setitem__("standalone_active_users", {}),
+                        )
+                    )
+                    np.refresh_quota("claude", "live_cap@claude.ai", is_background=True, also_in_magpie=False)
+                    self.assertNotIn("rt-captured-live", oauth_rotate_hits, "混合池未切离的录入当前号后台巡检严禁抢跑轮换 RT")
+
+                    # P1-06：非激活但与 Magpie 共管（also_in_magpie=True 且非 isolated_oauth）严禁轮换 RT
+                    ui_config.update_ui_config_atomic(lambda c: c["standalone_active_users"].__setitem__("claude", "other_act@claude.ai"))
+                    np.refresh_quota("claude", "shared_mp@claude.ai", is_background=False, also_in_magpie=True)
+                    self.assertNotIn("rt-magpie-shared", oauth_rotate_hits, "Magpie 共管槽位严禁本地抢跑轮换 RT")
+
+                    # P1-02：OAuth 轮换成功但 Keychain 写回失败时，必须返回 False（绝不伪报成功）
+                    kc_status_mode["fail_slot_write"] = True
+                    ok_fail_wb, msg_fail_wb = np.refresh_quota("claude", "iso@claude.ai", is_background=False, also_in_magpie=True)
+                    self.assertFalse(ok_fail_wb, "新令牌写回 Keychain 失败时严禁返回 True")
+                    self.assertIn("Keychain", msg_fail_wb)
+                    kc_status_mode["fail_slot_write"] = False
+
+                    # P1-08：本机已有 Claude Keychain 但读取失败时，_write_live_credential 必须 fail-closed 中止以保护 mcpOAuth
+                    kc_mem[(native_mod.CLAUDE_KEYCHAIN_SERVICE, "macgpt")] = json.dumps({
+                        "claudeAiOauth": {"accessToken": "old"},
+                        "mcpOAuth": {"important-mcp": {"token": "preserve-me"}},
+                    })
+                    kc_status_mode["claude_live"] = "read_fail"
+                    ok_w_cl, err_w_cl = native_mod._write_live_credential(
+                        "claude",
+                        json.dumps({"claudeAiOauth": {"accessToken": "new"}}),
+                    )
+                    self.assertFalse(ok_w_cl, err_w_cl)
+                    self.assertIn("preserve-me", kc_mem[(native_mod.CLAUDE_KEYCHAIN_SERVICE, "macgpt")])
+                    kc_status_mode["claude_live"] = "normal"
+
+                    # P1-09：hosts.yml 含企业私有 GitHub 主机时仅提取 github.com 令牌，且手填用户名 + ghp_ 同样拦截
+                    fake_home = tmp_path / "fake_gh_home"
+                    gh_dir = fake_home / ".config" / "gh"
+                    gh_dir.mkdir(parents=True, exist_ok=True)
+                    (gh_dir / "hosts.yml").write_text(
+                        "ghe.corp.internal:\n"
+                        "    oauth_token: gho_enterprise_private_do_not_leak\n"
+                        "github.com:\n"
+                        "    oauth_token: gho_real_github_com_tok\n",
+                        encoding="utf-8",
+                    )
+                    with mock.patch.object(Path, "home", return_value=fake_home):
+                        ok_disc, disc_tok = native_mod._discover_local_copilot_token(interactive_user_action=False)
+                        self.assertTrue(ok_disc)
+                        self.assertEqual(disc_tok, "gho_real_github_com_tok", "严禁误读 GitHub Enterprise 主机令牌")
+
+                    with mock.patch.object(native_mod, "_read_live_credential", return_value=(True, "ghp_classicBypassAttempt123")):
+                        ok_ghp_cap, err_ghp_cap, _ = np.save_current_slot(
+                            user="manual-user",
+                            agent="copilot",
+                            capture_keychain=True,
+                        )
+                        self.assertFalse(ok_ghp_cap)
+                        self.assertIn("ghp_", err_ghp_cap)
+
+                    # P1-07 / Opus P1-5：(1) 5 个陈旧候选全部复核失败时必须返回 502 中止，绝不穿透切入第 4 个失败账号！
+                    svc = server.AgyKeepStateService(preferred_provider="native")
+                    stale_ts = time.time() - 7200.0
+                    five_dead_slots = []
+                    for idx_d in range(5):
+                        u_d = f"dead{idx_d}@openai.com"
+                        kc_mem[(native_mod._slot_keychain_service(u_d, "codex"), u_d)] = json.dumps({
+                            "tokens": {"access_token": "expired-dead", "account_id": f"aid-{idx_d}"}
+                        })
+                        five_dead_slots.append({
+                            "user": u_d,
+                            "cli_agent": "codex",
+                            "has_keychain_slot": True,
+                            "cached_windows": [{"name": "5 hours", "remaining": 95.0 - idx_d}],
+                            "updated_at": stale_ts,
+                        })
+                    ui_config.update_ui_config_atomic(
+                        lambda c: (
+                            c.__setitem__("standalone_slots", five_dead_slots),
+                            c.__setitem__("standalone_active_users", {"codex": "active0@openai.com"}),
+                        )
+                    )
+                    c_all_fail, r_all_fail = svc.switch_account(auto_best=True, agent="codex")
+                    self.assertEqual(c_all_fail, 502, f"全部陈旧候选复核失败必须 502 中止，不得穿透切号: {r_all_fail}")
+
+                    # P1-07 / Opus P1-5：(2) 候选 A (旧 99% -> 实测 25%) 复核后被陈旧候选 B (旧 90% -> 实测 0%) 反超，必须继续复核 B 并最终切入 A！
+                    for u_c, at_c, cached_rem in (("cand1@openai.com", "at-cand-1", 99.0), ("cand2@openai.com", "at-cand-2", 90.0)):
+                        kc_mem[(native_mod._slot_keychain_service(u_c, "codex"), u_c)] = json.dumps({
+                            "tokens": {"access_token": at_c, "account_id": f"aid-{u_c}"}
+                        })
+                    ui_config.update_ui_config_atomic(
+                        lambda c: (
+                            c.__setitem__("standalone_slots", [
+                                {"user": "act@openai.com", "cli_agent": "codex", "has_keychain_slot": True, "cached_windows": [{"name": "5 hours", "remaining": 2.0}], "updated_at": time.time()},
+                                {"user": "cand1@openai.com", "cli_agent": "codex", "has_keychain_slot": True, "cached_windows": [{"name": "5 hours", "remaining": 99.0}], "updated_at": stale_ts},
+                                {"user": "cand2@openai.com", "cli_agent": "codex", "has_keychain_slot": True, "cached_windows": [{"name": "5 hours", "remaining": 90.0}], "updated_at": stale_ts},
+                            ]),
+                            c.__setitem__("standalone_active_users", {"codex": "act@openai.com"}),
+                        )
+                    )
+                    c_repick, r_repick = svc.switch_account(auto_best=True, agent="codex")
+                    self.assertEqual(c_repick, 200, r_repick)
+                    self.assertEqual(r_repick["target"], "cand1@openai.com", "重新排序选出的陈旧榜首 cand2 实测 0% 后必须被剔除，最终切入已实测 25% 的 cand1")
+
+                    # Round-3 专项加固回归：
+                    # (A) _is_github_dot_com_host 精确域名白名单校验（拒绝 evil-github.com 与 GHE 子域）
+                    self.assertTrue(native_mod._is_github_dot_com_host("github.com"))
+                    self.assertTrue(native_mod._is_github_dot_com_host("https://github.com/login"))
+                    self.assertTrue(native_mod._is_github_dot_com_host("github.com:oauth_token"))
+                    self.assertFalse(native_mod._is_github_dot_com_host("evil-github.com"))
+                    self.assertFalse(native_mod._is_github_dot_com_host("github.com.corp.internal"))
+                    self.assertFalse(native_mod._is_github_dot_com_host("https://ghe.github.com"))
+
+                    # (B) _is_same_codex_account_identity：同 Team account_id 不同成员严禁串号；同邮箱 Personal vs Team 不同空间严禁串号
+                    import base64 as _b64
+
+                    def _mk_jwt(payload_d: dict) -> str:
+                        h = _b64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+                        p = _b64.urlsafe_b64encode(json.dumps(payload_d).encode()).decode().rstrip("=")
+                        return f"{h}.{p}.sig"
+
+                    team_member_a = json.dumps({
+                        "tokens": {
+                            "account_id": "org-shared-team",
+                            "refresh_token": "rt-member-a",
+                            "id_token": _mk_jwt({"email": "alice@team.com", "sub": "uid-alice"}),
+                        }
+                    })
+                    team_member_b = json.dumps({
+                        "tokens": {
+                            "account_id": "org-shared-team",
+                            "refresh_token": "rt-member-b",
+                            "id_token": _mk_jwt({"email": "bob@team.com", "sub": "uid-bob"}),
+                        }
+                    })
+                    alice_personal = json.dumps({
+                        "tokens": {
+                            "account_id": "personal-alice",
+                            "refresh_token": "rt-alice-personal",
+                            "id_token": _mk_jwt({"email": "alice@team.com", "sub": "uid-alice"}),
+                        }
+                    })
+                    alice_team_rotated = json.dumps({
+                        "tokens": {
+                            "account_id": "org-shared-team",
+                            "refresh_token": "rt-member-a-rotated-by-cli",
+                            "access_token": "at-rotated-by-cli",
+                            "id_token": _mk_jwt({"email": "alice@team.com", "sub": "uid-alice"}),
+                        }
+                    })
+                    self.assertFalse(
+                        native_mod._is_same_codex_account_identity(team_member_a, team_member_b),
+                        "共享同一 Team account_id 的不同成员绝不可误判为同一账号",
+                    )
+                    self.assertFalse(
+                        native_mod._is_same_codex_account_identity(team_member_a, alice_personal),
+                        "同一邮箱的 Team 与 Personal 不同工作空间绝不可误判为同一槽位",
+                    )
+                    self.assertTrue(
+                        native_mod._is_same_codex_account_identity(alice_team_rotated, team_member_a),
+                        "同一用户在同空间内由 CLI 续期后的新令牌必须识别为同源",
+                    )
+
+                    # (C) switch_account 切出槽位凭据已由 CLI 续期但写回 Keychain 失败时，必须 fail-closed 中止切号以防覆盖丢失唯一新令牌（Codex P0-03）
+                    live_cx_file = tmp_path / "live_codex_fail_closed.json"
+                    live_cx_file.write_text(alice_team_rotated, encoding="utf-8")
+                    kc_mem[(native_mod._slot_keychain_service("alice@team.com", "codex"), "alice@team.com")] = team_member_a
+                    kc_mem[(native_mod._slot_keychain_service("bob@team.com", "codex"), "bob@team.com")] = team_member_b
+                    ui_config.update_ui_config_atomic(
+                        lambda c: (
+                            c.__setitem__("standalone_slots", [
+                                {"user": "alice@team.com", "cli_agent": "codex", "has_keychain_slot": True},
+                                {"user": "bob@team.com", "cli_agent": "codex", "has_keychain_slot": True},
+                            ]),
+                            c.__setitem__("standalone_active_users", {"codex": "alice@team.com"}),
+                        )
+                    )
+                    with mock.patch.object(native_mod, "CODEX_AUTH_FILE", live_cx_file):
+                        kc_status_mode["fail_slot_write"] = True
+                        ok_sw_fc, err_sw_fc = np.switch_account("bob@team.com", agent="codex")
+                        self.assertFalse(ok_sw_fc, "原账号新令牌回写槽位失败时必须 fail-closed 中止切号")
+                        self.assertIn("中止切号", err_sw_fc)
+                        self.assertEqual(
+                            live_cx_file.read_text(encoding="utf-8"),
+                            alice_team_rotated,
+                            "中止切号时严禁覆盖本机当前唯一有效的新续期令牌文件",
+                        )
+                        kc_status_mode["fail_slot_write"] = False
+                        ok_sw_ok, _ = np.switch_account("bob@team.com", agent="codex")
+                        self.assertTrue(ok_sw_ok)
+                        self.assertEqual(
+                            kc_mem[(native_mod._slot_keychain_service("alice@team.com", "codex"), "alice@team.com")],
+                            alice_team_rotated,
+                            "Keychain 恢复正常后切号必须先将最新续期凭据无损写回原槽位",
+                        )
+
+                    # (D) _DEFAULT_LIVE_QUOTA_CACHE 跨账号失败隔离（P1-11）：外部切换未入槽账号且新账号查额失败后，绝不残留旧账号 90% 额度
+                    ui_config.update_ui_config_atomic(
+                        lambda c: (
+                            c.__setitem__("standalone_slots", []),
+                            c.__setitem__("standalone_active_users", {}),
+                        )
+                    )
+                    NativeProvider_cls = native_mod.NativeProvider
+                    with NativeProvider_cls._DEFAULT_QUOTA_LOCK:
+                        NativeProvider_cls._DEFAULT_LIVE_QUOTA_CACHE.clear()
+                    with mock.patch.object(native_mod, "_read_live_credential", return_value=(True, "gho_real_github_com_tok")):
+                        ok_def1, _ = np.refresh_quota("copilot")
+                        self.assertTrue(ok_def1)
+                    with (
+                        mock.patch.object(native_mod, "_read_live_credential", return_value=(True, "gho_expired_second_account")),
+                        mock.patch.object(NativeProvider_cls, "_has_live_login_non_interactive", return_value=True),
+                    ):
+                        ok_def2, _ = np.refresh_quota("copilot")
+                        self.assertFalse(ok_def2)
+                        listed_def = np.list_accounts("copilot", query_usage=False, passive=True)
+                        self.assertEqual(len(listed_def), 1)
+                        self.assertEqual(listed_def[0]["windows"], [], "外部切换新账号查额失败后严禁继承上一个账号的 90% 缓存额度")
+                        self.assertTrue(listed_def[0]["lapsed"])
+
+                    # (E) Opus P1-A + P2-2：官方 Claude CLI 后台自动续期旋转令牌（Gen-1 -> Gen-2 -> Gen-3）后：
+                    # 1) 激活槽位刷新必须通过 /api/oauth/profile 识别同源 Gen-2，成功查额并回写槽位（绝不因旧 Gen-1 令牌报 401）；
+                    # 2) 切到账号 B 时必须将本机最新 Gen-3 同步写回 A 的槽位（绝不丢失唯一有效新令牌）；
+                    # 3) 离线切号无法核验 profile 时必须先备份至恢复区 `agy-keep.recovery.claude.*`，后续联网刷新旧令牌 401 时自动从恢复区找回晋升！
+                    cl_a_gen1_expired = json.dumps({"claudeAiOauth": {"accessToken": "expired-cl-a-gen1", "refreshToken": "rt-cl-a-gen1"}})
+                    cl_a_gen2_live = json.dumps({
+                        "claudeAiOauth": {"accessToken": "valid-cl-a-gen2", "refreshToken": "rt-cl-a-gen2"},
+                        "mcpOAuth": {"cn-mcp": {"label": "中文插件保留"}},
+                    })
+                    cl_a_gen3_live = json.dumps({"claudeAiOauth": {"accessToken": "valid-cl-a-gen3", "refreshToken": "rt-cl-a-gen3"}})
+                    cl_a_gen4_offline = json.dumps({"claudeAiOauth": {"accessToken": "valid-cl-a-gen4", "refreshToken": "rt-cl-a-gen4"}})
+                    cl_b_gen1 = json.dumps({"claudeAiOauth": {"accessToken": "valid-cl-b-gen1", "refreshToken": "rt-cl-b-gen1"}})
+
+                    svc_cl_a = native_mod._slot_keychain_service("alice@claude.ai", "claude")
+                    svc_cl_b = native_mod._slot_keychain_service("bob@claude.ai", "claude")
+                    kc_mem[(svc_cl_a, "alice@claude.ai")] = cl_a_gen1_expired
+                    kc_mem[(svc_cl_b, "bob@claude.ai")] = cl_b_gen1
+                    kc_mem[(native_mod.CLAUDE_KEYCHAIN_SERVICE, "macgpt")] = cl_a_gen2_live
+                    ui_config.update_ui_config_atomic(
+                        lambda c: (
+                            c.__setitem__("standalone_slots", [
+                                {
+                                    "user": "alice@claude.ai",
+                                    "cli_agent": "claude",
+                                    "has_keychain_slot": True,
+                                    "token_origin": "captured_live",
+                                    "claude_account_uuid": "uuid-claude-alice",
+                                    "claude_org_uuid": "org-claude-alice",
+                                },
+                                {
+                                    "user": "bob@claude.ai",
+                                    "cli_agent": "claude",
+                                    "has_keychain_slot": True,
+                                    "token_origin": "captured_live",
+                                    "claude_account_uuid": "uuid-claude-bob",
+                                    "claude_org_uuid": "org-claude-bob",
+                                },
+                            ]),
+                            c.__setitem__("standalone_active_users", {"claude": "alice@claude.ai"}),
+                        )
+                    )
+                    # 1) 激活状态下 CLI 已旋转到 Gen-2、槽位仍是过期的 Gen-1：刷新必须成功并把剥离 mcpOAuth 后的 Gen-2 写回槽位
+                    ok_cl_ref, msg_cl_ref = np.refresh_quota("claude", "alice@claude.ai", is_background=False)
+                    self.assertTrue(ok_cl_ref, msg_cl_ref)
+                    self.assertIn("rt-cl-a-gen2", kc_mem[(svc_cl_a, "alice@claude.ai")])
+                    self.assertNotIn("mcpOAuth", kc_mem[(svc_cl_a, "alice@claude.ai")])
+
+                    # 2) CLI 再次旋转到 Gen-3 后切到 bob：alice 槽位必须拿到 Gen-3，且写入本机 Claude Keychain 时中文 MCP 转为纯 ASCII JSON（ensure_ascii=True）
+                    kc_mem[(native_mod.CLAUDE_KEYCHAIN_SERVICE, "macgpt")] = json.dumps({
+                        "claudeAiOauth": {"accessToken": "valid-cl-a-gen3", "refreshToken": "rt-cl-a-gen3"},
+                        "mcpOAuth": {"cn-mcp": {"label": "中文插件保留"}},
+                    }, ensure_ascii=False)
+                    ok_sw_cl, msg_sw_cl = np.switch_account("bob@claude.ai", agent="claude")
+                    self.assertTrue(ok_sw_cl, msg_sw_cl)
+                    self.assertIn("rt-cl-a-gen3", kc_mem[(svc_cl_a, "alice@claude.ai")], "切出 Claude 时必须通过 profile UUID 核验把第 3 代新令牌写回原槽位")
+                    live_merged_cl = kc_mem[(native_mod.CLAUDE_KEYCHAIN_SERVICE, "macgpt")]
+                    self.assertTrue(all(ord(ch) < 128 for ch in live_merged_cl), "合并写入 Claude Code-credentials 必须使用 ensure_ascii=True 防 -X 长度翻倍（Opus P1-B）")
+                    self.assertEqual(json.loads(live_merged_cl)["mcpOAuth"]["cn-mcp"]["label"], "中文插件保留")
+
+                    # 3) 切回 alice，模拟 CLI 旋转到 Gen-4（旧 Gen-3 作废），然后在离线状态下切到 bob -> Gen-4 进入恢复区，随后联网刷新 alice 自动从恢复区晋升找回！
+                    self.assertTrue(np.switch_account("alice@claude.ai", agent="claude")[0])
+                    kc_mem[(svc_cl_a, "alice@claude.ai")] = cl_a_gen1_expired  # 模拟槽位内旧令牌已作废
+                    kc_mem[(native_mod.CLAUDE_KEYCHAIN_SERVICE, "macgpt")] = cl_a_gen4_offline
+                    claude_profile_state["offline"] = True
+                    ok_sw_off, msg_sw_off = np.switch_account("bob@claude.ai", agent="claude")
+                    self.assertTrue(ok_sw_off, msg_sw_off)
+                    rec_cl_a_svc = native_mod._recovery_keychain_service("claude", "alice@claude.ai")
+                    self.assertIn("rt-cl-a-gen4", kc_mem.get((rec_cl_a_svc, "alice@claude.ai"), ""), "离线切出未知新令牌必须暂存至恢复区")
+                    claude_profile_state["offline"] = False
+                    oauth_rotate_hits.clear()
+                    ok_rec_prom, msg_rec_prom = np.refresh_quota("claude", "alice@claude.ai", is_background=False)
+                    self.assertTrue(ok_rec_prom, f"恢复区存在新令牌时必须优先使用恢复区而绝不先重放旧 gen1 RT 导致令牌链连坐作废: {msg_rec_prom}")
+                    self.assertNotIn("rt-cl-a-gen1", oauth_rotate_hits, "严禁在读取恢复区前先拿已作废旧 RT 请求续期接口")
+                    self.assertFalse(claude_profile_state["alice_family_revoked"])
+                    self.assertIn("rt-cl-a-gen4", kc_mem[(svc_cl_a, "alice@claude.ai")])
+
+                    # 4) Round-5 新 P1 回归：配置激活号是 bob，用户在外部 claude /login 切回 alice（甚至 alice 是 isolated_oauth）：
+                    # 前台刷新非激活槽位 alice 绝不可把本机活跃 RT 写入 alice 槽位，且随后后台巡检通过 .claude.json 识别本机正是 alice 后严禁调用续期接口！
+                    kc_mem[(svc_cl_a, "alice@claude.ai")] = json.dumps({"claudeAiOauth": {"accessToken": "expired-cl-a-slot-old", "refreshToken": "rt-cl-a-slot-old"}})
+                    kc_mem[(native_mod.CLAUDE_KEYCHAIN_SERVICE, "macgpt")] = json.dumps({"claudeAiOauth": {"accessToken": "expired-cl-a-gen5-live", "refreshToken": "rt-cl-a-gen5-live"}})
+                    fake_claude_cfg = tmp_path / "fake_claude_dot.json"
+                    fake_claude_cfg.write_text(
+                        json.dumps({"oauthAccount": {"emailAddress": "alice@claude.ai", "accountUuid": "uuid-claude-alice", "organizationUuid": "org-claude-alice"}}),
+                        encoding="utf-8",
+                    )
+                    ui_config.update_ui_config_atomic(
+                        lambda c: (
+                            [
+                                s.__setitem__("token_origin", "isolated_oauth")
+                                for s in c["standalone_slots"]
+                                if s.get("cli_agent") == "claude" and s.get("user") == "alice@claude.ai"
+                            ],
+                            c.__setitem__("standalone_active_users", {"claude": "bob@claude.ai"}),
+                        )
+                    )
+                    with mock.patch.object(native_mod, "CLAUDE_LOCAL_CONFIG_FILE", fake_claude_cfg):
+                        oauth_rotate_hits.clear()
+                        # 先用有效本机令牌验证前台只读查额不覆盖非激活槽位
+                        kc_mem[(native_mod.CLAUDE_KEYCHAIN_SERVICE, "macgpt")] = json.dumps({"claudeAiOauth": {"accessToken": "valid-cl-a-gen5-live", "refreshToken": "rt-cl-a-gen5-live"}})
+                        ok_fg_na, _ = np.refresh_quota("claude", "alice@claude.ai", is_background=False)
+                        self.assertTrue(ok_fg_na)
+                        self.assertNotIn("rt-cl-a-gen5-live", kc_mem[(svc_cl_a, "alice@claude.ai")], "非当前配置激活槽位前台借用本机令牌查额时不得把活跃 RT 写进非激活槽位")
+                        # 接着后台巡检刷新 alice（此时槽位内是 expired-cl-a-slot-old，但 .claude.json 表明本机正是 alice）：严禁轮换 RT，且返回 [BUSY] 静默跳过！
+                        ok_bg_na, msg_bg_na = np.refresh_quota("claude", "alice@claude.ai", is_background=True)
+                        self.assertFalse(ok_bg_na)
+                        self.assertTrue(msg_bg_na.startswith("[BUSY]"), msg_bg_na)
+                        self.assertEqual(oauth_rotate_hits, [], "本机当前登录正是该 Claude 账号时后台巡检严禁触发任何 OAuth RT 续期")
+
+                    # 5) Round-6 P1-1 & P1-2 收敛验证（_resolve_slot_secret_with_recovery）：
+                    # (5a) 恢复区条目的 8h accessToken 已过期（profile 返回 401），槽位仍是旧 gen1：必须先续期恢复区再用新 AT 核验晋升，绝不重放旧 gen1！
+                    kc_mem[(native_mod.CLAUDE_KEYCHAIN_SERVICE, "macgpt")] = cl_b_gen1
+                    kc_mem[(svc_cl_a, "alice@claude.ai")] = cl_a_gen1_expired
+                    kc_mem[(rec_cl_a_svc, "alice@claude.ai")] = json.dumps({
+                        "claudeAiOauth": {"accessToken": "expired-cl-a-gen-rec", "refreshToken": "rt-cl-a-exp-rec"}
+                    })
+                    oauth_rotate_hits.clear()
+                    ok_exp_rec, msg_exp_rec = np.refresh_quota("claude", "alice@claude.ai", is_background=False)
+                    self.assertTrue(ok_exp_rec, msg_exp_rec)
+                    self.assertEqual(oauth_rotate_hits, ["rt-cl-a-exp-rec"], "恢复区 AT 过期时必须仅续期恢复区 RT，严禁重放旧 gen1")
+                    self.assertFalse(claude_profile_state["alice_family_revoked"])
+                    self.assertIn("rt-cl-a-gen6-rot", kc_mem[(svc_cl_a, "alice@claude.ai")])
+
+                    # (5b) 恢复区令牌续期成功拿到 gen7，但随后 usage 接口遭遇 429 限流：唯一有效新令牌 gen7 必须 100% 落盘保留，且绝不回退重放旧 gen1！
+                    kc_mem[(svc_cl_a, "alice@claude.ai")] = cl_a_gen1_expired
+                    kc_mem[(rec_cl_a_svc, "alice@claude.ai")] = json.dumps({
+                        "claudeAiOauth": {"accessToken": "expired-cl-a-gen-429", "refreshToken": "rt-cl-a-429-rec"}
+                    })
+                    oauth_rotate_hits.clear()
+                    claude_profile_state["usage_429"] = True
+                    try:
+                        ok_429_rec, msg_429_rec = np.refresh_quota("claude", "alice@claude.ai", is_background=False)
+                        self.assertFalse(ok_429_rec)
+                        self.assertIn("[RATE_LIMITED]", msg_429_rec)
+                        self.assertEqual(oauth_rotate_hits, ["rt-cl-a-429-rec"])
+                        self.assertFalse(claude_profile_state["alice_family_revoked"])
+                        self.assertIn("rt-cl-a-gen7-429ok", kc_mem[(svc_cl_a, "alice@claude.ai")], "usage 429 失败时刚续期出的唯一新令牌绝不可丢失")
+                    finally:
+                        claude_profile_state["usage_429"] = False
+
+                    # (5c) P1-2：离线切出 A->B 后不经过刷新直接尝试切回 A：仍在离线时必须中止切号防写入旧 gen1；恢复联网后直接切回 A 必须把恢复区新令牌写进本机！
+                    kc_mem[(svc_cl_a, "alice@claude.ai")] = cl_a_gen1_expired
+                    kc_mem[(rec_cl_a_svc, "alice@claude.ai")] = json.dumps({
+                        "claudeAiOauth": {"accessToken": "valid-cl-a-gen8-direct-sw", "refreshToken": "rt-cl-a-gen8-direct-sw"}
+                    })
+                    claude_profile_state["offline"] = True
+                    ok_sw_still_off, msg_sw_still_off = np.switch_account("alice@claude.ai", agent="claude")
+                    self.assertFalse(ok_sw_still_off, "恢复区待核验令牌在离线状态下严禁绕过直接写入旧 gen1")
+                    self.assertIn("恢复区", msg_sw_still_off)
+                    self.assertNotIn("cl-a-gen1", kc_mem[(native_mod.CLAUDE_KEYCHAIN_SERVICE, "macgpt")])
+
+                    claude_profile_state["offline"] = False
+                    ok_sw_back, msg_sw_back = np.switch_account("alice@claude.ai", agent="claude")
+                    self.assertTrue(ok_sw_back, msg_sw_back)
+                    self.assertIn("rt-cl-a-gen8-direct-sw", kc_mem[(native_mod.CLAUDE_KEYCHAIN_SERVICE, "macgpt")], "联网直接切回时必须优先晋升并写入恢复区最新令牌")
+                    self.assertIn("rt-cl-a-gen8-direct-sw", kc_mem[(svc_cl_a, "alice@claude.ai")])
+                    self.assertNotIn((rec_cl_a_svc, "alice@claude.ai"), kc_mem)
             finally:
                 restore()
 

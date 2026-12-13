@@ -6027,7 +6027,7 @@
           <span class="brand-mark-tile about-hero-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
           <div class="about-hero-title-row">
             <span class="about-hero-title" id="aboutPageAppName">ShellKeep</span>
-            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.20</span></span>
+            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.21</span></span>
           </div>
           <div class="about-hero-sub">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
           <div class="about-hero-actions">
@@ -6478,7 +6478,7 @@
           </div>
           <div class="standalone-field">
             <label for="apiKeySecretInput">API Key 或 Access Token（加密写入本机 Keychain，不落明文）</label>
-            <input type="password" class="text-input mono" id="apiKeySecretInput" placeholder="sk-... / ghp_... / 个人令牌" autocomplete="off" spellcheck="false" />
+            <input type="password" class="text-input mono" id="apiKeySecretInput" placeholder="sk-... / gho_... / github_pat_... / 个人令牌" autocomplete="off" spellcheck="false" />
           </div>
           <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
             <span style="font-size:11px; color:var(--text-muted);" id="apiKeyTargetHint">当前目标平台：AGY</span>
@@ -7510,8 +7510,8 @@
       return { expired, stale: Boolean(stale), readAt };
     }
     // 单个账号「刷新额度」按钮：
-    // - Magpie 账号：全部可独立刷新；
-    // - 本地 AGY 独立槽位：激活与非激活槽位均可在 0700 隔离 HOME 内调用官方 agy usage 独立刷新（零干扰当前运行账号）。
+    // - 四大配额平台（AGY / Codex / Claude Code / GitHub Copilot）：Magpie 账号与本地独立槽位（激活与非激活）全部支持无损独立查额；
+    // - 纯 API Key 平台（Kimi / DeepSeek）：无订阅窗口配额，禁用刷新。
     function quotaRefreshKey(acc) {
       const ag = (acc && acc.cli_agent) || state.activeAgent || "agy";
       return `${ag}:${acc && acc.user ? acc.user : ""}`;
@@ -7519,20 +7519,23 @@
     function quotaRefreshBtnHtml(acc, withText = true) {
       const isMagpie = state.provider.name === "magpie" && (!acc || acc.source !== "native");
       const ag = (acc && acc.cli_agent) || state.activeAgent || "agy";
+      const isQuotaPlatform = ["agy", "codex", "claude", "copilot"].includes(ag);
+      const isDefaultOfficial = Boolean(acc && String(acc.user || "").startsWith("当前官方登录账号"));
       const hasSlotCred = !acc || acc.has_keychain_slot !== false;
-      const canNativeRefresh = !isMagpie && ag === "agy" && (Boolean(acc && acc.active) || hasSlotCred);
-      const disabledReason = (!isMagpie && !canNativeRefresh)
-        ? (ag !== "agy"
-            ? "该平台本地独立槽位暂不支持后台独立查额，切入该账号后自动更新"
-            : "该本地槽位未保存 Keychain 凭据，请重新登录后刷新")
-        : "";
+      const canRefresh = isQuotaPlatform && (isMagpie || isDefaultOfficial || hasSlotCred);
+      const disabledReason = !isQuotaPlatform
+        ? "API Key 平台无订阅窗口配额"
+        : (!canRefresh ? "该本地槽位未保存 Keychain 凭据，请重新录入后刷新" : "");
       const busy = Boolean(state.refreshingQuota && state.refreshingQuota[quotaRefreshKey(acc)]);
       const disabled = busy || Boolean(disabledReason);
-      const title = disabledReason || (isMagpie
-        ? "立即重新读取这个账号的实时额度（约 10 秒）"
+      const nativeTip = ag === "agy"
+        ? (acc && acc.active
+            ? "读取当前激活账号的实时配额"
+            : "在独立隔离环境中读取该本地账号的实时配额（不影响当前使用中的账号）")
         : (acc && acc.active
-            ? "调用官方 agy usage 重新读取当前账号的实时额度"
-            : "在隔离环境中调用官方 agy usage 刷新该本地账号实时额度（不影响当前激活账号）"));
+            ? "直接读取当前本地账号的实时订阅配额"
+            : "独立读取该备用账号的实时配额（自动安全续期，不影响当前使用中的账号）");
+      const title = disabledReason || (isMagpie ? "立即重新读取这个账号的实时额度（约 10 秒）" : nativeTip);
       return `<button type="button" class="pill-btn neutral xs ${busy ? "quota-refreshing" : ""}" data-refresh-quota="${escapeHtml(acc.user)}" ${disabled ? "disabled" : ""} title="${escapeHtml(title)}">${icon("refresh", "xs")}${withText ? `<span>${busy ? "刷新中" : "刷新"}</span>` : ""}</button>`;
     }
     function windowDurationRank(win) {
@@ -7550,7 +7553,7 @@
       return `<div class="manage-quota-grid">` + wins.map(w => {
         const rem = Math.max(0, Math.min(100, Math.round(w.remaining)));
         const st = getBarStateByRemaining(rem);
-        const pool = inferWindowPool(w, acc).replace(" 配额", "").replace("Claude & GPT", "Claude/GPT");
+        const pool = inferWindowPool(w, acc).replace(" 配额", "").replace("Claude & GPT", "Claude/GPT").replace("GitHub Copilot", "Copilot");
         const lbl = inferWindowLabel(w);
         const resetShort = w.resetsAt ? formatResetIso(w.resetsAt, true) : "";
         return `<div class="manage-quota-item" title="${escapeHtml(pool)} ${escapeHtml(lbl)}：剩 ${rem}%${resetShort ? ` · ${escapeHtml(formatResetIso(w.resetsAt))}` : ""}">
@@ -7582,6 +7585,13 @@
         return `<div class="quota-fresh-note">额度数据更新于 ${escapeHtml(when)}，可能不是最新。</div>`;
       }
       const cmd = acc.relogin_command || "";
+      const isNativeSrc = acc && acc.source === "native";
+      if (isNativeSrc) {
+        const hintTxt = acc.relogin_hint || "请点击右上角「+ 添加账号」重新授权或更新本地凭据。";
+        return `<div class="quota-fresh-note expired">
+          <div>${icon("alertTriangle", "xs")} <strong>该本地账号登录凭据已过期</strong>，额度更新于 ${escapeHtml(when)}。${escapeHtml(hintTxt)}</div>
+        </div>`;
+      }
       return `<div class="quota-fresh-note expired">
         <div>${icon("alertTriangle", "xs")} <strong>Magpie 提示这个账号的登录已过期</strong>，额度更新于 ${escapeHtml(when)}。</div>
         ${cmd ? `<div class="qfn-cmd"><span>建议在终端运行下面的命令，用这个账号重新登录：</span><span class="qfn-cmd-row"><code>${escapeHtml(cmd)}</code><button type="button" class="pill-btn neutral xs" data-copy-cmd="${escapeHtml(cmd)}">${icon("copy", "xs")}<span>复制</span></button></span></div>` : ""}
@@ -7596,6 +7606,7 @@
       const ag = (acc && acc.cli_agent) || state.activeAgent || "agy";
       if (ag === "codex") return "Codex 配额";
       if (ag === "claude") return "Claude 配额";
+      if (ag === "copilot") return "GitHub Copilot";
       return "配额窗口";
     }
 
@@ -7604,10 +7615,11 @@
       const parts = name.split("·").map(s => s.trim()).filter(Boolean);
       const shortPart = s => (/7\s*d/i.test(s) ? "7d" : (/5\s*h/i.test(s) ? "5h" : s));
       if (parts.length >= 2) {
-        // 如 "7 days · Fable" -> "7d · Fable"；"Gemini · 7 days" -> "7d"
+        // 如 "7 days · Fable" -> "7d · Fable"；"Gemini · 7 days" -> "7d"；"Premium · Monthly" -> "Premium"
         const first = shortPart(parts[0]);
         const second = shortPart(parts[1]);
         if (first === "7d" || first === "5h") return `${first} · ${second}`;
+        if (/^monthly$/i.test(second) && !/^copilot$/i.test(first)) return first;
         return second;
       }
       return shortPart(name) || "窗口";
@@ -7641,13 +7653,23 @@
           { value: "Free", label: "Free" }
         ];
       }
+      if (a === "copilot") {
+        return [
+          { value: "", label: "自动 / 套餐" },
+          { value: "Copilot Pro+", label: "Copilot Pro+" },
+          { value: "Copilot Pro", label: "Copilot Pro" },
+          { value: "Copilot Business", label: "Copilot Business" },
+          { value: "Copilot Enterprise", label: "Copilot Enterprise" },
+          { value: "Copilot Free", label: "Copilot Free" }
+        ];
+      }
       if (a !== "agy") {
         return [
           { value: "", label: "未标记套餐" },
+          { value: "API Key", label: "API Key" },
           { value: "Pro", label: "Pro" },
           { value: "Ultra", label: "Ultra" },
           { value: "Team", label: "Team" },
-          { value: "API Key", label: "API Key" },
           { value: "Free", label: "Free" }
         ];
       }
@@ -7664,11 +7686,14 @@
       if (!raw) return acc && acc.source === "native" ? "官方独立槽位" : "Magpie 纳管账号";
       const low = raw.toLowerCase();
       if (low === "plus") return "ChatGPT Plus";
-      if (low === "pro") return ag === "claude" ? "Claude Pro" : (ag === "codex" ? "ChatGPT Pro" : "Google AI Pro");
+      if (low === "pro+" || low === "pro_plus") return "Copilot Pro+";
+      if (low === "pro") return ag === "claude" ? "Claude Pro" : (ag === "codex" ? "ChatGPT Pro" : (ag === "copilot" ? "Copilot Pro" : "Google AI Pro"));
+      if (low === "business") return ag === "copilot" ? "Copilot Business" : "Business";
+      if (low === "enterprise") return ag === "copilot" ? "Copilot Enterprise" : "Enterprise";
       if (low === "max" || (low === "ultra" && ag === "claude")) return "Claude Max";
       if (low === "ultra") return "Google AI Ultra";
       if (low === "team") return "Team";
-      if (low === "free") return ag === "agy" ? "Google AI Free" : (ag === "claude" ? "Claude Free" : "Free");
+      if (low === "free") return ag === "agy" ? "Google AI Free" : (ag === "claude" ? "Claude Free" : (ag === "copilot" ? "Copilot Free" : "Free"));
       return raw;
     }
 
@@ -8822,9 +8847,23 @@
       const magpieTarget = { agy: "agy-cli", codex: "codex", claude: "claude", copilot: "copilot", kimi: "kimi", deepseek: "deepseek" }[ag] || "agy-cli";
       const agLabel = { agy: "AGY", codex: "Codex", claude: "Claude Code", copilot: "GitHub Copilot", kimi: "Kimi", deepseek: "DeepSeek" }[ag] || "AGY";
       const apiKeyTargetHint = document.getElementById("apiKeyTargetHint");
-      if (apiKeyTargetHint) apiKeyTargetHint.textContent = `当前目标平台：${agLabel}`;
+      if (apiKeyTargetHint) {
+        apiKeyTargetHint.textContent = ag === "copilot"
+          ? `当前目标平台：${agLabel}（粘贴 gho_ / ghu_ / github_pat_ 令牌，用户名可留空自动识别）`
+          : `当前目标平台：${agLabel}`;
+      }
       const apiKeyUserInput = document.getElementById("apiKeyUserInput");
-      if (apiKeyUserInput) apiKeyUserInput.placeholder = `如 work@${ag} / 主力 Key`;
+      if (apiKeyUserInput) {
+        apiKeyUserInput.placeholder = ag === "copilot"
+          ? "留空则按 Token 自动识别 GitHub 用户名"
+          : `如 work@${ag} / 主力 Key`;
+      }
+      const apiKeySecretInput = document.getElementById("apiKeySecretInput");
+      if (apiKeySecretInput) {
+        apiKeySecretInput.placeholder = ag === "copilot"
+          ? "gho_... / ghu_... / github_pat_...（不支持 ghp_ 经典 PAT）"
+          : "sk-... / Access Token（加密存入本机 Keychain）";
+      }
       const curAccs = (state.agents && state.agents[ag] && Array.isArray(state.agents[ag].accounts)) ? state.agents[ag].accounts : [];
 
       const hintEl = document.getElementById("magpieCmdHint");
@@ -8849,8 +8888,8 @@
       }
 
       // 按当前平台真实能力自适应展示：
-      // - AGY / Codex / Claude Code：支持真实官方浏览器 OAuth 登录并自动暂存/还原原账号
-      // - GitHub Copilot：不支持本地独立 OAuth，明确引导使用「Magpie 联动授权」
+      // - AGY / Codex / Claude Code：支持真实官方浏览器 OAuth 登录 + 本机当前号一键录入 + 独立查额
+      // - GitHub Copilot：支持一键提取本机 gh / Copilot CLI 登录令牌（自动识别 login 与月度配额）或通过 API Key / Token 导入多账号
       // - Kimi / DeepSeek：仅支持 API Key 入槽
       const stTitle = document.getElementById("standaloneFormTitle");
       const stEmailLabel = document.getElementById("standaloneEmailLabel");
@@ -8869,37 +8908,47 @@
       if (stApiKeyWrap) stApiKeyWrap.style.display = isApiKeyBrand ? "flex" : "none";
       if (stTitle) {
         stTitle.textContent = isCopilot
-          ? "GitHub Copilot 暂不支持本地独立登录"
+          ? "GitHub Copilot 本机账号一键入槽"
           : (supportsBrowserOauth ? `${agLabel} 官方浏览器 OAuth 登录` : `${agLabel} API Key 安全入槽（不支持浏览器 OAuth）`);
       }
       if (stEmailLabel) {
         stEmailLabel.textContent = isAgy
           ? "要添加的 Google 邮箱（可选，留空自动识别）"
-          : (isCodex ? "要添加的 OpenAI / ChatGPT 邮箱" : (isClaude ? "要添加的 Anthropic / Claude 邮箱" : `要登记的 ${agLabel} 账号标识`));
+          : (isCodex
+              ? "要添加的 OpenAI / ChatGPT 邮箱（录入当前号可留空）"
+              : (isClaude
+                  ? "要添加的 Anthropic / Claude 邮箱"
+                  : (isCopilot ? "GitHub 用户名（可选，留空自动识别）" : `要登记的 ${agLabel} 账号标识`)));
       }
       if (stEmailInput) {
-        stEmailInput.disabled = isCopilot;
+        stEmailInput.disabled = false;
         stEmailInput.placeholder = isAgy
           ? "留空则按浏览器授权账号自动识别"
-          : (isCodex ? "如 work@openai.com" : (isClaude ? "如 dev@anthropic.com" : (isCopilot ? "不支持本地入槽，请使用 Magpie 联动授权" : `如 work@${ag}`)));
+          : (isCodex
+              ? "如 work@openai.com（直接录入当前号可留空）"
+              : (isClaude
+                  ? "如 dev@anthropic.com"
+                  : (isCopilot ? "留空则自动识别本机已登录 GitHub 用户名" : `如 work@${ag}`)));
       }
       if (stTierWrap) stTierWrap.style.display = isAgy ? "flex" : "none";
       if (stOauthBtn) stOauthBtn.style.display = (supportsBrowserOauth && !standaloneLoginInProgress) ? "inline-flex" : "none";
       if (stCurBtn) {
-        stCurBtn.style.display = (isCopilot || standaloneLoginInProgress) ? "none" : "inline-flex";
-        stCurBtn.classList.toggle("primary", isApiKeyBrand);
-        stCurBtn.classList.toggle("neutral", !isApiKeyBrand);
-        stCurBtn.textContent = isApiKeyBrand ? `保存 ${agLabel} 槽位` : "录入当前已登录号";
+        stCurBtn.style.display = standaloneLoginInProgress ? "none" : "inline-flex";
+        stCurBtn.classList.toggle("primary", isApiKeyBrand || isCopilot);
+        stCurBtn.classList.toggle("neutral", !(isApiKeyBrand || isCopilot));
+        stCurBtn.textContent = isCopilot
+          ? "录入本机已登录 GitHub 号"
+          : (isApiKeyBrand ? `保存 ${agLabel} 槽位` : "录入当前已登录号");
       }
       if (stHint && !standaloneLoginInProgress) {
         stHint.textContent = isAgy
           ? "无需安装 Magpie：点击右侧按钮将在独立隔离沙箱中拉起官方 agy 浏览器 Google OAuth（零触碰当前活跃账号与终端），授权后粘贴授权码即可支持本地多账号一键直切与独立查额。"
           : (isCodex
-              ? "点击右侧按钮将自动暂存原 ~/.codex/auth.json 并拉起官方 codex login 浏览器授权，完成后点击保存并自动还原原号。"
+              ? "点击右侧按钮将自动暂存原 ~/.codex/auth.json 并拉起官方 codex login 浏览器授权，完成后保存槽位并无损还原原号；所有非激活槽位同样支持后台独立刷新配额。"
               : (isClaude
-                  ? "点击右侧按钮将自动暂存原 Claude Keychain 并拉起官方 claude auth login 浏览器授权，完成后点击保存并自动还原原号。"
+                  ? "点击右侧按钮将自动暂存原 Claude Keychain 并拉起官方 claude auth login 浏览器授权，完成后保存槽位并无损还原原号；所有非激活槽位均走轻量 OAuth 接口独立刷新配额（零子进程）。"
                   : (isCopilot
-                      ? "GitHub Copilot 不支持本地独立 OAuth 入槽。请切换到上方「Magpie 联动授权」标签页执行 magpie accounts add copilot。"
+                      ? "无需安装 Magpie：点击右侧「录入本机已登录 GitHub 号」自动提取本机 gh / Copilot CLI 登录令牌并拉取月度配额；如需导入多个备用号，可切换到上方「API Key / Token」粘贴 gho_ / ghu_ / github_pat_ 令牌。"
                       : `${agLabel} 不支持浏览器 OAuth，仅支持 API Key 认证：输入标识和 API Key 后保存至本机 macOS Keychain。`)));
       }
     }
@@ -9556,15 +9605,19 @@
       const busy = Boolean(state.refreshingAllAccounts || mp.active);
       const progTxt = mp.active && mp.total > 0 ? `刷新中 ${mp.done}/${mp.total}…` : "刷新中…";
       const cd = state.refreshCooldown > 0;
+      const curAg = state.activeAgent || "agy";
+      const noQuotaAg = curAg === "kimi" || curAg === "deepseek";
       const btn = document.getElementById("refreshAllAccBtn");
       if (btn) {
-        btn.disabled = busy || cd;
+        btn.disabled = busy || cd || noQuotaAg;
         btn.classList.toggle("quota-refreshing", busy);
         if (btn.dataset.iconOnly === "1") {
           btn.innerHTML = `${icon("refresh", "xs")}`;
-          btn.title = busy
-            ? `正在错峰刷新额度（${mp.done || 0}/${mp.total || "?"}）…`
-            : (cd ? `防风控冷却中（${state.refreshCooldown}s 后可再次刷新）` : "刷新当前平台全部账号额度（30 秒冷却）");
+          btn.title = noQuotaAg
+            ? "API Key 平台无订阅窗口配额"
+            : (busy
+                ? `正在错峰刷新额度（${mp.done || 0}/${mp.total || "?"}）…`
+                : (cd ? `防风控冷却中（${state.refreshCooldown}s 后可再次刷新）` : "刷新当前平台全部账号额度（30 秒冷却）"));
         } else if (busy) {
           btn.innerHTML = `${icon("refresh", "sm")}<span>${progTxt}</span>`;
         } else if (cd) {
@@ -9575,7 +9628,7 @@
       }
       const quickBtn = document.getElementById("manageQuickRefreshAllBtn");
       if (quickBtn) {
-        quickBtn.disabled = busy || cd;
+        quickBtn.disabled = busy || cd || noQuotaAg;
         quickBtn.classList.toggle("quota-refreshing", busy);
         if (busy) {
           quickBtn.innerHTML = `${icon("refresh", "xs")}<span>${progTxt}</span>`;
@@ -9587,11 +9640,13 @@
       }
       const dashBtn = document.getElementById("dashRefreshAllBtn");
       if (dashBtn) {
-        dashBtn.disabled = busy || cd;
+        dashBtn.disabled = busy || cd || noQuotaAg;
         dashBtn.classList.toggle("quota-refreshing", busy);
-        dashBtn.title = busy
-          ? `正在错峰逐个刷新额度（${mp.done || 0}/${mp.total || "?"}）…`
-          : (cd ? `防风控冷却中（${state.refreshCooldown}s 后可再次刷新）` : "逐个错峰刷新当前池全部账号额度（每账号随机间隔 3~6 秒，30 秒冷却）");
+        dashBtn.title = noQuotaAg
+          ? "API Key 平台无订阅窗口配额"
+          : (busy
+              ? `正在错峰逐个刷新额度（${mp.done || 0}/${mp.total || "?"}）…`
+              : (cd ? `防风控冷却中（${state.refreshCooldown}s 后可再次刷新）` : "逐个错峰刷新当前池全部账号额度（每账号随机间隔 3~6 秒，30 秒冷却）"));
       }
     }
 
@@ -10219,6 +10274,7 @@
     document.getElementById("toggleAddDrawerBtn").addEventListener("click", () => {
       const drawer = document.getElementById("addAccountDrawer");
       const willOpen = !drawer.classList.contains("open");
+      clearSensitiveAddDrawerInputs();
       state.addDrawerOpen = willOpen;
       if (willOpen) {
         const curAg = state.activeAgent || "agy";
@@ -10230,6 +10286,14 @@
       renderAddDrawer();
       applyLanguageDom();
     });
+    function clearSensitiveAddDrawerInputs() {
+      const stSec = document.getElementById("standaloneApiKeyInput");
+      if (stSec) stSec.value = "";
+      const akSec = document.getElementById("apiKeySecretInput");
+      if (akSec) akSec.value = "";
+      const authCodeEl = document.getElementById("standaloneAuthCodeInput");
+      if (authCodeEl) authCodeEl.value = "";
+    }
     let standaloneBeginSeq = 0;
     let standaloneBeginInFlight = false;
     async function abortPendingStandaloneLoginIfAny() {
@@ -10255,6 +10319,7 @@
         if (standaloneLoginInProgress && nextAg !== standaloneLoginAgent) {
           await abortPendingStandaloneLoginIfAny();
         }
+        clearSensitiveAddDrawerInputs();
         state.addModalAgent = nextAg;
         if ((nextAg === "kimi" || nextAg === "deepseek") && state.addTab === "magpie") {
           state.addTab = "apikey";
@@ -10265,21 +10330,25 @@
     }
     document.getElementById("closeAddDrawerBtn").addEventListener("click", async () => {
       await abortPendingStandaloneLoginIfAny();
+      clearSensitiveAddDrawerInputs();
       state.addDrawerOpen = false;
       renderAddDrawer();
     });
     document.getElementById("addAccountDrawer").addEventListener("click", async e => {
       if (e.target.id === "addAccountDrawer") {
         await abortPendingStandaloneLoginIfAny();
+        clearSensitiveAddDrawerInputs();
         state.addDrawerOpen = false;
         renderAddDrawer();
       }
     });
     document.querySelectorAll("#addAccountDrawer .add-tab-btn").forEach(btn => {
       btn.addEventListener("click", async () => {
+        if (btn.dataset.addTab === state.addTab) return;
         if (btn.dataset.addTab !== "standalone") {
           await abortPendingStandaloneLoginIfAny();
         }
+        clearSensitiveAddDrawerInputs();
         state.addTab = btn.dataset.addTab;
         renderAddDrawer();
       });
@@ -10480,9 +10549,8 @@
     const standaloneAuthCodeInput = document.getElementById("standaloneAuthCodeInput");
 
     function syncStandaloneFormUI() {
-      const curAg = state.addModalAgent || state.activeAgent || "agy";
       if (saveCurrentStandaloneBtn) {
-        saveCurrentStandaloneBtn.style.display = (standaloneLoginInProgress || curAg === "copilot") ? "none" : "inline-flex";
+        saveCurrentStandaloneBtn.style.display = standaloneLoginInProgress ? "none" : "inline-flex";
       }
       if (standaloneIdleActionRow) standaloneIdleActionRow.style.display = standaloneLoginInProgress ? "none" : "flex";
       if (standaloneOauthLiveBox) standaloneOauthLiveBox.style.display = standaloneLoginInProgress ? "flex" : "none";
@@ -10540,7 +10608,7 @@
         const user = (userEl && userEl.value || "").trim();
         const alias = (aliasEl && aliasEl.value || "").trim();
         const secret = (secretEl && secretEl.value || "").trim();
-        if (!user) {
+        if (!user && curAg !== "copilot") {
           showToast("请先输入账号邮箱或标识名");
           if (userEl) userEl.focus();
           return;
@@ -10565,7 +10633,8 @@
           if (secretEl) secretEl.value = "";
           state.addDrawerOpen = false;
           renderAddDrawer();
-          showToast(res.message || `已安全保存槽位 ${user}`);
+          const savedLabel = (res.slot && res.slot.user) || user || "新账号";
+          showToast(res.message || `已安全保存槽位 ${savedLabel}`);
           await fetchStatus(false, true);
         } catch (err) {
           showToast(err.message || "保存失败");
@@ -10579,11 +10648,12 @@
       saveCurrentStandaloneBtn.addEventListener("click", async () => {
         const curAg = state.addModalAgent || state.activeAgent || "agy";
         const isApiKeyBrand = curAg === "kimi" || curAg === "deepseek";
+        const canAutoDetectEmail = curAg === "agy" || curAg === "codex" || curAg === "claude" || curAg === "copilot";
         const email = document.getElementById("standaloneEmailInput").value.trim();
         const alias = document.getElementById("standaloneAliasInput").value.trim();
         const apiKeyEl = document.getElementById("standaloneApiKeyInput");
-        const apiKey = apiKeyEl ? apiKeyEl.value.trim() : "";
-        if (!email && curAg !== "agy") {
+        const apiKey = (isApiKeyBrand && apiKeyEl) ? apiKeyEl.value.trim() : "";
+        if (!email && !canAutoDetectEmail) {
           showToast("请先输入账号邮箱或标识名");
           document.getElementById("standaloneEmailInput").focus();
           return;
