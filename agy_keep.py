@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import select
 import sys
 import time
 from typing import Any
@@ -24,9 +23,8 @@ if ".app/Contents/" in str(PROJECT_ROOT):
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+# 极致内存优化：顶层仅导入轻量托管引擎（`*-wrap` 常驻终端进程绝不导入 4,600+ 行 core.server / http.server / urllib / providers）
 from core import __version__, engine
-from core.providers import get_provider
-from core.server import serve_ui
 
 
 def summarize_windows(account: dict[str, Any]) -> str:
@@ -91,6 +89,8 @@ def wait_for_gui_account_change(provider: Any, before_active: str | None) -> str
     else:
         print("当前为无 Magpie 独立模式：请在完成官方重新登录后按回车，全部终端将自动原位恢复（按 Ctrl+C 取消）。")
     print("============================================================")
+
+    import select
 
     last_poll = 0.0
     stdin_is_tty = sys.stdin.isatty()
@@ -220,7 +220,11 @@ def run_keep(argv: list[str]) -> int:
             idx_p = argv.index("--parent-pid")
             if idx_p + 1 < len(argv) and argv[idx_p + 1].isdigit():
                 parent_pid = int(argv[idx_p + 1])
+        from core.server import serve_ui
+
         return serve_ui(port=port, open_browser=open_browser, lan=lan, parent_pid=parent_pid)
+
+    from core.providers import get_provider
 
     provider = get_provider()
     pick_mode = "--pick" in argv or "-p" in argv

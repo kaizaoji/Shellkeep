@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
 from pathlib import Path
 import secrets
 import shlex
@@ -15,6 +17,10 @@ from typing import Any, Callable
 from . import engine
 
 _CONFIG_LOCK = threading.RLock()
+_CONFIG_CACHE_KEY: tuple[str, int, int, int] | None = None
+_CONFIG_CACHE_DATA: dict[str, Any] | None = None
+_CONFIG_CACHE_JSON: str = ""
+_CONFIG_ENSURED_ROOT: str = ""
 
 
 CONFIG_FILE = engine.STATE_ROOT / "ui_config.json"
@@ -129,6 +135,16 @@ def get_config_file() -> Path:
     return engine.STATE_ROOT / "ui_config.json"
 
 
+def get_config_stamp() -> tuple[str, int, int, int]:
+    """轻量单次 os.stat 获取配置文件唯一签名 `(path, st_ino, st_mtime_ns, st_size)`，供 HTTP 响应缓存 O(1) 校验。"""
+    p_str = str(get_config_file())
+    try:
+        st = os.stat(p_str)
+        return (p_str, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (p_str, 0, 0, 0)
+
+
 def _normalize_preset(item: dict[str, Any]) -> dict[str, Any]:
     template = str(item.get("template") or "").strip()
     flags = item.get("flags")
@@ -160,80 +176,107 @@ def _normalize_preset(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def load_ui_config() -> dict[str, Any]:
-    engine.ensure_state_dirs()
-    cfg_path = get_config_file()
-    raw = engine.read_json(cfg_path, {})
-    cfg = copy.deepcopy(DEFAULT_CONFIG)
+def _store_config_cache(stamp: tuple[str, int, int, int], cfg: dict[str, Any]) -> None:
+    global _CONFIG_CACHE_KEY, _CONFIG_CACHE_DATA, _CONFIG_CACHE_JSON
+    if stamp[1] == 0:
+        return
+    _CONFIG_CACHE_KEY = stamp
+    _CONFIG_CACHE_JSON = json.dumps(cfg, ensure_ascii=False, separators=(",", ":"))
+    _CONFIG_CACHE_DATA = json.loads(_CONFIG_CACHE_JSON)
 
-    if isinstance(raw.get("theme"), str) and raw["theme"] in ("light", "dark"):
-        cfg["theme"] = raw["theme"]
 
-    if isinstance(raw.get("provider_mode"), str) and raw["provider_mode"] in ("auto", "magpie", "native"):
-        cfg["provider_mode"] = raw["provider_mode"]
+def load_ui_config(*, readonly: bool = False) -> dict[str, Any]:
+    global _CONFIG_ENSURED_ROOT
+    with _CONFIG_LOCK:
+        stamp = get_config_stamp()
+        if (
+            stamp[1] != 0
+            and _CONFIG_CACHE_KEY == stamp
+            and _CONFIG_CACHE_DATA is not None
+            and _CONFIG_CACHE_JSON
+        ):
+            _CONFIG_ENSURED_ROOT = str(engine.STATE_ROOT)
+            return _CONFIG_CACHE_DATA if readonly else json.loads(_CONFIG_CACHE_JSON)
+        root_str = str(engine.STATE_ROOT)
+        if _CONFIG_ENSURED_ROOT != root_str or not engine.STATE_ROOT.is_dir():
+            engine.ensure_state_dirs()
+            _CONFIG_ENSURED_ROOT = root_str
+        cfg_path = get_config_file()
 
-    if isinstance(raw.get("update_channel"), str) and raw["update_channel"] in ("stable", "beta"):
-        cfg["update_channel"] = raw["update_channel"]
+        raw = engine.read_json(cfg_path, {})
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
 
-    if isinstance(raw.get("default_preset_id"), str) and raw["default_preset_id"]:
-        cfg["default_preset_id"] = raw["default_preset_id"]
+        if isinstance(raw.get("theme"), str) and raw["theme"] in ("light", "dark"):
+            cfg["theme"] = raw["theme"]
 
-    if isinstance(raw.get("custom_presets"), list):
-        cfg["custom_presets"] = [_normalize_preset(p) for p in raw["custom_presets"] if isinstance(p, dict)]
+        if isinstance(raw.get("provider_mode"), str) and raw["provider_mode"] in ("auto", "magpie", "native"):
+            cfg["provider_mode"] = raw["provider_mode"]
 
-    if isinstance(raw.get("switch_policy"), dict):
-        sp = cfg["switch_policy"]
-        for key in ("strategy", "dimension", "low_quota_threshold"):
-            if key in raw["switch_policy"]:
-                sp[key] = raw["switch_policy"][key]
-        if "auto_switch_enabled" in raw["switch_policy"]:
-            sp["auto_switch_enabled"] = bool(raw["switch_policy"]["auto_switch_enabled"])
-        if "auto_switch_cooldown_sec" in raw["switch_policy"]:
-            try:
-                sp["auto_switch_cooldown_sec"] = max(60, min(3600, int(raw["switch_policy"]["auto_switch_cooldown_sec"])))
-            except (TypeError, ValueError):
-                sp["auto_switch_cooldown_sec"] = 300
-        if "quota_auto_refresh_minutes" in raw["switch_policy"]:
-            sp["quota_auto_refresh_minutes"] = _safe_quota_refresh_minutes(raw["switch_policy"]["quota_auto_refresh_minutes"])
-        if "auto_continue_interrupted" in raw["switch_policy"]:
-            sp["auto_continue_interrupted"] = bool(raw["switch_policy"]["auto_continue_interrupted"])
-        # 野生进程策略强制锁定为 block，防止并发写 Keychain
-        sp["wild_policy"] = "block"
+        if isinstance(raw.get("update_channel"), str) and raw["update_channel"] in ("stable", "beta"):
+            cfg["update_channel"] = raw["update_channel"]
 
-    if isinstance(raw.get("account_meta"), dict):
-        cfg["account_meta"] = raw["account_meta"]
+        if isinstance(raw.get("default_preset_id"), str) and raw["default_preset_id"]:
+            cfg["default_preset_id"] = raw["default_preset_id"]
 
-    if isinstance(raw.get("standalone_slots"), list):
-        cfg["standalone_slots"] = [s for s in raw["standalone_slots"] if isinstance(s, dict) and s.get("user")]
+        if isinstance(raw.get("custom_presets"), list):
+            cfg["custom_presets"] = [_normalize_preset(p) for p in raw["custom_presets"] if isinstance(p, dict)]
 
-    if isinstance(raw.get("standalone_active_user"), str):
-        cfg["standalone_active_user"] = raw["standalone_active_user"]
+        if isinstance(raw.get("switch_policy"), dict):
+            sp = cfg["switch_policy"]
+            for key in ("strategy", "dimension", "low_quota_threshold"):
+                if key in raw["switch_policy"]:
+                    sp[key] = raw["switch_policy"][key]
+            if "auto_switch_enabled" in raw["switch_policy"]:
+                sp["auto_switch_enabled"] = bool(raw["switch_policy"]["auto_switch_enabled"])
+            if "auto_switch_cooldown_sec" in raw["switch_policy"]:
+                try:
+                    sp["auto_switch_cooldown_sec"] = max(60, min(3600, int(raw["switch_policy"]["auto_switch_cooldown_sec"])))
+                except (TypeError, ValueError):
+                    sp["auto_switch_cooldown_sec"] = 300
+            if "quota_auto_refresh_minutes" in raw["switch_policy"]:
+                sp["quota_auto_refresh_minutes"] = _safe_quota_refresh_minutes(raw["switch_policy"]["quota_auto_refresh_minutes"])
+            if "auto_continue_interrupted" in raw["switch_policy"]:
+                sp["auto_continue_interrupted"] = bool(raw["switch_policy"]["auto_continue_interrupted"])
+            # 野生进程策略强制锁定为 block，防止并发写 Keychain
+            sp["wild_policy"] = "block"
 
-    if isinstance(raw.get("standalone_active_users"), dict):
-        cfg["standalone_active_users"] = {
-            str(k): str(v)
-            for k, v in raw["standalone_active_users"].items()
-            if isinstance(k, str) and isinstance(v, str) and v.strip()
-        }
+        if isinstance(raw.get("account_meta"), dict):
+            cfg["account_meta"] = raw["account_meta"]
 
-    if isinstance(raw.get("conversation_overrides"), dict):
-        cfg["conversation_overrides"] = raw["conversation_overrides"]
+        if isinstance(raw.get("standalone_slots"), list):
+            cfg["standalone_slots"] = [s for s in raw["standalone_slots"] if isinstance(s, dict) and s.get("user")]
 
-    if isinstance(raw.get("web_access"), dict):
-        wa = cfg["web_access"]
-        mode = str(raw["web_access"].get("mode") or "local")
-        wa["mode"] = mode if mode in ("off", "local", "lan") else "local"
-        port = raw["web_access"].get("port")
-        if isinstance(port, int) and 1024 <= port <= 65535:
-            wa["port"] = port
-        tok = str(raw["web_access"].get("token") or "")
-        wa["token"] = tok
+        if isinstance(raw.get("standalone_active_user"), str):
+            cfg["standalone_active_user"] = raw["standalone_active_user"]
 
-    if not cfg["web_access"]["token"]:
-        cfg["web_access"]["token"] = secrets.token_urlsafe(24)
-        save_ui_config(cfg)
+        if isinstance(raw.get("standalone_active_users"), dict):
+            cfg["standalone_active_users"] = {
+                str(k): str(v)
+                for k, v in raw["standalone_active_users"].items()
+                if isinstance(k, str) and isinstance(v, str) and v.strip()
+            }
 
-    return cfg
+        if isinstance(raw.get("conversation_overrides"), dict):
+            cfg["conversation_overrides"] = raw["conversation_overrides"]
+
+        if isinstance(raw.get("web_access"), dict):
+            wa = cfg["web_access"]
+            mode = str(raw["web_access"].get("mode") or "local")
+            wa["mode"] = mode if mode in ("off", "local", "lan") else "local"
+            port = raw["web_access"].get("port")
+            if isinstance(port, int) and 1024 <= port <= 65535:
+                wa["port"] = port
+            tok = str(raw["web_access"].get("token") or "")
+            wa["token"] = tok
+
+        if not cfg["web_access"]["token"]:
+            cfg["web_access"]["token"] = secrets.token_urlsafe(24)
+            cfg = save_ui_config(cfg)
+            return _CONFIG_CACHE_DATA if (readonly and _CONFIG_CACHE_DATA is not None) else cfg
+
+        new_stamp = get_config_stamp()
+        _store_config_cache(new_stamp, cfg)
+        return (_CONFIG_CACHE_DATA if (readonly and _CONFIG_CACHE_DATA is not None) else cfg)
 
 
 def _safe_threshold(val: Any, default: int = 10) -> int:
@@ -290,6 +333,7 @@ def save_ui_config(cfg: dict[str, Any]) -> dict[str, Any]:
             },
         }
         engine.write_private_json(get_config_file(), out)
+        _store_config_cache(get_config_stamp(), out)
         return out
 
 
@@ -337,17 +381,36 @@ def get_override_for_session(
     return {}
 
 
+def build_preset_index(cfg: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """一次性构造预设列表与 ID 索引，避免对 N 个受管终端重复执行 23 次 deepcopy(BUILTIN_PRESETS)。"""
+    c = cfg if cfg is not None else load_ui_config(readonly=True)
+    all_list = [*BUILTIN_PRESETS, *(c.get("custom_presets") or [])]
+    idx: dict[str, dict[str, Any]] = {}
+    for item in all_list:
+        pid = item.get("id")
+        if isinstance(pid, str) and pid:
+            idx.setdefault(pid, item)
+    return all_list, idx
+
+
 def resolve_effective_preset(
     cfg: dict[str, Any],
     conversation_id: str | None,
     cwd: str | None = None,
+    *,
+    preset_index: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """返回 (生效 preset, 是否来自单终端覆写)。"""
+    """返回 (生效 preset, 是否来自单终端覆写)。当传入 preset_index 时走 O(1) 零拷贝快路径。"""
     ov = get_override_for_session(cfg, conversation_id, cwd)
     override_id = ov.get("override_preset_id")
     if override_id and override_id != "follow-default":
-        return find_preset(str(override_id), cfg), True
+        oid = str(override_id)
+        if preset_index is not None:
+            return preset_index.get(oid, BUILTIN_PRESETS[0]), True
+        return find_preset(oid, cfg), True
     default_id = str(cfg.get("default_preset_id") or "preserve-original")
+    if preset_index is not None:
+        return preset_index.get(default_id, BUILTIN_PRESETS[0]), False
     return find_preset(default_id, cfg), False
 
 

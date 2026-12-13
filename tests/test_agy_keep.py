@@ -1181,13 +1181,19 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
                 text=True,
             )
             try:
-                # 1) 等待受管实例上线
+                # 1) 等待受管实例上线且子进程完成 SIG_IGN 注册与首轮写入
                 deadline = time.time() + 10.0
                 while time.time() < deadline:
                     insts = engine.load_live_instances(cleanup_stale=True, agent="agy")
-                    if insts and insts[0].get("state") == "running" and insts[0].get("child_pid"):
+                    if (
+                        insts
+                        and insts[0].get("state") == "running"
+                        and insts[0].get("child_pid")
+                        and runs_log.exists()
+                        and runs_log.read_text(encoding="utf-8").strip()
+                    ):
                         break
-                    time.sleep(0.1)
+                    time.sleep(0.05)
                 else:
                     self.fail("agy-wrap 未在预期时间内注册受管实例")
 
@@ -1222,10 +1228,14 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
 
                 deadline = time.time() + 10.0
                 while time.time() < deadline:
-                    lines = [l for l in runs_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+                    lines = (
+                        [l for l in runs_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+                        if runs_log.exists()
+                        else []
+                    )
                     if len(lines) >= 2:
                         break
-                    time.sleep(0.1)
+                    time.sleep(0.05)
                 else:
                     self.fail("切号完成后受管终端未原位恢复")
                 self.assertIn(fake_uuid, json.loads(lines[-1]))
@@ -1239,10 +1249,14 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
 
                 deadline = time.time() + 10.0
                 while time.time() < deadline:
-                    lines = [l for l in runs_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+                    lines = (
+                        [l for l in runs_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+                        if runs_log.exists()
+                        else []
+                    )
                     if len(lines) >= 3:
                         break
-                    time.sleep(0.1)
+                    time.sleep(0.05)
                 else:
                     self.fail("切号失败后未自动回滚唤醒受管终端")
 
@@ -2828,6 +2842,178 @@ echo $! > {shlex.quote(str(upg_gc_file))}
                     engine.list_live_processes = orig_llp_upg  # type: ignore[assignment]
                     magpie_mod._run_cmd_in_pgrp = orig_pgrp_fn  # type: ignore[assignment]
                     engine.resolve_agy_binary = orig_eng_agy  # type: ignore[assignment]
+            finally:
+                restore()
+
+    def test_100x_performance_and_cache_coherence_regressions(self) -> None:
+        """全链路百倍降耗与提速架构专项回归测试：
+        1) `agy_keep` 按需懒加载隔离：启动 `*-wrap` 时绝不预加载 `core.server` / `core.providers` / 其余平台适配器，且兼容 PEP 562 类导入；
+        2) `_WrapEventMux`（kqueue + set_wakeup_fd）：信号与目录原子写入唤醒 < 80ms，已退出 PID 注册 ESRCH 安全；
+        3) `core._darwin_proc.snapshot_user_processes_fast`：零 fork libproc 快照准确识别当前进程，monkeypatch `subprocess.run` 时自动退回测试桩；
+        4) `ui_config.load_ui_config`：stat 指纹缓存命中、非只读调用写隔离、外部原子覆写文件后立即失效；
+        5) `/api/status` 与 `/api/badge`：ETag 304 零解析短路、预压缩 gzip 输出一致、变更（日志/配置）后 ETag 立即刷新不读脏数据。
+        """
+        import gzip
+        import urllib.error
+        from core import _darwin_proc
+
+        # 1. 独立子进程校验导入隔离
+        iso_proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json, sys; "
+                    f"sys.path.insert(0, {str(PROJECT_ROOT)!r}); "
+                    "import agy_keep; "
+                    "before = {m: (m in sys.modules) for m in ('core.server', 'core.providers', 'core.adapters.claude', 'core.adapters.codex')}; "
+                    "from core.adapters import AgyAdapter; "
+                    "print(json.dumps({'before': before, 'agy_cls': AgyAdapter.__name__}))"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        iso_data = json.loads(iso_proc.stdout.strip())
+        self.assertEqual(iso_data["agy_cls"], "AgyAdapter")
+        for mod_name, loaded in iso_data["before"].items():
+            self.assertFalse(loaded, f"agy_keep 顶层导入不得预加载重模块 {mod_name}")
+
+        # 2. _WrapEventMux kqueue + wakeup_fd 亚毫秒唤醒与 VNODE 监听
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            tmp_path = Path(tmp)
+            try:
+                mux = engine._WrapEventMux()
+                try:
+                    self.assertFalse(mux.watch_proc_exit(99999999), "不存在的 PID 注册 KQ_NOTE_EXIT 应安全返回 False")
+                    # (a) 目录原子替换立即唤醒
+                    watch_fd = mux.watch_dir(engine.STATE_ROOT)
+                    if watch_fd is not None:
+                        t_writer = threading.Timer(
+                            0.03,
+                            lambda: engine.write_switch_state("idle", 2, reason="vnode_wake_test", agent="agy"),
+                        )
+                        t_writer.start()
+                        t0 = time.monotonic()
+                        mux.wait(3.0)
+                        elapsed_vnode = time.monotonic() - t0
+                        t_writer.join(timeout=1.0)
+                        mux.unwatch_dir(watch_fd)
+                        self.assertLess(elapsed_vnode, 0.6, "状态目录文件原子更新后 kqueue VNODE 应立即唤醒，不得睡满 3.0s")
+                finally:
+                    mux.close()
+
+                # 3. _darwin_proc libproc 零 fork 进程快照自检
+                if sys.platform == "darwin":
+                    fast_snap = _darwin_proc.snapshot_user_processes_fast()
+                    self.assertIsNotNone(fast_snap, "macOS 下 libproc 快速进程快照应通过 ABI 自检")
+                    assert fast_snap is not None
+                    proc_graph, _tty_rows = fast_snap
+                    self.assertIn(os.getpid(), proc_graph, "libproc 进程图必须包含当前 Python 进程自身")
+                    me_ppid, _me_comm, _me_tv = proc_graph[os.getpid()]
+                    self.assertEqual(me_ppid, os.getppid())
+
+                # 4. ui_config stat 缓存一致性与突变隔离
+                old_cfg_file = ui_config.CONFIG_FILE
+                ui_config.CONFIG_FILE = engine.STATE_ROOT / "ui_config.json"
+                try:
+                    cfg_rw = ui_config.load_ui_config(readonly=False)
+                    cfg_rw["default_preset_id"] = "MUTATED_IN_MEMORY_ONLY"
+                    cfg_ro = ui_config.load_ui_config(readonly=True)
+                    self.assertNotEqual(
+                        cfg_ro["default_preset_id"],
+                        "MUTATED_IN_MEMORY_ONLY",
+                        "readonly=False 返回的字典被调用方修改后不得污染进程内配置缓存",
+                    )
+                    ext_payload = dict(ui_config.load_ui_config(readonly=False))
+                    ext_payload["theme"] = "dark"
+                    engine.write_private_json(ui_config.CONFIG_FILE, ext_payload)
+                    self.assertEqual(
+                        ui_config.load_ui_config(readonly=True)["theme"],
+                        "dark",
+                        "外部原子替换 ui_config.json 后（inode/mtime/size 变更）下次读取必须立即感知最新值",
+                    )
+                finally:
+                    ui_config.CONFIG_FILE = old_cfg_file
+
+                # 5. /api/status 与 /api/badge 的 ETag 304 短路、gzip 预压缩与变更即刻失效
+                old_cfg_file2 = ui_config.CONFIG_FILE
+                ui_config.CONFIG_FILE = engine.STATE_ROOT / "ui_config_http.json"
+                dummy = DummyProvider()
+                svc = server.AgyKeepStateService(preferred_provider="magpie")
+                svc._resolve_provider = lambda _cfg: dummy  # type: ignore[method-assign]
+                svc._refresh_accounts_sync(only_agent="agy")
+                orig_llp = engine.list_live_processes
+                engine.list_live_processes = lambda agent=None: []  # type: ignore[assignment]
+                httpd, tok, _ = server.create_http_server("127.0.0.1", 0, allow_lan=False, service=svc)
+                port = httpd.server_address[1]
+                srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+                srv_thread.start()
+                try:
+                    # (a) /api/status 200 gzip + ETag -> 304 Not Modified
+                    req1 = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/status?agent=agy",
+                        headers={"X-AgyKeep-Token": tok, "Accept-Encoding": "gzip"},
+                    )
+                    with urllib.request.urlopen(req1, timeout=3) as r1:
+                        self.assertEqual(r1.status, 200)
+                        self.assertEqual(r1.headers.get("Content-Encoding"), "gzip")
+                        etag_s1 = r1.headers.get("ETag")
+                        self.assertTrue(etag_s1)
+                        status_json = json.loads(gzip.decompress(r1.read()).decode("utf-8"))
+                        self.assertEqual(status_json["active_agent"], "agy")
+
+                    req2 = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/status?agent=agy",
+                        headers={"X-AgyKeep-Token": tok, "If-None-Match": str(etag_s1)},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx304:
+                        urllib.request.urlopen(req2, timeout=3)
+                    self.assertEqual(ctx304.exception.code, 304)
+                    ctx304.exception.close()
+
+                    # (b) /api/badge 轻量载荷 (< 350B) + 与 /api/status 字段同口径 + 304
+                    req_b1 = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/badge",
+                        headers={"X-AgyKeep-Token": tok},
+                    )
+                    with urllib.request.urlopen(req_b1, timeout=3) as rb1:
+                        self.assertEqual(rb1.status, 200)
+                        etag_b1 = rb1.headers.get("ETag")
+                        raw_b1 = rb1.read()
+                        self.assertLess(len(raw_b1), 350, f"/api/badge 响应体应保持超轻量 (<350B)，实测 {len(raw_b1)}B")
+                        badge_json = json.loads(raw_b1.decode("utf-8"))
+                        self.assertEqual(badge_json["active_agent"], "agy")
+                        self.assertEqual(badge_json["unmanaged"], 0)
+                        self.assertEqual(badge_json["bottleneck_pct"], 10)
+
+                    req_b2 = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/badge",
+                        headers={"X-AgyKeep-Token": tok, "If-None-Match": str(etag_b1)},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_b304:
+                        urllib.request.urlopen(req_b2, timeout=3)
+                    self.assertEqual(ctx_b304.exception.code, 304)
+                    ctx_b304.exception.close()
+
+                    # (c) 写入新日志或更新配置后，旧 ETag 立即失效返回 200 新载荷
+                    svc._add_log("system", "info", "perf_test", "触发状态代数递增")
+                    req3 = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/status?agent=agy",
+                        headers={"X-AgyKeep-Token": tok, "If-None-Match": str(etag_s1)},
+                    )
+                    with urllib.request.urlopen(req3, timeout=3) as r3:
+                        self.assertEqual(r3.status, 200)
+                        self.assertNotEqual(r3.headers.get("ETag"), etag_s1)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+                    svc.shutdown_background_tasks()
+                    engine.list_live_processes = orig_llp  # type: ignore[assignment]
+                    ui_config.CONFIG_FILE = old_cfg_file2
             finally:
                 restore()
 

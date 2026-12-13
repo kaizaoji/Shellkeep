@@ -87,19 +87,93 @@ class AgentAdapter:
         }
 
 
-from .agy import AgyAdapter  # noqa: E402
-from .claude import ClaudeAdapter  # noqa: E402
-from .codex import CodexAdapter  # noqa: E402
-from .extra import CopilotAdapter, DeepSeekAdapter, KimiAdapter  # noqa: E402
+_ADAPTER_INSTANCES: dict[str, AgentAdapter] = {}
 
-ADAPTERS: dict[str, AgentAdapter] = {
-    "agy": AgyAdapter(),
-    "codex": CodexAdapter(),
-    "claude": ClaudeAdapter(),
-    "copilot": CopilotAdapter(),
-    "kimi": KimiAdapter(),
-    "deepseek": DeepSeekAdapter(),
-}
+
+def _instantiate_adapter(ag: str) -> AgentAdapter:
+    if ag == "agy":
+        from .agy import AgyAdapter
+        return AgyAdapter()
+    if ag == "codex":
+        from .codex import CodexAdapter
+        return CodexAdapter()
+    if ag == "claude":
+        from .claude import ClaudeAdapter
+        return ClaudeAdapter()
+    from .extra import CopilotAdapter, DeepSeekAdapter, KimiAdapter
+    if ag == "copilot":
+        return CopilotAdapter()
+    if ag == "kimi":
+        return KimiAdapter()
+    return DeepSeekAdapter()
+
+
+class _LazyAdaptersDict(dict[str, AgentAdapter]):
+    """按需懒加载单平台适配器（使 `*-wrap` 进程无需导入其余 5 个平台模块），同时完整保持 `ADAPTERS[k]` 兼容。"""
+
+    def _ensure_all(self) -> None:
+        for ag in AGENT_ORDER:
+            _ = self[ag]
+
+    def __getitem__(self, key: str) -> AgentAdapter:
+        ag = normalize_agent_id(key)
+        inst = _ADAPTER_INSTANCES.get(ag)
+        if inst is None:
+            inst = _instantiate_adapter(ag)
+            _ADAPTER_INSTANCES[ag] = inst
+            super().__setitem__(ag, inst)
+        return inst
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and normalize_agent_id(key) in AGENT_ORDER
+
+    def __iter__(self):
+        return iter(AGENT_ORDER)
+
+    def __len__(self) -> int:
+        return len(AGENT_ORDER)
+
+    def keys(self):  # type: ignore[override]
+        self._ensure_all()
+        return super().keys()
+
+    def values(self):  # type: ignore[override]
+        self._ensure_all()
+        return super().values()
+
+    def items(self):  # type: ignore[override]
+        self._ensure_all()
+        return super().items()
+
+    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
+        if not isinstance(key, str) or key.strip().lower() not in AGENT_ORDER and normalize_agent_id(key) != key.strip().lower():
+            # 若传入未知键且 normalize 回落到默认 agy，先校验是否真属于已知别名
+            raw = str(key or "").strip().lower()
+            if raw not in ("agy", "agy-cli", "antigravity", "agy-native", "codex", "codex-cli", "openai-codex", "claude", "claude-code", "anthropic", "copilot", "github", "github-copilot", "gh-copilot", "kimi", "moonshot", "kimi-cli", "deepseek", "deepseek-cli"):
+                return default
+        try:
+            return self[key]
+        except Exception:
+            return default
+
+
+ADAPTERS: dict[str, AgentAdapter] = _LazyAdaptersDict()
+
+
+def __getattr__(name: str) -> Any:
+    if name == "AgyAdapter":
+        from .agy import AgyAdapter
+        return AgyAdapter
+    if name == "CodexAdapter":
+        from .codex import CodexAdapter
+        return CodexAdapter
+    if name == "ClaudeAdapter":
+        from .claude import ClaudeAdapter
+        return ClaudeAdapter
+    if name in ("CopilotAdapter", "KimiAdapter", "DeepSeekAdapter"):
+        from . import extra
+        return getattr(extra, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def get_adapter(agent: str | None = "agy") -> AgentAdapter:

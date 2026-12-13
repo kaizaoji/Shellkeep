@@ -6039,7 +6039,7 @@
           <span class="brand-mark-tile about-hero-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
           <div class="about-hero-title-row">
             <span class="about-hero-title" id="aboutPageAppName">ShellKeep</span>
-            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.17</span></span>
+            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.18</span></span>
           </div>
           <div class="about-hero-sub">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
           <div class="about-hero-actions">
@@ -8289,11 +8289,27 @@
       }
       window.__sortAccountsForDisplay = sortAccountsForDisplay;
       const orderedDashAccounts = sortAccountsForDisplay(state.accounts);
-
-      if (!orderedDashAccounts.length) {
-        const errText = state.provider.error || "暂未检测到账号，请在终端完成登录或检查 Magpie 状态。";
-        accContainer.innerHTML = `<div class="empty-state">${escapeHtml(errText)}</div>`;
-      } else if (isCompact) {
+      const dashAccSig = JSON.stringify([
+        state.activeAgent,
+        isCompact,
+        state.provider && state.provider.name,
+        state.provider && state.provider.supports_direct_switch,
+        state.provider && state.provider.error,
+        state.busy,
+        state.isWorkflowRunning,
+        state.switchPolicy && state.switchPolicy.low_quota_threshold,
+        state.showAllEmails,
+        Array.from(state.revealedEmails || []),
+        state.dashExpandedMap,
+        Object.keys(state.refreshingQuota || {}),
+        orderedDashAccounts.map(a => [a.user, a.active, a.enabled, a.priority, a.alias, a.tier, a.plan, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
+      ]);
+      if (accContainer.dataset.renderSig !== dashAccSig) {
+        accContainer.dataset.renderSig = dashAccSig;
+        if (!orderedDashAccounts.length) {
+          const errText = state.provider.error || "暂未检测到账号，请在终端完成登录或检查 Magpie 状态。";
+          accContainer.innerHTML = `<div class="empty-state">${escapeHtml(errText)}</div>`;
+        } else if (isCompact) {
         accContainer.innerHTML = orderedDashAccounts.map(acc => {
           const isActive = Boolean(acc.active);
           const remPct = getAccountRemainingPct(acc);
@@ -8449,6 +8465,7 @@
             </article>
           `;
         }).join("");
+        }
       }
 
       // 智能切号按钮
@@ -8554,10 +8571,25 @@
         }
       }
 
-      // 若正在行内编辑备注，跳过重绘终端列表，防止打断用户输入
+      // 若正在行内编辑备注或打开下拉菜单，跳过重绘终端列表，防止打断用户交互焦点
       if (state.editingTermNoteId) return;
-
       const termList = document.getElementById("terminalList");
+      if (termList && termList.querySelector(".glass-select.open")) return;
+      const dashTermSig = JSON.stringify([
+        dashAg,
+        termFilterVal,
+        state.busy,
+        state.isWorkflowRunning,
+        state.defaultPresetId,
+        (state.presets || []).map(p => [p.id, p.name, p.risk]),
+        scopeInstances.map(i => [i.wrap_pid, i.child_pid, i.agent, i.state, i.activity, i.cwd, i.tty, i.app, i.note, i.effective_preset_id, i.is_override, i.resume_command, i.last_conversation_id]),
+        (termFilterVal === "all" ? state.unmanaged : curAgUnmanaged).map(u => [u.pid, u.agent, u.cwd, u.tty, u.app, u.adopt_command]),
+      ]);
+      if (termList && termList.dataset.renderSig === dashTermSig) {
+        updateRestartBtnLabel();
+        return;
+      }
+      if (termList) termList.dataset.renderSig = dashTermSig;
       const filterPillsEl = document.getElementById("termFilterPills");
       const termSearchVal = (state.termSearch || "").trim().toLowerCase();
 
@@ -8968,7 +9000,9 @@
     }
 
     function renderManageAccounts() {
-      renderAddDrawer();
+      if (state.addDrawerOpen || document.getElementById("addAccountDrawer")?.classList.contains("open")) {
+        renderAddDrawer();
+      }
       renderStrategyCard();
 
       const total = state.accounts.length;
@@ -8988,9 +9022,13 @@
         btn.classList.toggle("active", btn.dataset.manageLayout === state.manageLayout);
       });
 
-      // 若用户正在编辑某个别名输入框，避免重绘打断焦点
+      // 若用户正在编辑某个别名输入框或打开套餐下拉框，避免重绘打断焦点
       const activeEl = document.activeElement;
       if (activeEl && activeEl.matches && activeEl.matches("#manageAccountList [data-edit-alias]")) {
+        return;
+      }
+      const container = document.getElementById("manageAccountList");
+      if (container && container.querySelector(".glass-select.open")) {
         return;
       }
 
@@ -9008,15 +9046,29 @@
         ? window.__sortAccountsForDisplay(baseFiltered)
         : baseFiltered;
 
-      const container = document.getElementById("manageAccountList");
       container.classList.toggle("grid-layout", state.manageLayout === "grid");
 
+      const manageSig = JSON.stringify([
+        state.activeAgent,
+        state.manageLayout,
+        state.manageFilter,
+        q,
+        state.busy,
+        state.isWorkflowRunning,
+        state.showAllEmails,
+        Array.from(state.revealedEmails || []),
+        Object.keys(state.refreshingQuota || {}),
+        state.provider && state.provider.supports_direct_switch,
+        state.provider && state.provider.error,
+        filtered.map(a => [a.user, a.active, a.enabled, a.priority, a.alias, a.tier, a.tier_live, a.tier_override, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
+      ]);
+      if (container.dataset.renderSig === manageSig) {
+        return;
+      }
+      container.dataset.renderSig = manageSig;
+
       if (!filtered.length) {
-        const emptyHtml = `<div class="empty-state" style="grid-column:1 / -1;">${total ? "当前筛选条件下暂无账号，试试切换筛选或清空搜索词。" : escapeHtml(state.provider.error || "暂未检测到账号。")}</div>`;
-        if (container.dataset.lastHtml !== emptyHtml) {
-          container.innerHTML = emptyHtml;
-          container.dataset.lastHtml = emptyHtml;
-        }
+        container.innerHTML = `<div class="empty-state" style="grid-column:1 / -1;">${total ? "当前筛选条件下暂无账号，试试切换筛选或清空搜索词。" : escapeHtml(state.provider.error || "暂未检测到账号。")}</div>`;
         return;
       }
 
@@ -9092,10 +9144,7 @@
           </div>
         `;
       }).join("");
-      if (container.dataset.lastHtml !== nextHtml) {
-        container.innerHTML = nextHtml;
-        container.dataset.lastHtml = nextHtml;
-      }
+      container.innerHTML = nextHtml;
     }
 
     // ========= 10. 渲染 ③ 恢复命令与权限 =========
@@ -9318,6 +9367,19 @@
     function renderLogs() {
       const container = document.getElementById("logCardsList");
       const q = String(state.logSearch || "").trim().toLowerCase();
+      const logSig = JSON.stringify([
+        state.logFilter,
+        q,
+        state.showAllEmails,
+        Array.from(state.expandedLogIds || []),
+        state.logs.length,
+        state.logs[0] && state.logs[0].id,
+        state.logs[state.logs.length - 1] && state.logs[state.logs.length - 1].id,
+      ]);
+      if (container.dataset.renderSig === logSig) {
+        return;
+      }
+      container.dataset.renderSig = logSig;
       const filtered = state.logs.filter(l => {
         if (state.logFilter === "warn") {
           if (l.level !== "warn" && l.level !== "error") return false;
@@ -9475,7 +9537,8 @@
       if (document.getElementById("settingsModal").classList.contains("open")) {
         renderSettingsModal();
       }
-      applyLanguageDom();
+      const activePanel = document.getElementById("view-" + (state.activeView || "dashboard")) || document.body;
+      applyLanguageDom(currentLang === "en" ? activePanel : document.body);
     }
 
     // ========= 13. 后端状态拉取 + 5 秒定时轮询 + 30s 刷新冷却 =========

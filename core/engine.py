@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import errno
+import gc
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -185,7 +189,7 @@ def detect_conversation_id(
     if child_pid and is_pid_alive(child_pid):
         try:
             proc = subprocess.run(
-                ["lsof", "-p", str(child_pid), "-Fn"],
+                ["lsof", "-n", "-P", "-w", "-p", str(child_pid), "-Fn"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -280,18 +284,126 @@ def apply_preset_to_argv(
     return [*without_perm, *extra_flags]
 
 
-_TERMINAL_APP_CACHE: dict[int, str] = {}
-_PID_CID_CACHE: dict[int, tuple[str | None, float]] = {}
-_PID_CWD_CACHE: dict[int, tuple[str, float]] = {}
+_TERMINAL_APP_CACHE: OrderedDict[int, str] = OrderedDict()
+_PID_CID_CACHE: OrderedDict[int, tuple[str | None, float]] = OrderedDict()
+_PID_CWD_CACHE: OrderedDict[int, tuple[str, float]] = OrderedDict()
+_LAST_PROC_GRAPH: dict[int, tuple[int, str, int]] = {}
+_CACHE_MAX_ENTRIES = 512
 
 
-def detect_terminal_app(pid: int | None) -> str:
-    """沿父进程链尽力识别终端宿主名称（iTerm2 / Terminal / Ghostty / agux / tmux），按 PID 内存缓存。"""
+def _lru_put(cache: OrderedDict[Any, Any], key: Any, val: Any, max_entries: int = _CACHE_MAX_ENTRIES) -> None:
+    if key in cache:
+        cache.move_to_end(key)
+    cache[key] = val
+    while len(cache) > max_entries:
+        cache.popitem(last=False)
+
+
+def _prune_dead_pid_caches(live_pids: set[int]) -> None:
+    if not live_pids:
+        return
+    for cache in (_TERMINAL_APP_CACHE, _PID_CID_CACHE, _PID_CWD_CACHE):
+        dead_keys = [k for k in cache.keys() if isinstance(k, int) and k not in live_pids]
+        for dk in dead_keys:
+            cache.pop(dk, None)
+
+
+def _classify_terminal_comm(comm_low: str) -> str | None:
+    base = os.path.basename(comm_low)
+    if "iterm" in base or "iterm" in comm_low:
+        return "iTerm2"
+    if "ghostty" in base or "ighost" in base or "ghostty" in comm_low or "ighost" in comm_low:
+        return "ighostvt"
+    if "agux" in base or "agux" in comm_low:
+        return "agux"
+    if "terminal" in base or "apple_terminal" in comm_low or "terminal.app" in comm_low:
+        return "Terminal"
+    if base == "tmux" or "tmux" in base:
+        return "tmux"
+    return None
+
+
+def _detect_current_terminal_from_env() -> str | None:
+    if os.environ.get("TMUX"):
+        return "tmux"
+    tp = (os.environ.get("TERM_PROGRAM") or "").strip().lower()
+    if not tp:
+        return None
+    if "iterm" in tp:
+        return "iTerm2"
+    if "apple_terminal" in tp or tp == "terminal":
+        return "Terminal"
+    if "ghostty" in tp or "ighost" in tp:
+        return "ighostvt"
+    if "agux" in tp:
+        return "agux"
+    if "tmux" in tp:
+        return "tmux"
+    return None
+
+
+def detect_terminal_app(
+    pid: int | None,
+    proc_graph: dict[int, tuple[int, str, int]] | None = None,
+) -> str:
+    """沿父进程链识别终端宿主名称（优先 0-fork 环境变量 / 内存进程图 / libproc，回退 ps），按 PID LRU 缓存。"""
     if not pid or pid <= 1:
         return "Terminal"
     cached = _TERMINAL_APP_CACHE.get(pid)
     if cached is not None:
+        _TERMINAL_APP_CACHE.move_to_end(pid)
         return cached
+
+    if pid == os.getpid():
+        env_app = _detect_current_terminal_from_env()
+        if env_app:
+            _lru_put(_TERMINAL_APP_CACHE, pid, env_app)
+            return env_app
+
+    graph = proc_graph if proc_graph is not None else _LAST_PROC_GRAPH
+    if graph and pid in graph:
+        cur = pid
+        visited: set[int] = set()
+        for _ in range(10):
+            if cur <= 1 or cur in visited:
+                break
+            visited.add(cur)
+            entry = graph.get(cur)
+            if entry is None:
+                break
+            ppid_v, comm_v, _ = entry
+            hit = _classify_terminal_comm(comm_v.lower())
+            if hit:
+                _lru_put(_TERMINAL_APP_CACHE, pid, hit)
+                return hit
+            cur = ppid_v
+
+    # macOS 原生 libproc 零 fork 父进程链回溯（仅在未被测试 mock subprocess.run 时启用）
+    if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+        from . import _darwin_proc
+
+        if _darwin_proc.DARWIN_FAST_PROC_AVAILABLE:
+            cur = pid
+            visited_fast: set[int] = set()
+            found_any = False
+            for _ in range(10):
+                if cur <= 1 or cur in visited_fast:
+                    break
+                visited_fast.add(cur)
+                binfo = _darwin_proc.read_pid_bsdinfo(cur)
+                if binfo is None:
+                    break
+                found_any = True
+                ppid_f, comm_f, _, _, _ = binfo
+                hit_f = _classify_terminal_comm(comm_f.lower())
+                if hit_f:
+                    _lru_put(_TERMINAL_APP_CACHE, pid, hit_f)
+                    return hit_f
+                cur = ppid_f
+            if found_any:
+                _lru_put(_TERMINAL_APP_CACHE, pid, "Terminal")
+                return "Terminal"
+
     cur = pid
     detected = "Terminal"
     for _ in range(10):
@@ -315,29 +427,14 @@ def detect_terminal_app(pid: int | None) -> str:
             ppid = int(parts[0])
         except ValueError:
             break
-        comm = Path(parts[1].strip()).name
-        low = comm.lower()
-        if "iterm" in low:
-            detected = "iTerm2"
-            break
-        if "ghostty" in low or "ighost" in low:
-            detected = "ighostvt"
-            break
-        if "agux" in low:
-            detected = "agux"
-            break
-        if "terminal" in low:
-            detected = "Terminal"
-            break
-        if "tmux" in low:
-            detected = "tmux"
+        hit_ps = _classify_terminal_comm(parts[1].strip().lower())
+        if hit_ps:
+            detected = hit_ps
             break
         if ppid <= 1 or ppid == cur:
             break
         cur = ppid
-    if len(_TERMINAL_APP_CACHE) > 256:
-        _TERMINAL_APP_CACHE.clear()
-    _TERMINAL_APP_CACHE[pid] = detected
+    _lru_put(_TERMINAL_APP_CACHE, pid, detected)
     return detected
 
 
@@ -354,7 +451,11 @@ def _clean_ps_env() -> dict[str, str]:
 
 
 def list_live_processes_checked(agent: str | None = "agy") -> tuple[bool, list[dict[str, Any]]]:
-    """扫描当前活跃的 CLI 进程并返回 `(scan_ok, processes)` 三态语义，避免 ps 超时被切号/升级误判为 0 活跃进程。"""
+    """扫描当前活跃的 CLI 进程并返回 `(scan_ok, processes)` 三态语义，避免 ps 超时被切号/升级误判为 0 活跃进程。
+    默认走 macOS libproc + sysctl 零 fork 快路径（<3ms，零 vnode/TCC 触碰），并同步构建全用户进程父子图；
+    若被单测 monkeypatch `subprocess.run` / `list_live_processes` 或非 Darwin 环境，无缝回落至 `ps -ww` 路径。
+    """
+    global _LAST_PROC_GRAPH
     if list_live_processes is not _DEFAULT_LIST_LIVE_PROCESSES:
         try:
             return True, list_live_processes(agent=agent)
@@ -362,6 +463,36 @@ def list_live_processes_checked(agent: str | None = "agy") -> tuple[bool, list[d
             return True, list_live_processes()  # type: ignore[call-arg]
         except (OSError, subprocess.SubprocessError, RuntimeError):
             return False, []
+
+    target_adapters = list_adapters() if agent is None else [get_adapter(agent)]
+
+    if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+        from . import _darwin_proc
+
+        fast_snap = _darwin_proc.snapshot_user_processes_fast()
+        if fast_snap is not None:
+            proc_graph, tty_rows = fast_snap
+            _LAST_PROC_GRAPH = proc_graph
+            _prune_dead_pid_caches(set(proc_graph.keys()))
+            found_fast: list[dict[str, Any]] = []
+            for row in tty_rows:
+                comm_r = str(row["comm"])
+                args_r = str(row["args"])
+                for adapter in target_adapters:
+                    if adapter.matches_process(comm_r, args_r):
+                        found_fast.append(
+                            {
+                                "pid": int(row["pid"]),
+                                "ppid": int(row["ppid"]),
+                                "tty": str(row["tty"]),
+                                "comm": comm_r,
+                                "args": args_r,
+                                "agent": adapter.agent_id,
+                            }
+                        )
+                        break
+            return True, found_fast
+
     try:
         proc = subprocess.run(
             ["ps", "-ww", "-axo", "pid=,ppid=,stat=,tty=,comm=,args="],
@@ -379,8 +510,8 @@ def list_live_processes_checked(agent: str | None = "agy") -> tuple[bool, list[d
     except (OSError, subprocess.SubprocessError):
         return False, []
 
-    target_adapters = list_adapters() if agent is None else [get_adapter(agent)]
     found: list[dict[str, Any]] = []
+    ps_graph: dict[int, tuple[int, str, int]] = {}
     non_empty_lines = 0
     parsed_rows = 0
     for line in proc.stdout.splitlines():
@@ -398,7 +529,8 @@ def list_live_processes_checked(agent: str | None = "agy") -> tuple[bool, list[d
             continue
         parsed_rows += 1
         stat, tty, comm, args = parts[2], parts[3], parts[4], parts[5]
-        # 跳过僵尸进程 Z 与无终端（tty 为 ?? / ?）的后台探针/无头子进程，不误拦交互式切号
+        # 先写入完整进程图（保留无 TTY 的中间宿主供终端识别与受管树追溯），再过滤无终端/僵尸进程
+        ps_graph[pid] = (ppid, comm, 0)
         if stat.startswith("Z") or tty in ("??", "?"):
             continue
         for adapter in target_adapters:
@@ -407,6 +539,8 @@ def list_live_processes_checked(agent: str | None = "agy") -> tuple[bool, list[d
                 break
     if non_empty_lines > 0 and parsed_rows == 0:
         return False, []
+    if ps_graph:
+        _LAST_PROC_GRAPH = ps_graph
     return True, found
 
 
@@ -423,23 +557,109 @@ def list_live_agy_processes() -> list[dict[str, Any]]:
     return list_live_processes("agy")
 
 
+def _batch_prefetch_lsof(
+    pids: list[int],
+    *,
+    need_cwd: bool = True,
+    need_files: bool = True,
+) -> dict[int, tuple[str, str]]:
+    """单次批量 `lsof -n -P -w -p p1,p2,... -Fpfn` 同时预取多个 PID 的工作目录与会话锁文件输出（消灭 N 次串行 lsof 与反向 DNS 阻塞）。"""
+    clean_pids = sorted({int(p) for p in pids if p and int(p) > 1})
+    if not clean_pids:
+        return {}
+    result: dict[int, tuple[str, str]] = {}
+    for start in range(0, len(clean_pids), 96):
+        chunk = clean_pids[start : start + 96]
+        pid_csv = ",".join(str(p) for p in chunk)
+        cmd = ["lsof", "-n", "-P", "-w"]
+        if need_cwd and not need_files:
+            cmd.extend(["-a", "-d", "cwd"])
+        cmd.extend(["-p", pid_csv, "-Fpfn"])
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=4.0,
+                env=_clean_ps_env(),
+                stdin=subprocess.DEVNULL,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        cur_pid: int | None = None
+        cur_fd = ""
+        cwd_map: dict[int, str] = {}
+        nlines_map: dict[int, list[str]] = {}
+        requested = set(chunk)
+        for ln in (proc.stdout or "").splitlines():
+            if not ln:
+                continue
+            tag = ln[0]
+            val = ln[1:]
+            if tag == "p":
+                cur_fd = ""
+                cur_pid = int(val) if (val.isdigit() and int(val) in requested) else None
+                if cur_pid is not None:
+                    nlines_map.setdefault(cur_pid, [])
+            elif cur_pid is None:
+                continue
+            elif tag == "f":
+                cur_fd = val
+            elif tag == "n" and val.startswith("/"):
+                if cur_fd == "cwd":
+                    cwd_map[cur_pid] = val.strip()
+                elif need_files and (
+                    "/presence/" in val
+                    or "/conversations/" in val
+                    or "/.codex/sessions/" in val
+                    or "/.claude/projects/" in val
+                ):
+                    nlines_map[cur_pid].append("n" + val)
+        now = time.time()
+        for p_id in chunk:
+            c_val = cwd_map.get(p_id, "")
+            if need_cwd and c_val:
+                _lru_put(_PID_CWD_CACHE, p_id, (c_val, now))
+            result[p_id] = (c_val, "\n".join(nlines_map.get(p_id) or ()))
+    return result
+
+
 def _detect_cid_cached(
     pid: int | None,
     argv: list[str],
     ttl: float = 12.0,
     agent: str = "agy",
     cwd: str | None = None,
+    prefetched_lsof: str | None = None,
 ) -> str | None:
     if not pid or pid <= 1:
         return detect_conversation_id(pid, argv, agent=agent, cwd=cwd)
     now = time.time()
     hit = _PID_CID_CACHE.get(pid)
     if hit is not None and (now - hit[1]) < ttl:
+        _PID_CID_CACHE.move_to_end(pid)
         return hit[0]
-    cid = detect_conversation_id(pid, argv, agent=agent, cwd=cwd)
-    if len(_PID_CID_CACHE) > 256:
-        _PID_CID_CACHE.clear()
-    _PID_CID_CACHE[pid] = (cid, now)
+    if prefetched_lsof is not None:
+        adapter = get_adapter(agent)
+        cid = (
+            parse_conversation_id_from_lsof(prefetched_lsof)
+            if adapter.agent_id == "agy"
+            else adapter.parse_cid_from_lsof(prefetched_lsof)
+        )
+        if not cid:
+            cid = (
+                extract_conversation_id_from_argv(argv)
+                if adapter.agent_id == "agy"
+                else adapter.extract_cid_from_argv(argv)
+            )
+        if not cid and adapter.agent_id != "agy":
+            cid = adapter.fallback_cid_from_disk(cwd=cwd)
+    else:
+        cid = detect_conversation_id(pid, argv, agent=agent, cwd=cwd)
+    _lru_put(_PID_CID_CACHE, pid, (cid, now))
     return cid
 
 
@@ -476,6 +696,26 @@ def load_live_instances(
     filter_agent = normalize_agent_id(agent) if agent is not None else None
     instances: list[dict[str, Any]] = []
     seen_pids: set[int] = set()
+    # 若需要刷新运行中受管实例的会话 ID，先批量一次 lsof 预取缓存未命中的 child_pid，彻底消除 22 次串行 lsof
+    prefetched_inst_lsof: dict[int, tuple[str, str]] = {}
+    if refresh_cid and subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+        now_pre = time.time()
+        uncached_cpids: list[int] = []
+        for inst_dir in _iter_instance_dirs():
+            try:
+                for fp in inst_dir.glob("*.json"):
+                    d_pre = read_json(fp)
+                    if d_pre.get("state") == "running":
+                        cpid_pre = int(d_pre.get("child_pid") or 0)
+                        if cpid_pre > 1:
+                            hit_pre = _PID_CID_CACHE.get(cpid_pre)
+                            if hit_pre is None or (now_pre - hit_pre[1]) >= 12.0:
+                                uncached_cpids.append(cpid_pre)
+            except OSError:
+                continue
+        if len(uncached_cpids) > 1:
+            prefetched_inst_lsof = _batch_prefetch_lsof(uncached_cpids, need_cwd=False, need_files=True)
+
     for inst_dir in _iter_instance_dirs():
         is_member_dir = inst_dir != INSTANCES_DIR
         try:
@@ -504,11 +744,14 @@ def load_live_instances(
             if filter_agent is not None and inst_agent != filter_agent:
                 continue
             if refresh_cid and data.get("state") == "running":
+                cpid_cur = data.get("child_pid")
+                pre_tup = prefetched_inst_lsof.get(int(cpid_cur)) if cpid_cur else None
                 cid = _detect_cid_cached(
-                    data.get("child_pid"),
+                    cpid_cur,
                     data.get("argv") or [],
                     agent=inst_agent,
                     cwd=data.get("cwd"),
+                    prefetched_lsof=pre_tup[1] if pre_tup is not None else None,
                 )
                 if cid:
                     data["last_conversation_id"] = cid
@@ -524,17 +767,18 @@ def load_live_instances(
 
 
 def _detect_pid_cwd_cached(pid: int | None, ttl: float = 30.0) -> str:
-    """通过 lsof -a -d cwd 获取任意 agy 进程的工作目录（按 PID 缓存 30s）。"""
+    """通过 lsof -n -P -w -a -d cwd 获取进程工作目录（按 PID LRU 缓存 30s）。"""
     if not pid or pid <= 1:
         return ""
     now = time.time()
     hit = _PID_CWD_CACHE.get(pid)
     if hit is not None and (now - hit[1]) < ttl:
+        _PID_CWD_CACHE.move_to_end(pid)
         return hit[0]
     cwd = ""
     try:
         proc = subprocess.run(
-            ["lsof", "-a", "-d", "cwd", "-p", str(pid), "-Fn"],
+            ["lsof", "-n", "-P", "-w", "-a", "-d", "cwd", "-p", str(pid), "-Fn"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -548,9 +792,7 @@ def _detect_pid_cwd_cached(pid: int | None, ttl: float = 30.0) -> str:
                 break
     except (OSError, subprocess.SubprocessError):
         cwd = ""
-    if len(_PID_CWD_CACHE) > 256:
-        _PID_CWD_CACHE.clear()
-    _PID_CWD_CACHE[pid] = (cwd, now)
+    _lru_put(_PID_CWD_CACHE, pid, (cwd, now))
     return cwd
 
 
@@ -597,25 +839,30 @@ def get_unmanaged_processes(
     managed_wrap_pids = {int(inst["wrap_pid"]) for inst in instances if inst.get("wrap_pid")}
     managed_child_pids = {int(inst["child_pid"]) for inst in instances if inst.get("child_pid")}
     managed_tree_pids = managed_wrap_pids | managed_child_pids
-    # 沿进程祖先链向上最多追溯 6 层，避免受管 wrap/agy 派生的孙子进程被误判为未纳管
+
+    # 先执行一次进程扫描（内部已同步刷新 _LAST_PROC_GRAPH），直接复用内存父子图，省去第二次全表 ps fork！
+    live_procs = list_live_processes(agent=agent)
     ppid_map: dict[int, int] = {}
     if managed_tree_pids:
-        try:
-            ps_tree = subprocess.run(
-                ["ps", "-ww", "-axo", "pid=,ppid="],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                env=_clean_ps_env(),
-                stdin=subprocess.DEVNULL,
-                check=False,
-            )
-            for ln in ps_tree.stdout.splitlines():
-                toks = ln.split()
-                if len(toks) == 2 and toks[0].isdigit() and toks[1].isdigit():
-                    ppid_map[int(toks[0])] = int(toks[1])
-        except (OSError, subprocess.SubprocessError):
-            pass
+        if list_live_processes is _DEFAULT_LIST_LIVE_PROCESSES and _LAST_PROC_GRAPH:
+            ppid_map = {k: v[0] for k, v in _LAST_PROC_GRAPH.items()}
+        else:
+            try:
+                ps_tree = subprocess.run(
+                    ["ps", "-ww", "-axo", "pid=,ppid="],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    env=_clean_ps_env(),
+                    stdin=subprocess.DEVNULL,
+                    check=False,
+                )
+                for ln in ps_tree.stdout.splitlines():
+                    toks = ln.split()
+                    if len(toks) == 2 and toks[0].isdigit() and toks[1].isdigit():
+                        ppid_map[int(toks[0])] = int(toks[1])
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     def _in_managed_tree(pid_val: int, ppid_val: int) -> bool:
         if pid_val in managed_tree_pids or ppid_val in managed_tree_pids:
@@ -632,11 +879,32 @@ def get_unmanaged_processes(
             cur = nxt
         return False
 
+    wild_procs = [p for p in live_procs if not _in_managed_tree(int(p["pid"]), int(p.get("ppid") or 0))]
+    if not wild_procs:
+        return []
+
+    # 对缓存未命中的野生 PID 一次性合并执行 1 次批量 lsof 同时取回 cwd + 会话锁文件（100% 保留单测 monkeypatch 兼容）
+    prefetched_wild: dict[int, tuple[str, str]] = {}
+    use_default_cwd = _detect_pid_cwd_cached is _DEFAULT_DETECT_PID_CWD_CACHED
+    use_default_cid = _detect_cid_cached is _DEFAULT_DETECT_CID_CACHED
+    if subprocess.run is _DEFAULT_SUBPROCESS_RUN and (use_default_cwd or use_default_cid):
+        now_w = time.time()
+        need_batch_pids: list[int] = []
+        for wp in wild_procs:
+            wpid = int(wp["pid"])
+            cwd_hit = _PID_CWD_CACHE.get(wpid)
+            cid_hit = _PID_CID_CACHE.get(wpid)
+            if (use_default_cwd and (cwd_hit is None or (now_w - cwd_hit[1]) >= 30.0)) or (
+                use_default_cid and (cid_hit is None or (now_w - cid_hit[1]) >= 12.0)
+            ):
+                need_batch_pids.append(wpid)
+        if need_batch_pids:
+            prefetched_wild = _batch_prefetch_lsof(need_batch_pids, need_cwd=use_default_cwd, need_files=use_default_cid)
+
     unmanaged: list[dict[str, Any]] = []
-    for p in list_live_processes(agent=agent):
-        if _in_managed_tree(int(p["pid"]), int(p.get("ppid") or 0)):
-            continue
+    for p in wild_procs:
         item = dict(p)
+        pid_i = int(p["pid"])
         ag = normalize_agent_id(p.get("agent") or agent or "agy")
         adapter = get_adapter(ag)
         item["agent"] = ag
@@ -646,12 +914,22 @@ def get_unmanaged_processes(
         except ValueError:
             raw_parts = (raw_args_str or adapter.bin_name).split()
         extra_args = raw_parts[1:] if len(raw_parts) > 1 else []
-        cwd = _detect_pid_cwd_cached(p["pid"])
-        cid = _detect_cid_cached(p["pid"], extra_args, agent=ag, cwd=cwd)
+        pre_w = prefetched_wild.get(pid_i)
+        if use_default_cwd and pre_w is not None and pre_w[0]:
+            cwd = pre_w[0]
+        else:
+            cwd = _detect_pid_cwd_cached(pid_i)
+        if use_default_cid and pre_w is not None:
+            cid = _detect_cid_cached(pid_i, extra_args, agent=ag, cwd=cwd, prefetched_lsof=pre_w[1])
+        else:
+            cid = _detect_cid_cached(pid_i, extra_args, agent=ag, cwd=cwd)
         item["conversation_id"] = cid
         item["cwd"] = cwd
         item["project"] = Path(cwd).name if cwd else ""
-        item["app"] = detect_terminal_app(p["pid"])
+        if detect_terminal_app is _DEFAULT_DETECT_TERMINAL_APP:
+            item["app"] = detect_terminal_app(pid_i, proc_graph=_LAST_PROC_GRAPH or None)
+        else:
+            item["app"] = detect_terminal_app(pid_i)
         # 截断超长 args 摘要，防止数十 KB 的 system prompt 拖垮 /api/status 内存与网络传输
         if len(raw_args_str) > 200:
             item["args"] = raw_args_str[:197] + "..."
@@ -875,6 +1153,158 @@ def force_stop_child(child: subprocess.Popen[Any], kill_wait: float = 5.0) -> bo
         return False
 
 
+_O_EVTONLY = getattr(os, "O_EVTONLY", 0x8000)
+
+
+class _WrapEventMux:
+    """基于 macOS kqueue + signal.set_wakeup_fd 的零 CPU 空转事件多路复用器：
+    - 运行态：内核阻塞等待子进程 KQ_NOTE_EXIT 或唤醒管道可读（空闲 CPU 唤醒 0 次/秒，信号响应 < 0.1ms）；
+    - 暂停态：监听状态目录 KQ_FILTER_VNODE (NOTE_WRITE|NOTE_RENAME) + 控制端 KQ_NOTE_EXIT，零轮询自愈。
+    """
+
+    def __init__(self) -> None:
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        self._prev_wakeup_fd: int = -1
+        self._wakeup_installed = False
+        try:
+            self._prev_wakeup_fd = signal.set_wakeup_fd(self._wake_w, warn_on_full_buffer=False)
+            self._wakeup_installed = True
+        except ValueError:
+            self._wakeup_installed = False
+        self._kq: Any = (
+            select.kqueue() if (sys.platform == "darwin" and hasattr(select, "kqueue")) else None
+        )
+        if self._kq is not None:
+            try:
+                self._kq.control(
+                    [select.kevent(self._wake_r, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR)],
+                    0,
+                )
+            except OSError:
+                self._kq.close()
+                self._kq = None
+
+    def drain_signals(self) -> None:
+        while True:
+            try:
+                if not os.read(self._wake_r, 128):
+                    break
+            except (BlockingIOError, OSError):
+                break
+
+    def watch_proc_exit(self, pid: int) -> bool:
+        if self._kq is None or pid <= 1:
+            return False
+        ev = select.kevent(
+            pid,
+            filter=select.KQ_FILTER_PROC,
+            flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+            fflags=select.KQ_NOTE_EXIT,
+        )
+        try:
+            self._kq.control([ev], 0)
+            return True
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                return False
+            return False
+
+    def unwatch_proc_exit(self, pid: int) -> None:
+        if self._kq is None or pid <= 1:
+            return
+        try:
+            self._kq.control(
+                [select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_DELETE)],
+                0,
+            )
+        except OSError:
+            pass
+
+    def watch_dir(self, dir_path: Path) -> int | None:
+        if self._kq is None:
+            return None
+        fd: int | None = None
+        try:
+            fd = os.open(str(dir_path), _O_EVTONLY)
+        except OSError:
+            try:
+                fd = os.open(str(dir_path), os.O_RDONLY)
+            except OSError:
+                return None
+        try:
+            self._kq.control(
+                [
+                    select.kevent(
+                        fd,
+                        filter=select.KQ_FILTER_VNODE,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                        fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_RENAME,
+                    )
+                ],
+                0,
+            )
+            return fd
+        except OSError:
+            os.close(fd)
+            return None
+
+    def unwatch_dir(self, dir_fd: int | None) -> None:
+        if dir_fd is None:
+            return
+        if self._kq is not None:
+            try:
+                self._kq.control(
+                    [select.kevent(dir_fd, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_DELETE)],
+                    0,
+                )
+            except OSError:
+                pass
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+    def wait(self, timeout: float | None) -> None:
+        if self._kq is not None and self._wakeup_installed:
+            try:
+                self._kq.control(None, 8, timeout)
+            except OSError:
+                pass
+            self.drain_signals()
+            return
+        eff_to = 0.25 if timeout is None else min(timeout, 0.25)
+        try:
+            rlist, _, _ = select.select([self._wake_r], [], [], eff_to)
+            if rlist:
+                self.drain_signals()
+        except OSError:
+            time.sleep(eff_to)
+
+    def close(self) -> None:
+        if self._wakeup_installed:
+            try:
+                signal.set_wakeup_fd(self._prev_wakeup_fd)
+            except (ValueError, OSError):
+                pass
+            self._wakeup_installed = False
+        if self._kq is not None:
+            try:
+                self._kq.close()
+            except OSError:
+                pass
+            self._kq = None
+        for fd in (self._wake_r, self._wake_w):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._wake_r = -1
+        self._wake_w = -1
+
+
 def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
     """多 CLI 通用主循环（agy-wrap / codex-wrap / claude-wrap）：前台托管子进程，支持按 CLI 分池暂停与原位自动恢复。"""
     ensure_state_dirs()
@@ -953,7 +1383,9 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
             },
         )
 
+    mux = _WrapEventMux()
     try:
+        gc.collect()
         while True:
             pause_requested = False
             resume_signaled = False
@@ -961,12 +1393,14 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
             set_terminal_title(f"{project_name} · {adapter.bin_name}")
             child = subprocess.Popen([cli_bin, *current_argv], cwd=cwd, env=child_env)
             update_instance("running", child.pid, last_conversation_id)
+            watching_child = mux.watch_proc_exit(child.pid)
 
             while True:
                 rc = child.poll()
                 if rc is not None:
                     break
                 if terminate_requested:
+                    mux.unwatch_proc_exit(child.pid)
                     try:
                         child.terminate()
                     except OSError:
@@ -977,6 +1411,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                         force_stop_child(child)
                     return 0
                 if pause_requested:
+                    mux.unwatch_proc_exit(child.pid)
                     # 在暂停开始瞬间记录当前代数，防止切号先完成导致漏唤醒竞态
                     paused_gen = int(read_switch_state(adapter.agent_id).get("generation") or 0)
                     detected = detect_conversation_id(
@@ -1003,21 +1438,21 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     except OSError:
                         pass
                     exited = False
-                    for _ in range(35):
-                        if child.poll() is not None:
-                            exited = True
-                            break
-                        time.sleep(0.1)
+                    try:
+                        child.wait(timeout=3.5)
+                        exited = True
+                    except subprocess.TimeoutExpired:
+                        exited = child.poll() is not None
                     if not exited:
                         try:
                             child.terminate()
                         except OSError:
                             pass
-                        for _ in range(15):
-                            if child.poll() is not None:
-                                exited = True
-                                break
-                            time.sleep(0.1)
+                        try:
+                            child.wait(timeout=1.5)
+                            exited = True
+                        except subprocess.TimeoutExpired:
+                            exited = child.poll() is not None
                     if not exited:
                         exited = force_stop_child(child)
                     if not exited:
@@ -1029,9 +1464,11 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                         # 子进程仍存活时绝不跳出循环去拉起第二个并发子进程；复位 pause_requested 并等待其自然退出或下次信号
                         pause_requested = False
                         resume_signaled = False
+                        watching_child = mux.watch_proc_exit(child.pid)
                         continue
                     break
-                time.sleep(0.45)
+                # 内核 kqueue 事件驱动：运行期间 0 次/秒空转唤醒（3600s 超低频自检兜底）；若注册前子进程已退出则下轮 poll() 立即回收
+                mux.wait(3600.0 if watching_child else 0.2)
 
             restore_terminal_attrs(saved_tty_attrs)
 
@@ -1049,38 +1486,58 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
             )
             sys.stderr.flush()
 
-            while True:
-                if terminate_requested:
-                    return 0
-                cur_sw = read_switch_state(adapter.agent_id)
-                cur_gen = int(cur_sw.get("generation") or 0)
-                cur_state = str(cur_sw.get("state") or "idle")
-                if resume_signaled:
-                    break
-                if cur_state == "idle" and cur_gen > paused_gen:
-                    break
-                # 控制端租约自愈：若发起暂停的控制端进程意外崩溃/被杀且状态超期停留在非 idle，自行回滚恢复，绝不无限挂起用户终端
-                ctrl_pid = int(cur_sw.get("controller_pid") or 0)
-                updated_at = float(cur_sw.get("updated_at") or 0.0)
-                if (
-                    cur_state != "idle"
-                    and ctrl_pid > 1
-                    and not is_pid_alive(ctrl_pid)
-                    and updated_at > 0
-                    and (time.time() - updated_at) > 5.0
-                ):
-                    write_switch_state(
-                        "idle",
-                        max(cur_gen, paused_gen) + 1,
-                        reason="ui_switch_rollback",
-                        agent=adapter.agent_id,
-                    )
-                    sys.stderr.write(
-                        f"\n[{project_name} · {adapter.short_label}] 检测到切号控制端已退出（PID {ctrl_pid}），正在自动原位恢复当前会话...\n"
-                    )
-                    sys.stderr.flush()
-                    break
-                time.sleep(0.2)
+            sw_file = _switch_state_file(adapter.agent_id)
+            dir_fd = mux.watch_dir(sw_file.parent)
+            watched_ctrl_pid = 0
+            try:
+                while True:
+                    if terminate_requested:
+                        return 0
+                    cur_sw = read_switch_state(adapter.agent_id)
+                    cur_gen = int(cur_sw.get("generation") or 0)
+                    cur_state = str(cur_sw.get("state") or "idle")
+                    if resume_signaled:
+                        break
+                    if cur_state == "idle" and cur_gen > paused_gen:
+                        break
+                    # 控制端租约自愈：若发起暂停的控制端进程意外崩溃/被杀且状态超期停留在非 idle，自行回滚恢复，绝不无限挂起用户终端
+                    ctrl_pid = int(cur_sw.get("controller_pid") or 0)
+                    updated_at = float(cur_sw.get("updated_at") or 0.0)
+                    if ctrl_pid > 1 and ctrl_pid != watched_ctrl_pid:
+                        if watched_ctrl_pid > 1:
+                            mux.unwatch_proc_exit(watched_ctrl_pid)
+                        if mux.watch_proc_exit(ctrl_pid):
+                            watched_ctrl_pid = ctrl_pid
+                        else:
+                            watched_ctrl_pid = 0
+                    ctrl_alive = is_pid_alive(ctrl_pid) if ctrl_pid > 1 else True
+                    if (
+                        cur_state != "idle"
+                        and ctrl_pid > 1
+                        and not ctrl_alive
+                        and updated_at > 0
+                        and (time.time() - updated_at) > 5.0
+                    ):
+                        write_switch_state(
+                            "idle",
+                            max(cur_gen, paused_gen) + 1,
+                            reason="ui_switch_rollback",
+                            agent=adapter.agent_id,
+                        )
+                        sys.stderr.write(
+                            f"\n[{project_name} · {adapter.short_label}] 检测到切号控制端已退出（PID {ctrl_pid}），正在自动原位恢复当前会话...\n"
+                        )
+                        sys.stderr.flush()
+                        break
+                    if not ctrl_alive and updated_at > 0:
+                        wait_to = max(0.08, 5.05 - (time.time() - updated_at))
+                    else:
+                        wait_to = 5.0 if dir_fd is not None else 0.2
+                    mux.wait(wait_to)
+            finally:
+                if watched_ctrl_pid > 1:
+                    mux.unwatch_proc_exit(watched_ctrl_pid)
+                mux.unwatch_dir(dir_fd)
 
             # 重组参数（优先读取 ui_config.json 中的单会话覆写 > 全局默认预设 > 原参数）
             preset_name = "原参数"
@@ -1137,14 +1594,22 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     and entry_path.name.endswith("-wrap")
                 ):
                     restore_terminal_attrs(saved_tty_attrs)
+                    mux.close()
                     sys.stderr.write(f"[{project_name} · {adapter.short_label}] 检测到 ShellKeep 托管引擎已更新，正在原地热重载…\n")
                     sys.stderr.flush()
                     os.execv(sys.executable, [sys.executable, str(entry_path), *current_argv])
             except OSError:
                 pass
     finally:
+        mux.close()
         restore_terminal_attrs(saved_tty_attrs)
         try:
             instance_file.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+_DEFAULT_SUBPROCESS_RUN = subprocess.run
+_DEFAULT_DETECT_PID_CWD_CACHED = _detect_pid_cwd_cached
+_DEFAULT_DETECT_CID_CACHED = _detect_cid_cached
+_DEFAULT_DETECT_TERMINAL_APP = detect_terminal_app

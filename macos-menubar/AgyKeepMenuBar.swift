@@ -35,6 +35,19 @@ final class AgyKeepBridge {
     private let configPath: URL
     private var managedServerProcess: Process?
     private let serverLock = NSLock()
+    private let cfgLock = NSLock()
+    private var cachedConfigModDate: Date?
+    private var cachedConfig = WebAccessConfig(port: 19527, token: "")
+    private var lastBadgeEtag: String = ""
+    private var lastBadgeSummary: StatusSummary?
+    private let httpSession: URLSession = {
+        let conf = URLSessionConfiguration.ephemeral
+        conf.urlCache = nil
+        conf.requestCachePolicy = .reloadIgnoringLocalCacheData
+        conf.timeoutIntervalForRequest = 3.5
+        conf.httpMaximumConnectionsPerHost = 2
+        return URLSession(configuration: conf)
+    }()
 
     init() {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -44,16 +57,26 @@ final class AgyKeepBridge {
     }
 
     func loadConfig() -> WebAccessConfig {
+        cfgLock.lock()
+        defer { cfgLock.unlock() }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: configPath.path)
+        let modDate = attrs?[.modificationDate] as? Date
+        if let modDate, let prev = cachedConfigModDate, modDate == prev, !cachedConfig.token.isEmpty {
+            return cachedConfig
+        }
         guard let data = try? Data(contentsOf: configPath),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let wa = json["web_access"] as? [String: Any]
         else {
             return WebAccessConfig(port: 19527, token: "")
         }
-        return WebAccessConfig(
+        let next = WebAccessConfig(
             port: (wa["port"] as? Int) ?? 19527,
             token: (wa["token"] as? String) ?? ""
         )
+        cachedConfigModDate = modDate
+        cachedConfig = next
+        return next
     }
 
     func consoleURL() -> URL? {
@@ -213,6 +236,68 @@ final class AgyKeepBridge {
 
     func fetchStatus(completion: @escaping (StatusSummary) -> Void) {
         let cfg = loadConfig()
+        guard let url = URL(string: "http://127.0.0.1:\(cfg.port)/api/badge") else {
+            DispatchQueue.main.async {
+                completion(StatusSummary(connected: false, managed: 0, unmanaged: 0, bottleneckPct: nil, activeAccountLabel: "", multiAgentTooltip: ""))
+            }
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 3.5)
+        req.setValue(cfg.token, forHTTPHeaderField: "X-AgyKeep-Token")
+        if !lastBadgeEtag.isEmpty {
+            req.setValue(lastBadgeEtag, forHTTPHeaderField: "If-None-Match")
+        }
+        httpSession.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let self else { return }
+            let httpResp = resp as? HTTPURLResponse
+            let code = httpResp?.statusCode ?? 0
+            if code == 304, let prev = self.lastBadgeSummary {
+                DispatchQueue.main.async {
+                    completion(prev)
+                }
+                return
+            }
+            if code == 404 {
+                self.fetchLegacyStatusFallback(cfg: cfg, completion: completion)
+                return
+            }
+            guard code == 200,
+                  let data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                self.lastBadgeEtag = ""
+                DispatchQueue.main.async {
+                    completion(StatusSummary(connected: false, managed: 0, unmanaged: 0, bottleneckPct: nil, activeAccountLabel: "", multiAgentTooltip: ""))
+                }
+                return
+            }
+            if let etag = httpResp?.value(forHTTPHeaderField: "ETag"), !etag.isEmpty {
+                self.lastBadgeEtag = etag
+            }
+            let managed = (json["managed"] as? Int) ?? 0
+            let unmanaged = (json["unmanaged"] as? Int) ?? 0
+            let otherUnmanaged = (json["other_unmanaged"] as? Int) ?? 0
+            let bottleneckPct = json["bottleneck_pct"] as? Int
+            let activeLabel = (json["active_account_label"] as? String) ?? ""
+            let rawTip = ((json["multi_agent_tooltip"] as? String) ?? "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: " ·"))
+            let summary = StatusSummary(
+                connected: true,
+                managed: managed,
+                unmanaged: unmanaged,
+                bottleneckPct: bottleneckPct,
+                activeAccountLabel: activeLabel,
+                multiAgentTooltip: rawTip,
+                otherUnmanaged: otherUnmanaged
+            )
+            self.lastBadgeSummary = summary
+            DispatchQueue.main.async {
+                completion(summary)
+            }
+        }.resume()
+    }
+
+    private func fetchLegacyStatusFallback(cfg: WebAccessConfig, completion: @escaping (StatusSummary) -> Void) {
         guard let url = URL(string: "http://127.0.0.1:\(cfg.port)/api/status") else {
             DispatchQueue.main.async {
                 completion(StatusSummary(connected: false, managed: 0, unmanaged: 0, bottleneckPct: nil, activeAccountLabel: "", multiAgentTooltip: ""))
@@ -221,7 +306,7 @@ final class AgyKeepBridge {
         }
         var req = URLRequest(url: url, timeoutInterval: 3.5)
         req.setValue(cfg.token, forHTTPHeaderField: "X-AgyKeep-Token")
-        URLSession.shared.dataTask(with: req) { data, resp, _ in
+        httpSession.dataTask(with: req) { data, resp, _ in
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200,
                   let data,
@@ -309,15 +394,14 @@ final class AgyKeepBridge {
     }
 }
 
-// 共享单一 WKProcessPool，避免 Popover 与主窗口重复拉起多份 WebKit 渲染/网络子进程
-private let sharedWebProcessPool = WKProcessPool()
-
-// MARK: - 菜单栏快速 Popover 控制器（按需懒加载极低内存 + 令牌轮换自动感知）
+// MARK: - 菜单栏快速 Popover 控制器（按需懒加载 WKWebView + 关闭即停轮询 + 20s 空闲彻底回收 WebContent/GPU 内存）
 final class PopoverViewController: NSViewController, WKScriptMessageHandler, WKNavigationDelegate {
     private let bridge: AgyKeepBridge
-    private var webView: WKWebView!
+    private var webView: WKWebView?
     private var hasLoadedOnce = false
     private var lastLoadedToken = ""
+    private var idleTeardownWork: DispatchWorkItem?
+    private var isOperationBusy = false
     private var onClosePopover: () -> Void
     private var onOpenMainWindow: () -> Void
     private var onRefreshBadge: () -> Void
@@ -338,37 +422,80 @@ final class PopoverViewController: NSViewController, WKScriptMessageHandler, WKN
     required init?(coder: NSCoder) { fatalError("not implemented") }
 
     deinit {
-        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "agyKeep")
+        teardownWebView(force: true)
     }
 
     override func loadView() {
-        let config = WKWebViewConfiguration()
-        config.processPool = sharedWebProcessPool
-        config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeep")
-        webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 416, height: 580), configuration: config)
-        webView.navigationDelegate = self
-        self.view = webView
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 416, height: 580))
+        container.wantsLayer = true
+        self.view = container
     }
 
-    func preloadIfNeeded() {
+    private func ensureWebView() -> WKWebView {
         loadViewIfNeeded()
-        guard !hasLoadedOnce else { return }
-        reloadContent(forceFullReload: true)
+        if let existing = webView {
+            return existing
+        }
+        let config = WKWebViewConfiguration()
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeep")
+        let wv = WKWebView(frame: view.bounds, configuration: config)
+        wv.autoresizingMask = [.width, .height]
+        wv.navigationDelegate = self
+        view.addSubview(wv)
+        self.webView = wv
+        return wv
+    }
+
+    func handlePopoverWillShow() {
+        idleTeardownWork?.cancel()
+        idleTeardownWork = nil
+        reloadContent(forceFullReload: false)
+    }
+
+    func handlePopoverDidClose() {
+        webView?.evaluateJavaScript("if (typeof window.__skSetVisible === 'function') window.__skSetVisible(false);", completionHandler: nil)
+        idleTeardownWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.teardownWebView(force: false)
+        }
+        idleTeardownWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20.0, execute: work)
+    }
+
+    func teardownWebView(force: Bool = false) {
+        idleTeardownWork?.cancel()
+        idleTeardownWork = nil
+        guard let wv = webView else { return }
+        if !force && isOperationBusy {
+            return
+        }
+        wv.stopLoading()
+        wv.navigationDelegate = nil
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: "agyKeep")
+        wv.loadHTMLString("", baseURL: nil)
+        wv.removeFromSuperview()
+        self.webView = nil
+        self.hasLoadedOnce = false
+        self.lastLoadedToken = ""
     }
 
     func reloadContent(forceFullReload: Bool = false) {
-        loadViewIfNeeded()
+        let _ = ensureWebView()
         bridge.ensureServerRunning { [weak self] ok in
             guard let self, ok, let url = self.bridge.popoverURL() else { return }
-            self.loadViewIfNeeded()
+            let wv = self.ensureWebView()
             let curToken = self.bridge.loadConfig().token
             let tokenChanged = !self.lastLoadedToken.isEmpty && self.lastLoadedToken != curToken
-            if !self.hasLoadedOnce || forceFullReload || tokenChanged || self.webView.url == nil {
+            if !self.hasLoadedOnce || forceFullReload || tokenChanged || wv.url == nil {
                 self.hasLoadedOnce = true
                 self.lastLoadedToken = curToken
-                self.webView.load(URLRequest(url: url))
+                wv.load(URLRequest(url: url))
             } else {
-                self.webView.evaluateJavaScript("if (typeof fetchStatus === 'function') fetchStatus(false);", completionHandler: nil)
+                wv.evaluateJavaScript(
+                    "if (typeof window.__skSetVisible === 'function') window.__skSetVisible(true); else if (typeof fetchStatus === 'function') fetchStatus(false);",
+                    completionHandler: nil
+                )
             }
         }
     }
@@ -407,6 +534,8 @@ final class PopoverViewController: NSViewController, WKScriptMessageHandler, WKN
             onClosePopover()
         case "refreshBadge":
             onRefreshBadge()
+        case "setBusy":
+            isOperationBusy = (body["busy"] as? Bool) ?? false
         case "copy":
             if let text = body["text"] as? String {
                 NSPasteboard.general.clearContents()
@@ -471,9 +600,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
 
     private func setupWebView() {
         let config = WKWebViewConfiguration()
-        config.processPool = sharedWebProcessPool
         config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeepDesktop")
-        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.17"
+        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.18"
         let container = NSView(frame: window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1120, height: 780))
         container.autoresizingMask = [.width, .height]
 
@@ -523,6 +651,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let wv = webView {
+            wv.stopLoading()
+            wv.navigationDelegate = nil
+            wv.uiDelegate = nil
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: "agyKeepDesktop")
+            wv.loadHTMLString("", baseURL: nil)
+            wv.removeFromSuperview()
+            webView = nil
+        }
         onWindowClosed?()
     }
 
@@ -648,12 +785,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         )
         popover.contentViewController = popoverVC
 
-        eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            if let pop = self?.popover, pop.isShown {
-                pop.performClose(nil)
-            }
-        }
-
         bridge.ensureServerRunning { [weak self] _ in
             self?.refreshBadge()
             if CommandLine.arguments.contains("--open-window") {
@@ -661,6 +792,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
 
+        startBadgeTimer()
+        let wsNC = NSWorkspace.shared.notificationCenter
+        for sleepNote in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            wsNC.addObserver(self, selector: #selector(handleSystemSleep), name: sleepNote, object: nil)
+        }
+        for wakeNote in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            wsNC.addObserver(self, selector: #selector(handleSystemWake), name: wakeNote, object: nil)
+        }
+    }
+
+    private func startBadgeTimer() {
+        if pollTimer != nil { return }
         let timer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in
             self?.refreshBadge()
         }
@@ -668,8 +811,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         pollTimer = timer
     }
 
+    @objc private func handleSystemSleep() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        if !popover.isShown {
+            popoverVC.teardownWebView(force: false)
+        }
+    }
+
+    @objc private func handleSystemWake() {
+        startBadgeTimer()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.refreshBadge()
+        }
+    }
+
+    private func installPopoverGlobalEventMonitor() {
+        guard eventMonitor == nil else { return }
+        eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            if let pop = self?.popover, pop.isShown {
+                pop.performClose(nil)
+            }
+        }
+    }
+
+    private func removePopoverGlobalEventMonitor() {
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            eventMonitor = nil
+        }
+    }
+
     func popoverDidClose(_ notification: Notification) {
         lastPopoverCloseTime = Date.timeIntervalSinceReferenceDate
+        removePopoverGlobalEventMonitor()
+        popoverVC.handlePopoverDidClose()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -742,43 +918,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.mainMenu = mainMenu
     }
 
+    private var cachedBrandImage: NSImage?
+    private let menubarTitleAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium),
+        .baselineOffset: 0.2,
+    ]
+    private var lastRenderedButtonKey: String = ""
+
     private func configureButton(_ summary: StatusSummary) {
         guard let btn = statusItem.button else { return }
-        let brandIcon = NSImage(named: "MenubarTemplate")
-        let img = brandIcon ?? NSImage(systemSymbolName: "bolt.horizontal.circle", accessibilityDescription: "ShellKeep")
-        if let img {
-            img.isTemplate = true
-            img.size = NSSize(width: 17, height: 17)
-            btn.image = img
-            btn.imagePosition = .imageLeading
-            btn.imageHugsTitle = false
-        }
-
-        let titleFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
-        let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: titleFont,
-            .baselineOffset: 0.2,
-        ]
-        func setLabel(_ text: String) {
-            btn.attributedTitle = NSAttributedString(string: "  " + text, attributes: titleAttrs)
+        if btn.image == nil {
+            if cachedBrandImage == nil {
+                let brandIcon = NSImage(named: "MenubarTemplate")
+                let img = brandIcon ?? NSImage(systemSymbolName: "bolt.horizontal.circle", accessibilityDescription: "ShellKeep")
+                img?.isTemplate = true
+                img?.size = NSSize(width: 17, height: 17)
+                cachedBrandImage = img
+            }
+            if let img = cachedBrandImage {
+                btn.image = img
+                btn.imagePosition = .imageLeading
+                btn.imageHugsTitle = false
+            }
         }
 
         let otherTip = summary.otherUnmanaged > 0 ? " · 其他工具 \(summary.otherUnmanaged) 未纳管" : ""
         let multiTip = otherTip + (summary.multiAgentTooltip.isEmpty ? "" : " | \(summary.multiAgentTooltip)")
+        let labelText: String
+        let tipText: String
         if !summary.connected {
-            setLabel("SK")
-            btn.toolTip = "ShellKeep · 正在连接本地服务"
+            labelText = "SK"
+            tipText = "ShellKeep · 正在连接本地服务"
         } else if summary.unmanaged > 0 {
             let pctStr = summary.bottleneckPct.map { " · 最低\($0)%" } ?? ""
-            setLabel("\(summary.managed)·\(summary.unmanaged)!\(pctStr)")
-            btn.toolTip = "ShellKeep · \(summary.managed) 受管 · 当前 \(summary.unmanaged) 未纳管\(multiTip)"
+            labelText = "\(summary.managed)·\(summary.unmanaged)!\(pctStr)"
+            tipText = "ShellKeep · \(summary.managed) 受管 · 当前 \(summary.unmanaged) 未纳管\(multiTip)"
         } else if let pct = summary.bottleneckPct {
-            setLabel("\(summary.managed) · \(pct)%")
-            btn.toolTip = "ShellKeep · \(summary.managed) 受管\(multiTip)"
+            labelText = "\(summary.managed) · \(pct)%"
+            tipText = "ShellKeep · \(summary.managed) 受管\(multiTip)"
         } else {
-            setLabel("\(summary.managed)")
-            btn.toolTip = "ShellKeep · \(summary.managed) 受管\(multiTip)"
+            labelText = "\(summary.managed)"
+            tipText = "ShellKeep · \(summary.managed) 受管\(multiTip)"
         }
+        let renderKey = "\(labelText)||\(tipText)"
+        if renderKey == lastRenderedButtonKey {
+            return
+        }
+        lastRenderedButtonKey = renderKey
+        btn.attributedTitle = NSAttributedString(string: "  " + labelText, attributes: menubarTitleAttrs)
+        btn.toolTip = tipText
     }
 
     private var lastAutoHealTime: TimeInterval = 0
@@ -871,7 +1059,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(sender)
         } else {
-            popoverVC.reloadContent(forceFullReload: false)
+            installPopoverGlobalEventMonitor()
+            popoverVC.handlePopoverWillShow()
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
             refreshBadge()

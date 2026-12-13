@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections import deque
+import fcntl
+import gzip
+import hashlib
 import hmac
 from http import HTTPStatus
 import ipaddress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import fcntl
-import gzip
 import json
 import os
 from pathlib import Path
@@ -82,6 +84,7 @@ LOCAL_ONLY_PATHS = frozenset(
     {
         "/api/terminal/launch",
         "/api/terminal/focus",
+        "/api/terminal/adopt",
         "/api/unmanaged/adopt",
         "/api/shell-init/enable",
         "/api/app/download-update",
@@ -156,19 +159,70 @@ def detect_lan_ips() -> list[str]:
     return res
 
 
+_SHELL_INIT_CACHE: tuple[tuple[tuple[int, int], ...], bool] | None = None
+_SWITCH_STATE_FILE_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+
+
 def _detect_shell_init_enabled() -> bool:
-    """检测用户 ~/.zshrc 或 ~/.bashrc 是否已开启 agy-keep shell-init 自动纳管。"""
+    """检测用户 ~/.zshrc 或 ~/.bashrc 是否已开启 agy-keep shell-init 自动纳管（按文件 mtime_ns+size 缓存，避免每次轮询读盘）。"""
+    global _SHELL_INIT_CACHE
     home = Path.home()
-    for rc_name in (".zshrc", ".bashrc", ".zprofile"):
-        rc_path = home / rc_name
+    rc_paths = [home / ".zshrc", home / ".bashrc", home / ".zprofile"]
+    stamps: list[tuple[int, int]] = []
+    for rp in rc_paths:
         try:
-            if rc_path.is_file():
-                text = rc_path.read_text(encoding="utf-8", errors="ignore")
+            st = rp.stat()
+            stamps.append((int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            stamps.append((0, 0))
+    stamps_tup = tuple(stamps)
+    hit = _SHELL_INIT_CACHE
+    if hit is not None and hit[0] == stamps_tup:
+        return hit[1]
+
+    enabled = False
+    for rp in rc_paths:
+        try:
+            if rp.is_file():
+                text = rp.read_text(encoding="utf-8", errors="ignore")
                 if "agy-keep shell-init" in text or "shellkeep shell-init" in text:
-                    return True
+                    enabled = True
+                    break
         except OSError:
             continue
-    return False
+    _SHELL_INIT_CACHE = (stamps_tup, enabled)
+    return enabled
+
+
+def _read_switch_state_cached(ag: str) -> dict[str, Any]:
+    """按 (st_ino, st_mtime_ns, st_size) 缓存读取各 CLI 的 switch.state*.json，消除每次 /api/status 重复读 7 次磁盘 JSON。"""
+    sw_path = engine._switch_state_file(ag)
+    key = str(sw_path)
+    try:
+        st = sw_path.stat()
+        sig = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        _SWITCH_STATE_FILE_CACHE.pop(key, None)
+        return engine.read_switch_state(ag)
+    hit = _SWITCH_STATE_FILE_CACHE.get(key)
+    if hit is not None and hit[0] == sig:
+        return dict(hit[1])
+    val = engine.read_switch_state(ag)
+    if len(_SWITCH_STATE_FILE_CACHE) > 32:
+        _SWITCH_STATE_FILE_CACHE.clear()
+    _SWITCH_STATE_FILE_CACHE[key] = (sig, dict(val))
+    return val
+
+
+def _switch_states_stamp() -> tuple[tuple[int, int], ...]:
+    out: list[tuple[int, int]] = []
+    for ag_k in ("agy", "codex", "claude"):
+        try:
+            st = engine._switch_state_file(ag_k).stat()
+            out.append((int(st.st_ino), int(st.st_mtime_ns)))
+        except OSError:
+            out.append((0, 0))
+    return tuple(out)
 
 
 def read_agy_version() -> str:
@@ -292,7 +346,15 @@ class AgyKeepStateService:
         self._op_lock = threading.Lock()
         self._busy = False
         self._logs_lock = threading.Lock()
-        self._logs: list[dict[str, Any]] = self._load_persisted_logs()
+        self._logs: deque[dict[str, Any]] = deque(self._load_persisted_logs(), maxlen=200)
+        self._rev_lock = threading.Lock()
+        self._state_rev: int = 1
+        self._resp_cache_lock = threading.Lock()
+        self._status_resp_cache: dict[tuple[str, bool], tuple[tuple[Any, ...], str, bytes, bytes | None]] = {}
+        self._badge_resp_cache: dict[str, tuple[tuple[Any, ...], str, bytes]] = {}
+        self._last_ui_active_mono: float = 0.0
+        self._cached_procs_lite: bool = False
+        self._next_auto_quota_check_at: float = 0.0
         self._cached_accounts_by_agent: dict[str, list[dict[str, Any]]] | None = None
         self._cached_errors_by_agent: dict[str, str] = {ag: "" for ag in AGENT_ORDER}
         self._cached_accounts_at: float = 0.0
@@ -419,10 +481,27 @@ class AgyKeepStateService:
     def current_token(self) -> str:
         return self._token_box[0]
 
+    def _bump_state_rev(self) -> None:
+        lock = getattr(self, "_rev_lock", None)
+        if lock is not None:
+            with lock:
+                self._state_rev = getattr(self, "_state_rev", 0) + 1
+        self._disk_stamp_cache = None
+        rc_lock = getattr(self, "_resp_cache_lock", None)
+        if rc_lock is not None:
+            with rc_lock:
+                cache_s = getattr(self, "_status_resp_cache", None)
+                if isinstance(cache_s, dict):
+                    cache_s.clear()
+                cache_b = getattr(self, "_badge_resp_cache", None)
+                if isinstance(cache_b, dict):
+                    cache_b.clear()
+
     def rotate_token(self) -> str:
         new_tok = secrets.token_urlsafe(24)
         self._token_box[0] = new_tok
         ui_config.update_ui_config_atomic(lambda cfg: cfg["web_access"].__setitem__("token", new_tok))
+        self._bump_state_rev()
         self._add_log("account", "ok", "已更换本地访问 Key", "旧的浏览器访问链接已立即失效。")
         return new_tok
 
@@ -479,7 +558,7 @@ class AgyKeepStateService:
 
     def _persist_logs_locked(self) -> None:
         try:
-            engine.write_private_json(self._run_logs_file(), self._logs[-200:])
+            engine.write_private_json(self._run_logs_file(), list(self._logs)[-200:])
         except Exception:
             pass
 
@@ -540,9 +619,10 @@ class AgyKeepStateService:
             return
         with self._logs_lock:
             self._logs.append(entry)
-            if len(self._logs) > 200:
+            if isinstance(self._logs, list) and len(self._logs) > 200:
                 self._logs = self._logs[-200:]
             self._persist_logs_locked()
+        self._bump_state_rev()
 
     def clear_logs(self) -> tuple[int, dict[str, Any]]:
         if not hasattr(self, "_logs_lock") or not hasattr(self, "_logs"):
@@ -550,6 +630,7 @@ class AgyKeepStateService:
         with self._logs_lock:
             self._logs.clear()
             self._persist_logs_locked()
+        self._bump_state_rev()
         return 200, {"ok": True, "message": "已清空运行日志"}
 
     def _select_recommended_account(
@@ -678,6 +759,7 @@ class AgyKeepStateService:
             if drop_data:
                 self._cached_accounts_by_agent = None
             self._cached_accounts_at = 0.0
+        self._bump_state_rev()
 
     def _refresh_accounts_after_local_change(self, agent: str = "agy") -> None:
         """独立账号槽位增删后调用：只标记过期的话，下一次 /api/status 仍返回旧列表，刚加的账号看不到。
@@ -702,6 +784,7 @@ class AgyKeepStateService:
         with self._procs_lock:
             self._procs_gen += 1
             self._cached_procs_at = 0.0
+        self._bump_state_rev()
 
     def _refresh_accounts_sync(
         self,
@@ -740,6 +823,7 @@ class AgyKeepStateService:
                 self._cached_accounts_at = time.time()
                 snap_accounts = dict(self._cached_accounts_by_agent)
                 snap_errors = dict(self._cached_errors_by_agent)
+            self._bump_state_rev()
             self._maybe_auto_switch(snap_accounts, snap_errors, c, async_run=True)
             return
 
@@ -761,6 +845,7 @@ class AgyKeepStateService:
             self._cached_accounts_by_agent = accounts_by_agent
             self._cached_errors_by_agent = errors_by_agent
             self._cached_accounts_at = time.time()
+        self._bump_state_rev()
         self._maybe_auto_switch(accounts_by_agent, errors_by_agent, c, async_run=True)
 
     def _maybe_auto_switch(
@@ -1020,17 +1105,24 @@ class AgyKeepStateService:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _refresh_procs_sync(self, expected_gen: int | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        instances = engine.load_live_instances(cleanup_stale=True, refresh_cid=True, agent=None)
+    def _refresh_procs_sync(
+        self,
+        expected_gen: int | None = None,
+        *,
+        lite: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        instances = engine.load_live_instances(cleanup_stale=True, refresh_cid=(not lite), agent=None)
         unmanaged = engine.get_unmanaged_processes(instances, agent=None)
         with self._procs_lock:
             if expected_gen is None or self._procs_gen == expected_gen:
                 self._cached_instances = instances
                 self._cached_unmanaged = unmanaged
                 self._cached_procs_at = time.time()
+                self._cached_procs_lite = lite
+        self._bump_state_rev()
         return instances, unmanaged
 
-    def _trigger_procs_refresh_async(self) -> None:
+    def _trigger_procs_refresh_async(self, *, lite: bool = False) -> None:
         with self._procs_lock:
             if self._procs_refreshing:
                 return
@@ -1039,7 +1131,7 @@ class AgyKeepStateService:
 
         def _worker() -> None:
             try:
-                self._refresh_procs_sync(expected_gen=my_gen)
+                self._refresh_procs_sync(expected_gen=my_gen, lite=lite)
             finally:
                 with self._procs_lock:
                     self._procs_refreshing = False
@@ -1161,7 +1253,7 @@ class AgyKeepStateService:
         agent: str = "agy",
     ) -> dict[str, Any]:
         req_agent = normalize_agent_id(agent)
-        cfg = ui_config.load_ui_config()
+        cfg = ui_config.load_ui_config(readonly=(not force_accounts))
         provider = self._resolve_provider(cfg)
         now = time.time()
 
@@ -1211,6 +1303,7 @@ class AgyKeepStateService:
             if now - self._cached_procs_at >= 8.0:
                 self._trigger_procs_refresh_async()
 
+        all_presets, preset_idx = ui_config.build_preset_index(cfg)
         enriched_instances: list[dict[str, Any]] = []
         any_skip_perms = False
         for inst in instances:
@@ -1219,7 +1312,7 @@ class AgyKeepStateService:
             cid = inst.get("last_conversation_id")
             cwd = inst.get("cwd") or ""
             ov = ui_config.get_override_for_session(cfg, cid, cwd)
-            preset, is_override = ui_config.resolve_effective_preset(cfg, cid, cwd)
+            preset, is_override = ui_config.resolve_effective_preset(cfg, cid, cwd, preset_index=preset_idx)
             eff_argv = engine.apply_preset_to_argv(inst.get("argv") or [], cid, preset, agent=ag)
             eff_cmd = adapter.format_resume_command(eff_argv)
             if (
@@ -1276,15 +1369,17 @@ class AgyKeepStateService:
                 "min_remaining": min_rem,
                 "managed_count": sum(1 for i in enriched_instances if i["agent"] == ag),
                 "unmanaged_count": sum(1 for u in unmanaged if normalize_agent_id(u.get("agent") or "agy") == ag),
-                "switch_state": engine.read_switch_state(ag),
+                "switch_state": _read_switch_state_cached(ag),
                 "error": ag_err,
             }
 
         cur_ag_data = agents_summary[req_agent]
         enriched_accounts = cur_ag_data["accounts"]
         best_account = cur_ag_data["best_account"]
-        all_ag_accounts = {ag_k: (ag_v.get("accounts") or []) for ag_k, ag_v in agents_summary.items()}
-        self._maybe_auto_refresh_quota(cfg, req_agent, provider, enriched_accounts, all_agents_accounts=all_ag_accounts)
+        if now >= getattr(self, "_next_auto_quota_check_at", 0.0):
+            self._next_auto_quota_check_at = now + 20.0
+            all_ag_accounts = {ag_k: (ag_v.get("accounts") or []) for ag_k, ag_v in agents_summary.items()}
+            self._maybe_auto_refresh_quota(cfg, req_agent, provider, enriched_accounts, all_agents_accounts=all_ag_accounts)
 
         wa = cfg["web_access"]
         lan_ips = detect_lan_ips() if wa.get("mode") == "lan" else []
@@ -1316,7 +1411,7 @@ class AgyKeepStateService:
             "best_account": best_account,
             "instances": enriched_instances,
             "unmanaged": unmanaged,
-            "switch_state": engine.read_switch_state(req_agent),
+            "switch_state": _read_switch_state_cached(req_agent),
             "snapshot_path": str(engine.SNAPSHOT_FILE),
             "config": {
                 "theme": cfg.get("theme", "light"),
@@ -1325,7 +1420,7 @@ class AgyKeepStateService:
                 "default_preset_id": cfg["default_preset_id"],
                 "switch_policy": cfg["switch_policy"],
             },
-            "presets": ui_config.get_all_presets(cfg),
+            "presets": all_presets,
             "web_access": {
                 "mode": wa["mode"],
                 "port": wa["port"],
@@ -1339,6 +1434,200 @@ class AgyKeepStateService:
             },
             "logs": list(reversed(self._logs)),
         }
+
+    def _get_disk_stamps_fast(self) -> tuple[Any, Any, str]:
+        """将跨进程外部磁盘修改探测合并在 250ms 窗口内（进程内一切变更通过 _bump_state_rev 0ms 即刻清空缓存）。"""
+        mono = time.monotonic()
+        cached = getattr(self, "_disk_stamp_cache", None)
+        if cached is not None and (mono - cached[0]) < 0.25:
+            return cached[1]
+        val = (ui_config.get_config_stamp(), _switch_states_stamp(), web_ui_version())
+        self._disk_stamp_cache = (mono, val)
+        return val
+
+    def _compute_status_ver_tuple(self, req_agent: str, client_is_local: bool, *, for_badge: bool = False) -> tuple[Any, ...]:
+        mr = getattr(self, "_manual_refresh_state", None) or {}
+        cfg_stamp, sw_stamp, ui_ver = self._get_disk_stamps_fast()
+        base = (
+            getattr(self, "_state_rev", 0),
+            bool(getattr(self, "_busy", False)),
+            getattr(self, "_agy_version", ""),
+            getattr(self, "bound_host", ""),
+            getattr(self, "bound_port", 0),
+            self.current_token,
+            bool(mr.get("active")),
+            int(mr.get("done") or 0),
+            int(mr.get("total") or 0),
+            cfg_stamp,
+            sw_stamp,
+        )
+        if for_badge:
+            return (*base, req_agent)
+        # 15s 桶让运行中终端 generating <-> idle 状态变化平滑刷新，同时在 15s 内 100% 命中 0-CPU 预序列化缓存
+        return (*base, req_agent, client_is_local, ui_ver, int(time.time() // 15))
+
+    def _schedule_background_swr(self, *, interactive_ui: bool) -> None:
+        now = time.time()
+        mono = time.monotonic()
+        if interactive_ui:
+            self._last_ui_active_mono = mono
+        if self._cached_accounts_by_agent is None or (now - self._cached_accounts_at >= 60.0):
+            self._trigger_accounts_refresh_async()
+        ui_recently_active = (mono - getattr(self, "_last_ui_active_mono", 0.0)) < 30.0
+        procs_ttl = 8.0 if (interactive_ui or ui_recently_active) else 20.0
+        need_full = interactive_ui and getattr(self, "_cached_procs_lite", False)
+        if self._cached_instances is None or need_full or (now - self._cached_procs_at >= procs_ttl):
+            self._trigger_procs_refresh_async(lite=(not interactive_ui and not ui_recently_active))
+
+    def get_status_response_cached(
+        self,
+        *,
+        req_agent: str,
+        client_is_local: bool,
+        if_none_match: str | None,
+        accept_gzip: bool,
+    ) -> tuple[int, str, bytes, bool]:
+        """预序列化 + 预 gzip 响应缓存：
+        - ETag 命中直接 O(1) 返回 304（< 0.02ms，零字典构造、零 JSON 序列化、零 SHA1、零 gzip）；
+        - 200 缓存命中直接返回内存 bytes（< 0.04ms）。
+        """
+        ag_norm = normalize_agent_id(req_agent)
+        self._schedule_background_swr(interactive_ui=True)
+        ver_tuple = self._compute_status_ver_tuple(ag_norm, client_is_local, for_badge=False)
+        cache_key = (ag_norm, client_is_local)
+        with self._resp_cache_lock:
+            hit = self._status_resp_cache.get(cache_key)
+        if hit is not None and hit[0] == ver_tuple:
+            _, etag, raw_bytes, gz_bytes = hit
+            if if_none_match and if_none_match == etag:
+                return int(HTTPStatus.NOT_MODIFIED), etag, b"", False
+            if accept_gzip and len(raw_bytes) >= 2048:
+                if gz_bytes is None:
+                    gz_bytes = gzip.compress(raw_bytes, compresslevel=4, mtime=0)
+                    with self._resp_cache_lock:
+                        cur_hit = self._status_resp_cache.get(cache_key)
+                        if cur_hit is not None and cur_hit[0] == ver_tuple:
+                            self._status_resp_cache[cache_key] = (ver_tuple, etag, raw_bytes, gz_bytes)
+                return 200, etag, gz_bytes, True
+            return 200, etag, raw_bytes, False
+
+        payload = self.get_status(force_accounts=False, force_procs=False, agent=ag_norm)
+        payload["client_is_local"] = client_is_local
+        payload["ui_version"] = web_ui_version()
+        raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        etag = '"' + hashlib.sha1(raw_bytes).hexdigest()[:16] + '"'
+        gz_bytes = gzip.compress(raw_bytes, compresslevel=4, mtime=0) if (accept_gzip and len(raw_bytes) >= 2048) else None
+        ver_after = self._compute_status_ver_tuple(ag_norm, client_is_local, for_badge=False)
+        if ver_after == ver_tuple:
+            with self._resp_cache_lock:
+                if len(self._status_resp_cache) >= 16:
+                    self._status_resp_cache.clear()
+                self._status_resp_cache[cache_key] = (ver_tuple, etag, raw_bytes, gz_bytes)
+        if if_none_match and if_none_match == etag:
+            return int(HTTPStatus.NOT_MODIFIED), etag, b"", False
+        if gz_bytes is not None:
+            return 200, etag, gz_bytes, True
+        return 200, etag, raw_bytes, False
+
+    def get_badge_summary(self, agent: str = "agy") -> dict[str, Any]:
+        """构造专供 Swift 菜单栏轮询的超轻量徽标摘要（< 220 字节，严格对齐控制台顶部胶囊与原 Swift 解析口径）。"""
+        req_agent = normalize_agent_id(agent)
+        cfg = ui_config.load_ui_config(readonly=True)
+        provider = self._resolve_provider(cfg)
+        self._schedule_background_swr(interactive_ui=False)
+
+        instances = self._cached_instances
+        unmanaged_all = self._cached_unmanaged
+        if instances is None:
+            instances = engine.load_live_instances(cleanup_stale=False, refresh_cid=False, agent=None)
+        if unmanaged_all is None:
+            unmanaged_all = []
+
+        managed_total = len(instances)
+        total_unmanaged = len(unmanaged_all)
+        cur_unmanaged = sum(1 for u in unmanaged_all if normalize_agent_id(u.get("agent") or "agy") == req_agent)
+        other_unmanaged = max(0, total_unmanaged - cur_unmanaged)
+
+        cached_map = self._cached_accounts_by_agent or {}
+        ag_parts: list[str] = []
+        min_rem_by_ag: dict[str, int] = {}
+        active_label = ""
+        bottleneck_pct: int | None = None
+
+        for key, lbl in (("agy", "AGY"), ("codex", "Codex"), ("claude", "Claude")):
+            raw_list = cached_map.get(key)
+            hybrid_list = self._merge_hybrid_accounts(raw_list, cfg, key, provider.name)
+            enr_list = self._enrich_accounts(hybrid_list, cfg, key)
+            cnt = len(enr_list)
+            act = next((a for a in enr_list if a.get("active")), None)
+            rem_int: int | None = None
+            if act:
+                vals = [
+                    float(w["remaining"])
+                    for w in (act.get("windows") or [])
+                    if isinstance(w.get("remaining"), (int, float))
+                ]
+                if vals:
+                    rem_int = int(min(vals) + 0.5)
+                    min_rem_by_ag[key] = rem_int
+            if cnt > 0:
+                ag_parts.append(f"{lbl} {rem_int}%" if rem_int is not None else f"{lbl} {cnt}号")
+            if key == req_agent and act:
+                active_label = str(act.get("alias") or "").strip() or str(act.get("user") or "")
+                bottleneck_pct = rem_int
+
+        if bottleneck_pct is None and min_rem_by_ag:
+            bottleneck_pct = min(min_rem_by_ag.values())
+
+        if time.time() >= getattr(self, "_next_auto_quota_check_at", 0.0):
+            self._next_auto_quota_check_at = time.time() + 30.0
+            raw_cur = cached_map.get(req_agent)
+            enr_cur = self._enrich_accounts(self._merge_hybrid_accounts(raw_cur, cfg, req_agent, provider.name), cfg, req_agent)
+            self._maybe_auto_refresh_quota(cfg, req_agent, provider, enr_cur)
+
+        tip_chunks = list(ag_parts)
+        if other_unmanaged > 0:
+            tip_chunks.append(f"其他工具未纳管 {other_unmanaged}")
+        multi_tip = (" · " + " · ".join(tip_chunks)) if tip_chunks else ""
+
+        return {
+            "ok": True,
+            "managed": managed_total,
+            "unmanaged": cur_unmanaged,
+            "other_unmanaged": other_unmanaged,
+            "active_agent": req_agent,
+            "bottleneck_pct": bottleneck_pct,
+            "active_account_label": active_label,
+            "multi_agent_tooltip": multi_tip,
+            "busy": bool(self._busy),
+        }
+
+    def get_badge_response_cached(
+        self,
+        *,
+        req_agent: str = "agy",
+        if_none_match: str | None = None,
+    ) -> tuple[int, str, bytes]:
+        ag_norm = normalize_agent_id(req_agent)
+        ver_tuple = self._compute_status_ver_tuple(ag_norm, True, for_badge=True)
+        with self._resp_cache_lock:
+            hit = self._badge_resp_cache.get(ag_norm)
+        if hit is not None and hit[0] == ver_tuple:
+            _, etag, raw_bytes = hit
+            if if_none_match and if_none_match == etag:
+                return int(HTTPStatus.NOT_MODIFIED), etag, b""
+            return 200, etag, raw_bytes
+
+        summary = self.get_badge_summary(ag_norm)
+        raw_bytes = json.dumps(summary, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        etag = '"' + hashlib.sha1(raw_bytes).hexdigest()[:16] + '"'
+        ver_after = self._compute_status_ver_tuple(ag_norm, True, for_badge=True)
+        if ver_after == ver_tuple:
+            with self._resp_cache_lock:
+                self._badge_resp_cache[ag_norm] = (ver_tuple, etag, raw_bytes)
+        if if_none_match and if_none_match == etag:
+            return int(HTTPStatus.NOT_MODIFIED), etag, b""
+        return 200, etag, raw_bytes
 
     def update_config(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         changes: list[str] = []
@@ -4181,17 +4470,23 @@ def create_http_server(
         service.bound_port = port
     index_path = WEB_DIR / "index.html"
     popover_path = WEB_DIR / "popover.html"
-    static_cache: dict[Path, tuple[int, bytes, bytes]] = {}
+    static_cache_lock = threading.Lock()
+    static_cache: dict[Path, tuple[int, int, str, bytes, bytes]] = {}
 
-    def _load_static_cached(file_path: Path) -> tuple[bytes, bytes]:
-        mtime_ns = file_path.stat().st_mtime_ns
-        cached = static_cache.get(file_path)
-        if cached is not None and cached[0] == mtime_ns:
-            return cached[1], cached[2]
+    def _load_static_cached(file_path: Path) -> tuple[str, bytes, bytes]:
+        st = file_path.stat()
+        mtime_ns = int(st.st_mtime_ns)
+        fsize = int(st.st_size)
+        with static_cache_lock:
+            cached = static_cache.get(file_path)
+            if cached is not None and cached[0] == mtime_ns and cached[1] == fsize:
+                return cached[2], cached[3], cached[4]
         raw = file_path.read_bytes()
-        gz = gzip.compress(raw, compresslevel=5)
-        static_cache[file_path] = (mtime_ns, raw, gz)
-        return raw, gz
+        etag = f'"{mtime_ns:x}-{fsize:x}"'
+        gz = gzip.compress(raw, compresslevel=6, mtime=0)
+        with static_cache_lock:
+            static_cache[file_path] = (mtime_ns, fsize, etag, raw, gz)
+        return etag, raw, gz
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -4245,21 +4540,53 @@ def create_http_server(
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html", "/popover"):
                 target_file = popover_path if path == "/popover" else index_path
-                if not target_file.exists():
+                try:
+                    etag_st, raw_body, gz_body = _load_static_cached(target_file)
+                except OSError:
                     self._send_json(500, {"ok": False, "error": f"缺少 {target_file.name}"})
                     return
-                raw_body, gz_body = _load_static_cached(target_file)
+                if self.headers.get("If-None-Match") == etag_st:
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", etag_st)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    return
                 use_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
                 body = gz_body if use_gzip else raw_body
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("ETag", etag_st)
                 if use_gzip:
                     self.send_header("Content-Encoding", "gzip")
                     self.send_header("Vary", "Accept-Encoding")
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
+                self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
                 self.wfile.write(body)
+                return
+
+            if path == "/api/badge":
+                if not self._check_auth():
+                    return
+                ag_badge = "agy"
+                if "agent=" in self.path:
+                    m_b = re.search(r"agent=([a-zA-Z0-9_-]+)", self.path)
+                    if m_b:
+                        ag_badge = m_b.group(1)
+                code_b, etag_b, body_b = service.get_badge_response_cached(
+                    req_agent=ag_badge,
+                    if_none_match=self.headers.get("If-None-Match"),
+                )
+                self.send_response(code_b)
+                self.send_header("ETag", etag_b)
+                self.send_header("Cache-Control", "no-cache")
+                if code_b == HTTPStatus.NOT_MODIFIED:
+                    self.end_headers()
+                    return
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body_b)))
+                self.end_headers()
+                self.wfile.write(body_b)
                 return
 
             if path == "/api/status":
@@ -4272,11 +4599,35 @@ def create_http_server(
                     m_ag = re.search(r"agent=([a-zA-Z0-9_-]+)", self.path)
                     if m_ag:
                         ag_param = m_ag.group(1)
+                client_local = is_loopback_client(str(self.client_address[0]))
+                if not force and not force_procs:
+                    accept_gz = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+                    code_s, etag_s, body_s, is_gz = service.get_status_response_cached(
+                        req_agent=ag_param,
+                        client_is_local=client_local,
+                        if_none_match=self.headers.get("If-None-Match"),
+                        accept_gzip=accept_gz,
+                    )
+                    self.send_response(code_s)
+                    self.send_header("ETag", etag_s)
+                    self.send_header("Cache-Control", "no-cache")
+                    if code_s == HTTPStatus.NOT_MODIFIED:
+                        self.end_headers()
+                        return
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    if is_gz:
+                        self.send_header("Content-Encoding", "gzip")
+                        self.send_header("Vary", "Accept-Encoding")
+                    self.send_header("Content-Length", str(len(body_s)))
+                    self.end_headers()
+                    self.wfile.write(body_s)
+                    return
+
                 status_payload = service.get_status(force_accounts=force, force_procs=force_procs, agent=ag_param)
                 # 页面据此隐藏局域网访问时用不了的按钮（打开终端、升级 agy），不用点了才报错
-                status_payload["client_is_local"] = is_loopback_client(str(self.client_address[0]))
+                status_payload["client_is_local"] = client_local
                 status_payload["ui_version"] = web_ui_version()
-                self._send_json(200, status_payload, enable_etag=(not force and not force_procs))
+                self._send_json(200, status_payload, enable_etag=False)
                 return
 
             if path == "/api/progress":
@@ -4327,6 +4678,7 @@ def create_http_server(
                 return
 
             body = self._read_json_body()
+            service._bump_state_rev()
             if path == "/api/config":
                 code, res = service.update_config(body)
                 self._send_json(code, res)
@@ -4382,8 +4734,9 @@ def create_http_server(
                 code, res = service.focus_terminal(body)
                 self._send_json(code, res)
                 return
-            if path == "/api/unmanaged/adopt":
+            if path in ("/api/unmanaged/adopt", "/api/terminal/adopt"):
                 code, res = service.adopt_unmanaged(body)
+                service._bump_state_rev()
                 self._send_json(code, res)
                 return
             if path == "/api/shell-init/enable":

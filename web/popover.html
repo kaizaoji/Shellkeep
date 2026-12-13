@@ -463,24 +463,45 @@
     }
   }
 
-  async function api(path, method = 'GET', body = null, timeoutMs = 15000) {
+  function fastHash(str) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(36);
+  }
+
+  let lastStatusEtag = '';
+  let lastRenderSig = '';
+
+  async function api(path, method = 'GET', body = null, timeoutMs = 15000, useEtag = false) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
+      const headers = { 'X-AgyKeep-Token': TOKEN, 'Content-Type': 'application/json' };
+      if (useEtag && lastStatusEtag) headers['If-None-Match'] = lastStatusEtag;
       const opts = {
         method,
-        headers: { 'X-AgyKeep-Token': TOKEN, 'Content-Type': 'application/json' },
+        headers,
         cache: 'no-store',
         ...(controller ? { signal: controller.signal } : {}),
       };
       if (body !== null) opts.body = JSON.stringify(body);
       const r = await fetch(path, opts);
+      if (r.status === 304) {
+        return { __notModified: true };
+      }
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
         const err = new Error(d.error || `请求失败 (${r.status})`);
         err.status = r.status;
         err.data = d;
         throw err;
+      }
+      if (useEtag) {
+        const et = r.headers.get('ETag') || '';
+        if (et) lastStatusEtag = et;
       }
       return d;
     } finally {
@@ -535,7 +556,7 @@
     return sp(name) || '窗口';
   }
 
-  function render() {
+  function render(forceDom = false) {
     syncEyeBtn();
     const d = statusData;
     const body = document.getElementById('mainBody');
@@ -546,6 +567,16 @@
       body.innerHTML = '<div style="text-align:center;padding:30px;color:var(--muted);font-size:12px;">正在连接本机 ShellKeep 引擎…</div>';
       return;
     }
+    const sigSlice = activeTab === 'accounts'
+      ? JSON.stringify([(d.agents && d.agents[activeAgent]) || null, d.busy, showEmails, Array.from(expandedAccs), Array.from(collapsedAccs), (d.unmanaged || []).length, (d.instances || []).length])
+      : (activeTab === 'terminals'
+          ? JSON.stringify([d.instances, d.unmanaged, d.busy])
+          : JSON.stringify([d.busy, (d.instances || []).length]));
+    const nextSig = `${activeTab}|${activeAgent}|${fastHash(sigSlice)}`;
+    if (!forceDom && nextSig === lastRenderSig) {
+      return;
+    }
+    lastRenderSig = nextSig;
 
     document.getElementById('tabTermLabel').textContent = `终端 (${d.instances.length})`;
     const agentsMap = d.agents || {};
@@ -763,7 +794,7 @@
       adoptBtn.addEventListener('click', async () => {
         adoptBtn.disabled = true;
         try {
-          const res = await api('/api/terminal/adopt', 'POST', { pids });
+          const res = await api('/api/unmanaged/adopt', 'POST', { pids });
           hideSwitchBlock();
           showToast(res.message || '已一键纳管，可重新切号');
           await load(false, true);
@@ -779,6 +810,7 @@
   async function runPost(path, body = {}) {
     if (postBusy) return;
     postBusy = true;
+    postNative('setBusy', { busy: true });
     const trackProgress = path === '/api/switch' || path === '/api/upgrade';
     const progressId = trackProgress ? `pop-${Date.now()}-${Math.random().toString(36).slice(2, 7)}` : '';
     const reqBody = trackProgress ? { ...body, progress_id: progressId } : body;
@@ -822,6 +854,7 @@
     } finally {
       if (pollTimer) clearInterval(pollTimer);
       postBusy = false;
+      postNative('setBusy', { busy: false });
       await load(false, trackProgress);
     }
   }
@@ -842,7 +875,9 @@
       const statusUrl = forceAcc
         ? `/api/status?force=1&${agQs}`
         : (forcePr ? `/api/status?force_procs=1&${agQs}` : `/api/status?${agQs}`);
-      const nextData = await api(statusUrl, 'GET', null, forceAcc ? 45000 : 12000);
+      if (forceAcc || forcePr) lastStatusEtag = '';
+      const nextData = await api(statusUrl, 'GET', null, forceAcc ? 45000 : 12000, !forceAcc && !forcePr);
+      if (nextData && nextData.__notModified) return;
       if (mySeq !== loadSeq) return;
       statusData = nextData;
       // 服务端页面更新后自动重载（菜单栏弹窗只加载一次页面）；切号进行中不打断
@@ -962,8 +997,29 @@
     window.addEventListener('scroll', hide, true);
   })();
 
+  let popPollTimer = null;
+  function startPopPolling() {
+    if (popPollTimer) return;
+    popPollTimer = setInterval(() => {
+      if (!document.hidden) load(false);
+    }, 5000);
+  }
+  function stopPopPolling() {
+    if (popPollTimer) {
+      clearInterval(popPollTimer);
+      popPollTimer = null;
+    }
+  }
+  window.__skSetVisible = function (visible) {
+    if (visible) {
+      startPopPolling();
+      load(false);
+    } else {
+      stopPopPolling();
+    }
+  };
   load(false);
-  setInterval(() => { if (!document.hidden) load(false); }, 5000);
+  startPopPolling();
 </script>
 </body>
 </html>
