@@ -1392,11 +1392,12 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
                 magpie_mod._merge_fresh_quota("agy", stale_item)
                 self.assertEqual(stale_item["windows"][0]["remaining"], 0)
 
-                # 3. 非活跃本地独立槽位点单号刷新必须拒绝，防止串读当前活跃账号额度
+                # 3. 非 AGY 平台（如 Codex）的非活跃本地独立槽位点单号刷新仍必须拒绝，防止串读当前活跃账号额度；
+                #    而 AGY 本地槽位现已支持通过 0700 隔离 HOME 独立查额，无保存在 Keychain 凭据时返回明确缺失错误
                 ui_config.update_ui_config_atomic(
                     lambda c: c.__setitem__(
                         "standalone_slots",
-                        [{"user": "inactive_local@example.com", "cli_agent": "agy", "has_keychain_slot": True}],
+                        [{"user": "inactive_local@openai.com", "cli_agent": "codex", "has_keychain_slot": True}],
                     )
                 )
                 dummy = DummyProvider()
@@ -1404,7 +1405,7 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
                 dummy.refresh_quota = lambda ag, u=None: (True, "ok")  # type: ignore[attr-defined]
                 svc._resolve_provider = lambda _cfg: dummy  # type: ignore[method-assign]
                 svc._cached_accounts_by_agent = {"agy": dummy.list_accounts("agy"), "codex": [], "claude": [], "copilot": [], "kimi": [], "deepseek": []}
-                code_ref, res_ref = svc.refresh_account_quota({"user": "inactive_local@example.com", "agent": "agy"})
+                code_ref, res_ref = svc.refresh_account_quota({"user": "inactive_local@openai.com", "agent": "codex"})
                 self.assertEqual(code_ref, 400)
                 self.assertIn("未激活", res_ref.get("error", ""))
 
@@ -1734,6 +1735,231 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
                     os.kill = orig_kill  # type: ignore[assignment]
                     server.subprocess.run = orig_sub_run  # type: ignore[assignment]
             finally:
+                restore()
+
+    def test_agy_isolated_multi_account_login_refresh_and_switch_without_magpie(self) -> None:
+        """纯本地独立模式（无 Magpie）：隔离 HOME 添加多个 AGY 账号、自动识别邮箱与额度、非激活槽位独立查额、Unified 兼容与切号清理。"""
+        from core.adapters import AgyAdapter
+        from core.providers import magpie as magpie_mod
+        from core.providers import native as native_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            tmp_path = Path(tmp)
+            fake_gemini_dir = tmp_path / "live_home" / ".gemini"
+            fake_oauth_file = fake_gemini_dir / "antigravity-cli" / "antigravity-oauth-token"
+            fake_agy = tmp_path / "fake_agy"
+
+            fake_agy.write_text(
+                """#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+home = Path(os.environ["HOME"])
+tok_file = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+
+if args == ["acp", "--login"]:
+    assert os.environ.get("SSH_CONNECTION"), "SSH_CONNECTION must be set for isolated login"
+    assert os.environ.get("AGY_UNIFIED_LOGIN") == "0", "AGY_UNIFIED_LOGIN=0 must be set"
+    sys.stdout.write("Visit this URL to log in:\\nhttps://accounts.google.com/o/oauth2/auth?client_id=test&code_challenge=xyz\\nPaste the authorization code here: ")
+    sys.stdout.flush()
+    code = sys.stdin.readline().strip()
+    if code == "BAD_CODE":
+        sys.stderr.write("E1213 12:00:00.000000 1 login.go:99] oauth2: cannot fetch token: 400 Bad Request\\nResponse: {\\"error\\": \\"invalid_grant\\"}\\n")
+        sys.stderr.flush()
+        sys.exit(1)
+    email = "u1@gmail.com" if "CODE_U1" in code else "u2@gmail.com"
+    tok_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "access_token": f"at-{email}",
+        "refresh_token": f"rt-{email}",
+        "token_type": "Bearer",
+        "email": email,
+    }
+    tok_file.write_text(json.dumps(payload), encoding="utf-8")
+    os.chmod(tok_file, 0o600)
+    sys.stdout.write(f"Logged in as {email}.\\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+if args == ["login", "--status"]:
+    if tok_file.exists():
+        data = json.loads(tok_file.read_text(encoding="utf-8"))
+        em = data.get("email") or "unknown@gmail.com"
+        tier = "Google AI Ultra" if "u1@" in em else "Google AI Pro"
+        sys.stdout.write(f"Logged in as {em} ({tier})\\n")
+        sys.exit(0)
+    sys.stdout.write("Not logged in.\\n")
+    sys.exit(1)
+
+if args == ["usage"]:
+    if not tok_file.exists():
+        sys.stderr.write("Not logged in\\n")
+        sys.exit(1)
+    data = json.loads(tok_file.read_text(encoding="utf-8"))
+    em = data.get("email") or ""
+    rem = 92 if "u1@" in em else 64
+    sys.stdout.write(
+        f"Gemini\\t5-hour\\t{rem}%\\t2099-01-01T00:00:00Z\\n"
+        f"Claude & GPT\\t5-hour\\t{rem}%\\t2099-01-01T00:00:00Z\\n"
+    )
+    sys.exit(0)
+
+data = json.loads(tok_file.read_text(encoding="utf-8")) if tok_file.exists() else {}
+em_banner = data.get("email") or ""
+tier_banner = "Google AI Ultra" if "u1@" in em_banner else "Google AI Pro"
+sys.stdout.write(f"Antigravity CLI ({tier_banner})\\n")
+sys.exit(0)
+""",
+                encoding="utf-8",
+            )
+            os.chmod(fake_agy, 0o755)
+
+            kc_store: dict[tuple[str, str], str] = {}
+            opened_urls: list[str] = []
+            orig_oauth_file = native_mod.AGY_OAUTH_TOKEN_FILE
+            orig_read_kc = native_mod._read_keychain_secret
+            orig_write_kc = native_mod._write_keychain_secret
+            orig_del_kc = native_mod._delete_keychain_secret
+            orig_magpie_bin = magpie_mod.resolve_magpie_binary
+            orig_resolve_bin = AgyAdapter.resolve_binary
+            orig_engine_resolve_agy = engine.resolve_agy_binary
+            orig_popen = server.subprocess.Popen
+            try:
+                native_mod.AGY_OAUTH_TOKEN_FILE = fake_oauth_file
+                magpie_mod.resolve_magpie_binary = lambda: None  # type: ignore[assignment]
+                AgyAdapter.resolve_binary = lambda self_ad: str(fake_agy)  # type: ignore[method-assign]
+                engine.resolve_agy_binary = lambda: str(fake_agy)  # type: ignore[assignment]
+
+                def _mock_read_kc(service: str, account: str) -> tuple[bool, str]:
+                    if (service, account) in kc_store:
+                        return True, kc_store[(service, account)]
+                    return False, "not found"
+
+                def _mock_write_kc(service: str, account: str, val: str) -> tuple[bool, str]:
+                    kc_store[(service, account)] = val
+                    return True, "ok"
+
+                def _mock_del_kc(service: str, account: str) -> tuple[bool, str]:
+                    kc_store.pop((service, account), None)
+                    return True, "ok"
+
+                native_mod._read_keychain_secret = _mock_read_kc  # type: ignore[assignment]
+                native_mod._write_keychain_secret = _mock_write_kc  # type: ignore[assignment]
+                native_mod._delete_keychain_secret = _mock_del_kc  # type: ignore[assignment]
+
+                def _patched_popen(cmd: Any, *a: Any, **kw: Any) -> Any:
+                    if isinstance(cmd, list) and len(cmd) >= 2 and cmd[0] == "open":
+                        opened_urls.append(str(cmd[1]))
+                        p_dummy = orig_popen(["/usr/bin/true"])
+                        p_dummy.wait(timeout=1.0)
+                        return p_dummy
+                    return orig_popen(cmd, *a, **kw)
+
+                server.subprocess.Popen = _patched_popen  # type: ignore[assignment]
+
+                svc = server.AgyKeepStateService(preferred_provider="native")
+
+                # 1. 首次纯本地无账号登录：邮箱留空也能自动识别 u1@gmail.com，并自动激活为第 1 个本地活跃账号
+                code1, res1 = svc.begin_standalone_login({"agent": "agy", "user": ""})
+                self.assertEqual(code1, 200)
+                self.assertIn("https://accounts.google.com/o/oauth2/auth", res1["oauth_url"])
+                temp_home_1 = svc._login_temp_home
+                self.assertIsNotNone(temp_home_1)
+                assert temp_home_1 is not None
+                self.assertTrue(temp_home_1.exists())
+
+                code_s1, res_s1 = svc.save_standalone_account(
+                    {"agent": "agy", "user": "", "alias": "主力1", "auth_code": "CODE_U1", "capture_keychain": True}
+                )
+                self.assertEqual(code_s1, 200, res_s1)
+                self.assertEqual(res_s1["slot"]["user"], "u1@gmail.com")
+                self.assertFalse(temp_home_1.exists(), "登录保存后必须自动清理隔离临时 HOME")
+                # 第 1 个账号已自动写入全局 Keychain（go-keyring-base64: 编码）与 oauth token 文件
+                self.assertTrue(kc_store[(native_mod.AGY_KEYCHAIN_SERVICE, native_mod.AGY_KEYCHAIN_ACCOUNT)].startswith("go-keyring-base64:"))
+                self.assertIn("u1@gmail.com", fake_oauth_file.read_text(encoding="utf-8"))
+
+                # 2. 添加第 2 个本地账号 u2@gmail.com：全程零触碰当前活跃的 u1@gmail.com，但独立探测 u2 的 64% 额度与 Pro 套餐
+                u1_live_before = fake_oauth_file.read_text(encoding="utf-8")
+                code2, res2 = svc.begin_standalone_login({"agent": "agy", "user": ""})
+                self.assertEqual(code2, 200)
+                # begin_standalone_login 期间绝不能清空正在运行的 u1 凭据
+                self.assertEqual(fake_oauth_file.read_text(encoding="utf-8"), u1_live_before)
+                code_s2, res_s2 = svc.save_standalone_account(
+                    {"agent": "agy", "user": "", "alias": "备用2", "auth_code": "CODE_U2", "capture_keychain": True}
+                )
+                self.assertEqual(code_s2, 200, res_s2)
+                self.assertEqual(res_s2["slot"]["user"], "u2@gmail.com")
+                self.assertEqual(fake_oauth_file.read_text(encoding="utf-8"), u1_live_before, "添加备用号不得抢占当前活跃账号")
+
+                np = native_mod.NativeProvider()
+                accs = np.list_accounts("agy", query_usage=False)
+                self.assertEqual([a["user"] for a in accs], ["u1@gmail.com", "u2@gmail.com"])
+                self.assertTrue(accs[0]["active"])
+                self.assertFalse(accs[1]["active"])
+                self.assertEqual(accs[0]["windows"][0]["remaining"], 92.0)
+                self.assertEqual(accs[1]["windows"][0]["remaining"], 64.0)
+
+                # 3. 不切换账号，直接刷新处于「非激活」状态的备用槽位 u2@gmail.com 额度（隔离 HOME 查额）
+                svc._cached_accounts_by_agent = {"agy": accs}
+                code_ref, res_ref = svc.refresh_account_quota({"agent": "agy", "user": "u2@gmail.com"})
+                self.assertEqual(code_ref, 200, res_ref)
+                self.assertEqual(fake_oauth_file.read_text(encoding="utf-8"), u1_live_before, "刷新非活跃槽位不得改动当前活跃凭据")
+
+                # 4. 模拟系统残留 agy 1.5.30 Unified 登录标记（antigravity-unified + antigravity-unified-session），
+                #    验证 _read_live_credential 兼容读取，且本地切号到 u2@gmail.com 后彻底清理 Unified 抢占标记！
+                _, _, uni_flag = native_mod._agy_unified_paths()
+                uni_flag.parent.mkdir(parents=True, exist_ok=True)
+                uni_flag.write_text("", encoding="utf-8")
+                kc_store[(native_mod.AGY_KEYCHAIN_SERVICE, native_mod.AGY_UNIFIED_KEYCHAIN_ACCOUNT)] = native_mod._encode_go_keyring_secret(
+                    '{"access_token":"unified-at","refresh_token":"unified-rt"}'
+                )
+                ok_uni, uni_bundle = native_mod._read_live_credential("agy")
+                self.assertTrue(ok_uni)
+                self.assertTrue(json.loads(uni_bundle).get("unified"))
+
+                ok_sw, msg_sw = np.switch_account("u2@gmail.com", agent="agy")
+                self.assertTrue(ok_sw, msg_sw)
+                self.assertFalse(uni_flag.exists(), "切入经典槽位时必须清理 antigravity-unified-session 防止 Unified 凭据抢占")
+                self.assertNotIn((native_mod.AGY_KEYCHAIN_SERVICE, native_mod.AGY_UNIFIED_KEYCHAIN_ACCOUNT), kc_store)
+                self.assertIn("u2@gmail.com", fake_oauth_file.read_text(encoding="utf-8"))
+                accs_after = np.list_accounts("agy", query_usage=False)
+                self.assertEqual([a["user"] for a in accs_after if a["active"]], ["u2@gmail.com"])
+
+                # 5. 提交失效授权码（invalid_grant）时：透出清晰错误、返回 session_ended=True、清理隔离目录且不污染活跃 u2
+                u2_live_before = fake_oauth_file.read_text(encoding="utf-8")
+                code3, _ = svc.begin_standalone_login({"agent": "agy"})
+                self.assertEqual(code3, 200)
+                temp_home_bad = svc._login_temp_home
+                assert temp_home_bad is not None
+                code_bad, res_bad = svc.save_standalone_account({"agent": "agy", "auth_code": "BAD_CODE"})
+                self.assertEqual(code_bad, 400)
+                self.assertTrue(res_bad.get("session_ended"))
+                self.assertIn("一次性授权码", res_bad.get("error", ""))
+                self.assertFalse(temp_home_bad.exists())
+                self.assertEqual(fake_oauth_file.read_text(encoding="utf-8"), u2_live_before)
+
+                # 6. 验证即使本机安装了 Magpie，在设置中切为 provider_mode="native" 也能一键彻底屏蔽 Magpie，走纯本地多账号引擎
+                magpie_mod.resolve_magpie_binary = lambda: "/tmp/fake-existing-magpie"  # type: ignore[assignment]
+                svc_hybrid = server.AgyKeepStateService()
+                code_pm, res_pm = svc_hybrid.update_config({"provider_mode": "native"})
+                self.assertEqual(code_pm, 200)
+                self.assertEqual(res_pm["config"]["provider_mode"], "native")
+                st_native = svc_hybrid.get_status()
+                self.assertEqual(st_native["provider"]["name"], "native")
+                self.assertEqual([a["user"] for a in st_native["accounts"]], ["u1@gmail.com", "u2@gmail.com"])
+            finally:
+                server.subprocess.Popen = orig_popen  # type: ignore[assignment]
+                engine.resolve_agy_binary = orig_engine_resolve_agy  # type: ignore[assignment]
+                AgyAdapter.resolve_binary = orig_resolve_bin  # type: ignore[method-assign]
+                magpie_mod.resolve_magpie_binary = orig_magpie_bin  # type: ignore[assignment]
+                native_mod.AGY_OAUTH_TOKEN_FILE = orig_oauth_file
+                native_mod._read_keychain_secret = orig_read_kc  # type: ignore[assignment]
+                native_mod._write_keychain_secret = orig_write_kc  # type: ignore[assignment]
+                native_mod._delete_keychain_secret = orig_del_kc  # type: ignore[assignment]
                 restore()
 
 

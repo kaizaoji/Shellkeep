@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import base64
 import fcntl
 import getpass
 import hashlib
@@ -17,6 +18,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -31,6 +33,7 @@ from .base import AccountProvider
 
 AGY_KEYCHAIN_SERVICE = "gemini"
 AGY_KEYCHAIN_ACCOUNT = "antigravity"
+AGY_UNIFIED_KEYCHAIN_ACCOUNT = "antigravity-unified"
 AGY_OAUTH_TOKEN_FILE = Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
 CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
 CODEX_AUTH_FILE = Path.home() / ".codex" / "auth.json"
@@ -39,37 +42,254 @@ STASH_KEYCHAIN_SERVICE = "agy-keep.stash.before_add"
 STASH_KEYCHAIN_ACCOUNT = "previous"
 
 
-def detect_live_agy_email(timeout_sec: float = 4.0) -> str:
-    """读取本机当前真实登录的 Google 邮箱（优先读 antigravity-oauth-token 的 id_token_email，其次 agy login --status）。"""
+def _agy_unified_paths(base_oauth_file: Path | None = None) -> tuple[Path, Path, Path]:
+    """根据当前 AGY_OAUTH_TOKEN_FILE 动态推导 agy 1.5.30+ Unified 槽位文件与会话标记路径（单测重定向安全）。"""
+    oauth_path = base_oauth_file if base_oauth_file is not None else AGY_OAUTH_TOKEN_FILE
+    unified_oauth_file = oauth_path.with_name(f"{oauth_path.name}-unified")
+    cli_unified_flag = oauth_path.with_name(f"{oauth_path.name}-unified-session")
+    if oauth_path.parent.name == "antigravity-cli" and oauth_path.parent.parent.name == ".gemini":
+        home_unified_flag = oauth_path.parent.parent / "antigravity-unified-session"
+    else:
+        home_unified_flag = oauth_path.parent / "antigravity-unified-session"
+    return unified_oauth_file, cli_unified_flag, home_unified_flag
+
+
+def _decode_agy_stored_json(raw: str) -> str:
+    """将 go-keyring 编码值（go-keyring-base64: / go-keyring-encoded:）或原始 JSON 还原为标准 JSON 字符串。"""
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if val.startswith("go-keyring-base64:"):
+        try:
+            val = base64.b64decode(val[len("go-keyring-base64:") :]).decode("utf-8").strip()
+        except Exception:
+            return ""
+    elif val.startswith("go-keyring-encoded:"):
+        try:
+            val = bytes.fromhex(val[len("go-keyring-encoded:") :]).decode("utf-8").strip()
+        except Exception:
+            return ""
     try:
-        if AGY_OAUTH_TOKEN_FILE.is_file():
-            obj = json.loads(AGY_OAUTH_TOKEN_FILE.read_text(encoding="utf-8"))
-            if isinstance(obj, dict):
-                em = str(obj.get("id_token_email") or obj.get("email") or "").strip()
-                if em and "@" in em:
-                    return em
-    except Exception:
-        pass
-    try:
-        agy_bin = engine.resolve_agy_binary()
-        proc = subprocess.run(
-            [agy_bin, "login", "--status"],
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        m = re.search(r"Signed in as\s+([^\s()]+@[^\s()]+)", out, re.I)
-        if m:
-            return m.group(1).strip()
+        parsed = json.loads(val)
+        if isinstance(parsed, dict):
+            return val
     except Exception:
         pass
     return ""
 
 
-def detect_current_account_tier(timeout_sec: float = 10.0) -> str:
-    """通过官方 agy 启动横幅自动识别当前已登录账号的真实套餐（Google AI Ultra / Pro / Free）。"""
+def _encode_go_keyring_secret(json_str: str) -> str:
+    val = (json_str or "").strip()
+    if not val:
+        return ""
+    if val.startswith(("go-keyring-base64:", "go-keyring-encoded:")):
+        return val
+    return "go-keyring-base64:" + base64.b64encode(val.encode("utf-8")).decode("ascii")
+
+
+def _extract_agy_email_from_raw(raw: str) -> str:
+    decoded = _decode_agy_stored_json(raw)
+    if not decoded:
+        return ""
+    try:
+        obj = json.loads(decoded)
+        if isinstance(obj, dict):
+            em = str(obj.get("id_token_email") or obj.get("email") or "").strip()
+            if em and "@" in em:
+                return em
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_agy_bundle_oauth_json(secret_value: str) -> tuple[str, bool]:
+    """从保存的槽位凭据中提取可用于隔离目录执行的标准 OAuth JSON 及是否为 Unified 凭据。"""
+    raw = (secret_value or "").strip()
+    if not raw:
+        return "", False
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("__sk_agy_bundle_v1__"):
+        if parsed.get("unified"):
+            u_file = _decode_agy_stored_json(str(parsed.get("unified_oauth_file") or ""))
+            if u_file:
+                return u_file, True
+            u_kc = _decode_agy_stored_json(str(parsed.get("unified_keychain") or ""))
+            if u_kc:
+                return u_kc, True
+        c_file = _decode_agy_stored_json(str(parsed.get("oauth_file") or ""))
+        if c_file:
+            return c_file, False
+        c_kc = _decode_agy_stored_json(str(parsed.get("keychain") or ""))
+        if c_kc:
+            return c_kc, False
+        return "", False
+    direct = _decode_agy_stored_json(raw)
+    return direct, False
+
+
+def _agy_credential_fingerprint(secret_value: str) -> str:
+    """计算凭据去重指纹：若能提取出 OAuth JSON（含 refresh_token/access_token），按核心令牌计算避免封装差异漏判。"""
+    oauth_json, _ = _extract_agy_bundle_oauth_json(secret_value)
+    if oauth_json:
+        try:
+            obj = json.loads(oauth_json)
+            tok = obj.get("token") if isinstance(obj, dict) else None
+            if isinstance(tok, dict):
+                core = str(tok.get("refresh_token") or tok.get("access_token") or "").strip()
+                if core:
+                    return hashlib.sha256(core.encode("utf-8")).hexdigest()[:16]
+        except Exception:
+            pass
+        return hashlib.sha256(oauth_json.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(secret_value.encode("utf-8")).hexdigest()[:16]
+
+
+def _isolated_agy_env(home_dir: Path) -> dict[str, str]:
+    """构造隔离 HOME + SSH_CONNECTION 环境：使官方 agy 仅读写隔离目录内 token 文件，绝不触碰本机 Keychain。"""
+    env = os.environ.copy()
+    real_home = Path.home()
+    tool_defaults = {
+        "MISE_CONFIG_DIR": str(real_home / ".config" / "mise"),
+        "MISE_STATE_DIR": str(real_home / ".local" / "state" / "mise"),
+        "MISE_DATA_DIR": str(real_home / ".local" / "share" / "mise"),
+        "MISE_CACHE_DIR": str(real_home / "Library" / "Caches" / "mise"),
+        "MISE_TILDE_HOME": str(real_home),
+        "ASDF_DATA_DIR": str(real_home / ".asdf"),
+        "ASDF_CONFIG_FILE": str(real_home / ".asdfrc"),
+        "VOLTA_HOME": str(real_home / ".volta"),
+        "PYENV_ROOT": str(real_home / ".pyenv"),
+        "RBENV_ROOT": str(real_home / ".rbenv"),
+        "NODENV_ROOT": str(real_home / ".nodenv"),
+        "RUSTUP_HOME": str(real_home / ".rustup"),
+        "CARGO_HOME": str(real_home / ".cargo"),
+    }
+    for k, v in tool_defaults.items():
+        env.setdefault(k, v)
+    env["HOME"] = str(home_dir)
+    env["SSH_CONNECTION"] = "127.0.0.1 0 127.0.0.1 0"
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    env["TERM"] = "xterm-256color"
+    return env
+
+
+def _read_isolated_agy_credential(home_dir: Path) -> tuple[bool, str]:
+    """从隔离临时 HOME 读取新登录生成的 AGY OAuth 凭据，并打包为标准双写槽位结构。"""
+    cli_dir = home_dir / ".gemini" / "antigravity-cli"
+    classic_file = cli_dir / "antigravity-oauth-token"
+    unified_file = cli_dir / "antigravity-oauth-token-unified"
+    home_u_flag = home_dir / ".gemini" / "antigravity-unified-session"
+    cli_u_flag = cli_dir / "antigravity-oauth-token-unified-session"
+
+    classic_raw = ""
+    unified_raw = ""
+    try:
+        if classic_file.is_file():
+            classic_raw = classic_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        classic_raw = ""
+    try:
+        if unified_file.is_file():
+            unified_raw = unified_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        unified_raw = ""
+
+    if classic_raw:
+        kc_encoded = _encode_go_keyring_secret(classic_raw) if _decode_agy_stored_json(classic_raw) else ""
+        return True, json.dumps(
+            {"__sk_agy_bundle_v1__": True, "oauth_file": classic_raw, "keychain": kc_encoded},
+            ensure_ascii=False,
+        )
+    if unified_raw:
+        kc_encoded = _encode_go_keyring_secret(unified_raw) if _decode_agy_stored_json(unified_raw) else ""
+        is_u = home_u_flag.exists() or cli_u_flag.exists() or True
+        return True, json.dumps(
+            {
+                "__sk_agy_bundle_v1__": True,
+                "oauth_file": "",
+                "keychain": "",
+                "unified": is_u,
+                "unified_oauth_file": unified_raw,
+                "unified_keychain": kc_encoded,
+            },
+            ensure_ascii=False,
+        )
+    return False, "隔离目录中尚未生成 AGY OAuth 凭据"
+
+
+def _cleanup_agy_unified_live_state() -> None:
+    """切回经典槽位或重置登录态时，同步清理 agy 1.5.30+ Unified 槽位与会话标记，防止 Unified 抢占切号结果。"""
+    _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_UNIFIED_KEYCHAIN_ACCOUNT)
+    u_oauth, cli_u_flag, home_u_flag = _agy_unified_paths()
+    for p in (u_oauth, cli_u_flag, home_u_flag):
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
+
+def detect_live_agy_email(timeout_sec: float = 4.0, home_dir: Path | None = None) -> str:
+    """读取真实登录的 Google 邮箱（支持隔离临时 HOME 或本机激活位；优先解析 OAuth JSON id_token_email，其次 agy login --status）。"""
+    if home_dir is not None:
+        cli_dir = home_dir / ".gemini" / "antigravity-cli"
+        for candidate in (cli_dir / "antigravity-oauth-token", cli_dir / "antigravity-oauth-token-unified"):
+            try:
+                if candidate.is_file():
+                    em = _extract_agy_email_from_raw(candidate.read_text(encoding="utf-8"))
+                    if em:
+                        return em
+            except OSError:
+                pass
+    else:
+        u_oauth, cli_u_flag, home_u_flag = _agy_unified_paths()
+        unified_active = home_u_flag.exists() or cli_u_flag.exists()
+        file_order = (u_oauth, AGY_OAUTH_TOKEN_FILE) if unified_active else (AGY_OAUTH_TOKEN_FILE, u_oauth)
+        for candidate in file_order:
+            try:
+                if candidate.is_file():
+                    em = _extract_agy_email_from_raw(candidate.read_text(encoding="utf-8"))
+                    if em:
+                        return em
+            except OSError:
+                pass
+        kc_order = (
+            (AGY_UNIFIED_KEYCHAIN_ACCOUNT, AGY_KEYCHAIN_ACCOUNT)
+            if unified_active
+            else (AGY_KEYCHAIN_ACCOUNT, AGY_UNIFIED_KEYCHAIN_ACCOUNT)
+        )
+        for kc_acct in kc_order:
+            kc_ok, kc_val = _read_keychain_secret(AGY_KEYCHAIN_SERVICE, kc_acct)
+            if kc_ok and kc_val:
+                em = _extract_agy_email_from_raw(kc_val)
+                if em:
+                    return em
+
+    try:
+        agy_bin = engine.resolve_agy_binary()
+        env = _isolated_agy_env(home_dir) if home_dir is not None else None
+        proc = subprocess.run(
+            [agy_bin, "login", "--status"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            env=env,
+            cwd=str(home_dir) if home_dir is not None else None,
+            check=False,
+        )
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        m = re.search(r"Signed in as\s+([^\s()]+@[^\s()]+)", out, re.I)
+        if m:
+            return m.group(1).strip().rstrip(".")
+    except Exception:
+        pass
+    return ""
+
+
+def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None = None) -> str:
+    """通过官方 agy 启动横幅自动识别账号真实套餐（Google AI Ultra / Pro / Free）；支持在隔离 HOME 内零干扰探测。"""
     try:
         agy_bin = engine.resolve_agy_binary()
         master_fd, slave_fd = pty.openpty()
@@ -77,14 +297,18 @@ def detect_current_account_tier(timeout_sec: float = 10.0) -> str:
         return ""
     try:
         fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
-        env = os.environ.copy()
-        env["TERM"] = "xterm-256color"
+        if home_dir is not None:
+            env = _isolated_agy_env(home_dir)
+        else:
+            env = os.environ.copy()
+            env["TERM"] = "xterm-256color"
         proc = subprocess.Popen(
             [agy_bin],
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
             env=env,
+            cwd=str(home_dir) if home_dir is not None else None,
             close_fds=True,
         )
     except Exception:
@@ -222,7 +446,8 @@ def _atomic_write_secret_file(path: Path, content: str) -> tuple[bool, str]:
 
 def _read_live_credential(agent: str = "agy") -> tuple[bool, str]:
     """按 CLI 类型读取当前官方登录态（仅存内存）：
-    - agy 同时打包 ~/.gemini/antigravity-cli/antigravity-oauth-token 与 macOS Keychain(gemini/antigravity)
+    - agy 同时兼容经典槽位（antigravity-oauth-token + Keychain gemini/antigravity）
+      与 agy 1.5.30+ Unified 槽位（antigravity-oauth-token-unified + Keychain gemini/antigravity-unified）
     - claude 读 Keychain，codex 读 ~/.codex/auth.json。
     """
     ag = normalize_agent_id(agent)
@@ -235,13 +460,33 @@ def _read_live_credential(agent: str = "agy") -> tuple[bool, str]:
             oauth_raw = ""
         kc_ok, kc_val = _read_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
         kc_raw = kc_val if (kc_ok and kc_val) else ""
-        if not oauth_raw and not kc_raw:
+
+        u_oauth_path, cli_u_flag, home_u_flag = _agy_unified_paths()
+        unified_flag_on = home_u_flag.exists() or cli_u_flag.exists()
+        u_oauth_raw = ""
+        u_kc_raw = ""
+        if unified_flag_on or (not oauth_raw and not kc_raw):
+            try:
+                if u_oauth_path.is_file():
+                    u_oauth_raw = u_oauth_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                u_oauth_raw = ""
+            uk_ok, uk_val = _read_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_UNIFIED_KEYCHAIN_ACCOUNT)
+            u_kc_raw = uk_val if (uk_ok and uk_val) else ""
+
+        if not oauth_raw and not kc_raw and not u_oauth_raw and not u_kc_raw:
             return False, "未找到 AGY OAuth 凭据（antigravity-oauth-token 与 Keychain 均为空）"
-        bundle = json.dumps(
-            {"__sk_agy_bundle_v1__": True, "oauth_file": oauth_raw, "keychain": kc_raw},
-            ensure_ascii=False,
-        )
-        return True, bundle
+
+        payload: dict[str, Any] = {
+            "__sk_agy_bundle_v1__": True,
+            "oauth_file": oauth_raw,
+            "keychain": kc_raw,
+        }
+        if (u_oauth_raw or u_kc_raw) and (unified_flag_on or (not oauth_raw and not kc_raw)):
+            payload["unified"] = True
+            payload["unified_oauth_file"] = u_oauth_raw
+            payload["unified_keychain"] = u_kc_raw
+        return True, json.dumps(payload, ensure_ascii=False)
     if ag == "claude":
         ok, val = _read_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, "")
         return ok, val
@@ -270,6 +515,42 @@ def _write_live_credential(agent: str, secret_value: str) -> tuple[bool, str]:
         except Exception:
             parsed = None
         if isinstance(parsed, dict) and parsed.get("__sk_agy_bundle_v1__"):
+            if parsed.get("unified") and (parsed.get("unified_keychain") or parsed.get("unified_oauth_file")):
+                u_oauth_raw = str(parsed.get("unified_oauth_file") or "")
+                u_kc_raw = str(parsed.get("unified_keychain") or "")
+                u_oauth_path, _cli_u_flag, home_u_flag = _agy_unified_paths()
+                if u_kc_raw:
+                    uk_ok, uk_err = _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_UNIFIED_KEYCHAIN_ACCOUNT, u_kc_raw)
+                    if not uk_ok:
+                        return False, uk_err
+                if u_oauth_raw:
+                    uf_ok, uf_err = _atomic_write_secret_file(u_oauth_path, u_oauth_raw)
+                    if not uf_ok:
+                        return False, uf_err
+                    if not u_kc_raw:
+                        _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_UNIFIED_KEYCHAIN_ACCOUNT)
+                elif u_oauth_path.exists():
+                    try:
+                        u_oauth_path.unlink()
+                    except OSError:
+                        pass
+                _atomic_write_secret_file(home_u_flag, "")
+                # 若原 bundle 同时携带了经典槽位则同步还原，否则清空旧经典槽位防串号
+                c_oauth = str(parsed.get("oauth_file") or "")
+                c_kc = str(parsed.get("keychain") or "")
+                if c_kc:
+                    _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, c_kc)
+                else:
+                    _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+                if c_oauth:
+                    _atomic_write_secret_file(AGY_OAUTH_TOKEN_FILE, c_oauth)
+                elif AGY_OAUTH_TOKEN_FILE.exists():
+                    try:
+                        AGY_OAUTH_TOKEN_FILE.unlink()
+                    except OSError:
+                        pass
+                return True, "ok"
+
             oauth_raw = str(parsed.get("oauth_file") or "")
             kc_raw = str(parsed.get("keychain") or "")
             if oauth_raw and not kc_raw:
@@ -278,6 +559,7 @@ def _write_live_credential(agent: str, secret_value: str) -> tuple[bool, str]:
                     return False, f_err
                 # agy 启动优先读 macOS Keychain(gemini/antigravity)；当使用纯 antigravity-oauth-token 槽位时清空旧 Keychain
                 _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+                _cleanup_agy_unified_live_state()
                 return True, "ok"
             if kc_raw:
                 # 先写 Keychain，成功后再处理 oauth_file（防止 Keychain 锁定失败时把原 oauth_file 先删了导致丢登录态）
@@ -293,6 +575,7 @@ def _write_live_credential(agent: str, secret_value: str) -> tuple[bool, str]:
                         AGY_OAUTH_TOKEN_FILE.unlink()
                     except OSError:
                         pass
+                _cleanup_agy_unified_live_state()
                 return True, "ok"
             if AGY_OAUTH_TOKEN_FILE.exists():
                 try:
@@ -300,8 +583,12 @@ def _write_live_credential(agent: str, secret_value: str) -> tuple[bool, str]:
                 except OSError:
                     pass
             _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+            _cleanup_agy_unified_live_state()
             return True, "ok"
-        return _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, secret_value)
+        k_ok, k_err = _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, secret_value)
+        if k_ok:
+            _cleanup_agy_unified_live_state()
+        return k_ok, k_err
     if ag == "claude":
         acct = getpass.getuser() or "claude"
         return _write_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, acct, secret_value)
@@ -361,21 +648,26 @@ class NativeProvider(AccountProvider):
     def __init__(self) -> None:
         pass
 
-    def _query_current_usage(self, allow_recent: bool = False) -> tuple[list[dict[str, Any]], str]:
-        if allow_recent and (time.time() - NativeProvider._RECENT_USAGE_AT) < 3.0:
+    def _query_current_usage(
+        self, allow_recent: bool = False, home_dir: Path | None = None
+    ) -> tuple[list[dict[str, Any]], str]:
+        if home_dir is None and allow_recent and (time.time() - NativeProvider._RECENT_USAGE_AT) < 3.0:
             return NativeProvider._RECENT_USAGE_RESULT
         try:
             agy_bin = engine.resolve_agy_binary()
+            env = _isolated_agy_env(home_dir) if home_dir is not None else None
             proc = subprocess.run(
                 [agy_bin, "usage"],
                 capture_output=True,
                 text=True,
-                timeout=8,
+                timeout=12 if home_dir is not None else 8,
+                env=env,
+                cwd=str(home_dir) if home_dir is not None else None,
                 check=False,
             )
             raw = (proc.stdout or proc.stderr).strip()
             res = (parse_agy_usage_output(raw), raw)
-            if res[0]:
+            if home_dir is None and res[0]:
                 NativeProvider._RECENT_USAGE_AT = time.time()
                 NativeProvider._RECENT_USAGE_RESULT = res
             return res
@@ -384,8 +676,37 @@ class NativeProvider(AccountProvider):
         except Exception as exc:
             return [], f"无法读取 agy usage：{exc}"
 
+    def _query_slot_usage_isolated(self, slot_user: str) -> tuple[list[dict[str, Any]], str]:
+        """在 0700 临时隔离 HOME 中执行官方 `agy usage` 查询指定本地槽位额度，无需切号且零触碰本机活跃 Keychain。"""
+        ok_kc, secret_val = _read_keychain_secret(_slot_keychain_service(slot_user, "agy"), slot_user)
+        if not ok_kc or not secret_val:
+            return [], f"槽位 {slot_user} 未保存 Keychain 凭据，请重新登录添加。"
+        oauth_json, is_unified = _extract_agy_bundle_oauth_json(secret_val)
+        if not oauth_json:
+            return [], f"槽位 {slot_user} 凭据格式不支持后台独立查额，切入该账号后可自动刷新。"
+
+        tmp_home = Path(tempfile.mkdtemp(prefix="shellkeep-agy-usage-"))
+        try:
+            os.chmod(tmp_home, 0o700)
+            cli_dir = tmp_home / ".gemini" / "antigravity-cli"
+            cli_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tok_name = "antigravity-oauth-token-unified" if is_unified else "antigravity-oauth-token"
+            tok_path = cli_dir / tok_name
+            _atomic_write_secret_file(tok_path, oauth_json)
+            if is_unified:
+                _atomic_write_secret_file(tmp_home / ".gemini" / "antigravity-unified-session", "")
+            windows, raw = self._query_current_usage(allow_recent=False, home_dir=tmp_home)
+            # 若官方 agy usage 自动续期了 access_token，同步回写至该槽位 Keychain
+            if windows and tok_path.is_file():
+                ok_new, refreshed_bundle = _read_isolated_agy_credential(tmp_home)
+                if ok_new and refreshed_bundle and refreshed_bundle != secret_val:
+                    _write_keychain_secret(_slot_keychain_service(slot_user, "agy"), slot_user, refreshed_bundle)
+            return windows, raw
+        finally:
+            shutil.rmtree(tmp_home, ignore_errors=True)
+
     def refresh_quota(self, agent: str = "agy", user: str | None = None) -> tuple[bool, str]:
-        """独立模式单账号/当前池刷新：仅通过官方 `agy usage` 刷新当前激活的 Antigravity 账号。"""
+        """独立模式单账号/当前池刷新：支持通过官方 `agy usage` 刷新当前激活账号或任意已保存的本地 AGY 槽位（隔离 HOME 零干扰）。"""
         ag = normalize_agent_id(agent)
         if ag != "agy":
             return False, "独立模式暂仅支持通过官方 agy usage 刷新 Antigravity 额度"
@@ -393,6 +714,7 @@ class NativeProvider(AccountProvider):
         all_slots: list[dict[str, Any]] = list(cfg.get("standalone_slots") or [])
         slots = [s for s in all_slots if normalize_agent_id(s.get("cli_agent") or "agy") == ag]
         active_user = ""
+        target_slot: dict[str, Any] | None = None
         if slots:
             active_map = cfg.get("standalone_active_users") or {}
             active_user = str(
@@ -401,22 +723,40 @@ class NativeProvider(AccountProvider):
                 or slots[0].get("user")
                 or ""
             )
-            if user is not None and user.strip().lower() != active_user.strip().lower():
-                return False, "独立模式仅支持刷新当前激活账号，切换至此账号后会自动读取"
+            req_low = user.strip().lower() if isinstance(user, str) and user.strip() else active_user.strip().lower()
+            target_slot = next((s for s in slots if str(s.get("user") or "").strip().lower() == req_low), None)
+            if user is not None and user != "当前官方登录账号" and target_slot is None:
+                return False, f"未找到独立槽位：{user}"
         elif user is not None and user != "当前官方登录账号":
             return False, "独立模式仅支持刷新当前激活账号"
-        windows, raw = self._query_current_usage(allow_recent=False)
+
+        target_user = str((target_slot or {}).get("user") or active_user or "").strip()
+        is_target_active = not target_slot or (target_user.lower() == active_user.strip().lower())
+        # 若刷新非当前激活的本地槽位（或混合池下本机当前登录的是其他 Magpie 账号），走隔离 HOME 查该槽位自身真实额度，杜绝串读！
+        use_isolated = False
+        if target_slot and target_slot.get("has_keychain_slot"):
+            if not is_target_active:
+                use_isolated = True
+            else:
+                live_em = detect_live_agy_email()
+                if live_em and live_em.lower() != target_user.lower():
+                    use_isolated = True
+
+        if use_isolated and target_user:
+            windows, raw = self._query_slot_usage_isolated(target_user)
+        else:
+            windows, raw = self._query_current_usage(allow_recent=False)
         if not windows:
             return False, raw or "未能从 agy usage 读取到额度"
-        if slots and active_user:
+        if slots and target_user:
             now_ts = time.time()
-            active_low = active_user.strip().lower()
+            target_low = target_user.lower()
 
             def _patch_windows(fresh_cfg: dict[str, Any]) -> None:
                 for s in fresh_cfg.get("standalone_slots") or []:
                     if (
                         normalize_agent_id(s.get("cli_agent") or "agy") == ag
-                        and str(s.get("user") or "").strip().lower() == active_low
+                        and str(s.get("user") or "").strip().lower() == target_low
                     ):
                         s["cached_windows"] = windows
                         s["updated_at"] = now_ts
@@ -529,29 +869,36 @@ class NativeProvider(AccountProvider):
         capture_keychain: bool = True,
         agent: str = "agy",
         api_key: str = "",
+        isolated_home: Path | None = None,
     ) -> tuple[bool, str, dict[str, Any]]:
-        """将当前本机官方 CLI 登录态或 API Key 登记为独立槽位（凭据仅存 macOS Keychain，绝不落明文）。"""
+        """将官方 CLI 登录态（支持隔离 HOME 零污染导入或本机当前登录态）或 API Key 登记为独立槽位（仅存 macOS Keychain）。"""
         ag = normalize_agent_id(agent)
         email = user.strip()
+        raw_api_key = (api_key or "").strip()
+        if not email and ag == "agy" and capture_keychain and not raw_api_key:
+            email = detect_live_agy_email(home_dir=isolated_home).strip()
         if not email:
-            return False, "请输入账号邮箱或标识名。", {}
+            return False, "请输入账号邮箱或标识名（或先完成 Google OAuth 授权以自动识别邮箱）。", {}
 
         has_kc = False
         kc_note = ""
         cred_fp = ""
-        raw_api_key = (api_key or "").strip()
-        # 先读取暂存原账号用于后续防重校验与还原（绝不先写槽位再校验导致污染已有槽位）
+        captured_secret = ""
+        # 先读取暂存原账号用于后续防重校验与还原（隔离 HOME 登录无需动本机原号，因此无 stash）
         stash_svc = STASH_KEYCHAIN_SERVICE if ag == "agy" else f"{STASH_KEYCHAIN_SERVICE}.{ag}"
         has_stashed_original = False
         stashed_secret = ""
         stashed_fp = ""
-        if ag in ("agy", "codex", "claude"):
+        if isolated_home is None and ag in ("agy", "codex", "claude"):
             ok_stash, stashed_secret = _read_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
             has_stashed_original = bool(ok_stash and stashed_secret)
             if has_stashed_original:
-                stashed_fp = hashlib.sha256(stashed_secret.encode("utf-8")).hexdigest()[:16]
+                stashed_fp = (
+                    _agy_credential_fingerprint(stashed_secret)
+                    if ag == "agy"
+                    else hashlib.sha256(stashed_secret.encode("utf-8")).hexdigest()[:16]
+                )
 
-        email = user.strip()
         if "@" in email:
             email = email.lower()
         email_low = email.lower()
@@ -583,16 +930,24 @@ class NativeProvider(AccountProvider):
                 kc_note = f"（Keychain 槽位写入未完成：{w_err}）"
         elif capture_keychain:
             if ag == "agy":
-                real_email = detect_live_agy_email()
+                real_email = detect_live_agy_email(home_dir=isolated_home)
                 if real_email and real_email.lower() != email_low:
                     return (
                         False,
-                        f"浏览器实际登录的是 {real_email}，与你填写的 {email} 不一致！请在浏览器切换为 {email} 重新授权。",
+                        f"浏览器实际登录的是 {real_email}，与你填写的 {email} 不一致！请在浏览器切换为 {email} 重新授权（或留空邮箱自动识别）。",
                         {},
                     )
-            ok, secret_val = _read_live_credential(ag)
+            if isolated_home is not None and ag == "agy":
+                ok, secret_val = _read_isolated_agy_credential(isolated_home)
+            else:
+                ok, secret_val = _read_live_credential(ag)
             if ok and secret_val:
-                cred_fp = hashlib.sha256(secret_val.encode("utf-8")).hexdigest()[:16]
+                captured_secret = secret_val
+                cred_fp = (
+                    _agy_credential_fingerprint(secret_val)
+                    if ag == "agy"
+                    else hashlib.sha256(secret_val.encode("utf-8")).hexdigest()[:16]
+                )
                 if has_stashed_original and stashed_fp and cred_fp == stashed_fp:
                     return (
                         False,
@@ -609,7 +964,7 @@ class NativeProvider(AccountProvider):
                     ):
                         return (
                             False,
-                            f"本机当前 {ag.upper()} 登录凭据与已有槽位「{s.get('user')}」完全相同，尚未完成新账号授权！",
+                            f"该 {ag.upper()} 登录凭据与已有槽位「{s.get('user')}」完全相同，请勿重复添加同一账号！",
                             {},
                         )
                 w_ok, w_err = _write_keychain_secret(_slot_keychain_service(email, ag), email, secret_val)
@@ -624,12 +979,47 @@ class NativeProvider(AccountProvider):
                     {},
                 )
 
-        # 仅在 OAuth 捕获（非 API Key）且为 AGY 时清理旧 Keychain 并读取新账号实测额度/套餐
-        if ag == "agy" and capture_keychain and not raw_api_key and AGY_OAUTH_TOKEN_FILE.is_file():
+        # 仅在非隔离本机捕获且为 AGY 时清理旧 Keychain；隔离 HOME 模式下全程不碰本机活跃凭据，直接对隔离目录实测新号额度与套餐
+        if (
+            isolated_home is None
+            and ag == "agy"
+            and capture_keychain
+            and not raw_api_key
+            and AGY_OAUTH_TOKEN_FILE.is_file()
+        ):
             _delete_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
-        live_windows, _ = self._query_current_usage() if (ag == "agy" and not raw_api_key and capture_keychain) else ([], "")
-        detected_tier = detect_current_account_tier() if (capture_keychain and not raw_api_key and ag == "agy") else ""
+        live_windows, _ = (
+            self._query_current_usage(home_dir=isolated_home)
+            if (ag == "agy" and not raw_api_key and capture_keychain)
+            else ([], "")
+        )
+        detected_tier = (
+            detect_current_account_tier(home_dir=isolated_home)
+            if (capture_keychain and not raw_api_key and ag == "agy")
+            else ""
+        )
         explicit_tier = "" if tier in ("", "auto") else tier.strip()[:40]
+
+        # 纯独立模式（无 Magpie 或手动指定 native）下：
+        # - 若通过隔离 HOME 添加新账号且本机此前尚未登录任何 AGY 账号，则自动将该首个账号同步激活到本机登录位；
+        # - 若本机已有活跃账号，则隔离添加第 2/3/N 个账号时绝不抢夺当前 active 标记，运行中终端 100% 保持原账号。
+        from .magpie import resolve_magpie_binary
+
+        cfg_before = ui_config.load_ui_config()
+        use_magpie_mode = (
+            str(cfg_before.get("provider_mode") or "auto") != "native"
+            and bool(resolve_magpie_binary())
+            and ag in ("agy", "codex", "claude", "copilot")
+        )
+        activate_first_isolated = False
+        if isolated_home is not None and ag == "agy" and not use_magpie_mode and captured_secret:
+            has_live_now, _ = _read_live_credential("agy")
+            existing_ag_slots = [
+                s for s in (cfg_before.get("standalone_slots") or []) if normalize_agent_id(s.get("cli_agent") or "agy") == "agy"
+            ]
+            if not has_live_now and not existing_ag_slots:
+                _write_live_credential("agy", captured_secret)
+                activate_first_isolated = True
 
         slot_obj_box: list[dict[str, Any]] = []
 
@@ -666,19 +1056,18 @@ class NativeProvider(AccountProvider):
             else:
                 slots.append(slot_obj)
             cfg["standalone_slots"] = slots
-            # 纯独立模式（含用户手动切到 provider_mode="native"）且非后台暂存添加时，初始化/更新活跃槽位；混合池下绝不抢夺 Magpie 当前账号标记
-            from .magpie import resolve_magpie_binary
-            use_magpie_mode = (
-                str(cfg.get("provider_mode") or "auto") != "native"
-                and bool(resolve_magpie_binary())
-                and ag in ("agy", "codex", "claude", "copilot")
-            )
-            if not has_stashed_original and not use_magpie_mode:
+            if not use_magpie_mode and not has_stashed_original:
                 active_users = cfg.setdefault("standalone_active_users", {})
-                if (capture_keychain and not raw_api_key) or not active_users.get(ag):
-                    active_users[ag] = email
-                if ag == "agy" and ((capture_keychain and not raw_api_key) or not cfg.get("standalone_active_user")):
-                    cfg["standalone_active_user"] = email
+                if isolated_home is not None:
+                    if activate_first_isolated or not active_users.get(ag):
+                        active_users[ag] = email
+                    if ag == "agy" and (activate_first_isolated or not cfg.get("standalone_active_user")):
+                        cfg["standalone_active_user"] = email
+                else:
+                    if (capture_keychain and not raw_api_key) or not active_users.get(ag):
+                        active_users[ag] = email
+                    if ag == "agy" and ((capture_keychain and not raw_api_key) or not cfg.get("standalone_active_user")):
+                        cfg["standalone_active_user"] = email
             meta_root = cfg.setdefault("account_meta", {})
             scoped_key = f"{ag}:{email}"
             meta = meta_root.setdefault(scoped_key, {}) if ag != "agy" else meta_root.setdefault(email, {})
@@ -723,6 +1112,7 @@ class NativeProvider(AccountProvider):
                     AGY_OAUTH_TOKEN_FILE.unlink()
             except OSError:
                 pass
+            _cleanup_agy_unified_live_state()
         elif ag == "claude":
             _delete_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, getpass.getuser() or "claude")
             _delete_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, "")
@@ -750,52 +1140,63 @@ class NativeProvider(AccountProvider):
     def delete_slot(self, user: str, agent: str = "agy") -> tuple[bool, str]:
         ag = normalize_agent_id(agent)
         email = user.strip()
+        email_low = email.lower()
+        canonical_box = [email]
 
         def _del(cfg: dict[str, Any]) -> None:
-            slots = [
-                s
-                for s in (cfg.get("standalone_slots") or [])
-                if not (normalize_agent_id(s.get("cli_agent") or "agy") == ag and s.get("user") == email)
-            ]
-            cfg["standalone_slots"] = slots
-            same_ag = [s for s in slots if normalize_agent_id(s.get("cli_agent") or "agy") == ag]
+            kept: list[dict[str, Any]] = []
+            for s in cfg.get("standalone_slots") or []:
+                if (
+                    normalize_agent_id(s.get("cli_agent") or "agy") == ag
+                    and str(s.get("user") or "").strip().lower() == email_low
+                ):
+                    canonical_box[0] = str(s.get("user") or email).strip()
+                    continue
+                kept.append(s)
+            cfg["standalone_slots"] = kept
+            same_ag = [s for s in kept if normalize_agent_id(s.get("cli_agent") or "agy") == ag]
+            next_active = str(same_ag[0].get("user") or "") if same_ag else ""
             active_users = cfg.setdefault("standalone_active_users", {})
-            if active_users.get(ag) == email:
-                active_users[ag] = ""
-            if ag == "agy" and cfg.get("standalone_active_user") == email:
-                cfg["standalone_active_user"] = ""
+            if str(active_users.get(ag) or "").strip().lower() == email_low:
+                active_users[ag] = next_active
+            if ag == "agy" and str(cfg.get("standalone_active_user") or "").strip().lower() == email_low:
+                cfg["standalone_active_user"] = next_active
 
         ui_config.update_ui_config_atomic(_del)
-        _delete_keychain_secret(_slot_keychain_service(email, ag), email)
-        return True, f"已移除 {ag.upper()} 独立账号槽位 {email}"
+        _delete_keychain_secret(_slot_keychain_service(canonical_box[0], ag), canonical_box[0])
+        if canonical_box[0] != email:
+            _delete_keychain_secret(_slot_keychain_service(email, ag), email)
+        return True, f"已移除 {ag.upper()} 独立账号槽位 {canonical_box[0]}"
 
     def switch_account(self, target: str, agent: str = "agy") -> tuple[bool, str]:
         ag = normalize_agent_id(agent)
         email = target.strip()
+        email_low = email.lower()
         cfg = ui_config.load_ui_config()
         slots = [
             s
             for s in (cfg.get("standalone_slots") or [])
             if normalize_agent_id(s.get("cli_agent") or "agy") == ag
         ]
-        slot = next((s for s in slots if s.get("user") == email), None)
+        slot = next((s for s in slots if str(s.get("user") or "").strip().lower() == email_low), None)
         if not slot:
             return False, f"未找到 {ag.upper()} 独立账号槽位：{email}"
+        slot_user = str(slot.get("user") or email).strip()
 
-        ok, secret_val = _read_keychain_secret(_slot_keychain_service(email, ag), email)
+        ok, secret_val = _read_keychain_secret(_slot_keychain_service(slot_user, ag), slot_user)
         if not ok or not secret_val:
             return (
                 False,
-                f"槽位 {email} 未保存本机 Keychain 凭据，请先用该账号登录官方 {ag.upper()} 后点击「录入当前已登录号」。",
+                f"槽位 {slot_user} 未保存本机 Keychain 凭据，请先用该账号登录官方 {ag.upper()} 后点击「录入当前已登录号」。",
             )
         w_ok, w_err = _write_live_credential(ag, secret_val)
         if not w_ok:
             return False, f"写入 {ag.upper()} 官方登录槽位失败：{w_err}"
 
         def _mark_active(c: dict[str, Any]) -> None:
-            c.setdefault("standalone_active_users", {})[ag] = email
+            c.setdefault("standalone_active_users", {})[ag] = slot_user
             if ag == "agy":
-                c["standalone_active_user"] = email
+                c["standalone_active_user"] = slot_user
 
         ui_config.update_ui_config_atomic(_mark_active)
-        return True, f"已通过独立槽位将 {ag.upper()} 切换到 {email}"
+        return True, f"已通过独立槽位将 {ag.upper()} 切换到 {slot_user}"

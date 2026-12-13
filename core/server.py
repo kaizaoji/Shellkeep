@@ -22,6 +22,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -35,6 +36,8 @@ from .providers.native import (
     AGY_KEYCHAIN_ACCOUNT,
     AGY_KEYCHAIN_SERVICE,
     NativeProvider,
+    _isolated_agy_env,
+    _read_isolated_agy_credential,
     _read_keychain_secret,
 )
 
@@ -315,6 +318,10 @@ class AgyKeepStateService:
         self._login_lock = threading.Lock()
         self._login_proc: subprocess.Popen[bytes] | None = None
         self._login_master_fd: int | None = None
+        self._login_stdin: Any = None
+        self._login_temp_home: Path | None = None
+        self._login_agent: str = ""
+        self._login_output_box: list[str] = [""]
         self._login_session_seq: int = 0
         self._rebind_callback: Any = None
         # 后台预热账号配额与进程快照，确保首次打开 Web / macOS App 毫秒级响应
@@ -1294,6 +1301,7 @@ class AgyKeepStateService:
         saved = ui_config.update_ui_config_atomic(_mutator)
         if invalidate_accounts:
             self._invalidate_accounts_cache(drop_data=True)
+            self._refresh_accounts_sync(saved)
         summary = "；".join(changes) if changes else "配置已保存"
         self._add_log("config", "info", "更新本地配置", summary)
         return 200, {"ok": True, "message": summary, "config": ui_config.sanitize_config_for_response(saved)}
@@ -1686,19 +1694,20 @@ class AgyKeepStateService:
                 except Exception:
                     cached_ag_list = []
             magpie_known = {
-                str(a.get("user") or "").strip()
+                str(a.get("user") or "").strip().lower()
                 for a in (cached_ag_list or [])
                 if a.get("source") != "native"
             }
             standalone_known = {
-                str(s.get("user") or "").strip()
+                str(s.get("user") or "").strip().lower()
                 for s in (cfg.get("standalone_slots") or [])
                 if normalize_agent_id(s.get("cli_agent") or "agy") == ag
             }
+            target_low = target.strip().lower()
             use_standalone_switch = (
                 provider.name == "magpie"
-                and target in standalone_known
-                and target not in magpie_known
+                and target_low in standalone_known
+                and target_low not in magpie_known
             )
             # 记录切号前活跃账号（用于防乒乓 + 离开本地槽位前落盘最新额度）
             prev_active_user = ""
@@ -1851,7 +1860,7 @@ class AgyKeepStateService:
             with self._accounts_lock:
                 if self._cached_accounts_by_agent and ag in self._cached_accounts_by_agent:
                     for item in self._cached_accounts_by_agent[ag]:
-                        item["active"] = str(item.get("user") or "") == target
+                        item["active"] = str(item.get("user") or "").strip().lower() == target_low
             self._invalidate_accounts_cache(drop_data=False)
             self._trigger_accounts_refresh_async()
             ms = int((time.time() - t0) * 1000)
@@ -2060,10 +2069,14 @@ class AgyKeepStateService:
             has_live_terminals = norm_ag in live_agents
             for acc in acc_list:
                 is_native_acc = acc.get("source") == "native"
-                # 非激活的本地独立槽位无法单独查额（避免与当前激活号串读），但「当前激活的本地 AGY 槽位」必须参与自动巡检刷新！
-                if is_native_acc and not (acc.get("active") and norm_ag == "agy"):
-                    continue
                 user = str(acc.get("user") or "").strip()
+                # 本地 AGY 独立槽位支持在 0700 隔离 HOME 内独立查额（不碰当前激活号），因此激活与备选槽位均可参与自动错峰巡检；
+                # 非 AGY 平台的本地槽位无法在后台无损独立查额，保持跳过。
+                if is_native_acc and not (
+                    norm_ag == "agy"
+                    and (acc.get("active") or (acc.get("has_keychain_slot", True) and user != "当前官方登录账号"))
+                ):
+                    continue
                 if not user or not acc.get("enabled", True) or acc.get("sign_in_expired"):
                     continue
                 read_ts = _parse_read_ts(acc)
@@ -2933,33 +2946,56 @@ class AgyKeepStateService:
             "message": detail or f"已复制定位路径（{app} · {safe_tty or project}）",
         }
 
-    def _cleanup_login_proc(self) -> None:
-        """安全终止用于独立模式 OAuth 的临时 agy PTY 子进程，防止残留覆盖 Keychain。"""
+    def _cleanup_login_proc(self, remove_temp_home: bool = True) -> None:
+        """安全终止用于独立模式 OAuth 的临时子进程，并按需清理隔离 HOME 目录。"""
         with self._login_lock:
             proc = self._login_proc
             fd = self._login_master_fd
+            stdin_pipe = getattr(self, "_login_stdin", None)
+            temp_home = getattr(self, "_login_temp_home", None) if remove_temp_home else None
             self._login_proc = None
             self._login_master_fd = None
+            self._login_stdin = None
+            if remove_temp_home:
+                self._login_temp_home = None
+        if stdin_pipe is not None:
+            try:
+                stdin_pipe.close()
+            except Exception:
+                pass
         if proc is not None:
             try:
                 if proc.poll() is None:
                     proc.terminate()
+                try:
+                    proc.wait(timeout=2.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
                     try:
-                        proc.wait(timeout=2.5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
             except Exception:
                 pass
+            for pipe_obj in (proc.stdout, proc.stderr, proc.stdin):
+                if pipe_obj is not None:
+                    try:
+                        pipe_obj.close()
+                    except Exception:
+                        pass
         if fd is not None:
             try:
                 os.close(fd)
             except OSError:
                 pass
+        if temp_home is not None:
+            try:
+                shutil.rmtree(temp_home, ignore_errors=True)
+            except Exception:
+                pass
 
     def save_standalone_account(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         user = str(body.get("user") or "").strip()
-        if not user:
-            return 400, {"ok": False, "error": "请输入要添加的 Google 邮箱。"}
         alias = str(body.get("alias") or "").strip()
         tier = str(body.get("tier") or "").strip()
         auth_code = str(body.get("auth_code") or "").strip()
@@ -2968,48 +3004,108 @@ class AgyKeepStateService:
         ag = normalize_agent_id(body.get("agent") or "agy")
         api_key = str(body.get("api_key") or "").strip()
 
+        # AGY 官方 OAuth / 现有登录态导入支持自动从 OAuth 凭据或 agy login --status 提取真实邮箱，允许留空
+        if not user and not (ag == "agy" and capture_kc and not api_key):
+            return 400, {"ok": False, "error": "请输入要添加的账号邮箱或标识。"}
+
+        isolated_temp_home: Path | None = None
         if auth_code:
-            # 在互斥锁内将用户从浏览器复制的授权码送入等待中的官方 agy PTY，防止并发清理关闭 fd
+            clean_code = auth_code.splitlines()[0].strip()
+            if not clean_code:
+                return 400, {"ok": False, "error": "授权码为空，请复制浏览器显示的授权码后重试。"}
             with self._login_lock:
                 proc = self._login_proc
+                stdin_pipe = getattr(self, "_login_stdin", None)
                 fd = self._login_master_fd
-                if proc is None or proc.poll() is not None or fd is None:
-                    return 400, {"ok": False, "error": "登录会话已结束或已超时，请重新点击「跳转浏览器登录并添加」。"}
-                try:
-                    os.write(fd, auth_code.encode("utf-8"))
-                    time.sleep(0.15)
-                    os.write(fd, b"\r")
-                except OSError as exc:
-                    return 500, {"ok": False, "error": f"向官方 agy 提交授权码失败：{exc}"}
+                temp_home = getattr(self, "_login_temp_home", None)
+                out_box = getattr(self, "_login_output_box", None)
+                if not isinstance(out_box, list) or not out_box:
+                    out_box = [""]
+                already_captured = bool(temp_home and _read_isolated_agy_credential(temp_home)[0])
+                if proc is None or (proc.poll() is not None and not already_captured):
+                    return 400, {
+                        "ok": False,
+                        "session_ended": True,
+                        "error": "登录会话已结束或已超时，请重新点击「跳转浏览器登录并添加」。",
+                    }
+                out_before = len(out_box[0])
+                if not already_captured:
+                    try:
+                        if stdin_pipe is not None:
+                            stdin_pipe.write((clean_code + "\n").encode("utf-8"))
+                            stdin_pipe.flush()
+                        elif fd is not None:
+                            os.write(fd, clean_code.encode("utf-8"))
+                            time.sleep(0.15)
+                            os.write(fd, b"\r")
+                        else:
+                            return 400, {
+                                "ok": False,
+                                "session_ended": True,
+                                "error": "登录会话输入通道已关闭，请重新点击「跳转浏览器登录并添加」。",
+                            }
+                    except OSError as exc:
+                        return 500, {"ok": False, "error": f"向官方 agy 提交授权码失败：{exc}"}
+            isolated_temp_home = temp_home
 
-            # 轮询官方登录态（antigravity-oauth-token / Keychain）等待 agy 完成 OAuth 令牌换取（最长 15 秒）；
-            # 若期间官方进程非 0 退出，立刻中止，绝不把后台还原出的原账号误当新登录态保存（防串号）
+            # 轮询隔离 HOME（或回退到全局登录态）等待 agy 完成 OAuth 令牌换取（最长 45 秒，兼容慢网络代理）
             from .providers.native import _read_live_credential
-            deadline = time.time() + 15.0
+
+            deadline = time.time() + 45.0
             got_secret = False
             proc_failed = False
             while time.time() < deadline:
-                rc_now = proc.poll()
-                if rc_now is not None and rc_now != 0:
-                    proc_failed = True
-                    break
-                kc_ok, kc_val = _read_live_credential("agy")
+                if isolated_temp_home is not None:
+                    kc_ok, kc_val = _read_isolated_agy_credential(isolated_temp_home)
+                else:
+                    kc_ok, kc_val = _read_live_credential("agy")
                 if kc_ok and kc_val:
                     got_secret = True
+                    # 给 agy 最多 2.5 秒优雅收尾退出
+                    wait_end = time.time() + 2.5
+                    while proc.poll() is None and time.time() < wait_end:
+                        time.sleep(0.1)
                     break
-                time.sleep(0.4)
+                rc_now = proc.poll()
+                if rc_now is not None:
+                    # 进程刚退出时再补查一次文件落盘，避免退出瞬间漏读
+                    if isolated_temp_home is not None:
+                        kc_ok, kc_val = _read_isolated_agy_credential(isolated_temp_home)
+                    else:
+                        kc_ok, kc_val = _read_live_credential("agy")
+                    if kc_ok and kc_val:
+                        got_secret = True
+                    else:
+                        proc_failed = True
+                    break
+                time.sleep(0.25)
+
             if proc_failed or not got_secret:
-                return (
-                    400,
-                    {
-                        "ok": False,
-                        "error": "授权码未能完成换取（可能已过期、已使用或粘贴不完整），请重新复制授权码提交，或点击「取消并还原原号」。",
-                    },
-                )
+                # 稍微等 0.15 秒让输出读取线程收齐最后一帧 stderr 错误信息
+                time.sleep(0.15)
+                tail_out = out_box[0][out_before:] if out_box and len(out_box[0]) >= out_before else (out_box[0] if out_box else "")
+                glog_re = re.compile(r"^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\S+\]\s*")
+                err_lines: list[str] = []
+                for raw_ln in tail_out.splitlines():
+                    ln = glog_re.sub("", raw_ln.strip()).strip()
+                    if not ln:
+                        continue
+                    if ln.startswith(("Paste the authorization code", "Opening browser", "Visit this URL", "https://accounts.google.com/")):
+                        continue
+                    err_lines.append(ln)
+                detail_tail = err_lines[-1] if err_lines else ""
+                self._cleanup_login_proc(remove_temp_home=True)
+                if isolated_temp_home is None:
+                    NativeProvider().cancel_add_new_account(agent=ag)
+                if "invalid_grant" in tail_out.lower():
+                    err_msg = "授权码已失效或已被使用（Google OAuth 一次性授权码只能提交一次，也可能粘贴了旧链接的授权码）。请重新点击「跳转浏览器登录并添加」获取新链接。"
+                elif detail_tail:
+                    err_msg = f"授权码换取失败（{detail_tail[:180]}）。请重新点击「跳转浏览器登录并添加」重试。"
+                else:
+                    err_msg = "授权码在 45 秒内未能完成换取（可能网络代理不通或授权码不完整），请重新点击「跳转浏览器登录并添加」重试。"
+                return 400, {"ok": False, "session_ended": True, "error": err_msg}
 
         # 先校验并保存槽位；绝不在校验前就杀死仍在运行的 Codex/Claude OAuth 回调进程！
-        # 仅当用户提交了 auth_code 且已换取成功，或保存成功后，再清理临时登录进程；
-        # 若因账号不匹配/重复等终态错误失败且 OAuth 进程已结束，则自动还原暂存原账号，不留脏登录态。
         ok, msg, slot = NativeProvider().save_current_slot(
             user=user,
             alias=alias,
@@ -3017,27 +3113,32 @@ class AgyKeepStateService:
             capture_keychain=capture_kc,
             agent=ag,
             api_key=api_key,
+            isolated_home=isolated_temp_home if (ag == "agy" and auth_code) else None,
         )
         if not ok:
             with self._login_lock:
                 still_waiting = self._login_proc is not None and self._login_proc.poll() is None
-            # 若登录进程已结束（例如 AGY 选错了 Google 账号、或 Codex/Claude 已登录到重复账号），自动清理并还原原号
+            if isolated_temp_home is not None:
+                self._cleanup_login_proc(remove_temp_home=True)
+                return 400, {"ok": False, "session_ended": True, "error": msg}
             if auth_code or not still_waiting:
-                self._cleanup_login_proc()
+                self._cleanup_login_proc(remove_temp_home=True)
                 NativeProvider().cancel_add_new_account(agent=ag)
             return 400, {"ok": False, "error": msg}
 
-        self._cleanup_login_proc()
+        self._cleanup_login_proc(remove_temp_home=True)
         self._refresh_accounts_after_local_change(ag)
-        # 若此前为添加新账号暂停了受管终端，保存成功后自动唤醒恢复
         if body.get("resume_terminals"):
             engine.wake_all_instances(reason="standalone_add_complete", agent=ag)
-        self._add_log("account", "ok", f"添加独立账号槽位 {user}", msg)
+        saved_user = str((slot or {}).get("user") or user).strip()
+        self._add_log("account", "ok", f"添加独立账号槽位 {saved_user}", msg)
         return 200, {"ok": True, "message": msg, "slot": slot}
 
     def begin_standalone_login(self, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         """零中断拉起官方浏览器 OAuth 登录（支持 AGY / Codex / Claude Code）：
-        安全暂存原账号凭据 → 清空激活位 → 后台 PTY 启动官方登录命令拉起浏览器 → 完成后保存槽位并还原原账号。
+        - AGY：在 0700 隔离临时 HOME + SSH_CONNECTION + AGY_UNIFIED_LOGIN=0 下通过标准管道启动 `agy acp --login`
+          （不支援时自动回退 `agy login --no-browser`），全程零触碰系统 Keychain 与运行中终端；
+        - Codex / Claude Code：安全暂存原账号凭据 → 后台 PTY 拉起官方浏览器回调登录 → 保存槽位后无损还原原账号。
         """
         req_body = body if isinstance(body, dict) else {}
         ag = normalize_agent_id(req_body.get("agent") or "agy")
@@ -3047,7 +3148,160 @@ class AgyKeepStateService:
         if ag in ("kimi", "deepseek"):
             return 400, {"ok": False, "error": f"{ag.upper()} 仅支持 API Key 认证，请切换到「API Key / Token」标签页添加。"}
 
-        self._cleanup_login_proc()
+        self._cleanup_login_proc(remove_temp_home=True)
+
+        if ag == "agy":
+            temp_home: Path | None = None
+            try:
+                adapter = get_adapter("agy")
+                cli_bin = adapter.resolve_binary()
+                temp_home = Path(tempfile.mkdtemp(prefix="shellkeep-agy-login-"))
+                os.chmod(temp_home, 0o700)
+                iso_env = _isolated_agy_env(temp_home)
+                iso_env["AGY_UNIFIED_LOGIN"] = "0"
+            except Exception as exc:
+                if temp_home is not None:
+                    shutil.rmtree(temp_home, ignore_errors=True)
+                return 500, {"ok": False, "error": f"准备 AGY 隔离登录环境失败：{exc}"}
+
+            ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+            url_re = re.compile(r"(https://accounts\.google\.com/[^\s\r\n\"'<>]+)")
+
+            def _launch_agy_isolated_attempt(subargs: list[str]) -> tuple[subprocess.Popen[bytes] | None, str, list[str], str]:
+                browser_ev = threading.Event()
+                early_exit_ev = threading.Event()
+                url_holder = [""]
+                out_holder = [""]
+                try:
+                    p = subprocess.Popen(
+                        [cli_bin, *subargs],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        cwd=str(temp_home),
+                        env=iso_env,
+                        close_fds=True,
+                    )
+                except Exception as exc_spawn:
+                    return None, "", out_holder, str(exc_spawn)
+
+                with self._login_lock:
+                    self._login_session_seq += 1
+                    seq_now = self._login_session_seq
+                    self._login_proc = p
+                    self._login_master_fd = None
+                    self._login_stdin = p.stdin
+                    self._login_temp_home = temp_home
+                    self._login_agent = "agy"
+                    self._login_output_box = out_holder
+
+                def _pipe_reader() -> None:
+                    started_ts = time.time()
+                    stdout_pipe = p.stdout
+                    stdout_fd = stdout_pipe.fileno() if stdout_pipe is not None else -1
+                    try:
+                        while time.time() - started_ts < 900.0 and stdout_fd >= 0:
+                            try:
+                                rlist, _, _ = select.select([stdout_fd], [], [], 0.35)
+                            except (OSError, ValueError):
+                                break
+                            if not rlist:
+                                if p.poll() is not None:
+                                    break
+                                continue
+                            try:
+                                chunk = os.read(stdout_fd, 4096)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            clean_chunk = ansi_re.sub("", chunk.decode("utf-8", errors="ignore"))
+                            out_holder[0] = (out_holder[0] + clean_chunk)[-65536:]
+                            if not url_holder[0]:
+                                m_url = url_re.search(out_holder[0])
+                                if m_url:
+                                    url_holder[0] = m_url.group(1).strip()
+                                    browser_ev.set()
+                    finally:
+                        early_exit_ev.set()
+                        browser_ev.set()
+                        timed_out = (time.time() - started_ts) >= 900.0
+                        if timed_out:
+                            should_clean = False
+                            with self._login_lock:
+                                if self._login_session_seq == seq_now and self._login_proc is p:
+                                    self._login_proc = None
+                                    self._login_stdin = None
+                                    self._login_temp_home = None
+                                    should_clean = True
+                            if should_clean:
+                                try:
+                                    if p.stdin:
+                                        p.stdin.close()
+                                except Exception:
+                                    pass
+                                try:
+                                    if p.poll() is None:
+                                        p.terminate()
+                                except Exception:
+                                    pass
+                                if temp_home is not None:
+                                    shutil.rmtree(temp_home, ignore_errors=True)
+
+                threading.Thread(target=_pipe_reader, daemon=True).start()
+                browser_ev.wait(timeout=14.0)
+                return p, url_holder[0], out_holder, ""
+
+            proc_agy, oauth_url, out_box_agy, spawn_err = _launch_agy_isolated_attempt(["acp", "--login"])
+            if spawn_err:
+                shutil.rmtree(temp_home, ignore_errors=True)
+                return 500, {"ok": False, "error": f"启动官方 AGY 登录失败：{spawn_err}"}
+            # 若旧版 agy 不支持 `acp --login`，自动回退到隔离环境下的 `agy login --no-browser`
+            if not oauth_url:
+                first_out = out_box_agy[0]
+                if proc_agy is not None and (
+                    proc_agy.poll() is not None
+                    or any(k in first_out for k in ("Usage:", "unknown flag", "unknown command", "unexpected argument", "Prompts are read only"))
+                ):
+                    self._cleanup_login_proc(remove_temp_home=False)
+                    proc_agy, oauth_url, out_box_agy, spawn_err = _launch_agy_isolated_attempt(["login", "--no-browser"])
+                    if spawn_err:
+                        shutil.rmtree(temp_home, ignore_errors=True)
+                        return 500, {"ok": False, "error": f"启动官方 AGY 登录失败：{spawn_err}"}
+
+            if not oauth_url:
+                self._cleanup_login_proc(remove_temp_home=True)
+                self._add_log("account", "warn", "未能获取 Google OAuth 登录链接", "隔离环境 agy 登录启动超时，当前运行中账号未受影响")
+                return 504, {
+                    "ok": False,
+                    "launched": False,
+                    "oauth_url": "",
+                    "error": "未能自动捕获官方 Google OAuth 登录链接（当前登录账号未受任何影响）。请检查网络或重试。",
+                }
+
+            try:
+                if sys.platform == "darwin":
+                    subprocess.Popen(["open", oauth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    webbrowser.open(oauth_url)
+            except Exception:
+                pass
+
+            self._add_log(
+                "account",
+                "ok",
+                "开始添加 AGY 独立新账号（隔离环境零中断）",
+                "已在独立沙箱拉起官方 Google OAuth，不影响当前活跃账号与终端",
+            )
+            return 200, {
+                "ok": True,
+                "agent": "agy",
+                "launched": True,
+                "needs_code": True,
+                "oauth_url": oauth_url,
+                "message": "已打开 Google 登录页，完成授权后请将页面显示的授权码粘贴到下方（当前活跃账号全程不受影响）。",
+            }
+
         ok, msg = NativeProvider().begin_add_new_account(agent=ag)
         if not ok:
             return 500, {"ok": False, "error": msg}
@@ -3057,9 +3311,7 @@ class AgyKeepStateService:
         try:
             adapter = get_adapter(ag)
             cli_bin = adapter.resolve_binary()
-            if ag == "agy":
-                cmd = [cli_bin, "login", "--no-browser"]
-            elif ag == "codex":
+            if ag == "codex":
                 cmd = [cli_bin, "login"]
             else:
                 cmd = [cli_bin, "auth", "login"]
@@ -3098,16 +3350,15 @@ class AgyKeepStateService:
             session_seq = self._login_session_seq
             self._login_proc = proc
             self._login_master_fd = master_fd
+            self._login_stdin = None
+            self._login_temp_home = None
+            self._login_agent = ag
+            self._login_output_box = [""]
 
-        url_re = (
-            re.compile(r"(https://accounts\.google\.com/o/oauth2/[^\s\r\n\"'<>]+)")
-            if ag == "agy"
-            else re.compile(r"(https://(?:auth\.openai\.com|claude\.ai|console\.anthropic\.com)[^\s\r\n\"'<>]+)")
-        )
+        url_re = re.compile(r"(https://(?:auth\.openai\.com|claude\.ai|console\.anthropic\.com)[^\s\r\n\"'<>]+)")
 
         def _pty_oauth_worker() -> None:
             buf = b""
-            sent_enter = False
             started = time.time()
             try:
                 while time.time() - started < 300.0:
@@ -3127,13 +3378,6 @@ class AgyKeepStateService:
                         break
                     buf = (buf + chunk)[-32768:]
                     txt = ansi_re.sub("", buf.decode("utf-8", errors="ignore"))
-                    if ag == "agy" and not sent_enter and any(k in txt for k in ("Google OAuth", "Sign in with Google", "Login with Google")):
-                        time.sleep(0.25)
-                        try:
-                            os.write(master_fd, b"\r")
-                            sent_enter = True
-                        except OSError:
-                            break
                     if not oauth_url_box[0]:
                         m = url_re.search(txt)
                         if m:
@@ -3175,34 +3419,13 @@ class AgyKeepStateService:
                     NativeProvider().cancel_add_new_account(agent=ag)
 
         threading.Thread(target=_pty_oauth_worker, daemon=True).start()
-        wait_sec = 14.0 if ag == "agy" else 5.0
-        browser_ready.wait(timeout=wait_sec)
+        browser_ready.wait(timeout=5.0)
         oauth_url = oauth_url_box[0]
-        if ag == "agy":
-            if oauth_url:
-                try:
-                    if sys.platform == "darwin":
-                        subprocess.Popen(["open", oauth_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    else:
-                        webbrowser.open(oauth_url)
-                except Exception:
-                    pass
-            else:
-                self._cleanup_login_proc()
-                NativeProvider().cancel_add_new_account(agent=ag)
-                self._add_log("account", "warn", "未能获取 Google OAuth 登录链接", "agy login 启动超时，已自动还原原账号")
-                return 504, {
-                    "ok": False,
-                    "launched": False,
-                    "oauth_url": "",
-                    "error": "未能自动捕获官方 Google OAuth 登录链接。已自动还原原账号；请在终端执行 agy login 或使用「Magpie 联动授权」添加。",
-                }
-        else:
-            # codex login / claude auth login 会由官方 CLI 自动拉起浏览器并走本地回调；若同时抓到 URL 也透传给前端备用
-            if proc.poll() is not None and proc.returncode != 0:
-                self._cleanup_login_proc()
-                NativeProvider().cancel_add_new_account(agent=ag)
-                return 500, {"ok": False, "error": f"官方 {ag.upper()} 登录命令异常退出（退出码 {proc.returncode}），已还原原账号。"}
+        # codex login / claude auth login 会由官方 CLI 自动拉起浏览器并走本地回调；若同时抓到 URL 也透传给前端备用
+        if proc.poll() is not None and proc.returncode != 0:
+            self._cleanup_login_proc(remove_temp_home=True)
+            NativeProvider().cancel_add_new_account(agent=ag)
+            return 500, {"ok": False, "error": f"官方 {ag.upper()} 登录命令异常退出（退出码 {proc.returncode}），已还原原账号。"}
 
         self._add_log(
             "account",
@@ -3214,21 +3437,22 @@ class AgyKeepStateService:
             "ok": True,
             "agent": ag,
             "launched": True,
-            "needs_code": ag == "agy",
+            "needs_code": False,
             "oauth_url": oauth_url,
-            "message": (
-                "已打开登录页，请将页面显示的授权码粘贴到下方（若浏览器未弹出，可复制链接手动打开）。"
-                if ag == "agy"
-                else f"已拉起官方 {ag.upper()} 浏览器登录页，请在浏览器中完成授权后点击下方「已完成浏览器登录，保存槽位」。"
-            ),
+            "message": f"已拉起官方 {ag.upper()} 浏览器登录页，请在浏览器中完成授权后点击下方「已完成浏览器登录，保存槽位」。",
         }
 
     def cancel_standalone_login(self, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
-        """取消添加新账号：终止临时 OAuth 进程并无损还原原账号凭据。"""
+        """取消添加新账号：终止临时 OAuth 进程并清理隔离环境（若有暂存原号则无损还原）。"""
         req_body = body if isinstance(body, dict) else {}
         ag = normalize_agent_id(req_body.get("agent") or "agy")
-        self._cleanup_login_proc()
-        ok, msg = NativeProvider().cancel_add_new_account(agent=ag)
+        had_temp_home = getattr(self, "_login_temp_home", None) is not None
+        self._cleanup_login_proc(remove_temp_home=True)
+        if had_temp_home and ag == "agy":
+            msg = "已取消添加新账号（隔离登录沙箱已清理，当前活跃账号全程未变动）。"
+            ok = True
+        else:
+            ok, msg = NativeProvider().cancel_add_new_account(agent=ag)
         self._refresh_accounts_after_local_change(ag)
         self._add_log("account", "info", f"取消添加 {ag.upper()} 独立新账号", msg)
         return (200 if ok else 500), {"ok": ok, "message": msg}
@@ -3240,7 +3464,18 @@ class AgyKeepStateService:
         provider = self._resolve_provider(cfg)
 
         now = time.time()
-        if not hasattr(provider, "refresh_quota") or provider.name != "magpie":
+        native_multi_agy_slots = (
+            [
+                s
+                for s in (cfg.get("standalone_slots") or [])
+                if normalize_agent_id(s.get("cli_agent") or "agy") == "agy"
+                and str(s.get("user") or "").strip()
+                and s.get("has_keychain_slot")
+            ]
+            if (provider.name == "native" and ag == "agy")
+            else []
+        )
+        if not hasattr(provider, "refresh_quota") or (provider.name != "magpie" and len(native_multi_agy_slots) <= 1):
             with self._manual_refresh_lock:
                 elapsed = now - self._last_manual_refresh_at
                 if self._cached_accounts_by_agent is not None and elapsed < REFRESH_COOLDOWN_SEC:
@@ -3286,23 +3521,50 @@ class AgyKeepStateService:
                 self._refresh_accounts_sync(cfg)
                 cached_list = list((self._cached_accounts_by_agent or {}).get(ag) or [])
 
-            # 仅收集 Magpie 账号（过滤掉混入的 native 槽位），活跃账号优先，大小写无关去重
-            ordered = sorted(
-                [a for a in cached_list if a.get("source") != "native"],
-                key=lambda a: (0 if a.get("active") else 1),
-            )
             users: list[tuple[str, bool]] = []
             seen_low: set[str] = set()
-            for acc in ordered:
-                u = str(acc.get("user") or "").strip()
-                if u and u.lower() not in seen_low:
-                    seen_low.add(u.lower())
-                    users.append((u, False))
-            # 混合池下若当前激活的是本地 AGY 独立槽位，也顺带用官方 agy usage 刷新它
-            active_sa_map = cfg.get("standalone_active_users") or {}
-            active_sa_u = str(active_sa_map.get(ag) or "").strip() if isinstance(active_sa_map, dict) else ""
-            if ag == "agy" and active_sa_u and active_sa_u.lower() not in seen_low:
-                users.insert(0, (active_sa_u, True))
+            if provider.name == "native":
+                # 纯本地独立多账号 AGY 模式：活跃账号优先，逐个在 0700 隔离 HOME 内刷新全部本地槽位
+                active_sa_map = cfg.get("standalone_active_users") or {}
+                active_sa_u = str(
+                    (active_sa_map.get("agy") if isinstance(active_sa_map, dict) else "")
+                    or cfg.get("standalone_active_user")
+                    or (native_multi_agy_slots[0].get("user") if native_multi_agy_slots else "")
+                    or ""
+                ).strip().lower()
+                ordered_native = sorted(
+                    native_multi_agy_slots,
+                    key=lambda s: (0 if str(s.get("user") or "").strip().lower() == active_sa_u else 1),
+                )
+                for s in ordered_native:
+                    u = str(s.get("user") or "").strip()
+                    if u and u.lower() not in seen_low:
+                        seen_low.add(u.lower())
+                        users.append((u, True))
+            else:
+                # 收集 Magpie 账号（活跃优先，大小写无关去重）+ 混合池中的所有本地 AGY 独立槽位
+                ordered = sorted(
+                    [a for a in cached_list if a.get("source") != "native"],
+                    key=lambda a: (0 if a.get("active") else 1),
+                )
+                for acc in ordered:
+                    u = str(acc.get("user") or "").strip()
+                    if u and u.lower() not in seen_low:
+                        seen_low.add(u.lower())
+                        users.append((u, False))
+                if ag == "agy":
+                    active_sa_map = cfg.get("standalone_active_users") or {}
+                    active_sa_u = str(active_sa_map.get(ag) or "").strip() if isinstance(active_sa_map, dict) else ""
+                    if active_sa_u and active_sa_u.lower() not in seen_low:
+                        seen_low.add(active_sa_u.lower())
+                        users.insert(0, (active_sa_u, True))
+                    for s in (cfg.get("standalone_slots") or []):
+                        if normalize_agent_id(s.get("cli_agent") or "agy") != "agy" or not s.get("has_keychain_slot"):
+                            continue
+                        su = str(s.get("user") or "").strip()
+                        if su and su.lower() not in seen_low:
+                            seen_low.add(su.lower())
+                            users.append((su, True))
 
             if not users:
                 with self._manual_refresh_lock:
@@ -3423,31 +3685,34 @@ class AgyKeepStateService:
             prev_at = self._quota_refresh_at.get(key)
             self._quota_refresh_at[key] = now
         t0 = time.time()
-        # 若为本地独立槽位（不在 Magpie 中）或纯独立默认号，仅当该槽位正是当前活跃账号时才读官方 usage 与套餐
+        # 本地独立槽位（不在 Magpie 中）或纯独立默认号：
+        # - AGY 支持对激活与非激活槽位均通过 0700 隔离 HOME 调用官方 agy usage 独立刷新，零串号风险；
+        # - 其他非 AGY 平台仅支持在当前已激活时刷新。
         if is_default_native or (user_low in standalone_known and user_low not in magpie_known):
-            if not is_default_native:
-                active_map = cfg.get("standalone_active_users") or {}
-                active_sa = str(
-                    (active_map.get(ag) if isinstance(active_map, dict) else "")
-                    or (cfg.get("standalone_active_user") if (ag == "agy" and provider.name == "native") else "")
-                    or (standalone_slots_ag[0].get("user") if (provider.name == "native" and standalone_slots_ag) else "")
-                    or ""
-                ).strip()
-                if active_sa.lower() != user_low:
-                    with qr_lock:
-                        if prev_at is None:
-                            self._quota_refresh_at.pop(key, None)
-                        else:
-                            self._quota_refresh_at[key] = prev_at
-                    return 400, {
-                        "ok": False,
-                        "error": f"本地独立槽位 {user} 当前未激活，无法直接读取其额度（避免与当前活跃号串数据）；切入该账号后将自动更新。",
-                    }
+            active_map = cfg.get("standalone_active_users") or {}
+            active_sa = str(
+                (active_map.get(ag) if isinstance(active_map, dict) else "")
+                or (cfg.get("standalone_active_user") if (ag == "agy" and provider.name == "native") else "")
+                or (standalone_slots_ag[0].get("user") if (provider.name == "native" and standalone_slots_ag) else "")
+                or ""
+            ).strip()
+            is_active_sa = bool(is_default_native or (active_sa and active_sa.lower() == user_low))
+            if not is_default_native and ag != "agy" and not is_active_sa:
+                with qr_lock:
+                    if prev_at is None:
+                        self._quota_refresh_at.pop(key, None)
+                    else:
+                        self._quota_refresh_at[key] = prev_at
+                return 400, {
+                    "ok": False,
+                    "error": f"本地独立槽位 {user} 当前未激活，无法直接读取其额度；切入该账号后将自动更新。",
+                }
             try:
                 from .providers.native import detect_current_account_tier
                 np = NativeProvider()
                 ok, msg = np.refresh_quota(ag, user)
-                if ok and not is_default_native and ag == "agy":
+                # 仅当该槽位正是当前本机激活账号时才探测当前全局套餐，防止把活跃号套餐误标给非活跃槽位
+                if ok and not is_default_native and ag == "agy" and is_active_sa:
                     detected_tier = detect_current_account_tier()
                     if detected_tier:
                         def _sync_slot_tier(c: dict[str, Any]) -> None:
