@@ -2881,6 +2881,12 @@ echo $! > {shlex.quote(str(upg_gc_file))}
         for mod_name, loaded in iso_data["before"].items():
             self.assertFalse(loaded, f"agy_keep 顶层导入不得预加载重模块 {mod_name}")
 
+        # 1b. 前端零常驻 120Hz 非合成层重绘 / 全屏高斯模糊回归门禁（防止 WebKit.GPU 持续高占用）
+        idx_css = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("statusPulse", idx_css, "总览页生成态圆点严禁使用无限 box-shadow 动画触发 120Hz 软件重绘")
+        self.assertNotIn("backdrop-filter: blur(28px)", idx_css, "全窗容器严禁挂载整屏高斯模糊滤镜导致 GPU 连续重算")
+        self.assertIn("__skSetWindowActive", idx_css, "主窗口必须支持失焦/后台冻结轮询与动画")
+
         # 2. _WrapEventMux kqueue + wakeup_fd 亚毫秒唤醒与 VNODE 监听
         with tempfile.TemporaryDirectory() as tmp:
             restore = self._with_temp_state(tmp)

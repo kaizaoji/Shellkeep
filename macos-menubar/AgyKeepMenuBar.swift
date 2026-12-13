@@ -565,7 +565,7 @@ final class TitlebarDragView: NSView {
 // MARK: - 原生 macOS 完整桌面主窗口控制器
 final class MainWindowController: NSWindowController, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private let bridge: AgyKeepBridge
-    private var webView: WKWebView!
+    private var webView: WKWebView?
     private var hasLoaded = false
     private var lastLoadedToken = ""
     var onWindowClosed: (() -> Void)?
@@ -590,26 +590,33 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
         super.init(window: win)
         win.delegate = self
         setupWebView()
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(handleAppFocusChange), name: NSApplication.didBecomeActiveNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleAppFocusChange), name: NSApplication.didResignActiveNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleAppFocusChange), name: NSApplication.didHideNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleAppFocusChange), name: NSApplication.didUnhideNotification, object: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("not implemented") }
 
     deinit {
+        NotificationCenter.default.removeObserver(self)
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "agyKeepDesktop")
     }
 
     private func setupWebView() {
         let config = WKWebViewConfiguration()
         config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeepDesktop")
-        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.18"
+        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.19"
         let container = NSView(frame: window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1120, height: 780))
         container.autoresizingMask = [.width, .height]
 
-        webView = WKWebView(frame: container.bounds, configuration: config)
-        webView.autoresizingMask = [.width, .height]
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        container.addSubview(webView)
+        let wv = WKWebView(frame: container.bounds, configuration: config)
+        wv.autoresizingMask = [.width, .height]
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        container.addSubview(wv)
+        webView = wv
 
         // 顶部 36px 原生标题栏拖拽区（避开左侧 76px 系统红黄绿交通灯）
         let dragView = TitlebarDragView(frame: NSRect(x: 76, y: container.bounds.height - 36, width: container.bounds.width - 76, height: 36))
@@ -633,15 +640,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
 
     func loadConsole(force: Bool = false) {
         bridge.ensureServerRunning { [weak self] ok in
-            guard let self, ok, let url = self.bridge.consoleURL() else { return }
+            guard let self, ok, let url = self.bridge.consoleURL(), let wv = self.webView else { return }
             let curToken = self.bridge.loadConfig().token
             let tokenChanged = !self.lastLoadedToken.isEmpty && self.lastLoadedToken != curToken
-            if force || !self.hasLoaded || tokenChanged || self.webView.url == nil {
+            if force || !self.hasLoaded || tokenChanged || wv.url == nil {
                 self.hasLoaded = true
                 self.lastLoadedToken = curToken
-                self.webView.load(URLRequest(url: url))
+                wv.load(URLRequest(url: url))
             } else {
-                self.webView.evaluateJavaScript("if (typeof fetchStatus === 'function') fetchStatus(false);", completionHandler: nil)
+                wv.evaluateJavaScript("if (typeof fetchStatus === 'function') fetchStatus(false);", completionHandler: nil)
             }
         }
     }
@@ -650,7 +657,34 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
         loadConsole(force: false)
     }
 
+    private func syncWebWindowActiveState() {
+        guard let wv = webView else { return }
+        let isActive = NSApp.isActive && !NSApp.isHidden && (window?.isVisible == true) && !(window?.isMiniaturized ?? false) && (window?.isKeyWindow == true)
+        wv.evaluateJavaScript("if (typeof window.__skSetWindowActive === 'function') window.__skSetWindowActive(\(isActive ? "true" : "false"));", completionHandler: nil)
+    }
+
+    @objc private func handleAppFocusChange() {
+        syncWebWindowActiveState()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        syncWebWindowActiveState()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        syncWebWindowActiveState()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        syncWebWindowActiveState()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        syncWebWindowActiveState()
+    }
+
     func windowWillClose(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(self)
         if let wv = webView {
             wv.stopLoading()
             wv.navigationDelegate = nil

@@ -71,7 +71,7 @@
       color-scheme: light;
       --desktop-bg-1: #d4e6fc;
       --desktop-bg-2: #bfd8f8;
-      --shell-bg: rgba(219, 234, 254, 0.90);
+      --shell-bg: rgba(223, 236, 254, 0.96);
       --shell-outer-border: rgba(59, 130, 246, 0.24);
       --shell-shadow:
         0 28px 64px -18px rgba(30, 64, 138, 0.20),
@@ -350,6 +350,12 @@
       to { transform: rotate(360deg); }
     }
     .ui-spin { animation: uiSpin 1.1s linear infinite; }
+    body.app-unfocused *,
+    body.app-unfocused *::before,
+    body.app-unfocused *::after {
+      animation-play-state: paused !important;
+      transition: none !important;
+    }
 
     /* 精致细滚动条（Liquid Glass 统一滚动体验） */
     .glass-scroll {
@@ -378,8 +384,6 @@
       height: min(780px, calc(100vh - 28px));
       min-height: 480px;
       background: var(--shell-bg);
-      backdrop-filter: blur(28px) saturate(1.35);
-      -webkit-backdrop-filter: blur(28px) saturate(1.35);
       border-radius: 26px;
       border: 1px solid var(--shell-outer-border);
       box-shadow: var(--shell-shadow);
@@ -964,20 +968,9 @@
       box-shadow: 0 0 0 3px rgba(207, 64, 64, 0.24);
     }
 
-    @keyframes statusPulse {
-      0%, 100% {
-        box-shadow: 0 0 0 2.5px rgba(63, 110, 232, 0.28);
-        transform: scale(1);
-      }
-      50% {
-        box-shadow: 0 0 0 5.5px rgba(63, 110, 232, 0.08);
-        transform: scale(1.08);
-      }
-    }
-
     .status-dot.generating {
       background: var(--blue);
-      animation: statusPulse 1.6s ease-in-out infinite;
+      box-shadow: 0 0 0 3px rgba(63, 110, 232, 0.24);
     }
 
     /* ================= 视图容器（统一占满剩余高度并在内部平滑滚动） ================= */
@@ -1229,9 +1222,7 @@
       overflow-y: auto;
       padding: 5px;
       border-radius: 13px;
-      background: rgba(251, 252, 255, 0.95);
-      backdrop-filter: blur(22px) saturate(1.4);
-      -webkit-backdrop-filter: blur(22px) saturate(1.4);
+      background: rgba(252, 253, 255, 0.985);
       border: 1px solid rgba(114, 146, 232, 0.42);
       box-shadow:
         0 14px 34px -6px rgba(24, 39, 75, 0.18),
@@ -5231,8 +5222,6 @@
       line-height: 1.4;
       letter-spacing: 0.01em;
       box-shadow: 0 8px 22px rgba(15, 23, 42, 0.24), 0 0 0 1px rgba(255, 255, 255, 0.12) inset;
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
       white-space: normal;
       word-break: break-word;
       opacity: 0;
@@ -5266,9 +5255,8 @@
       box-shadow: 0 10px 28px rgba(15, 23, 42, 0.24);
       opacity: 0;
       pointer-events: none;
-      transition: all 0.24s var(--ease);
+      transition: opacity 0.22s var(--ease), transform 0.22s var(--ease);
       z-index: 95;
-      backdrop-filter: blur(12px);
     }
 
     .toast.show {
@@ -6039,7 +6027,7 @@
           <span class="brand-mark-tile about-hero-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
           <div class="about-hero-title-row">
             <span class="about-hero-title" id="aboutPageAppName">ShellKeep</span>
-            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.18</span></span>
+            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.19</span></span>
           </div>
           <div class="about-hero-sub">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
           <div class="about-hero-actions">
@@ -12773,20 +12761,44 @@
       termListEl.addEventListener("scroll", () => closeAllGlassSelects(), { passive: true });
     }
 
-    // 启动首次加载 + 每 5 秒定时轮询（弹窗打开时暂停轮询，避免重绘打断点击）
+    // 启动首次加载 + 前台按需轮询（窗口失焦/后台/最小化或弹窗打开时彻底零轮询、零动画重绘）
+    let __skMainWinActive = !document.hidden && (typeof document.hasFocus === "function" ? document.hasFocus() : true);
+    let __skMainPollTimer = null;
+    function __skCanPollMain() {
+      return __skMainWinActive && !document.hidden && !document.querySelector(".modal-backdrop.open");
+    }
+    function __skSyncMainSchedule(triggerImmediate) {
+      document.body.classList.toggle("app-unfocused", !__skMainWinActive || document.hidden);
+      if (__skCanPollMain()) {
+        if (!__skMainPollTimer) {
+          __skMainPollTimer = setInterval(() => {
+            if (__skCanPollMain()) fetchStatus(false);
+          }, 10000);
+        }
+        if (triggerImmediate) fetchStatus(false);
+      } else if (__skMainPollTimer) {
+        clearInterval(__skMainPollTimer);
+        __skMainPollTimer = null;
+      }
+    }
+    window.__skSetWindowActive = function(active) {
+      const next = Boolean(active);
+      if (__skMainWinActive === next) return;
+      __skMainWinActive = next;
+      __skSyncMainSchedule(next);
+    };
+    window.addEventListener("focus", () => window.__skSetWindowActive(true));
+    window.addEventListener("blur", () => window.__skSetWindowActive(false));
+    document.addEventListener("visibilitychange", () => __skSyncMainSchedule(!document.hidden));
+
     applyTheme(localStorage.getItem("agy_keep_theme") || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
     syncEmailToggleButtons();
     syncTermPrivacyToggleButtons();
     applyLanguageDom();
     fetchStatus(false);
+    __skSyncMainSchedule(false);
     setTimeout(silentCheckAppUpdate, 2500);
     setInterval(silentCheckAppUpdate, 2 * 60 * 60 * 1000);
-    setInterval(() => {
-      if (!document.hidden && !document.querySelector(".modal-backdrop.open")) fetchStatus(false);
-    }, 10000);
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && !document.querySelector(".modal-backdrop.open")) fetchStatus(false);
-    });
   </script>
 </body>
 </html>
