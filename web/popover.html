@@ -403,7 +403,13 @@
     return `${p[0].slice(0,1)}••••••@${p[1].slice(0,1)}••••••`;
   }
   function fmtEmail(e) { return showEmails ? e : maskEmail(e); }
-  // Magpie 登录过期时仍返回旧额度：标明读取时间，避免当成实时数据
+  function fmtReadTimeShort(iso) {
+    if (!iso) return '';
+    const dt = new Date(iso);
+    if (isNaN(dt.getTime())) return '';
+    const pad2 = n => String(n).padStart(2, '0');
+    return `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+  }
   function fmtAgo(iso) {
     const t = new Date(iso).getTime();
     if (!iso || isNaN(t)) return '';
@@ -693,8 +699,15 @@
           const isDefOfficial = String(acc.user || '').startsWith('当前官方登录账号');
           const canRefreshOne = isQuotaAg && ((!isNative && d.provider && d.provider.name === 'magpie') || isDefOfficial || acc.has_keychain_slot !== false);
           const refBusy = refreshingUsers.has(accKey);
+          const readShort = fmtReadTimeShort(acc.quota_read_at || '');
+          const readAgo = fmtAgo(acc.quota_read_at || '');
+          const freshChip = (readShort && !acc.sign_in_expired && !String(acc.read_error || acc.readError || '').trim())
+            ? `<span class="acc-sub" title="上次同步额度时间：${esc(readShort)}${readAgo ? `（${esc(readAgo)}）` : ''}">· ${esc(readShort)}</span>`
+            : '';
+          const refTipBase = isNative && !isAct ? '独立读取该非激活本地槽位实时配额（不影响当前运行账号）' : '立即刷新该账号额度';
+          const refTip = readShort ? `${refTipBase} · 上次更新 ${readShort}${readAgo ? `（${readAgo}）` : ''}` : refTipBase;
           const refBtn = canRefreshOne
-            ? `<button type="button" class="fold-btn" data-refresh-one="${esc(acc.user)}" ${refBusy || d.busy ? 'disabled' : ''} title="${isNative && !isAct ? '独立读取该非激活本地槽位实时配额（不影响当前运行账号）' : '立即刷新该账号额度'}"><svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="${refBusy ? 'opacity:0.45;' : ''}"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>`
+            ? `<button type="button" class="fold-btn" data-refresh-one="${esc(acc.user)}" ${refBusy || d.busy ? 'disabled' : ''} title="${esc(refTip)}"><svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="${refBusy ? 'opacity:0.45;' : ''}"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>`
             : '';
           let rawTier = String(acc.tier || '').trim();
           if (ag !== 'agy' && rawTier.toLowerCase().startsWith('google ai')) rawTier = '';
@@ -716,6 +729,7 @@
                   <span class="src-pill ${isNative ? 'native' : 'magpie'}">${isNative ? '本地' : 'Magpie'}</span>
                   ${fmtTier ? `<span class="tier-pill">${esc(fmtTier)}</span>` : ''}
                   ${acc.alias ? `<span class="acc-sub">${esc(fmtEmail(acc.user))}</span>` : ''}
+                  ${freshChip}
                 </div>
               </div>
               <div class="acc-head-actions">${refBtn}${btn}${foldBtn}</div>
@@ -959,6 +973,7 @@
       try {
         const res = await api('/api/accounts/refresh-quota', 'POST', { user, agent: activeAgent }, 25000);
         showToast(res.message || `已刷新 ${fmtEmail(user)} 额度`);
+        lastStatusEtag = '';
         await load(false);
       } catch (err) {
         showToast(err.message || '刷新额度失败');
@@ -1032,6 +1047,8 @@
             const mp = statusData && statusData.manual_refresh_progress;
             if (!mp || !mp.active || ticks >= 40) {
               clearPopStaggerTimer();
+              lastStatusEtag = '';
+              await load(false);
               postNative('refreshBadge');
             }
           } finally {

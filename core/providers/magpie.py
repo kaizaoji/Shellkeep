@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -650,8 +650,12 @@ def _ensure_quota_cache_loaded_locked() -> None:
             if not isinstance(k, str) or ":" not in k or not isinstance(val, dict):
                 continue
             ag, user = k.split(":", 1)
-            if ag and user and isinstance(val.get("windows"), list):
-                _FRESH_QUOTA_CACHE[(ag, user)] = val
+            u_clean = user.strip().lower()
+            if ag and u_clean and isinstance(val.get("windows"), list):
+                prev_v = _FRESH_QUOTA_CACHE.get((ag, u_clean))
+                if prev_v and _parse_iso_ts(prev_v.get("readAt")) > _parse_iso_ts(val.get("readAt")):
+                    continue
+                _FRESH_QUOTA_CACHE[(ag, u_clean)] = val
     except Exception:
         pass
 
@@ -674,7 +678,9 @@ def _parse_iso_ts(raw: Any) -> float:
         return 0.0
 
 
-def _record_fresh_cards(ag: str, cards: list[dict[str, Any]]) -> None:
+def _record_fresh_cards(ag: str, cards: list[dict[str, Any]], *, fallback_now_iso: bool = False) -> None:
+    updated_users_low: set[str] = set()
+    now_iso = datetime.now(timezone.utc).isoformat() if fallback_now_iso else ""
     with _FRESH_QUOTA_LOCK:
         _ensure_quota_cache_loaded_locked()
         changed = False
@@ -684,12 +690,15 @@ def _record_fresh_cards(ag: str, cards: list[dict[str, Any]]) -> None:
             user = str(card.get("user") or card.get("account") or "").strip()
             if not user:
                 continue
+            user_low = user.lower()
             windows = card.get("windows")
             if not isinstance(windows, list) or not windows:
                 continue
-            read_at = str(card.get("readAt") or card.get("asOf") or "")
+            read_at = str(card.get("readAt") or card.get("asOf") or "").strip()
+            if not read_at and now_iso:
+                read_at = now_iso
             new_ts = _parse_iso_ts(read_at)
-            key = (ag, user)
+            key = (ag, user_low)
             prev = _FRESH_QUOTA_CACHE.get(key)
             prev_ts = _parse_iso_ts(prev.get("readAt")) if prev else 0.0
             if prev and prev_ts > 0 and (new_ts <= 0 or prev_ts > new_ts):
@@ -701,23 +710,33 @@ def _record_fresh_cards(ag: str, cards: list[dict[str, Any]]) -> None:
                 "plan": card.get("plan"),
                 "lapsed": card.get("lapsed"),
             }
+            updated_users_low.add(user_low)
             changed = True
         if changed:
             _save_quota_cache_locked()
+
+    if updated_users_low:
+        with _AGENT_STATE_LOCK:
+            cached_items = _AGENT_LAST_ACCOUNTS.get(ag)
+            if cached_items:
+                for item in cached_items:
+                    if isinstance(item, dict) and str(item.get("user") or "").strip().lower() in updated_users_low:
+                        _merge_fresh_quota(ag, item)
 
 
 def _merge_fresh_quota(ag: str, item: dict[str, Any]) -> None:
     user = str(item.get("user") or "").strip()
     if not user:
         return
+    user_low = user.lower()
     with _FRESH_QUOTA_LOCK:
         _ensure_quota_cache_loaded_locked()
-        fresh = _FRESH_QUOTA_CACHE.get((ag, user))
+        fresh = _FRESH_QUOTA_CACHE.get((ag, user_low)) or _FRESH_QUOTA_CACHE.get((ag, user))
     if not fresh:
         return
     item_ts = _parse_iso_ts(item.get("readAt") or item.get("asOf"))
     fresh_ts = _parse_iso_ts(fresh.get("readAt"))
-    if fresh_ts > item_ts:
+    if fresh_ts > item_ts or (fresh_ts > 0 and not item.get("windows") and fresh.get("windows")):
         item["windows"] = fresh["windows"]
         item["readAt"] = fresh["readAt"]
         if fresh.get("asOf"):
@@ -859,6 +878,7 @@ class MagpieProvider(AccountProvider):
                 _record_list_failure(ag, msg)
                 raise RuntimeError(msg) from exc
 
+            _record_fresh_cards(ag, items, fallback_now_iso=False)
             for item in items:
                 if isinstance(item, dict):
                     item["cli_agent"] = ag
@@ -939,10 +959,21 @@ class MagpieProvider(AccountProvider):
                 _record_refresh_failure(ag, f"Magpie 返回 {adapter.short_label} 额度 JSON 格式异常")
                 return False, f"Magpie 返回的 {adapter.short_label} 额度数据格式异常"
 
-            _record_fresh_cards(ag, cards)
+            _record_fresh_cards(ag, cards, fallback_now_iso=True)
+            req_user_low = user.strip().lower() if isinstance(user, str) and user.strip() else ""
+            if req_user_low:
+                matched_cards = [
+                    c
+                    for c in cards
+                    if isinstance(c, dict)
+                    and str(c.get("user") or c.get("account") or "").strip().lower() == req_user_low
+                ]
+                check_cards = matched_cards if matched_cards else cards
+            else:
+                check_cards = [c for c in cards if isinstance(c, dict)]
             errors = [
                 str(c.get("error") or c.get("readError"))
-                for c in cards
+                for c in check_cards
                 if isinstance(c, dict) and (c.get("error") or c.get("readError"))
             ]
             if errors:

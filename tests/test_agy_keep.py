@@ -4099,6 +4099,266 @@ echo $! > {shlex.quote(str(upg_gc_file))}
             finally:
                 restore()
 
+    def test_auto_refresh_and_staggered_refresh_live_visibility_regressions(self) -> None:
+        """自动刷新与错峰刷新「已执行刷新但界面仍显示旧用量数据」全链路实锤修复回归测试：
+        1) Claude/AGY 在 10 分钟被动列表节流窗口内或 _cached_accounts_by_agent 尚未重拉时，单账号刷新写入 quota_cache.json 后，
+           GET /api/status（带旧 ETag）必须立即破坏 304 缓存并 0ms 实时合并返回最新用量与最新 quota_read_at（复现 02:50:54 仍回显 02:19:54 缺陷）；
+        2) _trigger_accounts_refresh_async 并发执行期间发生 _invalidate_accounts_cache 时，_accounts_refresh_pending 必须补跑一轮绝不丢包；
+        3) 账号被设为「停用（enabled=False，不参与自动切号）」时，_maybe_auto_refresh_quota 仍必须按低优先级执行到点重置与周期刷额，绝不永久冻结；
+        4) 独立后台心跳 _run_auto_quota_tick 在无任何前端聚焦请求时仍按 _last_ui_agent 准时驱动自动错峰刷新；
+        5) Magpie 单账号刷新返回多张卡片含其他无关过期账号错误时，不得误判目标健康账号刷新失败或打入退避；
+        6) 混合池「刷新全部」（start_staggered_refresh）完成后，Magpie 账号与本地独立槽位的最新用量均立即可见。
+        """
+        from unittest import mock
+        from core.providers import magpie as magpie_mod
+        from core.providers import native as native_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            magpie_mod.reset_magpie_runtime_guards_for_tests()
+            try:
+                with magpie_mod._FRESH_QUOTA_LOCK:
+                    magpie_mod._FRESH_QUOTA_CACHE.clear()
+                    magpie_mod._FRESH_QUOTA_LOADED_PATH = None
+
+                # 1 & 5. Magpie 单账号刷新：多卡含无关过期号不误报失败，且在 Claude 10m 被动缓存期内 /api/status 带旧 ETag 立即返回新额度
+                old_iso = "2026-12-14T02:19:54+08:00"
+                new_iso = "2026-12-14T02:50:54+08:00"
+                stale_claude_card = {
+                    "agent": "claude",
+                    "user": "ray@icloud.com",
+                    "active": False,
+                    "on": True,
+                    "readAt": old_iso,
+                    "windows": [{"name": "5 hours", "remaining": 91.0}],
+                }
+                magpie_mod._record_list_success("claude", [dict(stale_claude_card)])
+
+                def _fake_pgrp(cmd: list[str], **kw):
+                    if cmd[1:3] == ["quota", "refresh"] and "claude" in cmd:
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            json.dumps([
+                                {
+                                    "agent": "claude",
+                                    "user": "Ray@icloud.com",  # 顺带验证大小写无关合并
+                                    "readAt": new_iso,
+                                    "windows": [{"name": "5 hours", "remaining": 42.0}],
+                                }
+                            ]),
+                            "",
+                        )
+                    if cmd[1:3] == ["quota", "refresh"] and "codex" in cmd:
+                        # 模拟返回全量卡片，其中另一个无关账号 expired@live.cn 登录已过期
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            json.dumps([
+                                {
+                                    "agent": "codex",
+                                    "user": "healthy@gmail.com",
+                                    "windows": [{"name": "5 hours", "remaining": 51.0}],  # 无 readAt 时自动补当前时间
+                                },
+                                {
+                                    "agent": "codex",
+                                    "user": "expired@live.cn",
+                                    "windows": [],
+                                    "error": "expired@live.cn's sign-in has expired",
+                                    "lapsed": "expired",
+                                },
+                            ]),
+                            "",
+                        )
+                    if cmd[1] == "accounts" and "agy-cli" in cmd:
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            json.dumps([
+                                {
+                                    "agent": "plugin:agy-cli",
+                                    "user": "mp_active@gmail.com",
+                                    "active": True,
+                                    "on": True,
+                                    "readAt": "2026-12-13T10:00:00+08:00",
+                                    "windows": [{"name": "Gemini · 7 days", "remaining": 30.0}],
+                                }
+                            ]),
+                            "",
+                        )
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps([stale_claude_card]), "")
+
+                with (
+                    mock.patch.object(magpie_mod, "resolve_magpie_binary", return_value="/tmp/fake-magpie"),
+                    mock.patch.object(magpie_mod, "_run_cmd_in_pgrp", side_effect=_fake_pgrp),
+                    mock.patch.object(
+                        magpie_mod,
+                        "inspect_or_reap_claude_usage_probes",
+                        return_value={"active": [], "killed": [], "snapshots": set(), "scan_failed": False},
+                    ),
+                    mock.patch.object(engine, "list_live_processes_checked", return_value=(True, [])),
+                    mock.patch.object(engine, "list_live_processes", return_value=[]),
+                ):
+                    mp = magpie_mod.MagpieProvider()
+                    # 验证 (5)：无关过期号绝不污染目标健康账号单刷结果
+                    ok_cx, msg_cx = mp.refresh_quota("codex", "healthy@gmail.com")
+                    self.assertTrue(ok_cx, f"其他无关过期账号不得导致目标健康账号刷新报错: {msg_cx}")
+                    cx_item = {"user": "healthy@gmail.com", "readAt": "2026-12-12T00:00:00+08:00", "windows": [{"name": "5 hours", "remaining": 99.0}]}
+                    magpie_mod._merge_fresh_quota("codex", cx_item)
+                    self.assertEqual(cx_item["windows"][0]["remaining"], 51.0, "缺省 readAt 的实时刷额卡片必须自动赋当前时间戳并成功覆盖旧缓存")
+
+                    # 验证 (1)：服务已缓存旧的 02:19:54 数据且生成了旧 ETag；后台刷完 Claude 后带旧 ETag 请求必须返回 200 新数据（42.0% & 02:50:54）
+                    svc = server.AgyKeepStateService(preferred_provider="magpie")
+                    svc._cached_accounts_by_agent = {ag: [] for ag in ("agy", "codex", "claude", "copilot", "kimi", "deepseek")}
+                    svc._cached_accounts_by_agent["claude"] = [dict(stale_claude_card)]
+                    svc._cached_accounts_at = time.time()
+
+                    st_code1, etag1, body1, _ = svc.get_status_response_cached(
+                        req_agent="claude",
+                        client_is_local=True,
+                        if_none_match=None,
+                        accept_gzip=False,
+                    )
+                    self.assertEqual(st_code1, 200)
+                    self.assertEqual(json.loads(body1.decode("utf-8"))["accounts"][0]["windows"][0]["remaining"], 91.0)
+
+                    ok_cl, _ = mp.refresh_quota("claude", "ray@icloud.com")
+                    self.assertTrue(ok_cl)
+                    svc._invalidate_accounts_cache(drop_data=False)
+
+                    st_code2, etag2, body2, _ = svc.get_status_response_cached(
+                        req_agent="claude",
+                        client_is_local=True,
+                        if_none_match=etag1,
+                        accept_gzip=False,
+                    )
+                    self.assertEqual(st_code2, 200, "额度刷新后旧 ETag 必须立即失效，绝不可返回 304 旧画面")
+                    self.assertNotEqual(etag1, etag2)
+                    parsed2 = json.loads(body2.decode("utf-8"))
+                    self.assertEqual(parsed2["accounts"][0]["windows"][0]["remaining"], 42.0)
+                    self.assertEqual(parsed2["accounts"][0]["quota_read_at"], new_iso)
+
+                    # 验证 (2)：_trigger_accounts_refresh_async 并发期间 _invalidate_accounts_cache 绝不丢包
+                    sync_runs: list[int] = []
+                    in_first_ev = threading.Event()
+                    release_first_ev = threading.Event()
+
+                    def _slow_then_fast_sync(expected_gen=None, **kw):
+                        run_no = len(sync_runs) + 1
+                        sync_runs.append(run_no)
+                        if run_no == 1:
+                            in_first_ev.set()
+                            release_first_ev.wait(timeout=2.0)
+
+                    with mock.patch.object(svc, "_refresh_accounts_sync", side_effect=_slow_then_fast_sync):
+                        svc._trigger_accounts_refresh_async()
+                        self.assertTrue(in_first_ev.wait(timeout=1.5))
+                        svc._invalidate_accounts_cache(drop_data=False)
+                        svc._trigger_accounts_refresh_async()
+                        release_first_ev.set()
+                        deadline_w = time.time() + 2.0
+                        while time.time() < deadline_w and len(sync_runs) < 2:
+                            time.sleep(0.03)
+                        self.assertGreaterEqual(len(sync_runs), 2, "进行中的列表刷新遇到新失效信号时必须自动补跑一轮，杜绝丢更新")
+
+                    # 验证 (3) & (4)：已停用备选（enabled=False）的本地/Magpie 账号在无前端聚焦时仍由 _run_auto_quota_tick 自动更新额度！
+                    stale_epoch = time.time() - 7200.0
+                    ui_config.update_ui_config_atomic(
+                        lambda c: (
+                            c["switch_policy"].__setitem__("quota_auto_refresh_minutes", 15),
+                            c.__setitem__("standalone_slots", [
+                                {
+                                    "user": "disabled_backup@gmail.com",
+                                    "cli_agent": "agy",
+                                    "has_keychain_slot": True,
+                                    "cached_windows": [{"name": "Gemini · 7 days", "remaining": 12.0}],
+                                    "updated_at": stale_epoch,
+                                }
+                            ]),
+                            c["account_meta"].__setitem__("disabled_backup@gmail.com", {"enabled": False}),
+                        )
+                    )
+                    auto_refreshed_targets: list[tuple[str, str]] = []
+
+                    def _mock_native_refresh(ag_in: str, u_in: str | None = None, **kw):
+                        auto_refreshed_targets.append((ag_in, str(u_in or "")))
+                        ui_config.update_ui_config_atomic(
+                            lambda c: [
+                                (
+                                    s.__setitem__("cached_windows", [{"name": "Gemini · 7 days", "remaining": 88.0}]),
+                                    s.__setitem__("updated_at", time.time()),
+                                )
+                                for s in c["standalone_slots"]
+                                if s.get("user") == u_in
+                            ]
+                        )
+                        return True, "ok"
+
+                    svc._cached_accounts_by_agent = {ag: [] for ag in ("agy", "codex", "claude", "copilot", "kimi", "deepseek")}
+                    svc._cached_accounts_at = time.time()
+                    svc._cached_instances = []
+                    svc._cached_procs_at = time.time()
+                    svc._next_auto_quota_check_at = 0.0
+                    svc._auto_quota_next_allowed_at = 0.0
+                    svc._last_manual_refresh_at = 0.0
+                    svc._last_ui_agent = "agy"
+
+                    with mock.patch.object(server, "_call_native_refresh_quota", side_effect=_mock_native_refresh):
+                        svc._run_auto_quota_tick()
+                        deadline_ar = time.time() + 2.5
+                        while time.time() < deadline_ar and (not auto_refreshed_targets or svc._auto_quota_running):
+                            time.sleep(0.03)
+                        self.assertEqual(auto_refreshed_targets, [("agy", "disabled_backup@gmail.com")], "停用备选（enabled=False）的账号仍需低优先级自动刷新面板额度")
+                        st_after_auto = svc.get_status(agent="agy")
+                        dis_acc = next(a for a in st_after_auto["accounts"] if a["user"] == "disabled_backup@gmail.com")
+                        self.assertEqual(dis_acc["windows"][0]["remaining"], 88.0)
+
+                        # 验证 (6)：start_staggered_refresh 混合池（Magpie + 本地槽位）刷完后两边最新额度立即可见
+                        svc._cached_accounts_by_agent["agy"] = [
+                            {
+                                "agent": "plugin:agy-cli",
+                                "user": "mp_active@gmail.com",
+                                "active": True,
+                                "on": True,
+                                "readAt": "2026-12-13T10:00:00+08:00",
+                                "windows": [{"name": "Gemini · 7 days", "remaining": 30.0}],
+                            }
+                        ]
+
+                        def _mp_ref_agy(ag_in: str, u_in: str | None = None):
+                            magpie_mod._record_fresh_cards(
+                                "agy",
+                                [{
+                                    "user": u_in or "mp_active@gmail.com",
+                                    "readAt": "2026-12-14T03:00:00+08:00",
+                                    "windows": [{"name": "Gemini · 7 days", "remaining": 77.0}],
+                                }],
+                                fallback_now_iso=True,
+                            )
+                            return True, "已刷新"
+
+                        with (
+                            mock.patch.object(magpie_mod.MagpieProvider, "refresh_quota", side_effect=_mp_ref_agy),
+                            mock.patch("random.uniform", return_value=0.01),
+                        ):
+                            svc._last_manual_refresh_at = 0.0
+                            c_st, r_st = svc.start_staggered_refresh({"agent": "agy"})
+                            self.assertEqual(c_st, 200)
+                            self.assertTrue(r_st.get("staggered"))
+                            deadline_st = time.time() + 3.0
+                            while time.time() < deadline_st and svc._manual_refresh_state.get("active"):
+                                time.sleep(0.03)
+                            st_final = svc.get_status(agent="agy")
+                            mp_acc_f = next(a for a in st_final["accounts"] if a["user"] == "mp_active@gmail.com")
+                            self.assertEqual(mp_acc_f["windows"][0]["remaining"], 77.0)
+                            self.assertEqual(mp_acc_f["quota_read_at"], "2026-12-14T03:00:00+08:00")
+            finally:
+                magpie_mod.reset_magpie_runtime_guards_for_tests()
+                with magpie_mod._FRESH_QUOTA_LOCK:
+                    magpie_mod._FRESH_QUOTA_CACHE.clear()
+                    magpie_mod._FRESH_QUOTA_LOADED_PATH = None
+                restore()
+
 
 if __name__ == "__main__":
     unittest.main()

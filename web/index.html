@@ -6027,7 +6027,7 @@
           <span class="brand-mark-tile about-hero-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
           <div class="about-hero-title-row">
             <span class="about-hero-title" id="aboutPageAppName">ShellKeep</span>
-            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.21</span></span>
+            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.22</span></span>
           </div>
           <div class="about-hero-sub">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
           <div class="about-hero-actions">
@@ -7535,7 +7535,9 @@
         : (acc && acc.active
             ? "直接读取当前本地账号的实时订阅配额"
             : "独立读取该备用账号的实时配额（自动安全续期，不影响当前使用中的账号）");
-      const title = disabledReason || (isMagpie ? "立即重新读取这个账号的实时额度（约 10 秒）" : nativeTip);
+      const readAtStr = acc && acc.quota_read_at ? `${formatClockFromIso(acc.quota_read_at)}（${formatAgoFromIso(acc.quota_read_at)}）` : "";
+      const freshSuffix = readAtStr ? ` · 上次更新：${readAtStr}` : "";
+      const title = (disabledReason || (isMagpie ? "立即重新读取这个账号的实时额度（约 10 秒）" : nativeTip)) + freshSuffix;
       return `<button type="button" class="pill-btn neutral xs ${busy ? "quota-refreshing" : ""}" data-refresh-quota="${escapeHtml(acc.user)}" ${disabled ? "disabled" : ""} title="${escapeHtml(title)}">${icon("refresh", "xs")}${withText ? `<span>${busy ? "刷新中" : "刷新"}</span>` : ""}</button>`;
     }
     function windowDurationRank(win) {
@@ -7571,6 +7573,14 @@
       const readErr = String((acc && (acc.read_error || acc.readError)) || "").trim();
       if (readErr) return `<span class="badge badge-danger" style="${sz}" title="读取额度失败：${escapeHtml(readErr)}">读取异常</span>`;
       if (f.stale) return `<span class="badge badge-amber" style="${sz}" title="额度数据更新于 ${escapeHtml(formatClockFromIso(f.readAt))}">额度 ${escapeHtml(formatAgoFromIso(f.readAt))}</span>`;
+      if (f.readAt) {
+        const clk = formatClockFromIso(f.readAt);
+        const ago = formatAgoFromIso(f.readAt);
+        const shortClk = clk.replace(/^今天\s*/, "");
+        if (shortClk) {
+          return `<span class="badge badge-neutral" style="${sz} opacity:0.78;" title="额度实时更新于 ${escapeHtml(clk)}（${escapeHtml(ago)}）">${escapeHtml(compact ? shortClk : `${shortClk} 更新`)}</span>`;
+        }
+      }
       return "";
     }
     function quotaFreshnessNoteHtml(acc) {
@@ -10460,13 +10470,21 @@
           updateRefreshAllBtnUI();
           showToast(res.message || `开始错峰刷新 ${res.total || ""} 个账号…`);
           if (staggeredRefreshPollTimer) clearInterval(staggeredRefreshPollTimer);
+          let staggerPollBusy = false;
           staggeredRefreshPollTimer = setInterval(async () => {
-            await fetchStatus(false, true);
-            if (!state.manualRefreshProgress || !state.manualRefreshProgress.active) {
-              clearInterval(staggeredRefreshPollTimer);
-              staggeredRefreshPollTimer = null;
+            if (staggerPollBusy) return;
+            staggerPollBusy = true;
+            try {
+              await fetchStatus(false, true);
+              if (!state.manualRefreshProgress || !state.manualRefreshProgress.active) {
+                clearInterval(staggeredRefreshPollTimer);
+                staggeredRefreshPollTimer = null;
+                await fetchStatus(false, true);
+              }
+            } finally {
+              staggerPollBusy = false;
             }
-          }, 2500);
+          }, 2200);
         } else {
           if (res && res.cooldown_left) startRefreshCooldown(res.cooldown_left);
           await fetchStatus(false, true);
@@ -12836,24 +12854,36 @@
       termListEl.addEventListener("scroll", () => closeAllGlassSelects(), { passive: true });
     }
 
-    // 启动首次加载 + 前台按需轮询（窗口失焦/后台/最小化或弹窗打开时彻底零轮询、零动画重绘）
+    // 启动首次加载 + 自适应低耗轮询：
+    // - 聚焦前台：10s 轮询（ETag 304 零重绘）；
+    // - 窗口在屏幕可见但未聚焦（如用户在旁侧终端敲代码同时查看面板）：暂停 CSS 动画（app-unfocused 零 GPU 消耗），保留 30s 轻量 ETag 同步最新后台刷新额度；
+    // - 窗口最小化/隐藏或打开模态弹窗时：彻底停止轮询。
     let __skMainWinActive = !document.hidden && (typeof document.hasFocus === "function" ? document.hasFocus() : true);
     let __skMainPollTimer = null;
-    function __skCanPollMain() {
-      return __skMainWinActive && !document.hidden && !document.querySelector(".modal-backdrop.open");
+    let __skMainPollIntervalMs = 0;
+    function __skDesiredPollMs() {
+      if (document.hidden || document.querySelector(".modal-backdrop.open")) return 0;
+      return __skMainWinActive ? 10000 : 30000;
     }
     function __skSyncMainSchedule(triggerImmediate) {
       document.body.classList.toggle("app-unfocused", !__skMainWinActive || document.hidden);
-      if (__skCanPollMain()) {
-        if (!__skMainPollTimer) {
-          __skMainPollTimer = setInterval(() => {
-            if (__skCanPollMain()) fetchStatus(false);
-          }, 10000);
+      const wantMs = __skDesiredPollMs();
+      if (wantMs > 0) {
+        if (__skMainPollTimer && __skMainPollIntervalMs !== wantMs) {
+          clearInterval(__skMainPollTimer);
+          __skMainPollTimer = null;
         }
-        if (triggerImmediate) fetchStatus(false);
+        if (!__skMainPollTimer) {
+          __skMainPollIntervalMs = wantMs;
+          __skMainPollTimer = setInterval(() => {
+            if (__skDesiredPollMs() > 0) fetchStatus(false);
+          }, wantMs);
+        }
+        if (triggerImmediate) fetchStatus(false, true);
       } else if (__skMainPollTimer) {
         clearInterval(__skMainPollTimer);
         __skMainPollTimer = null;
+        __skMainPollIntervalMs = 0;
       }
     }
     window.__skSetWindowActive = function(active) {
