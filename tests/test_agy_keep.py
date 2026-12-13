@@ -1828,7 +1828,11 @@ if args == ["usage"]:
 data = json.loads(tok_file.read_text(encoding="utf-8")) if tok_file.exists() else {}
 em_banner = data.get("email") or ""
 tier_banner = "Google AI Ultra" if "u1@" in em_banner else "Google AI Pro"
+sys.stdout.write("Do you trust the contents of this project?\\n> Yes, I trust this folder\\n")
+sys.stdout.flush()
+_ = sys.stdin.read(1)
 sys.stdout.write(f"Antigravity CLI ({tier_banner})\\n")
+sys.stdout.flush()
 sys.exit(0)
 """,
                 encoding="utf-8",
@@ -1920,11 +1924,24 @@ sys.exit(0)
                 self.assertEqual(accs[0]["windows"][0]["remaining"], 92.0)
                 self.assertEqual(accs[1]["windows"][0]["remaining"], 64.0)
 
-                # 3. 不切换账号，直接刷新处于「非激活」状态的备用槽位 u2@gmail.com 额度（隔离 HOME 查额）
+                # 3. 不切换账号，直接刷新处于「非激活」状态的备用槽位 u2@gmail.com 额度（隔离 HOME 查额 + 自动补齐缺失套餐）
+                ui_config.update_ui_config_atomic(
+                    lambda c: [
+                        s.__setitem__("detected_tier", "")
+                        for s in (c.get("standalone_slots") or [])
+                        if s.get("user") == "u2@gmail.com"
+                    ]
+                )
                 svc._cached_accounts_by_agent = {"agy": accs}
                 code_ref, res_ref = svc.refresh_account_quota({"agent": "agy", "user": "u2@gmail.com"})
                 self.assertEqual(code_ref, 200, res_ref)
                 self.assertEqual(fake_oauth_file.read_text(encoding="utf-8"), u1_live_before, "刷新非活跃槽位不得改动当前活跃凭据")
+                u2_after_ref = next(
+                    s for s in (ui_config.load_ui_config().get("standalone_slots") or []) if s.get("user") == "u2@gmail.com"
+                )
+                self.assertEqual(u2_after_ref.get("detected_tier"), "Google AI Pro", "非活跃本地槽位刷新应隔离自动补齐其自身套餐（不串读 u1 Ultra）")
+                idx_html_check = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+                self.assertNotIn("本地独立槽位仅在切入激活后自动读取实时额度", idx_html_check)
 
                 # 4. 模拟系统残留 agy 1.5.30 Unified 登录标记（antigravity-unified + antigravity-unified-session），
                 #    验证 _read_live_credential 兼容读取，且本地切号到 u2@gmail.com 后彻底清理 Unified 抢占标记！

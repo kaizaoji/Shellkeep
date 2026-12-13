@@ -474,6 +474,7 @@
 
   let lastStatusEtag = '';
   let lastRenderSig = '';
+  let refreshingUsers = new Set();
 
   async function api(path, method = 'GET', body = null, timeoutMs = 15000, useEtag = false) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -568,7 +569,7 @@
       return;
     }
     const sigSlice = activeTab === 'accounts'
-      ? JSON.stringify([(d.agents && d.agents[activeAgent]) || null, d.busy, showEmails, Array.from(expandedAccs), Array.from(collapsedAccs), (d.unmanaged || []).length, (d.instances || []).length])
+      ? JSON.stringify([(d.agents && d.agents[activeAgent]) || null, d.busy, showEmails, Array.from(expandedAccs), Array.from(collapsedAccs), Array.from(refreshingUsers), (d.unmanaged || []).length, (d.instances || []).length])
       : (activeTab === 'terminals'
           ? JSON.stringify([d.instances, d.unmanaged, d.busy])
           : JSON.stringify([d.busy, (d.instances || []).length]));
@@ -667,6 +668,12 @@
                 : '<span class="acc-sub">需重登</span>');
           const foldBtn = `<button type="button" class="fold-btn" data-toggle-acc="${esc(accKey)}" title="${isExpanded ? '收起额度明细' : '展开额度明细'}"><svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="transform:rotate(${isExpanded ? '180deg' : '0deg'});transition:transform .15s;"><polyline points="6 9 12 15 18 9"/></svg></button>`;
           const ag = acc.cli_agent || activeAgent || 'agy';
+          const isNative = acc.source === 'native' || String(acc.agent || '').endsWith('-native');
+          const canRefreshOne = (!isNative && d.provider && d.provider.name === 'magpie') || (ag === 'agy' && (isAct || acc.has_keychain_slot !== false));
+          const refBusy = refreshingUsers.has(accKey);
+          const refBtn = canRefreshOne
+            ? `<button type="button" class="fold-btn" data-refresh-one="${esc(acc.user)}" ${refBusy || d.busy ? 'disabled' : ''} title="${isNative && !isAct ? '在隔离环境中刷新该本地账号额度（不影响当前运行账号）' : '立即刷新该账号额度'}"><svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="${refBusy ? 'opacity:0.45;' : ''}"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>`
+            : '';
           let rawTier = String(acc.tier || '').trim();
           if (ag !== 'agy' && rawTier.toLowerCase().startsWith('google ai')) rawTier = '';
           if (!rawTier) rawTier = String(acc.plan || '').trim();
@@ -675,7 +682,6 @@
             : (lowT === 'pro' ? (ag === 'claude' ? 'Claude Pro' : (ag === 'codex' ? 'ChatGPT Pro' : 'Google AI Pro'))
             : (lowT === 'max' || (lowT === 'ultra' && ag === 'claude') ? 'Claude Max'
             : (lowT === 'ultra' ? 'Google AI Ultra' : rawTier)));
-          const isNative = acc.source === 'native' || String(acc.agent || '').endsWith('-native');
           return `<article class="acc-card ${isAct ? 'active' : ''}">
             <div class="acc-head">
               <div style="min-width:0; flex:1;">
@@ -686,7 +692,7 @@
                   ${acc.alias ? `<span class="acc-sub">${esc(fmtEmail(acc.user))}</span>` : ''}
                 </div>
               </div>
-              <div class="acc-head-actions">${btn}${foldBtn}</div>
+              <div class="acc-head-actions">${refBtn}${btn}${foldBtn}</div>
             </div>
             ${isExpanded ? `${freshNoteHtml(acc)}${groupsHtml || '<div class="acc-sub" style="margin-top:6px;">无额度窗口数据</div>'}` : collapseSummaryHtml}
           </article>`;
@@ -916,7 +922,26 @@
     render();
   });
 
-  document.getElementById('mainBody').addEventListener('click', e => {
+  document.getElementById('mainBody').addEventListener('click', async e => {
+    const refOne = e.target.closest('[data-refresh-one]');
+    if (refOne) {
+      const user = refOne.dataset.refreshOne;
+      const key = `${activeAgent}:${user}`;
+      if (!user || refreshingUsers.has(key)) return;
+      refreshingUsers.add(key);
+      render(true);
+      try {
+        const res = await api('/api/accounts/refresh-quota', 'POST', { user, agent: activeAgent }, 25000);
+        showToast(res.message || `已刷新 ${fmtEmail(user)} 额度`);
+        await load(false);
+      } catch (err) {
+        showToast(err.message || '刷新额度失败');
+      } finally {
+        refreshingUsers.delete(key);
+        render(true);
+      }
+      return;
+    }
     const sw = e.target.closest('[data-switch]');
     if (sw) { runPost('/api/switch', { target: sw.dataset.switch, agent: activeAgent }); return; }
     const tog = e.target.closest('[data-toggle-acc]');

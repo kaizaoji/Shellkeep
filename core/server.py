@@ -4364,22 +4364,8 @@ class AgyKeepStateService:
                     "error": f"本地独立槽位 {user} 当前未激活，无法直接读取其额度；切入该账号后将自动更新。",
                 }
             try:
-                from .providers.native import detect_current_account_tier
                 np = NativeProvider()
-                ok, msg = np.refresh_quota(ag, user)
-                # 仅当该槽位正是当前本机激活账号时才探测当前全局套餐，防止把活跃号套餐误标给非活跃槽位
-                if ok and not is_default_native and ag == "agy" and is_active_sa:
-                    detected_tier = detect_current_account_tier()
-                    if detected_tier:
-                        def _sync_slot_tier(c: dict[str, Any]) -> None:
-                            for s in c.get("standalone_slots") or []:
-                                if (
-                                    normalize_agent_id(s.get("cli_agent") or "agy") == ag
-                                    and str(s.get("user") or "").strip().lower() == user_low
-                                ):
-                                    s["detected_tier"] = detected_tier
-                        ui_config.update_ui_config_atomic(_sync_slot_tier)
-                        msg = f"已刷新本地独立账号 {user} 的实时额度（套餐：{detected_tier}）"
+                ok, msg = np.refresh_quota(ag, user, detect_tier=(ag == "agy" and not is_default_native))
             except Exception as exc:
                 ok, msg = False, f"读取本地账号实时额度失败：{exc}"
         else:
@@ -4401,10 +4387,11 @@ class AgyKeepStateService:
                     self._auto_quota_user_last_at[key] = time.time()
             self._add_log("account", "ok", f"刷新 {ag.upper()} 账号额度", f"已更新 {user} 的实时额度", duration_ms=ms)
         self._invalidate_accounts_cache(drop_data=False)
+        fresh_cfg = ui_config.load_ui_config()
         try:
-            self._refresh_accounts_sync(cfg, passive=False, only_agent=ag)
+            self._refresh_accounts_sync(fresh_cfg, passive=False, only_agent=ag)
         except TypeError:
-            self._refresh_accounts_sync(cfg)
+            self._refresh_accounts_sync(fresh_cfg)
         return (200 if ok else 502), ({"ok": True, "message": msg} if ok else {"ok": False, "error": msg})
 
     def delete_standalone_account(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:

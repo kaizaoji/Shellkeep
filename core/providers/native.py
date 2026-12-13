@@ -378,7 +378,9 @@ def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None
         master_fd, slave_fd = pty.openpty()
     except Exception:
         return ""
+    probe_ws = Path(tempfile.mkdtemp(prefix="shellkeep-tier-ws-"))
     try:
+        os.chmod(probe_ws, 0o700)
         fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
         if home_dir is not None:
             env = _isolated_agy_env(home_dir)
@@ -394,13 +396,14 @@ def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None
             stdout=slave_fd,
             stderr=slave_fd,
             env=env,
-            cwd=str(home_dir) if home_dir is not None else tempfile.gettempdir(),
+            cwd=str(probe_ws),
             start_new_session=True,
             close_fds=True,
         )
     except Exception:
         os.close(slave_fd)
         os.close(master_fd)
+        shutil.rmtree(probe_ws, ignore_errors=True)
         return ""
     os.close(slave_fd)
     with _ACTIVE_NATIVE_LOCK:
@@ -408,6 +411,7 @@ def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None
 
     buf = b""
     detected = ""
+    sent_trust_enter = False
     t0 = time.monotonic()
     try:
         while time.monotonic() - t0 < timeout_sec:
@@ -425,14 +429,22 @@ def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None
             buf = (buf + chunk)[-32768:]
             clean = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", " ", buf.decode("utf-8", errors="ignore"))
             clean = re.sub(r"\x1b\][^\x07]*\x07", "", clean)
-            m = re.search(r"\(\s*(Google\s+AI\s+(?:Ultra|Pro|Free))\s*\)", clean, re.IGNORECASE)
+            if not sent_trust_enter and "trust this folder" in clean.lower():
+                sent_trust_enter = True
+                try:
+                    os.write(master_fd, b"\r")
+                except OSError:
+                    pass
+            m = re.search(r"\(\s*(Google\s+AI\s+(?:Ultra(?:\s*\(\d+x\))?|Pro|Free))\s*\)", clean, re.IGNORECASE)
             if m:
-                raw_tier = re.sub(r"\s+", " ", m.group(1)).strip().lower()
-                if "ultra" in raw_tier:
-                    detected = "Google AI Ultra"
-                elif "pro" in raw_tier:
+                raw_tier = re.sub(r"\s+", " ", m.group(1)).strip()
+                low_t = raw_tier.lower()
+                if "ultra" in low_t:
+                    mult_m = re.search(r"\(\d+x\)", raw_tier, re.IGNORECASE)
+                    detected = f"Google AI Ultra ({mult_m.group(0)[1:-1].lower()})" if mult_m else "Google AI Ultra"
+                elif "pro" in low_t:
                     detected = "Google AI Pro"
-                elif "free" in raw_tier:
+                elif "free" in low_t:
                     detected = "Google AI Free"
                 break
     finally:
@@ -443,6 +455,7 @@ def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None
             os.close(master_fd)
         except OSError:
             pass
+        shutil.rmtree(probe_ws, ignore_errors=True)
     return detected
 
 
@@ -845,14 +858,19 @@ class NativeProvider(AccountProvider):
                         except Exception:
                             pass
 
-    def _query_slot_usage_isolated(self, slot_user: str) -> tuple[list[dict[str, Any]], str]:
-        """在 0700 临时隔离 HOME 中执行官方 `agy usage` 查询指定本地槽位额度，无需切号且零触碰本机活跃 Keychain。"""
+    def _query_slot_usage_isolated(
+        self,
+        slot_user: str,
+        *,
+        detect_tier: bool = False,
+    ) -> tuple[list[dict[str, Any]], str, str]:
+        """在 0700 临时隔离 HOME 中执行官方 `agy usage` 查询指定本地槽位额度（可选同步补测缺失套餐），无需切号且零触碰本机活跃 Keychain。"""
         ok_kc, secret_val = _read_keychain_secret(_slot_keychain_service(slot_user, "agy"), slot_user)
         if not ok_kc or not secret_val:
-            return [], f"槽位 {slot_user} 未保存 Keychain 凭据，请重新登录添加。"
+            return [], f"槽位 {slot_user} 未保存 Keychain 凭据，请重新登录添加。", ""
         oauth_json, is_unified = _extract_agy_bundle_oauth_json(secret_val)
         if not oauth_json:
-            return [], f"槽位 {slot_user} 凭据格式不支持后台独立查额，切入该账号后可自动刷新。"
+            return [], f"槽位 {slot_user} 凭据格式不支持后台独立查额，切入该账号后可自动刷新。", ""
 
         tmp_home = Path(tempfile.mkdtemp(prefix="shellkeep-agy-usage-"))
         try:
@@ -863,22 +881,31 @@ class NativeProvider(AccountProvider):
             tok_path = cli_dir / tok_name
             w_ok, w_err = _atomic_write_secret_file(tok_path, oauth_json)
             if not w_ok:
-                return [], f"准备隔离查额凭据失败：{w_err}"
+                return [], f"准备隔离查额凭据失败：{w_err}", ""
             if is_unified:
                 uf_ok, uf_err = _atomic_write_secret_file(tmp_home / ".gemini" / "antigravity-unified-session", "")
                 if not uf_ok:
-                    return [], f"准备 Unified 查额标记失败：{uf_err}"
+                    return [], f"准备 Unified 查额标记失败：{uf_err}", ""
             windows, raw = self._query_current_usage(allow_recent=False, home_dir=tmp_home)
+            detected_tier = ""
+            if windows and detect_tier:
+                detected_tier = detect_current_account_tier(timeout_sec=7.0, home_dir=tmp_home)
             # 若官方 agy usage 自动续期了 access_token，同步回写至该槽位 Keychain
             if windows and tok_path.is_file():
                 ok_new, refreshed_bundle = _read_isolated_agy_credential(tmp_home)
                 if ok_new and refreshed_bundle and refreshed_bundle != secret_val:
                     _write_keychain_secret(_slot_keychain_service(slot_user, "agy"), slot_user, refreshed_bundle)
-            return windows, raw
+            return windows, raw, detected_tier
         finally:
             shutil.rmtree(tmp_home, ignore_errors=True)
 
-    def refresh_quota(self, agent: str = "agy", user: str | None = None) -> tuple[bool, str]:
+    def refresh_quota(
+        self,
+        agent: str = "agy",
+        user: str | None = None,
+        *,
+        detect_tier: bool = False,
+    ) -> tuple[bool, str]:
         """独立模式单账号/当前池刷新：支持通过官方 `agy usage` 刷新当前激活账号或任意已保存的本地 AGY 槽位（隔离 HOME 零干扰）。"""
         ag = normalize_agent_id(agent)
         if ag != "agy":
@@ -915,10 +942,21 @@ class NativeProvider(AccountProvider):
                 if live_em and live_em.lower() != target_user.lower():
                     use_isolated = True
 
+        need_tier = bool(
+            target_slot
+            and (detect_tier or not str(target_slot.get("detected_tier") or "").strip())
+        )
+        new_tier = ""
         if use_isolated and target_user:
-            windows, raw = self._query_slot_usage_isolated(target_user)
+            res_iso = self._query_slot_usage_isolated(target_user, detect_tier=need_tier)
+            if len(res_iso) == 3:
+                windows, raw, new_tier = res_iso
+            else:
+                windows, raw = res_iso[0], res_iso[1]
         else:
             windows, raw = self._query_current_usage(allow_recent=False)
+            if windows and need_tier:
+                new_tier = detect_current_account_tier(timeout_sec=7.0, home_dir=None)
         if not windows:
             return False, raw or "未能从 agy usage 读取到额度"
         if slots and target_user:
@@ -933,8 +971,12 @@ class NativeProvider(AccountProvider):
                     ):
                         s["cached_windows"] = windows
                         s["updated_at"] = now_ts
+                        if new_tier:
+                            s["detected_tier"] = new_tier
 
             ui_config.update_ui_config_atomic(_patch_windows)
+        if new_tier:
+            return True, f"已刷新本地账号 {target_user} 的实时额度（套餐：{new_tier}）"
         return True, "已通过官方 agy usage 更新额度"
 
     @staticmethod

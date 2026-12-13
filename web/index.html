@@ -6027,7 +6027,7 @@
           <span class="brand-mark-tile about-hero-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
           <div class="about-hero-title-row">
             <span class="about-hero-title" id="aboutPageAppName">ShellKeep</span>
-            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.19</span></span>
+            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.20</span></span>
           </div>
           <div class="about-hero-sub">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
           <div class="about-hero-actions">
@@ -7509,7 +7509,9 @@
       const stale = !expired && readAt && !Number.isNaN(t) && (Date.now() - t) > QUOTA_STALE_MS;
       return { expired, stale: Boolean(stale), readAt };
     }
-    // 单个账号「刷新额度」按钮：Magpie 模式全部可刷；独立模式仅当前激活的 Antigravity 账号可调用官方 agy usage 刷新
+    // 单个账号「刷新额度」按钮：
+    // - Magpie 账号：全部可独立刷新；
+    // - 本地 AGY 独立槽位：激活与非激活槽位均可在 0700 隔离 HOME 内调用官方 agy usage 独立刷新（零干扰当前运行账号）。
     function quotaRefreshKey(acc) {
       const ag = (acc && acc.cli_agent) || state.activeAgent || "agy";
       return `${ag}:${acc && acc.user ? acc.user : ""}`;
@@ -7517,17 +7519,20 @@
     function quotaRefreshBtnHtml(acc, withText = true) {
       const isMagpie = state.provider.name === "magpie" && (!acc || acc.source !== "native");
       const ag = (acc && acc.cli_agent) || state.activeAgent || "agy";
-      const canNativeRefresh = !isMagpie && ag === "agy" && Boolean(acc && acc.active);
+      const hasSlotCred = !acc || acc.has_keychain_slot !== false;
+      const canNativeRefresh = !isMagpie && ag === "agy" && (Boolean(acc && acc.active) || hasSlotCred);
       const disabledReason = (!isMagpie && !canNativeRefresh)
         ? (ag !== "agy"
-            ? "本地独立槽位暂仅支持刷新当前激活的 Antigravity 账号"
-            : "本地独立槽位仅在切入激活后自动读取实时额度（不支持后台读取）")
+            ? "该平台本地独立槽位暂不支持后台独立查额，切入该账号后自动更新"
+            : "该本地槽位未保存 Keychain 凭据，请重新登录后刷新")
         : "";
       const busy = Boolean(state.refreshingQuota && state.refreshingQuota[quotaRefreshKey(acc)]);
       const disabled = busy || Boolean(disabledReason);
       const title = disabledReason || (isMagpie
-        ? "让 Magpie 立即重新读取这个账号的额度（约 10 秒）"
-        : "调用官方 agy usage 重新读取当前账号的额度");
+        ? "立即重新读取这个账号的实时额度（约 10 秒）"
+        : (acc && acc.active
+            ? "调用官方 agy usage 重新读取当前账号的实时额度"
+            : "在隔离环境中调用官方 agy usage 刷新该本地账号实时额度（不影响当前激活账号）"));
       return `<button type="button" class="pill-btn neutral xs ${busy ? "quota-refreshing" : ""}" data-refresh-quota="${escapeHtml(acc.user)}" ${disabled ? "disabled" : ""} title="${escapeHtml(title)}">${icon("refresh", "xs")}${withText ? `<span>${busy ? "刷新中" : "刷新"}</span>` : ""}</button>`;
     }
     function windowDurationRank(win) {

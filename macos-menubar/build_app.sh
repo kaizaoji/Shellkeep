@@ -52,9 +52,9 @@ cat > "${PLIST_PATH}" <<'EOF'
   <key>CFBundleIdentifier</key>
   <string>dev.shellkeep.menubar</string>
   <key>CFBundleVersion</key>
-  <string>0.2.19</string>
+  <string>0.2.20</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.19</string>
+  <string>0.2.20</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleExecutable</key>
@@ -116,7 +116,7 @@ for arg in "$@"; do
       echo "已安装至：${HOME}/Applications/ShellKeep.app"
     fi
   elif [[ "${arg}" == "--dmg" ]]; then
-    VERSION="0.2.19"
+    VERSION="0.2.20"
     DIST_DIR="${PROJECT_ROOT}/dist"
     DMG_PATH="${DIST_DIR}/ShellKeep-v${VERSION}-macOS.dmg"
     mkdir -p "${DIST_DIR}"
