@@ -27,13 +27,24 @@ if str(PROJECT_ROOT) not in sys.path:
 from core import __version__, engine
 
 
+def _fmt_pct_cli(val: float) -> str:
+    v = max(0.0, min(100.0, float(val)))
+    if v <= 0.0:
+        return "0"
+    if v >= 100.0:
+        return "100"
+    if abs(v - round(v)) < 1e-5:
+        return str(int(round(v)))
+    return f"{min(99.99, max(0.01, round(v, 2))):.2f}"
+
+
 def summarize_windows(account: dict[str, Any]) -> str:
     parts: list[str] = []
     for win in account.get("windows") or []:
         name = str(win.get("name") or win.get("pool") or "")
         rem = win.get("remaining")
         if isinstance(rem, (int, float)):
-            parts.append(f"{name}: 剩余 {rem:.0f}%")
+            parts.append(f"{name}: 剩余 {_fmt_pct_cli(float(rem))}%")
     return " | ".join(parts) if parts else "无额度信息"
 
 

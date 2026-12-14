@@ -9,11 +9,23 @@ struct WebAccessConfig {
     let token: String
 }
 
+private func formatQuotaPct(_ val: Double) -> String {
+    if !val.isFinite { return "0" }
+    let v = max(0.0, min(100.0, val))
+    if v <= 0.0 { return "0" }
+    if v >= 100.0 { return "100" }
+    if abs(v - v.rounded()) < 1e-5 {
+        return String(Int(v.rounded()))
+    }
+    let clamped = min(99.99, max(0.01, v))
+    return String(format: "%.2f", clamped)
+}
+
 struct StatusSummary {
     let connected: Bool
     let managed: Int
     let unmanaged: Int
-    let bottleneckPct: Int?
+    let bottleneckPct: Double?
     let activeAccountLabel: String
     let multiAgentTooltip: String
     /// 其他 CLI（非当前工具）的未纳管进程数：只放进悬停提示，不进菜单栏数字，口径与控制台顶部一致
@@ -277,7 +289,7 @@ final class AgyKeepBridge {
             let managed = (json["managed"] as? Int) ?? 0
             let unmanaged = (json["unmanaged"] as? Int) ?? 0
             let otherUnmanaged = (json["other_unmanaged"] as? Int) ?? 0
-            let bottleneckPct = json["bottleneck_pct"] as? Int
+            let bottleneckPct = (json["bottleneck_pct"] as? NSNumber)?.doubleValue
             let activeLabel = (json["active_account_label"] as? String) ?? ""
             let rawTip = ((json["multi_agent_tooltip"] as? String) ?? "")
                 .trimmingCharacters(in: CharacterSet(charactersIn: " ·"))
@@ -339,8 +351,8 @@ final class AgyKeepBridge {
                     if let info = agents[key] {
                         let cnt = (info["accounts"] as? [[String: Any]])?.count ?? 0
                         if cnt > 0 {
-                            if let rem = info["min_remaining"] as? Int {
-                                agParts.append("\(lbl) \(rem)%")
+                            if let rem = (info["min_remaining"] as? NSNumber)?.doubleValue {
+                                agParts.append("\(lbl) \(formatQuotaPct(rem))%")
                             } else {
                                 agParts.append("\(lbl) \(cnt)号")
                             }
@@ -350,30 +362,24 @@ final class AgyKeepBridge {
             }
 
             // 仅读取真正 active 账号的瓶颈（最低）剩余配额，不把耗尽窗口平均掩盖掉
-            var bottleneckPct: Int? = nil
+            var bottleneckPct: Double? = nil
             var activeLabel = ""
             if let accounts = json["accounts"] as? [[String: Any]],
                let acc = accounts.first(where: { ($0["active"] as? Bool) == true }) {
                 activeLabel = (acc["alias"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                     ?? (acc["user"] as? String) ?? ""
                 if let windows = acc["windows"] as? [[String: Any]] {
-                    let vals = windows.compactMap { w -> Double? in
-                        if let d = w["remaining"] as? Double { return d }
-                        if let i = w["remaining"] as? Int { return Double(i) }
-                        return nil
-                    }
+                    let vals = windows.compactMap { ($0["remaining"] as? NSNumber)?.doubleValue }
                     if let minVal = vals.min() {
-                        bottleneckPct = Int(minVal.rounded())
+                        bottleneckPct = minVal
                     }
                 }
             }
             // 若 AGY 无激活账号/额度，自动回退到 Codex / Claude 的最低剩余配额，确保三端用户均可见实时 %
             if bottleneckPct == nil, let agents = json["agents"] as? [String: [String: Any]] {
-                let rems = ["agy", "codex", "claude"].compactMap { key -> Int? in
+                let rems = ["agy", "codex", "claude"].compactMap { key -> Double? in
                     guard let info = agents[key] else { return nil }
-                    if let i = info["min_remaining"] as? Int { return i }
-                    if let d = info["min_remaining"] as? Double { return Int(d.rounded()) }
-                    return nil
+                    return (info["min_remaining"] as? NSNumber)?.doubleValue
                 }
                 if let fallbackMin = rems.min() {
                     bottleneckPct = fallbackMin
@@ -607,7 +613,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
     private func setupWebView() {
         let config = WKWebViewConfiguration()
         config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeepDesktop")
-        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.22"
+        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.23"
         let container = NSView(frame: window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1120, height: 780))
         container.autoresizingMask = [.width, .height]
 
@@ -984,11 +990,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             labelText = "SK"
             tipText = "ShellKeep · 正在连接本地服务"
         } else if summary.unmanaged > 0 {
-            let pctStr = summary.bottleneckPct.map { " · 最低\($0)%" } ?? ""
+            let pctStr = summary.bottleneckPct.map { " · 最低\(formatQuotaPct($0))%" } ?? ""
             labelText = "\(summary.managed)·\(summary.unmanaged)!\(pctStr)"
             tipText = "ShellKeep · \(summary.managed) 受管 · 当前 \(summary.unmanaged) 未纳管\(multiTip)"
         } else if let pct = summary.bottleneckPct {
-            labelText = "\(summary.managed) · \(pct)%"
+            labelText = "\(summary.managed) · \(formatQuotaPct(pct))%"
             tipText = "ShellKeep · \(summary.managed) 受管\(multiTip)"
         } else {
             labelText = "\(summary.managed)"

@@ -350,6 +350,29 @@ def _account_min_remaining(account: dict[str, Any]) -> float | None:
     return _account_effective_remaining(account, "combined")
 
 
+def _format_quota_pct_num(val: float) -> int | float:
+    """与官方 CLI/TUI 一致的配额百分比数值格式化：
+    - 精确整数（如 0 / 100 / Codex 31 / Claude 92）返回 int；
+    - 非零小数（如 AGY 0.12% / 91.27%）保留 2 位小数且严格限制在 [0.01, 99.99]，绝不把 0.12% 四舍五入成 0%。
+    """
+    v = max(0.0, min(100.0, float(val)))
+    if v <= 0.0:
+        return 0
+    if v >= 100.0:
+        return 100
+    if abs(v - round(v)) < 1e-5:
+        return int(round(v))
+    return min(99.99, max(0.01, round(v, 2)))
+
+
+def _format_quota_pct_str(val: float) -> str:
+    """与官方 CLI/TUI（AGY `%.2f%%`、Codex/Claude 整数 `%`）一致的百分比文本（不含 `%` 号）。"""
+    num = _format_quota_pct_num(val)
+    if isinstance(num, int):
+        return str(num)
+    return f"{num:.2f}"
+
+
 def _account_score(account: dict[str, Any], dimension: str) -> float:
     windows = account.get("windows") or []
     if not windows:
@@ -786,7 +809,7 @@ class AgyKeepStateService:
                 if cand_gemini is not None and cand_gemini < 1.0:
                     continue
             m = _get_account_meta(meta, user, ag)
-            if m.get("enabled") is False:
+            if m.get("enabled") is False or acc.get("enabled") is False:
                 continue
             bottleneck_rem = _account_bottleneck_remaining(acc, dimension)
             has_quota_data = bottleneck_rem is not None
@@ -1090,7 +1113,7 @@ class AgyKeepStateService:
             reason = (
                 "当前账号登录已过期"
                 if active_acc.get("sign_in_expired")
-                else f"当前账号余量 {int(round(active_rem or 0))}% ≤ 阈值 {threshold}%"
+                else f"当前账号余量 {_format_quota_pct_str(active_rem or 0)}% ≤ 阈值 {threshold}%"
             )
             self._add_log(
                 "switch",
@@ -1142,7 +1165,7 @@ class AgyKeepStateService:
                             or target_fresh.get("sign_in_expired")
                             or (t_check is not None and t_check <= float(thr))
                         ):
-                            real_pct = int(round(t_check or 0)) if t_check is not None else 0
+                            real_pct = _format_quota_pct_str(t_check or 0) if t_check is not None else "0"
                             self._add_log(
                                 "switch",
                                 "warn",
@@ -1371,6 +1394,7 @@ class AgyKeepStateService:
 
     def _enrich_accounts(self, raw_list: list[dict[str, Any]], cfg: dict[str, Any], ag: str) -> list[dict[str, Any]]:
         meta = cfg.get("account_meta") or {}
+        dimension = str((cfg.get("switch_policy") or {}).get("dimension") or "combined")
         norm_ag = normalize_agent_id(ag)
         enriched: list[dict[str, Any]] = []
         for acc in raw_list or []:
@@ -1391,7 +1415,13 @@ class AgyKeepStateService:
             item["tier_override"] = raw_tier
             item["tier"] = raw_tier or live_plan
             item["tier_auto"] = bool(live_plan) and not bool(raw_tier)
-            item["enabled"] = m.get("enabled", True) is not False
+            raw_enabled = m.get("enabled", True) is not False
+            eff_rem = _account_effective_remaining(acc, dimension)
+            is_quota_zero = eff_rem is not None and eff_rem <= 0.0
+            # 当账号可用额度归零（0%）时，自动移出多账号备选池；不篡改用户原始手动偏好，待配额重置恢复 > 0% 后自动重新加入备选
+            item["manual_enabled"] = raw_enabled
+            item["auto_excluded_zero"] = bool(raw_enabled and is_quota_zero)
+            item["enabled"] = bool(raw_enabled and not is_quota_zero)
             item["priority"] = bool(m.get("priority", False))
             # 登录过期或读取错误统一透出给页面，避免把几小时前的旧额度或读取失败静默吞掉
             item["sign_in_expired"] = bool(acc.get("lapsed"))
@@ -1518,7 +1548,7 @@ class AgyKeepStateService:
                     if isinstance(w.get("remaining"), (int, float))
                 ]
                 if rems:
-                    min_rem = int(round(min(rems)))
+                    min_rem = _format_quota_pct_num(min(rems))
             agents_summary[ag] = {
                 **adapter.to_meta_dict(),
                 "accounts": enr_list,
@@ -1710,9 +1740,9 @@ class AgyKeepStateService:
 
         cached_map = self._cached_accounts_by_agent or {}
         ag_parts: list[str] = []
-        min_rem_by_ag: dict[str, int] = {}
+        min_rem_by_ag: dict[str, int | float] = {}
         active_label = ""
-        bottleneck_pct: int | None = None
+        bottleneck_pct: int | float | None = None
 
         all_ag_accounts: dict[str, list[dict[str, Any]]] = {}
         for key, lbl in (("agy", "AGY"), ("codex", "Codex"), ("claude", "Claude"), ("copilot", "Copilot")):
@@ -1722,7 +1752,8 @@ class AgyKeepStateService:
             all_ag_accounts[key] = enr_list
             cnt = len(enr_list)
             act = next((a for a in enr_list if a.get("active")), None)
-            rem_int: int | None = None
+            rem_num: int | float | None = None
+            rem_txt: str | None = None
             if act:
                 vals = [
                     float(w["remaining"])
@@ -1730,13 +1761,15 @@ class AgyKeepStateService:
                     if isinstance(w.get("remaining"), (int, float))
                 ]
                 if vals:
-                    rem_int = int(min(vals) + 0.5)
-                    min_rem_by_ag[key] = rem_int
+                    min_v = min(vals)
+                    rem_num = _format_quota_pct_num(min_v)
+                    rem_txt = _format_quota_pct_str(min_v)
+                    min_rem_by_ag[key] = rem_num
             if cnt > 0:
-                ag_parts.append(f"{lbl} {rem_int}%" if rem_int is not None else f"{lbl} {cnt}号")
+                ag_parts.append(f"{lbl} {rem_txt}%" if rem_txt is not None else f"{lbl} {cnt}号")
             if key == req_agent and act:
                 active_label = str(act.get("alias") or "").strip() or str(act.get("user") or "")
-                bottleneck_pct = rem_int
+                bottleneck_pct = rem_num
 
         if bottleneck_pct is None and min_rem_by_ag:
             bottleneck_pct = min(min_rem_by_ag.values())
@@ -2861,7 +2894,7 @@ class AgyKeepStateService:
 
                 if not reset_due and latest_ts > 0 and (now - latest_ts) < acc_interval:
                     continue
-                if reset_due and (is_enabled_acc or acc.get("active")):
+                if reset_due and (is_enabled_acc or acc.get("auto_excluded_zero") or acc.get("active")):
                     priority_rank = -1
                 elif acc.get("active") and (is_cur_tab or has_live_terminals):
                     priority_rank = 0

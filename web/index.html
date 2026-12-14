@@ -2131,7 +2131,7 @@
     }
     .manage-quota-item {
       display: grid;
-      grid-template-columns: 88px minmax(48px, 1fr) 34px 66px;
+      grid-template-columns: 88px minmax(48px, 1fr) 48px 66px;
       align-items: center;
       gap: 6px;
       min-width: 0;
@@ -2149,7 +2149,7 @@
       min-width: 0;
     }
     .manage-quota-item .mini-pct {
-      width: 34px;
+      width: 48px;
       text-align: right;
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
@@ -6027,7 +6027,7 @@
           <span class="brand-mark-tile about-hero-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
           <div class="about-hero-title-row">
             <span class="about-hero-title" id="aboutPageAppName">ShellKeep</span>
-            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.22</span></span>
+            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.23</span></span>
           </div>
           <div class="about-hero-sub">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
           <div class="about-hero-actions">
@@ -7547,22 +7547,32 @@
       return 1;
     }
 
+    function fmtPctNum(val) {
+      if (typeof val !== "number" || !Number.isFinite(val)) return "0";
+      const v = Math.max(0, Math.min(100, val));
+      if (v <= 0) return "0";
+      if (v >= 100) return "100";
+      if (Math.abs(v - Math.round(v)) < 1e-5) return String(Math.round(v));
+      return Math.min(99.99, Math.max(0.01, v)).toFixed(2);
+    }
+
     // 账号管理行：每个额度窗口一条进度条（5h 在前、7d 在后）
     function manageQuotaBarsHtml(acc) {
       const groups = groupAccountWindows(acc);
       const wins = groups.flatMap(g => g.windows).filter(w => typeof w.remaining === "number");
       if (!wins.length) return `<span style="font-size:10.5px; color:var(--text-muted);">无配额数据</span>`;
       return `<div class="manage-quota-grid">` + wins.map(w => {
-        const rem = Math.max(0, Math.min(100, Math.round(w.remaining)));
+        const rem = Math.max(0, Math.min(100, w.remaining));
+        const remTxt = fmtPctNum(rem);
         const st = getBarStateByRemaining(rem);
         const pool = inferWindowPool(w, acc).replace(" 配额", "").replace("Claude & GPT", "Claude/GPT").replace("GitHub Copilot", "Copilot");
         const lbl = inferWindowLabel(w);
         const resetShort = w.resetsAt ? formatResetIso(w.resetsAt, true) : "";
-        return `<div class="manage-quota-item" title="${escapeHtml(pool)} ${escapeHtml(lbl)}：剩 ${rem}%${resetShort ? ` · ${escapeHtml(formatResetIso(w.resetsAt))}` : ""}">
+        return `<div class="manage-quota-item" title="${escapeHtml(pool)} ${escapeHtml(lbl)}：剩 ${remTxt}%${resetShort ? ` · ${escapeHtml(formatResetIso(w.resetsAt))}` : ""}">
           <span class="mq-label">${escapeHtml(pool)} ${escapeHtml(lbl)}</span>
           <div class="mini-track"><div class="mini-fill ${st}" style="width:${rem > 0 ? Math.max(rem, 3) : 0}%"></div></div>
-          <span class="mini-pct ${st}">${rem}%</span>
-          <span class="mq-reset ${rem === 0 && resetShort ? "danger" : ""}">${resetShort ? escapeHtml(resetShort) : ""}</span>
+          <span class="mini-pct ${st}">${remTxt}%</span>
+          <span class="mq-reset ${rem <= 0 && resetShort ? "danger" : ""}">${resetShort ? escapeHtml(resetShort) : ""}</span>
         </div>`;
       }).join("") + `</div>`;
     }
@@ -7738,11 +7748,11 @@
       for (const [k, arr] of Object.entries(pools)) {
         poolMins[k] = Math.min(...arr);
       }
-      if (dim === "gemini-5h" && typeof poolMins.gemini === "number") return Math.round(poolMins.gemini);
-      if (dim === "claude-5h" && typeof poolMins["claude-gpt"] === "number") return Math.round(poolMins["claude-gpt"]);
+      if (dim === "gemini-5h" && typeof poolMins.gemini === "number") return poolMins.gemini;
+      if (dim === "claude-5h" && typeof poolMins["claude-gpt"] === "number") return poolMins["claude-gpt"];
       const vals = Object.values(poolMins);
       if (!vals.length) return null;
-      return Math.round(Math.max(...vals));
+      return Math.max(...vals);
     }
 
     function getAccountSoonestResetIso(acc) {
@@ -8206,20 +8216,20 @@
 
       if (rec && state.provider.supports_direct_switch) {
         const recLabel = rec.alias || displayEmail(rec.user);
-        textEl.innerHTML = `${icon("alertTriangle", "md", "color:var(--amber);")}<span>当前账号（<strong>${escapeHtml(activeLabel)}</strong>）${escapeHtml(dimLabel)}余量偏低（剩 ${activeRem}%），推荐切换至 <strong>${escapeHtml(recLabel)}</strong>${recRem !== null ? `（剩 ${recRem}%）` : ""}</span>`;
+        textEl.innerHTML = `${icon("alertTriangle", "md", "color:var(--amber);")}<span>当前账号（<strong>${escapeHtml(activeLabel)}</strong>）${escapeHtml(dimLabel)}余量偏低（剩 ${fmtPctNum(activeRem)}%），推荐切换至 <strong>${escapeHtml(recLabel)}</strong>${recRem !== null ? `（剩 ${fmtPctNum(recRem)}%）` : ""}</span>`;
         btnEl.style.display = "inline-flex";
         btnEl.dataset.targetAcc = rec.user;
         btnEl.disabled = state.busy || state.isWorkflowRunning;
         btnEl.innerHTML = `${icon("zap", "xs")}<span>立即切换</span>`;
       } else if (unqueriedNewAcc && state.provider.supports_direct_switch) {
         const newLabel = unqueriedNewAcc.alias || displayEmail(unqueriedNewAcc.user);
-        textEl.innerHTML = `${icon("alertTriangle", "md", "color:var(--amber);")}<span>当前账号（<strong>${escapeHtml(activeLabel)}</strong>）余量仅剩 ${activeRem}%；检测到新账号 <strong>${escapeHtml(newLabel)}</strong> 尚未读取额度，可直接切换或先刷新额度（新 AGY 账号首次使用若提示 Google 资格验证，验证后点右侧「重启」即可生效）。</span>`;
+        textEl.innerHTML = `${icon("alertTriangle", "md", "color:var(--amber);")}<span>当前账号（<strong>${escapeHtml(activeLabel)}</strong>）余量仅剩 ${fmtPctNum(activeRem)}%；检测到新账号 <strong>${escapeHtml(newLabel)}</strong> 尚未读取额度，可直接切换或先刷新额度（新 AGY 账号首次使用若提示 Google 资格验证，验证后点右侧「重启」即可生效）。</span>`;
         btnEl.style.display = "inline-flex";
         btnEl.dataset.targetAcc = unqueriedNewAcc.user;
         btnEl.disabled = state.busy || state.isWorkflowRunning;
         btnEl.innerHTML = `${icon("zap", "xs")}<span>切至新账号</span>`;
       } else {
-        textEl.innerHTML = `${icon("alertTriangle", "md", "color:var(--amber);")}<span>当前账号（<strong>${escapeHtml(activeLabel)}</strong>）${escapeHtml(dimLabel)}余量仅剩 ${activeRem}%，其余已启用账号暂无可用额度。</span>`;
+        textEl.innerHTML = `${icon("alertTriangle", "md", "color:var(--amber);")}<span>当前账号（<strong>${escapeHtml(activeLabel)}</strong>）${escapeHtml(dimLabel)}余量仅剩 ${fmtPctNum(activeRem)}%，其余已启用账号暂无可用额度。</span>`;
         btnEl.style.display = "none";
       }
       banner.classList.add("show");
@@ -8330,7 +8340,7 @@
         Array.from(state.revealedEmails || []),
         state.dashExpandedMap,
         Object.keys(state.refreshingQuota || {}),
-        orderedDashAccounts.map(a => [a.user, a.active, a.enabled, a.priority, a.alias, a.tier, a.plan, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
+        orderedDashAccounts.map(a => [a.user, a.active, a.enabled, a.auto_excluded_zero, a.priority, a.alias, a.tier, a.plan, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
       ]);
       if (accContainer.dataset.renderSig !== dashAccSig) {
         accContainer.dataset.renderSig = dashAccSig;
@@ -8364,14 +8374,14 @@
                 const w7 = g.windows.find(w => String(w.name || "").toLowerCase().includes("7"));
                 const primaryWin = w5 || w7 || g.windows[0];
                 const remVal = typeof primaryWin.remaining === "number" ? Math.max(0, Math.min(100, primaryWin.remaining)) : 0;
-                const remText = remVal.toFixed(0);
-                const w7Text = (w7 && primaryWin !== w7 && typeof w7.remaining === "number") ? ` · 7d ${Math.round(w7.remaining)}%` : "";
+                const remText = fmtPctNum(remVal);
+                const w7Text = (w7 && primaryWin !== w7 && typeof w7.remaining === "number") ? ` · 7d ${fmtPctNum(w7.remaining)}%` : "";
                 const prefix = w5 ? "5h " : (primaryWin === w7 ? "7d " : "");
-                const st = getBarStateByRemaining(Math.round(remVal));
+                const st = getBarStateByRemaining(remVal);
                 return `<div class="compact-quota-bar">
                   <span style="font-size:10.5px; font-weight:600; color:var(--text-secondary); min-width:46px; white-space:nowrap; flex-shrink:0;">${escapeHtml(labelShort)}</span>
                   <div class="mini-track"><div class="mini-fill ${st}" style="width:${remVal > 0 ? Math.max(remVal, 3) : 0}%"></div></div>
-                  <span class="mini-pct ${st}" style="min-width:86px; text-align:right; white-space:nowrap;">${prefix}${remText}%${w7Text}</span>
+                  <span class="mini-pct ${st}" style="min-width:96px; text-align:right; white-space:nowrap; flex-shrink:0;">${prefix}${remText}%${w7Text}</span>
                 </div>`;
               }).join("") + `</div>`
             : `<div style="font-size:11px; color:var(--text-muted);">${escapeHtml(acc.usage_text ? "官方独立模式（切至详细卡片查看 agy usage）" : "无额度窗口数据")}</div>`;
@@ -8392,7 +8402,7 @@
                   ${acc.priority ? `<span title="优先账号" style="color:var(--amber); display:inline-flex; flex-shrink:0;">${icon("starFilled", "xs")}</span>` : ""}
                   ${low ? `<span class="badge badge-danger" style="font-size:9.5px; padding:1px 5px; flex-shrink:0;">余量低</span>` : ""}
                   ${quotaFreshnessBadgeHtml(acc, true)}
-                  ${acc.enabled ? "" : `<span class="badge badge-neutral" style="font-size:9.5px; padding:1px 5px; flex-shrink:0;">已停用</span>`}
+                  ${acc.enabled ? "" : `<span class="badge badge-neutral" style="font-size:9.5px; padding:1px 5px; flex-shrink:0;" title="${acc.auto_excluded_zero ? "额度为 0%，已自动移出备选池（重置恢复后自动重新加入）" : "已手动停用备选"}">${acc.auto_excluded_zero ? "额度耗尽" : "已停用"}</span>`}
                 </div>
                 ${quotaHtml}
               </div>
@@ -8411,23 +8421,25 @@
           const groupsHtml = groups.length
             ? groups.map(group => {
                 const barsHtml = group.windows.map(win => {
-                  const rem = typeof win.remaining === "number" ? Math.max(0, Math.min(100, Math.round(win.remaining))) : 0;
-                  const used = typeof win.used === "number" ? Math.max(0, Math.min(100, Math.round(win.used))) : (100 - rem);
+                  const rem = typeof win.remaining === "number" ? Math.max(0, Math.min(100, win.remaining)) : 0;
+                  const used = typeof win.used === "number" ? Math.max(0, Math.min(100, win.used)) : Math.max(0, 100 - rem);
+                  const remTxt = fmtPctNum(rem);
+                  const usedTxt = fmtPctNum(used);
                   const fillWidth = rem > 0 ? Math.max(rem, 3.5) : 0;
                   const barState = getBarStateByRemaining(rem);
                   const resetFull = win.resetsAt
                     ? formatResetIso(win.resetsAt, false)
-                    : (used === 0 ? "尚未使用" : "等待刷新");
+                    : (used <= 0 ? "尚未使用" : "等待刷新");
                   const resetCompact = win.resetsAt ? formatResetIso(win.resetsAt, true) : "";
-                  const fullTip = `${inferWindowLabel(win)}：剩 ${rem}%（已用 ${used}%）· ${resetFull}`;
+                  const fullTip = `${inferWindowLabel(win)}：剩 ${remTxt}%（已用 ${usedTxt}%）· ${resetFull}`;
                   return `
                     <div class="quota-row" title="${escapeHtml(fullTip)}">
                       <div class="quota-row-head">
                         <div class="quota-row-meta">
                           <span class="quota-win-pill">${escapeHtml(inferWindowLabel(win))}</span>
-                          ${resetCompact ? `<span class="quota-reset-inline${rem === 0 ? " danger" : ""}">${escapeHtml(resetCompact)}</span>` : ""}
+                          ${resetCompact ? `<span class="quota-reset-inline${rem <= 0 ? " danger" : ""}">${escapeHtml(resetCompact)}</span>` : ""}
                         </div>
-                        <span class="quota-pct ${barState}">${rem}%</span>
+                        <span class="quota-pct ${barState}">${remTxt}%</span>
                       </div>
                       <div class="quota-track">
                         <div class="quota-fill ${barState}" style="width:${fillWidth}%"></div>
@@ -8458,11 +8470,11 @@
             : isActive;
           const summaryHtml = groups.length
             ? `<div class="account-collapse-summary" data-toggle-dash-card="${escapeHtml(cardKey)}" title="点击展开查看完整额度明细">` + groups.map(group => {
-                const nums = group.windows.map(w => typeof w.remaining === "number" ? Math.round(w.remaining) : null).filter(v => v !== null);
+                const nums = group.windows.map(w => typeof w.remaining === "number" ? Math.max(0, Math.min(100, w.remaining)) : null).filter(v => v !== null);
                 const minV = nums.length ? Math.min(...nums) : null;
                 const st = getBarStateByRemaining(minV);
                 const shortName = group.title.replace(" 配额", "").replace("Claude & GPT", "Claude/GPT");
-                return `<span class="account-collapse-chip ${st}"><span class="dot-mini"></span><span>${escapeHtml(shortName)} ${minV !== null ? `${minV}%` : "-"}</span></span>`;
+                return `<span class="account-collapse-chip ${st}"><span class="dot-mini"></span><span>${escapeHtml(shortName)} ${minV !== null ? `${fmtPctNum(minV)}%` : "-"}</span></span>`;
               }).join("") + `</div>`
             : "";
 
@@ -8480,7 +8492,7 @@
                   <div class="account-tier">
                     ${accountSourceBadgeHtml(acc, false)}
                     <span>${escapeHtml(formatPlanBadge(acc))}</span>
-                    ${acc.enabled ? "" : '<span class="badge badge-neutral" style="font-size:10px;">未参与备选</span>'}
+                    ${acc.enabled ? "" : `<span class="badge badge-neutral" style="font-size:10px;" title="${acc.auto_excluded_zero ? "额度为 0%，已自动移出备选池（重置恢复后自动重新加入）" : "已手动停用备选"}">${acc.auto_excluded_zero ? "额度耗尽 · 自动移出备选" : "未参与备选"}</span>`}
                   </div>
                 </div>
                 <div class="account-right" style="flex-direction:row; align-items:center; gap:5px;">
@@ -8523,7 +8535,7 @@
       } else if (bestAccObj) {
         const rem = getAccountRemainingPct(bestAccObj);
         const label = bestAccObj.alias || displayEmail(bestAccObj.user);
-        document.getElementById("bestAccountHint").textContent = `推荐 ${label}${rem !== null ? ` · ${rem}%` : ""}`;
+        document.getElementById("bestAccountHint").textContent = `推荐 ${label}${rem !== null ? ` · ${fmtPctNum(rem)}%` : ""}`;
       } else {
         document.getElementById("bestAccountHint").textContent = "暂无其他可切换启用账号";
       }
@@ -9035,9 +9047,9 @@
         }).map(w => w.remaining);
         let summarySuffix = "";
         if (gemVals.length && clVals.length) {
-          summarySuffix = `（Gemini ${Math.round(Math.min(...gemVals))}% · Claude/GPT ${Math.round(Math.min(...clVals))}%）`;
+          summarySuffix = `（Gemini ${fmtPctNum(Math.min(...gemVals))}% · Claude/GPT ${fmtPctNum(Math.min(...clVals))}%）`;
         } else if (wins.length) {
-          summarySuffix = `（最低余量 ${Math.round(Math.min(...wins.map(w => w.remaining)))}%）`;
+          summarySuffix = `（最低余量 ${fmtPctNum(Math.min(...wins.map(w => w.remaining)))}%）`;
         }
         const labelTxt = best.alias || displayEmail(best.user);
         previewEl.innerHTML = `推荐：<strong>${escapeHtml(labelTxt)}</strong>${summarySuffix}`;
@@ -9112,7 +9124,7 @@
         Object.keys(state.refreshingQuota || {}),
         state.provider && state.provider.supports_direct_switch,
         state.provider && state.provider.error,
-        filtered.map(a => [a.user, a.active, a.enabled, a.priority, a.alias, a.tier, a.tier_live, a.tier_override, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
+        filtered.map(a => [a.user, a.active, a.enabled, a.auto_excluded_zero, a.priority, a.alias, a.tier, a.tier_live, a.tier_override, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
       ]);
       if (container.dataset.renderSig === manageSig) {
         return;
@@ -9179,7 +9191,7 @@
 
             <div class="manage-mid-controls">
               <input class="inline-input" data-edit-alias="${escapeHtml(acc.user)}" value="${escapeHtml(acc.alias || "")}" placeholder="备注别名" title="编辑备注别名（失焦或回车保存）" />
-              <label class="switch-wrap" title="是否加入智能切号备选池">
+              <label class="switch-wrap" title="${acc.auto_excluded_zero ? "额度已为 0%，已自动移出备选池（额度重置恢复后将自动重新加入备选）" : "是否加入智能切号备选池"}">
                 <input type="checkbox" class="switch-input" data-toggle-enabled="${escapeHtml(acc.user)}" ${acc.enabled ? "checked" : ""} />
                 <span>${acc.enabled ? "备选" : "停用"}</span>
               </label>
@@ -9882,7 +9894,7 @@
         const info = state.agents && state.agents[k];
         const cnt = info && Array.isArray(info.accounts) ? info.accounts.length : 0;
         counts[k] = cnt;
-        const rem = info && typeof info.min_remaining === "number" ? ` · ${info.min_remaining}%` : "";
+        const rem = info && typeof info.min_remaining === "number" ? ` · ${fmtPctNum(info.min_remaining)}%` : "";
         document.querySelectorAll(`[data-cli-meta="${k}"]`).forEach(el => {
           el.textContent = cnt ? `${cnt}${rem}` : "0";
         });
@@ -12486,6 +12498,20 @@
       if (rotToggle) {
         const user = rotToggle.dataset.toggleEnabled;
         const enabled = rotToggle.checked;
+        const accObj = (state.accounts || []).find(a => a.user === user);
+        const curRem = accObj ? getAccountRemainingPct(accObj) : null;
+        if (enabled && accObj && (accObj.auto_excluded_zero || (curRem !== null && curRem <= 0))) {
+          rotToggle.checked = false;
+          if (accObj.manual_enabled === false) {
+            patchConfig(
+              { account_meta_patch: { user, agent: state.activeAgent || "agy", enabled: true } },
+              "当前额度为 0% 暂不进入备选池，已设为额度重置后自动恢复备选"
+            );
+          } else {
+            showToast("该账号当前额度为 0%，已自动移出备选池（额度重置恢复后将自动重新加入）", "info");
+          }
+          return;
+        }
         patchConfig(
           { account_meta_patch: { user, agent: state.activeAgent || "agy", enabled } },
           enabled ? "已加入多账号备选池" : "已停用该账号备选状态"

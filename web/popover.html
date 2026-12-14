@@ -403,6 +403,14 @@
     return `${p[0].slice(0,1)}••••••@${p[1].slice(0,1)}••••••`;
   }
   function fmtEmail(e) { return showEmails ? e : maskEmail(e); }
+  function fmtPctNum(val) {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return '0';
+    const v = Math.max(0, Math.min(100, val));
+    if (v <= 0) return '0';
+    if (v >= 100) return '100';
+    if (Math.abs(v - Math.round(v)) < 1e-5) return String(Math.round(v));
+    return Math.min(99.99, Math.max(0.01, v)).toFixed(2);
+  }
   function fmtReadTimeShort(iso) {
     if (!iso) return '';
     const dt = new Date(iso);
@@ -624,7 +632,7 @@
       const el = document.querySelector(`[data-cli-pct="${k}"]`);
       if (el) {
         const cnt = info && info.accounts ? info.accounts.length : 0;
-        const rem = info && typeof info.min_remaining === 'number' ? ` · ${info.min_remaining}%` : '';
+        const rem = info && typeof info.min_remaining === 'number' ? ` · ${fmtPctNum(info.min_remaining)}%` : '';
         el.textContent = cnt ? `${cnt}${rem}` : '0';
       }
     });
@@ -657,19 +665,21 @@
           const groups = groupWindows(acc);
           const groupsHtml = groups.map(([pool, wins]) => {
             const rows = wins.map(w => {
-              const rem = typeof w.remaining === 'number' ? Math.max(0, Math.min(100, Math.round(w.remaining))) : 0;
-              const used = typeof w.used === 'number' ? Math.max(0, Math.min(100, Math.round(w.used))) : (100 - rem);
+              const rem = typeof w.remaining === 'number' ? Math.max(0, Math.min(100, w.remaining)) : 0;
+              const used = typeof w.used === 'number' ? Math.max(0, Math.min(100, w.used)) : Math.max(0, 100 - rem);
+              const remTxt = fmtPctNum(rem);
+              const usedTxt = fmtPctNum(used);
               const cls = rem <= 15 ? 'low' : (rem <= 45 ? 'warn' : '');
               const lbl = winLabel(w);
               const resetCompact = w.resetsAt ? fmtResetCompact(w.resetsAt) : '';
-              const fullTip = `${lbl}：剩 ${rem}%（已用 ${used}%）· ${w.resetsAt ? fmtReset(w.resetsAt) : (used === 0 ? '尚未使用' : '等待刷新')}`;
+              const fullTip = `${lbl}：剩 ${remTxt}%（已用 ${usedTxt}%）· ${w.resetsAt ? fmtReset(w.resetsAt) : (used <= 0 ? '尚未使用' : '等待刷新')}`;
               return `<div class="q-row" title="${esc(fullTip)}">
                 <div class="q-head">
                   <div class="q-meta">
                     <span class="q-win-pill">${esc(lbl)}</span>
-                    ${resetCompact ? `<span class="q-reset-inline ${rem === 0 ? 'low' : ''}">${esc(resetCompact)}</span>` : ''}
+                    ${resetCompact ? `<span class="q-reset-inline ${rem <= 0 ? 'low' : ''}">${esc(resetCompact)}</span>` : ''}
                   </div>
-                  <span class="q-pct ${cls}">${rem}%</span>
+                  <span class="q-pct ${cls}">${remTxt}%</span>
                 </div>
                 <div class="q-track"><div class="q-fill ${cls}" style="width:${rem > 0 ? Math.max(rem, 3) : 0}%"></div></div>
               </div>`;
@@ -679,11 +689,11 @@
 
           const collapseSummaryHtml = groups.length
             ? `<div class="collapse-sum" data-toggle-acc="${esc(accKey)}" title="点击展开查看完整额度明细">${groups.map(([pool, wins]) => {
-                const vals = wins.map(w => typeof w.remaining === 'number' ? Math.round(w.remaining) : 0);
+                const vals = wins.map(w => typeof w.remaining === 'number' ? Math.max(0, Math.min(100, w.remaining)) : 0);
                 const eff = vals.length ? Math.min(...vals) : 0;
                 const cls = eff <= 15 ? 'low' : (eff <= 45 ? 'warn' : '');
                 const shortPool = pool.replace(' 配额', '').replace('Claude & GPT', 'Claude/GPT').replace('GitHub Copilot', 'Copilot');
-                return `<span class="sum-chip ${cls}"><span class="sdot"></span>${esc(shortPool)} ${eff}%</span>`;
+                return `<span class="sum-chip ${cls}"><span class="sdot"></span>${esc(shortPool)} ${fmtPctNum(eff)}%</span>`;
               }).join('')}</div>`
             : `<div class="collapse-sum" data-toggle-acc="${esc(accKey)}"><span class="acc-sub">暂无额度窗口数据</span></div>`;
 

@@ -869,6 +869,7 @@ class TestMultiCliAdaptersAndIsolation(unittest.TestCase):
             self.assertFalse(ok2)
 
     def test_open_source_fallback_without_magpie_and_shell_init(self) -> None:
+        from unittest import mock
         import agy_keep
         from unittest import mock
         from core.providers import get_provider
@@ -4357,6 +4358,114 @@ echo $! > {shlex.quote(str(upg_gc_file))}
                 with magpie_mod._FRESH_QUOTA_LOCK:
                     magpie_mod._FRESH_QUOTA_CACHE.clear()
                     magpie_mod._FRESH_QUOTA_LOADED_PATH = None
+                restore()
+
+    def test_decimal_quota_precision_and_zero_quota_auto_exclude_regressions(self) -> None:
+        """与官方 CLI/TUI 一致的小数额度精度（如 0.12% / 91.27%）及 0% 额度账号自动移出备选池/重置后自动恢复回归测试。"""
+        from unittest import mock
+        import agy_keep
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                # 1) 小数精度与边界钳制：0.12% 绝不四舍五入为 0%，0.003% 钳制为 0.01%，精确整数（0/100/31）保持整数
+                self.assertEqual(server._format_quota_pct_num(0.1219), 0.12)
+                self.assertEqual(server._format_quota_pct_str(0.1219), "0.12")
+                self.assertEqual(server._format_quota_pct_str(91.2713), "91.27")
+                self.assertEqual(server._format_quota_pct_str(91.2), "91.20")
+                self.assertEqual(server._format_quota_pct_str(0.003), "0.01")
+                self.assertEqual(server._format_quota_pct_str(99.998), "99.99")
+                self.assertEqual(server._format_quota_pct_num(0.0), 0)
+                self.assertEqual(server._format_quota_pct_str(0.0), "0")
+                self.assertEqual(server._format_quota_pct_num(100.0), 100)
+                self.assertEqual(server._format_quota_pct_str(100.0), "100")
+                self.assertEqual(server._format_quota_pct_num(31.0), 31)
+                self.assertEqual(server._format_quota_pct_str(31.0), "31")
+
+                cli_sum = agy_keep.summarize_windows({
+                    "windows": [
+                        {"name": "Gemini · 7 days", "remaining": 0.1219},
+                        {"name": "Gemini · 5 hours", "remaining": 91.2713},
+                        {"name": "Claude & GPT · 7 days", "remaining": 100.0},
+                    ]
+                })
+                self.assertIn("0.12%", cli_sum)
+                self.assertIn("91.27%", cli_sum)
+                self.assertIn("100%", cli_sum)
+
+                # 2) /api/status 与 /api/badge 顶栏汇总 + 0% 额度自动移出备选池 + 重置恢复后自动回归备选
+                ui_config.update_ui_config_atomic(
+                    lambda c: c["account_meta"].__setitem__("agy:manual_off@gmail.com", {"enabled": False})
+                )
+                svc = server.AgyKeepStateService(preferred_provider="magpie")
+                svc._cached_accounts_by_agent = {ag: [] for ag in ("agy", "codex", "claude", "copilot", "kimi", "deepseek")}
+                svc._cached_accounts_by_agent["agy"] = [
+                    {
+                        "agent": "plugin:agy-cli",
+                        "user": "active_ultra@gmail.com",
+                        "active": True,
+                        "on": True,
+                        "windows": [
+                            {"name": "Gemini · 5 hours", "pool": "Gemini", "remaining": 91.27},
+                            {"name": "Gemini · 7 days", "pool": "Gemini", "remaining": 0.12},
+                        ],
+                    },
+                    {
+                        "agent": "plugin:agy-cli",
+                        "user": "prev_default_zero@gmail.com",
+                        "active": False,
+                        "on": True,
+                        "windows": [
+                            {"name": "Gemini · 7 days", "pool": "Gemini", "remaining": 0.0},
+                            {"name": "Claude & GPT · 7 days", "pool": "Claude & GPT", "remaining": 0.0},
+                        ],
+                    },
+                    {
+                        "agent": "plugin:agy-cli",
+                        "user": "manual_off@gmail.com",
+                        "active": False,
+                        "on": True,
+                        "windows": [
+                            {"name": "Gemini · 7 days", "pool": "Gemini", "remaining": 74.3709},
+                        ],
+                    },
+                ]
+                svc._cached_accounts_at = time.time()
+                svc._cached_instances = []
+                svc._cached_unmanaged = []
+                svc._cached_procs_at = time.time()
+
+                with mock.patch.object(server.AgyKeepStateService, "_resolve_provider", return_value=DummyProvider()):
+                    st = svc.get_status(agent="agy")
+                    self.assertEqual(st["agents"]["agy"]["min_remaining"], 0.12, "顶栏平台胶囊不得将 0.12% 抹零为 0%")
+                    badge = svc.get_badge_summary(agent="agy")
+                    self.assertEqual(badge["bottleneck_pct"], 0.12)
+                    self.assertIn("AGY 0.12%", badge["multi_agent_tooltip"])
+
+                    by_user = {a["user"]: a for a in st["accounts"]}
+                    # 0.12% 仍有可用余量 -> 保持备选开启
+                    self.assertTrue(by_user["active_ultra@gmail.com"]["enabled"])
+                    self.assertFalse(by_user["active_ultra@gmail.com"]["auto_excluded_zero"])
+                    # 之前默认使用、现额度已全部归零（0%）的账号 -> 自动不加入备选池！
+                    self.assertFalse(by_user["prev_default_zero@gmail.com"]["enabled"])
+                    self.assertTrue(by_user["prev_default_zero@gmail.com"]["auto_excluded_zero"])
+                    self.assertTrue(by_user["prev_default_zero@gmail.com"]["manual_enabled"])
+                    # 用户手动停用的账号 -> manual_enabled=False, auto_excluded_zero=False
+                    self.assertFalse(by_user["manual_off@gmail.com"]["enabled"])
+                    self.assertFalse(by_user["manual_off@gmail.com"]["auto_excluded_zero"])
+                    self.assertFalse(by_user["manual_off@gmail.com"]["manual_enabled"])
+
+                    # 当额度到点重置恢复为 100% 后：此前因 0% 自动移出的账号自动恢复备选，而手动停用的账号依然保持停用
+                    svc._cached_accounts_by_agent["agy"][1]["windows"] = [
+                        {"name": "Gemini · 7 days", "pool": "Gemini", "remaining": 100.0},
+                        {"name": "Claude & GPT · 7 days", "pool": "Claude & GPT", "remaining": 100.0},
+                    ]
+                    st_recovered = svc.get_status(agent="agy")
+                    by_user_rec = {a["user"]: a for a in st_recovered["accounts"]}
+                    self.assertTrue(by_user_rec["prev_default_zero@gmail.com"]["enabled"], "配额重置恢复 > 0% 后应自动回归备选池")
+                    self.assertFalse(by_user_rec["prev_default_zero@gmail.com"]["auto_excluded_zero"])
+                    self.assertFalse(by_user_rec["manual_off@gmail.com"]["enabled"], "用户手动停用的账号在重置后绝不擅自开启")
+            finally:
                 restore()
 
 
