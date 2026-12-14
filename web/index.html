@@ -1303,6 +1303,121 @@
     .term-locate-pills::-webkit-scrollbar {
       display: none;
     }
+    .term-proj-select-host {
+      flex-shrink: 0;
+      max-width: 168px;
+    }
+    .term-proj-select-host .glass-select {
+      max-width: 168px;
+    }
+    .term-proj-select-host .glass-select-trigger {
+      max-width: 168px;
+      min-width: 0;
+    }
+    .term-proj-select-host .glass-select-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      display: block;
+      max-width: 128px;
+    }
+    .term-proj-group {
+      border-radius: 13px;
+      border: 1px solid rgba(114, 146, 232, 0.22);
+      background: rgba(255, 255, 255, 0.44);
+      overflow: hidden;
+      margin-bottom: 8px;
+    }
+    .term-proj-group:last-child { margin-bottom: 0; }
+    [data-theme="dark"] .term-proj-group {
+      background: rgba(30, 41, 59, 0.46);
+      border-color: rgba(148, 163, 184, 0.16);
+    }
+    .term-proj-group-head {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 10px;
+      background: rgba(100, 116, 139, 0.055);
+      border-bottom: 1px solid rgba(114, 146, 232, 0.14);
+      min-width: 0;
+    }
+    .term-proj-group.collapsed .term-proj-group-head {
+      border-bottom-color: transparent;
+    }
+    [data-theme="dark"] .term-proj-group-head {
+      background: rgba(255, 255, 255, 0.035);
+      border-bottom-color: rgba(255, 255, 255, 0.07);
+    }
+    .term-proj-toggle {
+      appearance: none;
+      border: none;
+      background: transparent;
+      padding: 0;
+      margin: 0;
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      color: var(--text-primary);
+      text-align: left;
+      font: inherit;
+    }
+    .term-proj-chevron {
+      display: inline-flex;
+      color: var(--text-muted);
+      flex-shrink: 0;
+      transition: transform 0.16s ease;
+    }
+    .term-proj-group.collapsed .term-proj-chevron {
+      transform: rotate(-90deg);
+    }
+    .term-proj-folder-ico {
+      display: inline-flex;
+      color: var(--blue);
+      flex-shrink: 0;
+      opacity: 0.88;
+    }
+    .term-proj-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+      flex: 1;
+    }
+    .term-proj-count {
+      font-size: 10.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      flex-shrink: 0;
+      color: var(--text-muted);
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: rgba(100, 116, 139, 0.1);
+    }
+    .term-proj-count.generating {
+      color: #2563eb;
+      background: rgba(59, 130, 246, 0.13);
+    }
+    [data-theme="dark"] .term-proj-count.generating {
+      color: #60a5fa;
+      background: rgba(59, 130, 246, 0.22);
+    }
+    .term-proj-group-body {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 7px 8px 8px;
+    }
+    .term-proj-group.collapsed .term-proj-group-body {
+      display: none;
+    }
 
     .term-toggle-pill {
       appearance: none;
@@ -4444,6 +4559,8 @@
       color: var(--text-secondary);
       border-radius: 999px;
       padding: 4.5px 11px;
+      white-space: nowrap;
+      flex-shrink: 0;
       font-family: inherit;
       font-size: 11.5px;
       font-weight: 500;
@@ -5921,6 +6038,7 @@
           <div class="term-locate-bar" id="termLocateBar">
             <input type="search" class="term-locate-input" id="termSearchInput" placeholder="快速定位终端：项目名 / 备注 / 终端 / TTY / 会话 ID…" autocomplete="off" />
             <div class="term-locate-pills" id="termFilterPills"></div>
+            <div class="term-proj-select-host" id="termProjectSelectHost" style="display:none;"></div>
           </div>
 
           <div class="terminal-list glass-scroll" id="terminalList">
@@ -6179,7 +6297,7 @@
           <span class="brand-mark-tile about-hero-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
           <div class="about-hero-title-row">
             <span class="about-hero-title" id="aboutPageAppName">ShellKeep</span>
-            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.25</span></span>
+            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.26</span></span>
           </div>
           <div class="about-hero-sub">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
           <div class="about-hero-actions">
@@ -8421,6 +8539,12 @@
         return;
       }
 
+      if (key === "term-proj") {
+        state.termProjectHash = newValue || "";
+        renderDashboard();
+        return;
+      }
+
       if (key === "term-perm") {
         const wrapPid = gsEl.dataset.wrapPid;
         const inst = state.instances.find(i => String(i.wrap_pid) === String(wrapPid));
@@ -8937,16 +9061,11 @@
       const curAgUnmanaged = state.unmanaged.filter(u => (u.agent || "agy") === dashAg);
       const curAgUnmanagedCount = curAgUnmanaged.length;
       let termFilterVal = state.termFilter || "current";
-      let scopeInstances = termFilterVal === "all" ? state.instances : curAgInstances;
       if (termFilterVal.startsWith("proj:")) {
-        const wantedCwd = termFilterVal.slice(5);
-        const stillHasProj = scopeInstances.some(i => ((i.cwd || i.project || "workspace").trim()) === wantedCwd)
-          || curAgUnmanaged.some(u => ((u.cwd || u.project || "workspace").trim()) === wantedCwd);
-        if (!stillHasProj) {
-          termFilterVal = "current";
-          state.termFilter = "current";
-        }
+        termFilterVal = "current";
+        state.termFilter = "current";
       }
+      let scopeInstances = termFilterVal === "all" ? state.instances : curAgInstances;
       const runningCount = scopeInstances.filter(i => i.state === "running").length;
       const pausedCount = state.instances.filter(i => i.state !== "running").length;
       const overrideCount = curAgInstances.filter(i => Boolean(i.is_override)).length;
@@ -8982,13 +9101,112 @@
       // 若正在行内编辑备注或打开下拉菜单，跳过重绘终端列表，防止打断用户交互焦点
       if (state.editingTermNoteId) return;
       const termList = document.getElementById("terminalList");
+      const termLocateBarEl = document.getElementById("termLocateBar");
       if (termList && termList.querySelector(".glass-select.open")) return;
+      if (termLocateBarEl && termLocateBarEl.querySelector(".glass-select.open")) return;
+
+      if (!state.collapsedTermProjects) state.collapsedTermProjects = new Set();
+      function normTermCwd(rawCwd) {
+        const s = String(rawCwd || "").trim().replace(/\/+$/, "");
+        return s ? s.toLowerCase() : "";
+      }
+      function hashTermProj(normPath) {
+        if (!normPath) return "p_unassigned";
+        let h = 0x811c9dc5;
+        for (let i = 0; i < normPath.length; i++) {
+          h ^= normPath.charCodeAt(i);
+          h = Math.imul(h, 0x01000193);
+        }
+        return "p_" + (h >>> 0).toString(36);
+      }
+
+      // 构建真实项目元数据（未归属无 cwd 的终端不计入真实项目数，同名不同目录自动补父级目录区分）
+      const projMetaByHash = new Map();
+      const baseFreq = {};
+      scopeInstances.forEach(inst => {
+        const rawCwd = String(inst.cwd || "").trim().replace(/\/+$/, "");
+        const norm = normTermCwd(rawCwd);
+        const pHash = hashTermProj(norm);
+        const baseName = rawCwd ? (inst.project || rawCwd.split("/").filter(Boolean).pop() || "workspace") : "";
+        if (!projMetaByHash.has(pHash)) {
+          const segs = rawCwd ? rawCwd.split("/").filter(Boolean) : [];
+          const parentName = segs.length >= 2 ? segs[segs.length - 2] : "";
+          projMetaByHash.set(pHash, {
+            hash: pHash,
+            isReal: Boolean(norm),
+            baseName: baseName || "未归属目录",
+            parentName,
+            totalCount: 0,
+          });
+          if (norm) baseFreq[baseName] = (baseFreq[baseName] || 0) + 1;
+        }
+        projMetaByHash.get(pHash).totalCount += 1;
+      });
+      projMetaByHash.forEach(meta => {
+        if (!meta.isReal) {
+          meta.rawLabel = "未归属目录";
+          meta.dispLabel = "未归属目录";
+          return;
+        }
+        const disambig = (baseFreq[meta.baseName] || 0) > 1 && meta.parentName
+          ? `${meta.baseName} · ${meta.parentName}`
+          : meta.baseName;
+        meta.rawLabel = disambig;
+        meta.dispLabel = state.showAllTermPrivacy
+          ? disambig
+          : ((baseFreq[meta.baseName] || 0) > 1 && meta.parentName
+              ? `${maskProjectName(meta.baseName)} · ${maskProjectName(meta.parentName)}`
+              : maskProjectName(meta.baseName));
+      });
+      const realProjects = Array.from(projMetaByHash.values())
+        .filter(m => m.isReal)
+        .sort((a, b) => a.rawLabel.localeCompare(b.rawLabel, "zh-CN"));
+
+      let selProjHash = String(state.termProjectHash || "");
+      if (selProjHash && !realProjects.some(m => m.hash === selProjHash)) {
+        selProjHash = "";
+        state.termProjectHash = "";
+      }
+
+      const projSelectHost = document.getElementById("termProjectSelectHost");
+      if (projSelectHost) {
+        if (realProjects.length >= 2) {
+          projSelectHost.style.display = "inline-flex";
+          const projOpts = [
+            { value: "", label: `全部项目 (${realProjects.length})`, triggerLabel: `全部项目 (${realProjects.length})` },
+            ...realProjects.map(m => ({
+              value: m.hash,
+              label: `${m.dispLabel} (${m.totalCount})`,
+              triggerLabel: `${m.dispLabel} (${m.totalCount})`,
+            })),
+          ];
+          const nextProjSelHtml = renderGlassSelectHtml({
+            selectKey: "term-proj",
+            value: selProjHash,
+            options: projOpts,
+            compact: true,
+            alignRight: true,
+          });
+          if (projSelectHost.dataset.lastHtml !== nextProjSelHtml) {
+            projSelectHost.innerHTML = nextProjSelHtml;
+            projSelectHost.dataset.lastHtml = nextProjSelHtml;
+          }
+        } else {
+          projSelectHost.style.display = "none";
+          projSelectHost.dataset.lastHtml = "";
+          projSelectHost.innerHTML = "";
+        }
+      }
+
       const dashTermSig = JSON.stringify([
         dashAg,
         termFilterVal,
+        selProjHash,
         state.termSearch || "",
         state.showAllTermPrivacy,
         Array.from(state.revealedTerms || []),
+        Array.from(state.collapsedTermProjects || []),
+        Array.from(selectedTermPids || []),
         state.busy,
         state.isWorkflowRunning,
         state.defaultPresetId,
@@ -9000,51 +9218,22 @@
         updateRestartBtnLabel();
         return;
       }
+      const prevTermScrollTop = termList ? termList.scrollTop : 0;
       if (termList) termList.dataset.renderSig = dashTermSig;
       const filterPillsEl = document.getElementById("termFilterPills");
       const termSearchVal = (state.termSearch || "").trim().toLowerCase();
 
       if (filterPillsEl) {
         const pausedCnt = scopeInstances.filter(i => i.state === "paused").length;
-        const appCounts = {};
-        const projMap = new Map();
-        const baseNameFreq = {};
-        scopeInstances.forEach(i => {
-          const a = i.app || "Terminal";
-          appCounts[a] = (appCounts[a] || 0) + 1;
-          const cwdKey = (i.cwd || i.project || "workspace").trim();
-          const baseName = i.project || (cwdKey.split("/").filter(Boolean).pop()) || "workspace";
-          if (!projMap.has(cwdKey)) {
-            projMap.set(cwdKey, { cwdKey, baseName, count: 0 });
-            baseNameFreq[baseName] = (baseNameFreq[baseName] || 0) + 1;
-          }
-          projMap.get(cwdKey).count += 1;
-        });
+        const aguxCnt = scopeInstances.filter(i => (i.app || "") === "agux").length;
         const pills = [{ key: "current", label: `${curAgShort} (${curAgInstances.length})` }];
         if (state.instances.length > curAgInstances.length) {
-          pills.push({ key: "all", label: `全部三端 (${state.instances.length})` });
+          pills.push({ key: "all", label: `全部 (${state.instances.length})` });
         }
         if (pausedCnt > 0) pills.push({ key: "paused", label: `已暂停 (${pausedCnt})` });
-        if (projMap.size >= 2) {
-          Array.from(projMap.values())
-            .sort((a, b) => (b.count - a.count) || a.baseName.localeCompare(b.baseName))
-            .forEach(pObj => {
-              let rawLbl = pObj.baseName;
-              if ((baseNameFreq[pObj.baseName] || 0) > 1 && pObj.cwdKey.includes("/")) {
-                const segs = pObj.cwdKey.split("/").filter(Boolean);
-                rawLbl = segs.length >= 2 ? `${segs[segs.length - 2]}/${pObj.baseName}` : pObj.baseName;
-              }
-              const dispLbl = state.showAllTermPrivacy ? rawLbl : maskProjectName(rawLbl);
-              pills.push({ key: `proj:${pObj.cwdKey}`, label: `${dispLbl} (${pObj.count})` });
-            });
-        }
-        Object.keys(appCounts).sort().forEach(a => {
-          if (Object.keys(appCounts).length > 1 || a === "agux") {
-            pills.push({ key: `app:${a}`, label: `${a} (${appCounts[a]})` });
-          }
-        });
+        if (aguxCnt > 0) pills.push({ key: "app:agux", label: `agux (${aguxCnt})` });
         const pillsHtml = pills.map(p =>
-          `<button type="button" class="filter-pill ${termFilterVal === p.key ? "active" : ""}" data-term-filter="${escapeHtml(p.key)}" style="padding:2px 8px; font-size:10.5px;">${escapeHtml(p.label)}</button>`
+          `<button type="button" class="filter-pill ${termFilterVal === p.key ? "active" : ""}" data-term-filter="${escapeHtml(p.key)}" style="padding:2.5px 9px; font-size:11px;">${escapeHtml(p.label)}</button>`
         ).join("");
         if (filterPillsEl.dataset.lastHtml !== pillsHtml) {
           filterPillsEl.innerHTML = pillsHtml;
@@ -9055,14 +9244,15 @@
       const visibleInstances = scopeInstances.filter(inst => {
         if (termFilterVal === "paused" && inst.state !== "paused") return false;
         if (termFilterVal.startsWith("app:") && (inst.app || "Terminal") !== termFilterVal.slice(4)) return false;
-        if (termFilterVal.startsWith("proj:") && ((inst.cwd || inst.project || "workspace").trim()) !== termFilterVal.slice(5)) return false;
+        const pHash = hashTermProj(normTermCwd(inst.cwd));
+        if (selProjHash && pHash !== selProjHash) return false;
         if (termSearchVal) {
           const hay = [inst.agent, inst.agent_label, inst.project, inst.note, inst.app, inst.tty, inst.cwd, inst.last_conversation_id, inst.wrap_pid].join(" ").toLowerCase();
           if (!hay.includes(termSearchVal)) return false;
         }
         return true;
       });
-      if (termFilterVal.startsWith("proj:") || termFilterVal.startsWith("app:") || termFilterVal === "paused" || termSearchVal) {
+      if (selProjHash || termFilterVal.startsWith("app:") || termFilterVal === "paused" || termSearchVal) {
         const visRun = visibleInstances.filter(i => i.state === "running").length;
         document.getElementById("terminalCountTitle").innerHTML = `<span class="cli-badge ${escapeHtml(dashAg)}" style="margin-right:5px; vertical-align:1px;">${escapeHtml(curAgShort)}</span>受管终端 (${visRun}/${visibleInstances.length} · 共 ${scopeInstances.length})`;
       }
@@ -9073,7 +9263,7 @@
       const visibleUnmanaged = showUnmanagedHere
         ? unmanagedScope.filter(u => {
             if (termFilterVal.startsWith("app:") && (u.app || "Terminal") !== termFilterVal.slice(4)) return false;
-            if (termFilterVal.startsWith("proj:") && ((u.cwd || u.project || "workspace").trim()) !== termFilterVal.slice(5)) return false;
+            if (selProjHash && hashTermProj(normTermCwd(u.cwd)) !== selProjHash) return false;
             if (termSearchVal) {
               const hay = [u.agent, u.project, u.app, u.tty, u.cwd, u.conversation_id, u.pid].join(" ").toLowerCase();
               if (!hay.includes(termSearchVal)) return false;
@@ -9085,17 +9275,19 @@
       if (!visibleInstances.length && !visibleUnmanaged.length) {
         if (!scopeInstances.length && !unmanagedScope.length) {
           const otherHint = state.instances.length > 0
-            ? `<div style="margin-top:6px; font-size:11px; color:var(--text-muted);">其他工具还有 ${state.instances.length} 个受管终端，可点上方「全部三端」查看。</div>`
+            ? `<div style="margin-top:6px; font-size:11px; color:var(--text-muted);">其他工具还有 ${state.instances.length} 个受管终端，可点上方「全部」查看。</div>`
             : "";
           termList.innerHTML = `<div class="empty-state">当前没有检测到 ${escapeHtml(curAgShort)} 受管或运行中的终端。<br>点击上方「新建」或在项目目录运行 <code>${escapeHtml(curWrapCmd)}</code> 即可纳管。${otherHint}</div>`;
         } else {
-          termList.innerHTML = `<div class="empty-state">没有匹配的终端窗口，试试清空搜索词或切回筛选。</div>`;
+          termList.innerHTML = `<div class="empty-state">没有匹配的终端窗口，试试清空搜索词或切回全部项目。</div>`;
         }
         return;
       }
 
       const permOptions = getTerminalPermOptions();
-      const managedHtml = visibleInstances.map(inst => {
+      const useProjectGrouping = realProjects.length >= 2 && !selProjHash;
+
+      function renderOneManagedCard(inst, hideProjectLabel) {
         const pidStr = String(inst.wrap_pid);
         const cmd = inst.resume_command || "";
         const isPaused = inst.state === "paused";
@@ -9133,16 +9325,19 @@
         const shownProj = displayTermProject(inst);
         const shownCmd = displayTermCommand(cmd, pidStr);
         const termChecked = selectedTermPids.has(pidStr) ? "checked" : "";
+        const projInlineHtml = hideProjectLabel
+          ? ""
+          : `<span class="term-project email-toggle" data-toggle-term-privacy="${escapeHtml(pidStr)}" title="${termShown ? escapeHtml((inst.cwd || inst.project || "") + "（点击重新打码）") : "已隐私打码（点击显示完整项目名与会话 ID）"}">${escapeHtml(shownProj)}</span>`;
         return `
           <div class="terminal-card ${isPaused ? "paused" : ""} ${isDangerEff ? "danger-override" : ""}">
             <div class="term-head">
               <div class="term-meta">
-                <input type="checkbox" data-term-select="${escapeHtml(pidStr)}" ${termChecked} style="accent-color:var(--blue); cursor:pointer; flex:none;" title="勾选后可点击顶部「重启所选」单独重启此终端" aria-label="勾选终端 ${escapeHtml(shownProj)}" />
+                <input type="checkbox" data-term-select="${escapeHtml(pidStr)}" ${termChecked} style="accent-color:var(--blue); cursor:pointer; flex:none;" title="勾选后可点击顶部「重启」单独重启此终端" aria-label="勾选终端 ${escapeHtml(shownProj)}" />
                 <span class="status-dot ${dotCls}" title="${isPaused ? "已暂停" : (isGenerating ? "正在生成输出" : "空闲运行中")}"></span>
                 <span class="cli-badge ${escapeHtml(termAg)}">${escapeHtml(termAgLbl)}</span>
-                <span class="term-project email-toggle" data-toggle-term-privacy="${escapeHtml(pidStr)}" title="${termShown ? escapeHtml((inst.cwd || inst.project || "") + "（点击重新打码）") : "已隐私打码（点击显示完整项目名与会话 ID）"}">${escapeHtml(shownProj)}</span>
+                ${projInlineHtml}
                 ${noteHtml}
-                <button type="button" class="term-env-link" data-focus-term="${escapeHtml(pidStr)}" title="点击立即跳转到该终端窗口（并复制定位路径）">${escapeHtml(inst.app || "Terminal")} · ${escapeHtml(inst.tty || "-")}</button>
+                <button type="button" class="term-env-link" data-focus-term="${escapeHtml(pidStr)}" title="点击立即跳转到该终端窗口">${escapeHtml(inst.app || "Terminal")} · ${escapeHtml(inst.tty || "-")}</button>
               </div>
               <div class="term-right-group">
                 ${statusBadgeHtml}
@@ -9166,7 +9361,60 @@
             </button>
           </div>
         `;
-      }).join("");
+      }
+
+      let managedHtml = "";
+      const indeterminateGroupHashes = [];
+      const folderSvg = '<svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>';
+      if (useProjectGrouping) {
+        const groupedBuckets = new Map();
+        visibleInstances.forEach(inst => {
+          const pHash = hashTermProj(normTermCwd(inst.cwd));
+          if (!groupedBuckets.has(pHash)) groupedBuckets.set(pHash, []);
+          groupedBuckets.get(pHash).push(inst);
+        });
+        const orderedHashes = [
+          ...realProjects.map(m => m.hash).filter(h => groupedBuckets.has(h)),
+          ...(groupedBuckets.has("p_unassigned") ? ["p_unassigned"] : []),
+        ];
+        window.__visiblePidsByProjHash = {};
+        managedHtml = orderedHashes.map(pHash => {
+          const items = groupedBuckets.get(pHash) || [];
+          const meta = projMetaByHash.get(pHash) || { dispLabel: "未归属目录", totalCount: items.length, isReal: false };
+          const isCollapsed = state.collapsedTermProjects.has(pHash) && !termSearchVal;
+          const restartablePids = items.filter(i => i.state === "running").map(i => String(i.wrap_pid));
+          window.__visiblePidsByProjHash[pHash] = restartablePids;
+          const selCnt = restartablePids.filter(pid => selectedTermPids.has(pid)).length;
+          const allChecked = restartablePids.length > 0 && selCnt === restartablePids.length;
+          if (selCnt > 0 && selCnt < restartablePids.length) {
+            indeterminateGroupHashes.push(pHash);
+          }
+          const genCnt = items.filter(i => i.state === "running" && i.activity === "generating").length;
+          const countBase = termSearchVal && items.length !== meta.totalCount
+            ? `${items.length}/${meta.totalCount} 终端`
+            : `${items.length} 终端`;
+          const countTxt = genCnt > 0 ? `${countBase} · ${genCnt} 生成中` : countBase;
+          const tipTxt = `${meta.dispLabel}（点击折叠/展开；按住 Option 点击可全部折叠或展开）`;
+          return `
+            <div class="term-proj-group ${isCollapsed ? "collapsed" : ""}" data-proj-group="${escapeHtml(pHash)}">
+              <div class="term-proj-group-head">
+                <input type="checkbox" data-term-group-select="${escapeHtml(pHash)}" ${allChecked ? "checked" : ""} ${restartablePids.length ? "" : "disabled"} style="accent-color:var(--blue); cursor:pointer; flex:none;" title="勾选或取消本组当前可见的运行中终端" aria-label="全选项目 ${escapeHtml(meta.dispLabel)} 的终端" />
+                <button type="button" class="term-proj-toggle" data-toggle-term-proj="${escapeHtml(pHash)}" aria-expanded="${!isCollapsed}" title="${escapeHtml(tipTxt)}">
+                  <span class="term-proj-chevron">${icon("chevronDown", "xs")}</span>
+                  <span class="term-proj-folder-ico">${folderSvg}</span>
+                  <span class="term-proj-title">${escapeHtml(meta.dispLabel)}</span>
+                  <span class="term-proj-count ${genCnt > 0 ? "generating" : ""}">${escapeHtml(countTxt)}</span>
+                </button>
+              </div>
+              <div class="term-proj-group-body">
+                ${items.map(inst => renderOneManagedCard(inst, Boolean(meta.isReal))).join("")}
+              </div>
+            </div>
+          `;
+        }).join("");
+      } else {
+        managedHtml = visibleInstances.map(inst => renderOneManagedCard(inst, false)).join("");
+      }
 
       const unmanagedHtml = visibleUnmanaged.length
         ? (visibleInstances.length ? `<div style="font-size:11px; font-weight:600; color:var(--text-muted); padding:6px 2px 2px;">未纳管窗口 (${visibleUnmanaged.length}) · 点击复制接管命令</div>` : "") +
@@ -9203,6 +9451,13 @@
         : "";
 
       termList.innerHTML = managedHtml + unmanagedHtml;
+      if (indeterminateGroupHashes.length) {
+        indeterminateGroupHashes.forEach(h => {
+          const gcb = termList.querySelector(`[data-term-group-select="${CSS.escape(h)}"]`);
+          if (gcb) gcb.indeterminate = true;
+        });
+      }
+      termList.scrollTop = prevTermScrollTop;
       updateRestartBtnLabel();
     }
 
@@ -10691,12 +10946,25 @@
     });
     document.getElementById("resumeAllBtn").addEventListener("click", () => resumeTerminals(null));
     document.getElementById("terminalList").addEventListener("change", (e) => {
+      const gcb = e.target.closest("[data-term-group-select]");
+      if (gcb) {
+        const pHash = String(gcb.dataset.termGroupSelect || "");
+        const pids = (window.__visiblePidsByProjHash && window.__visiblePidsByProjHash[pHash]) || [];
+        pids.forEach(pid => {
+          if (gcb.checked) selectedTermPids.add(String(pid));
+          else selectedTermPids.delete(String(pid));
+        });
+        updateRestartBtnLabel();
+        renderDashboard();
+        return;
+      }
       const cb = e.target.closest("[data-term-select]");
       if (!cb) return;
       const pid = String(cb.dataset.termSelect || "");
       if (cb.checked) selectedTermPids.add(pid);
       else selectedTermPids.delete(pid);
       updateRestartBtnLabel();
+      renderDashboard();
     });
 
     // 导航与快捷跳转
@@ -12805,6 +13073,26 @@
       if (openWildBtn) {
         renderWildProcessModal();
         document.getElementById("wildProcessModal").classList.add("open");
+        return;
+      }
+      const toggleProjBtn = e.target.closest("[data-toggle-term-proj]");
+      if (toggleProjBtn) {
+        const pHash = String(toggleProjBtn.dataset.toggleTermProj || "");
+        if (!state.collapsedTermProjects) state.collapsedTermProjects = new Set();
+        if (e.altKey) {
+          const allGroupEls = Array.from(document.querySelectorAll("#terminalList [data-proj-group]"));
+          const allHashes = allGroupEls.map(el => el.dataset.projGroup).filter(Boolean);
+          const shouldCollapseAll = !state.collapsedTermProjects.has(pHash);
+          if (shouldCollapseAll) allHashes.forEach(h => state.collapsedTermProjects.add(h));
+          else allHashes.forEach(h => state.collapsedTermProjects.delete(h));
+        } else if (state.collapsedTermProjects.has(pHash)) {
+          state.collapsedTermProjects.delete(pHash);
+        } else {
+          state.collapsedTermProjects.add(pHash);
+        }
+        renderDashboard();
+        const restoredBtn = document.querySelector(`#terminalList [data-toggle-term-proj="${CSS.escape(pHash)}"]`);
+        if (restoredBtn) restoredBtn.focus({ preventScroll: true });
         return;
       }
       const termFilterBtn = e.target.closest("[data-term-filter]");

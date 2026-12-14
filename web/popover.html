@@ -130,7 +130,9 @@
   .pop-auto-pill { border: 1px solid var(--border); background: rgba(148,163,184,0.1); color: var(--muted); border-radius: 99px; padding: 2px 7px; font-size: 10px; font-weight: 600; cursor: pointer; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .pop-auto-pill.on { background: rgba(16,185,129,0.12); border-color: rgba(16,185,129,0.28); color: var(--green); }
   .pop-auto-pill.deferred { background: rgba(217,119,6,0.13); border-color: rgba(217,119,6,0.3); color: var(--amber); }
-  .term-proj-hdr { font-size: 10.5px; font-weight: 700; color: var(--muted); padding: 4px 2px 2px; display: flex; align-items: center; justify-content: space-between; }
+  .term-proj-hdr { appearance: none; border: none; width: 100%; background: rgba(148,163,184,0.09); border-radius: 8px; font-size: 11px; font-weight: 700; color: var(--text); padding: 5px 8px; margin: 4px 0 3px; display: flex; align-items: center; justify-content: space-between; gap: 6px; cursor: pointer; text-align: left; }
+  .term-proj-hdr-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+  .term-proj-hdr-cnt { font-size: 10px; font-weight: 600; color: var(--muted); flex-shrink: 0; white-space: nowrap; }
   .banner.warn { background: rgba(207, 64, 64, 0.12); color: var(--red); border: 1px solid rgba(207, 64, 64, 0.28); }
   .banner.info { background: rgba(63, 110, 232, 0.12); color: var(--blue-deep); border: 1px solid rgba(63, 110, 232, 0.28); }
 
@@ -408,6 +410,7 @@
   let showEmails = localStorage.getItem('agy_keep_show_emails') === '1';
   const expandedAccs = new Set();
   const collapsedAccs = new Set();
+  const collapsedPopProjs = new Set();
 
   function syncTheme() {
     const saved = localStorage.getItem('agy_keep_theme');
@@ -686,7 +689,7 @@
     const sigSlice = activeTab === 'accounts'
       ? JSON.stringify([(d.agents && d.agents[activeAgent]) || null, d.config && d.config.switch_policy, d.busy, showEmails, Array.from(expandedAccs), Array.from(collapsedAccs), Array.from(refreshingUsers), mpNow.run_id, mpNow.done, mpNow.current_user, mpNow.active, (d.unmanaged || []).length, (d.instances || []).length])
       : (activeTab === 'terminals'
-          ? JSON.stringify([d.instances, d.unmanaged, d.busy, d.client_is_local])
+          ? JSON.stringify([d.instances, d.unmanaged, d.busy, d.client_is_local, Array.from(collapsedPopProjs)])
           : JSON.stringify([d.busy, (d.instances || []).length]));
     const nextSig = `${activeTab}|${activeAgent}|${fastHash(sigSlice)}`;
     if (!forceDom && nextSig === lastRenderSig) {
@@ -860,28 +863,35 @@
       if (!d.instances.length) {
         body.innerHTML = '<div style="text-align:center;padding:30px;color:var(--muted);font-size:12px;">当前无受管终端（agy-wrap / codex-wrap / claude-wrap）</div>';
       } else {
-        const groupsByCwd = new Map();
+        const groupsByHash = new Map();
         const baseFreq = {};
         d.instances.forEach((inst, idx) => {
-          const ck = (inst.cwd || inst.project || 'workspace').trim();
-          const bn = inst.project || ck.split('/').filter(Boolean).pop() || 'workspace';
-          if (!groupsByCwd.has(ck)) {
-            groupsByCwd.set(ck, { ck, bn, items: [] });
-            baseFreq[bn] = (baseFreq[bn] || 0) + 1;
+          const rawCwd = String(inst.cwd || '').trim().replace(/\/+$/, '');
+          const norm = rawCwd.toLowerCase();
+          const pHash = norm ? `p_${fastHash(norm)}` : 'p_unassigned';
+          const bn = rawCwd ? (inst.project || rawCwd.split('/').filter(Boolean).pop() || 'workspace') : '未归属目录';
+          if (!groupsByHash.has(pHash)) {
+            const segs = rawCwd ? rawCwd.split('/').filter(Boolean) : [];
+            const parent = segs.length >= 2 ? segs[segs.length - 2] : '';
+            groupsByHash.set(pHash, { hash: pHash, isReal: Boolean(norm), bn, parent, items: [] });
+            if (norm) baseFreq[bn] = (baseFreq[bn] || 0) + 1;
           }
-          groupsByCwd.get(ck).items.push({ inst, idx });
+          groupsByHash.get(pHash).items.push({ inst, idx });
         });
-        const showGroupHdr = groupsByCwd.size >= 2;
+        const realGroups = Array.from(groupsByHash.values()).filter(g => g.isReal).sort((a, b) => a.bn.localeCompare(b.bn, 'zh-CN'));
+        const orderedGroups = [...realGroups, ...(groupsByHash.has('p_unassigned') ? [groupsByHash.get('p_unassigned')] : [])];
+        const showGroupHdr = realGroups.length >= 2;
         const canFocusLocal = d.client_is_local !== false;
-        body.innerHTML = Array.from(groupsByCwd.values()).map(grp => {
+        body.innerHTML = orderedGroups.map(grp => {
           let hdrLbl = grp.bn;
-          if ((baseFreq[grp.bn] || 0) > 1 && grp.ck.includes('/')) {
-            const segs = grp.ck.split('/').filter(Boolean);
-            hdrLbl = segs.length >= 2 ? `${segs[segs.length - 2]}/${grp.bn}` : grp.bn;
+          if (grp.isReal && (baseFreq[grp.bn] || 0) > 1 && grp.parent) {
+            hdrLbl = `${grp.bn} · ${grp.parent}`;
           }
+          const isCol = showGroupHdr && collapsedPopProjs.has(grp.hash);
           const hdrHtml = showGroupHdr
-            ? `<div class="term-proj-hdr"><span>${esc(hdrLbl)}</span><span>${grp.items.length} 个终端</span></div>`
+            ? `<button type="button" class="term-proj-hdr" data-toggle-pop-proj="${esc(grp.hash)}" aria-expanded="${!isCol}" title="${esc(hdrLbl)}"><span class="term-proj-hdr-title">${isCol ? '▸' : '▾'} ${esc(hdrLbl)}</span><span class="term-proj-hdr-cnt">${grp.items.length} 终端</span></button>`
             : '';
+          if (isCol) return hdrHtml;
           const cardsHtml = grp.items.map(({ inst, idx }) => {
             const paused = inst.state === 'paused';
             const ag = inst.agent || 'agy';
@@ -889,10 +899,11 @@
             const locBtn = canFocusLocal
               ? `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-focus-inst="${idx}" title="切换到该终端窗口">定位</button>`
               : '';
+            const projSpan = (showGroupHdr && grp.isReal) ? '' : `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(inst.project)}</span>`;
             return `<div class="term-card">
               <div class="term-top">
-                <div class="term-name"><span class="dot ${paused ? 'paused' : ''}"></span><span class="cli-tag ${esc(ag)}">${esc(agLbl)}</span><span>${esc(inst.project)}</span></div>
-                <div style="display:flex;align-items:center;gap:5px;"><span class="term-env">${esc(inst.app || 'Terminal')} · ${esc(inst.tty || '')}</span>${locBtn}</div>
+                <div class="term-name" style="min-width:0;"><span class="dot ${paused ? 'paused' : ''}"></span><span class="cli-tag ${esc(ag)}">${esc(agLbl)}</span>${projSpan}</div>
+                <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;"><span class="term-env">${esc(inst.app || 'Terminal')} · ${esc(inst.tty || '')}</span>${locBtn}</div>
               </div>
               <div class="cmd-line" data-copy="${esc(inst.resume_command)}" title="点击复制恢复命令">${esc(inst.resume_command)}</div>
             </div>`;
@@ -1155,6 +1166,15 @@
         await load(false);
       } catch (err) {
         showToast(err.message || '更新备选状态失败');
+      }
+      return;
+    }
+    const togPopProj = e.target.closest('[data-toggle-pop-proj]');
+    if (togPopProj) {
+      const h = togPopProj.dataset.togglePopProj;
+      if (h) {
+        if (collapsedPopProjs.has(h)) collapsedPopProjs.delete(h); else collapsedPopProjs.add(h);
+        render();
       }
       return;
     }
