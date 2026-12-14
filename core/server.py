@@ -462,7 +462,23 @@ class AgyKeepStateService:
         self._auto_quota_next_allowed_at: float = 0.0
         self._auto_quota_running: bool = False
         self._manual_refresh_lock = threading.Lock()
-        self._manual_refresh_state: dict[str, Any] = {"active": False, "agent": "", "done": 0, "total": 0}
+        self._refresh_inflight: set[str] = set()
+        self._refresh_seq: int = 0
+        self._last_quota_refresh: dict[str, dict[str, Any]] = self._load_last_quota_refresh()
+        self._manual_refresh_state: dict[str, Any] = {
+            "active": False,
+            "run_id": "",
+            "agent": "",
+            "done": 0,
+            "total": 0,
+            "ok_count": 0,
+            "fail_count": 0,
+            "skipped_count": 0,
+            "current_user": "",
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "items": [],
+        }
         self._update_install_lock = threading.Lock()
         self._agy_version: str = "unknown"
         self._login_lock = threading.Lock()
@@ -478,6 +494,150 @@ class AgyKeepStateService:
         self._bg_started: bool = False
         self._stopping: bool = False
         self._bg_stop_event = threading.Event()
+
+    def _refresh_state_file(self) -> Path:
+        return engine.STATE_ROOT / "refresh_state.json"
+
+    def _load_last_quota_refresh(self) -> dict[str, dict[str, Any]]:
+        try:
+            p = self._refresh_state_file()
+            if not p.exists():
+                return {}
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return {}
+            out: dict[str, dict[str, Any]] = {}
+            for k, v in raw.items():
+                if isinstance(k, str) and isinstance(v, dict):
+                    out[normalize_agent_id(k)] = dict(v)
+            return out
+        except Exception:
+            return {}
+
+    def _persist_last_quota_refresh(self, snapshot: dict[str, dict[str, Any]]) -> None:
+        try:
+            engine.ensure_state_dirs()
+            p = self._refresh_state_file()
+            tmp = p.with_suffix(".json.tmp")
+            payload = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, payload.encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.replace(str(tmp), str(p))
+            try:
+                os.chmod(str(p), 0o600)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _record_last_quota_refresh(
+        self,
+        agent: str,
+        source: str,
+        ok_count: int,
+        fail_count: int,
+        *,
+        user: str = "",
+        err_code: str = "",
+    ) -> None:
+        ag = normalize_agent_id(agent)
+        now = time.time()
+        mr_lock = getattr(self, "_manual_refresh_lock", None)
+        if mr_lock is None:
+            mr_lock = threading.Lock()
+            self._manual_refresh_lock = mr_lock
+        with mr_lock:
+            lqr = getattr(self, "_last_quota_refresh", None)
+            if lqr is None:
+                lqr = {}
+                self._last_quota_refresh = lqr
+            rec = dict(lqr.get(ag) or {})
+            rec["attempt_at"] = now
+            rec["source"] = str(source or "auto")
+            rec["ok_count"] = int(ok_count)
+            rec["fail_count"] = int(fail_count)
+            if user:
+                rec["user"] = user
+            rec["err_code"] = "" if ok_count > 0 else str(err_code or "")
+            if ok_count > 0:
+                rec["success_at"] = now
+            lqr[ag] = rec
+            self._refresh_seq = getattr(self, "_refresh_seq", 0) + 1
+            snap = {k: dict(v) for k, v in lqr.items()}
+        self._bump_state_rev()
+        self._persist_last_quota_refresh(snap)
+
+    def _build_manual_refresh_payload(self) -> dict[str, Any]:
+        with self._manual_refresh_lock:
+            mr = self._manual_refresh_state
+            active = bool(mr.get("active"))
+            fin_at = float(mr.get("finished_at") or 0.0)
+            retained = active or (fin_at > 0.0 and (time.time() - fin_at) < 8.0)
+            if not retained:
+                return {
+                    "active": False,
+                    "run_id": "",
+                    "agent": "",
+                    "done": 0,
+                    "total": 0,
+                    "ok_count": 0,
+                    "fail_count": 0,
+                    "skipped_count": 0,
+                    "current_user": "",
+                    "started_at": 0.0,
+                    "finished_at": 0.0,
+                    "items": [],
+                }
+            return {
+                "active": active,
+                "run_id": str(mr.get("run_id") or ""),
+                "agent": str(mr.get("agent") or ""),
+                "done": int(mr.get("done") or 0),
+                "total": int(mr.get("total") or 0),
+                "ok_count": int(mr.get("ok_count") or 0),
+                "fail_count": int(mr.get("fail_count") or 0),
+                "skipped_count": int(mr.get("skipped_count") or 0),
+                "current_user": str(mr.get("current_user") or ""),
+                "started_at": float(mr.get("started_at") or 0.0),
+                "finished_at": fin_at,
+                "items": [dict(it) for it in (mr.get("items") or [])],
+            }
+
+    def _build_last_quota_refresh_map(self, agents_summary: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        from datetime import datetime
+        with self._manual_refresh_lock:
+            persisted = {k: dict(v) for k, v in self._last_quota_refresh.items()}
+        out: dict[str, dict[str, Any]] = {}
+        for ag in AGENT_ORDER:
+            max_read_ts = 0.0
+            for acc in (agents_summary.get(ag) or {}).get("accounts") or []:
+                raw_ts = str(acc.get("quota_read_at") or acc.get("readAt") or acc.get("asOf") or "").strip()
+                if not raw_ts:
+                    continue
+                try:
+                    ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).timestamp()
+                    if ts > max_read_ts:
+                        max_read_ts = ts
+                except Exception:
+                    pass
+            rec = persisted.get(ag)
+            if rec:
+                merged_rec = dict(rec)
+                if max_read_ts > float(merged_rec.get("success_at") or 0.0):
+                    merged_rec["latest_data_at"] = max_read_ts
+                out[ag] = merged_rec
+            elif max_read_ts > 0.0:
+                out[ag] = {
+                    "attempt_at": max_read_ts,
+                    "success_at": max_read_ts,
+                    "source": "cached",
+                    "ok_count": 0,
+                    "fail_count": 0,
+                }
+        return out
 
     def _run_auto_quota_tick(self, fallback_agent: str | None = None) -> None:
         """独立定时与后台徽标共用的全平台自动刷额调度节拍：不依赖任何前端窗口聚焦或 HTTP 请求触发。"""
@@ -1575,6 +1735,10 @@ class AgyKeepStateService:
         local_url = f"http://127.0.0.1:{self.bound_port}/#token={self.current_token}"
         lan_urls = [f"http://{ip}:{self.bound_port}/#token={self.current_token}" for ip in lan_ips]
 
+        last_refresh_map = self._build_last_quota_refresh_map(agents_summary)
+        for ag_k, ag_info in agents_summary.items():
+            ag_info["last_quota_refresh"] = last_refresh_map.get(ag_k)
+
         return {
             "app_name": APP_NAME,
             "version": __version__,
@@ -1585,9 +1749,11 @@ class AgyKeepStateService:
             "active_agent": req_agent,
             "agents": agents_summary,
             "busy": self._busy,
+            "server_now": float(int(time.time() // 15) * 15),
             "refresh_cooldown_left": cooldown_left,
             "refresh_cooldown_blocked": cooldown_blocked,
-            "manual_refresh_progress": dict(self._manual_refresh_state),
+            "last_quota_refresh": last_refresh_map,
+            "manual_refresh_progress": self._build_manual_refresh_payload(),
             "any_skip_perms_active": any_skip_perms,
             "provider": {
                 "name": provider.name,
@@ -1636,15 +1802,21 @@ class AgyKeepStateService:
 
     def _compute_status_ver_tuple(self, req_agent: str, client_is_local: bool, *, for_badge: bool = False) -> tuple[Any, ...]:
         mr = getattr(self, "_manual_refresh_state", None) or {}
+        mr_active = bool(mr.get("active"))
+        mr_fin = float(mr.get("finished_at") or 0.0)
+        mr_retained = mr_active or (mr_fin > 0.0 and (time.time() - mr_fin) < 8.0)
         cfg_stamp, sw_stamp, ui_ver = self._get_disk_stamps_fast()
         base = (
             getattr(self, "_state_rev", 0),
+            getattr(self, "_refresh_seq", 0),
             bool(getattr(self, "_busy", False)),
             getattr(self, "_agy_version", ""),
             getattr(self, "bound_host", ""),
             getattr(self, "bound_port", 0),
             self.current_token,
-            bool(mr.get("active")),
+            mr_active,
+            mr_retained,
+            str(mr.get("run_id") or ""),
             int(mr.get("done") or 0),
             int(mr.get("total") or 0),
             cfg_stamp,
@@ -2931,6 +3103,13 @@ class AgyKeepStateService:
 
         def _bg() -> None:
             t0 = time.time()
+            with self._manual_refresh_lock:
+                if target_key in self._refresh_inflight:
+                    with self._auto_quota_lock:
+                        self._auto_quota_running = False
+                        self._auto_quota_user_last_at[target_key] = time.time() - max(0.0, target_interval - 120.0)
+                    return
+                self._refresh_inflight.add(target_key)
             try:
                 if target_is_native:
                     ok, msg = _call_native_refresh_quota(
@@ -2948,11 +3127,13 @@ class AgyKeepStateService:
                     title_prefix = f"活跃账号自动巡检 {target_agent.upper()} 额度"
                 else:
                     title_prefix = f"自动错峰刷新 {target_agent.upper()} 额度"
+                auto_src = "reset_recheck" if is_reset_refresh else "auto"
                 if ok:
                     with self._auto_quota_lock:
                         for k_clr in (target_key, f"{target_agent}:{target_user}"):
                             self._auto_quota_user_fail_streak.pop(k_clr, None)
                             self._auto_quota_user_backoff_until.pop(k_clr, None)
+                    self._record_last_quota_refresh(target_agent, auto_src, 1, 0, user=target_user)
                     self._invalidate_accounts_cache(drop_data=False)
                     if not target_is_native or provider.name == "native":
                         try:
@@ -3003,6 +3184,7 @@ class AgyKeepStateService:
                     clean_rl = str(msg).replace("[RATE_LIMITED]", "").strip()
                     self._add_log("account", "info", f"{title_prefix}触发限流保护", f"账号 {target_user}：{clean_rl}（已退避 15 分钟）", duration_ms=ms)
                 else:
+                    self._record_last_quota_refresh(target_agent, auto_src, 0, 1, user=target_user, err_code="error")
                     self._invalidate_accounts_cache(drop_data=False)
                     # 刷新失败时指数退避（15 → 30 → 60 分钟），绝不每 3 分钟反复高频撞接口
                     with self._auto_quota_lock:
@@ -3034,6 +3216,8 @@ class AgyKeepStateService:
                     f"账号 {target_user}：{exc}（已自动退避 {int(backoff_sec // 60)} 分钟后再试）",
                 )
             finally:
+                with self._manual_refresh_lock:
+                    self._refresh_inflight.discard(target_key)
                 with self._auto_quota_lock:
                     self._auto_quota_running = False
 
@@ -4517,6 +4701,14 @@ class AgyKeepStateService:
                 ok_nat, msg_nat = (
                     provider.refresh_quota(ag, single_slot_user) if hasattr(provider, "refresh_quota") else (True, "已刷新")
                 )
+            self._record_last_quota_refresh(
+                ag,
+                "manual_all",
+                1 if ok_nat else 0,
+                0 if ok_nat else 1,
+                user=single_slot_user or "",
+                err_code=("" if ok_nat else "error"),
+            )
             self._invalidate_accounts_cache(drop_data=False)
             try:
                 self._refresh_accounts_sync(ui_config.load_ui_config(), passive=True, only_agent=ag)
@@ -4539,8 +4731,11 @@ class AgyKeepStateService:
                     "ok": True,
                     "staggered": True,
                     "already_running": True,
+                    "run_id": str(st.get("run_id") or ""),
+                    "agent": str(st.get("agent") or ""),
                     "done": st["done"],
                     "total": st["total"],
+                    "items": [dict(it) for it in (st.get("items") or [])],
                     "message": f"正在错峰刷新中（{st['done']}/{st['total']}）…",
                 }
             elapsed = now - self._last_manual_refresh_at
@@ -4627,11 +4822,73 @@ class AgyKeepStateService:
 
             with self._manual_refresh_lock:
                 self._last_manual_refresh_at = now
-                self._manual_refresh_state = {"active": True, "agent": ag, "done": 0, "total": len(users), "ok_count": 0, "fail_count": 0}
+                run_id = secrets.token_hex(4)
+                self._manual_refresh_state = {
+                    "active": True,
+                    "run_id": run_id,
+                    "agent": ag,
+                    "done": 0,
+                    "total": len(users),
+                    "ok_count": 0,
+                    "fail_count": 0,
+                    "skipped_count": 0,
+                    "current_user": "",
+                    "started_at": now,
+                    "finished_at": 0.0,
+                    "items": [{"user": u, "state": "pending", "code": ""} for u, _ in users],
+                }
+                self._refresh_seq += 1
+            self._bump_state_rev()
         except Exception:
             with self._manual_refresh_lock:
-                self._manual_refresh_state = {"active": False, "agent": "", "done": 0, "total": 0, "ok_count": 0, "fail_count": 0}
+                self._manual_refresh_state = {
+                    "active": False,
+                    "run_id": "",
+                    "agent": "",
+                    "done": 0,
+                    "total": 0,
+                    "ok_count": 0,
+                    "fail_count": 0,
+                    "skipped_count": 0,
+                    "current_user": "",
+                    "started_at": 0.0,
+                    "finished_at": 0.0,
+                    "items": [],
+                }
+                self._refresh_seq += 1
+            self._bump_state_rev()
             raise
+
+        def _classify_err_code(raw_msg: str) -> str:
+            low_m = str(raw_msg or "").lower()
+            if "[busy]" in low_m:
+                return "busy"
+            if "[rate_limited]" in low_m or "429" in low_m or "限流" in low_m or "rate limit" in low_m:
+                return "rate_limited"
+            if "expired" in low_m or "过期" in low_m or "401" in low_m:
+                return "expired"
+            if "timeout" in low_m or "超时" in low_m:
+                return "timeout"
+            return "error"
+
+        def _mark_batch_item(idx_i: int, st_val: str, code_val: str = "") -> None:
+            with self._manual_refresh_lock:
+                mr = self._manual_refresh_state
+                if str(mr.get("run_id") or "") != run_id:
+                    return
+                items_list = mr.get("items") or []
+                if 0 <= idx_i < len(items_list):
+                    items_list[idx_i]["state"] = st_val
+                    items_list[idx_i]["code"] = code_val
+                if st_val == "running":
+                    mr["current_user"] = items_list[idx_i]["user"] if 0 <= idx_i < len(items_list) else ""
+                else:
+                    mr["done"] = idx_i + 1
+                    mr["ok_count"] = sum(1 for it in items_list if it.get("state") == "ok")
+                    mr["fail_count"] = sum(1 for it in items_list if it.get("state") == "fail")
+                    mr["skipped_count"] = sum(1 for it in items_list if it.get("state") == "skipped")
+                self._refresh_seq += 1
+            self._bump_state_rev()
 
         def _worker() -> None:
             import random
@@ -4641,6 +4898,22 @@ class AgyKeepStateService:
             fail_msgs: list[str] = []
             try:
                 for idx, (user, is_native_target) in enumerate(users):
+                    ukey_low = f"{ag}:{user.lower()}"
+                    if self._bg_stop_event.is_set() or getattr(self, "_stopping", False):
+                        skip_cnt += 1
+                        _mark_batch_item(idx, "skipped", "shutdown")
+                        continue
+                    with self._manual_refresh_lock:
+                        already_in = ukey_low in self._refresh_inflight
+                        if not already_in:
+                            self._refresh_inflight.add(ukey_low)
+                    if already_in:
+                        skip_cnt += 1
+                        _mark_batch_item(idx, "skipped", "busy")
+                        continue
+                    _mark_batch_item(idx, "running")
+                    item_final_state = "fail"
+                    item_err_code = "error"
                     try:
                         if is_native_target:
                             ok_u, msg_u = _call_native_refresh_quota(
@@ -4653,18 +4926,29 @@ class AgyKeepStateService:
                             ok_u, msg_u = provider.refresh_quota(ag, user)
                         if ok_u:
                             ok_cnt += 1
+                            item_final_state = "ok"
+                            item_err_code = ""
                             with self._auto_quota_lock:
-                                for ukey in (f"{ag}:{user}", f"{ag}:{user.lower()}"):
+                                for ukey in (f"{ag}:{user}", ukey_low):
                                     self._auto_quota_user_fail_streak.pop(ukey, None)
                                     self._auto_quota_user_backoff_until.pop(ukey, None)
-                                self._auto_quota_user_last_at[f"{ag}:{user.lower()}"] = time.time()
+                                self._auto_quota_user_last_at[ukey_low] = time.time()
                         elif str(msg_u or "").startswith("[BUSY]"):
                             skip_cnt += 1
+                            item_final_state = "skipped"
+                            item_err_code = "busy"
                         else:
                             clean_m = str(msg_u or "").replace("[RATE_LIMITED]", "").strip()
                             fail_msgs.append(f"{user}：{clean_m}")
+                            item_final_state = "fail"
+                            item_err_code = _classify_err_code(str(msg_u or ""))
                     except Exception as exc:
                         fail_msgs.append(f"{user}：{exc}")
+                        item_final_state = "fail"
+                        item_err_code = _classify_err_code(str(exc))
+                    finally:
+                        with self._manual_refresh_lock:
+                            self._refresh_inflight.discard(ukey_low)
                     # 每账号刷新后仅局部合并当前平台 ag 的额度缓存并检查自动切号，绝不跨平台主动查询其他无关平台！
                     if not is_native_target and provider.name == "magpie":
                         with self._accounts_lock:
@@ -4674,7 +4958,6 @@ class AgyKeepStateService:
                                     magpie_provider_mod._merge_fresh_quota(ag, item)
                             snap_map = dict(self._cached_accounts_by_agent or {})
                             snap_errs = dict(self._cached_errors_by_agent or {})
-                        self._bump_state_rev()
                         self._maybe_auto_switch(snap_map, snap_errs, ui_config.load_ui_config(), async_run=True)
                     else:
                         self._invalidate_accounts_cache(drop_data=False)
@@ -4688,12 +4971,10 @@ class AgyKeepStateService:
                                 snap_map = dict(self._cached_accounts_by_agent or {})
                                 snap_errs = dict(self._cached_errors_by_agent or {})
                             self._maybe_auto_switch(snap_map, snap_errs, ui_config.load_ui_config(), async_run=True)
-                    with self._manual_refresh_lock:
-                        self._manual_refresh_state["done"] = idx + 1
-                        self._manual_refresh_state["ok_count"] = ok_cnt
-                        self._manual_refresh_state["fail_count"] = len(fail_msgs)
+                    _mark_batch_item(idx, item_final_state, item_err_code)
                     if idx < len(users) - 1:
-                        time.sleep(random.uniform(3.0, 6.0))
+                        if self._bg_stop_event.wait(random.uniform(3.0, 6.0)):
+                            continue
                 if provider.name == "magpie" and any(not is_nat for _, is_nat in users):
                     try:
                         self._refresh_accounts_sync(ui_config.load_ui_config(), passive=(ag == "claude"), only_agent=ag)
@@ -4719,18 +5000,27 @@ class AgyKeepStateService:
                         f"已逐个刷新 {ok_cnt} 个账号的最新额度{skip_note}",
                         duration_ms=ms,
                     )
+                fin_now = time.time()
                 with self._manual_refresh_lock:
-                    self._manual_refresh_state["active"] = False
-                    self._manual_refresh_state["ok_count"] = ok_cnt
-                    self._manual_refresh_state["fail_count"] = len(fail_msgs)
-                    self._last_manual_refresh_at = time.time()
+                    if str(self._manual_refresh_state.get("run_id") or "") == run_id:
+                        self._manual_refresh_state["active"] = False
+                        self._manual_refresh_state["current_user"] = ""
+                        self._manual_refresh_state["finished_at"] = fin_now
+                        self._manual_refresh_state["ok_count"] = ok_cnt
+                        self._manual_refresh_state["fail_count"] = len(fail_msgs)
+                        self._manual_refresh_state["skipped_count"] = skip_cnt
+                        self._refresh_seq += 1
+                    self._last_manual_refresh_at = fin_now
+                self._record_last_quota_refresh(ag, "manual_all", ok_cnt, len(fail_msgs))
 
         threading.Thread(target=_worker, daemon=True).start()
         return 200, {
             "ok": True,
             "staggered": True,
+            "run_id": run_id,
             "done": 0,
             "total": len(users),
+            "items": [{"user": u, "state": "pending", "code": ""} for u, _ in users],
             "message": f"开始错峰刷新 {len(users)} 个账号（每账号间隔 3~6 秒，实时更新）…",
         }
 
@@ -4774,86 +5064,114 @@ class AgyKeepStateService:
         if qr_lock is None:
             qr_lock = threading.Lock()
             self._quota_refresh_lock = qr_lock
-        with qr_lock:
-            last = max(self._quota_refresh_at.get(key, 0.0), self._quota_refresh_at.get(legacy_key, 0.0))
-            if now - last < REFRESH_COOLDOWN_SEC:
-                wait = int(REFRESH_COOLDOWN_SEC - (now - last)) + 1
-                return 429, {"ok": False, "error": f"刚刷新过，请 {wait} 秒后再试", "cooldown_left": wait}
-            prev_at = self._quota_refresh_at.get(key)
-            self._quota_refresh_at[key] = now
-        t0 = time.time()
-        mp_entry = next(
-            (a for a in cached_ag_items if a.get("source") != "native" and str(a.get("user") or "").strip().lower() == user_low),
-            None,
-        )
-        mp_lapsed_with_healthy_local = bool(
-            mp_entry
-            and mp_entry.get("lapsed")
-            and any(
-                str(s.get("user") or "").strip().lower() == user_low
-                and s.get("has_keychain_slot")
-                and not s.get("lapsed")
-                for s in standalone_slots_ag
+        mr_lock = getattr(self, "_manual_refresh_lock", None)
+        if mr_lock is None:
+            mr_lock = threading.Lock()
+            self._manual_refresh_lock = mr_lock
+        inflight = getattr(self, "_refresh_inflight", None)
+        if inflight is None:
+            inflight = set()
+            self._refresh_inflight = inflight
+        with mr_lock:
+            mr_cur = getattr(self, "_manual_refresh_state", None) or {}
+            in_batch_queue = bool(
+                mr_cur.get("active")
+                and str(mr_cur.get("agent") or "") == ag
+                and any(
+                    str(it.get("user") or "").strip().lower() == user_low
+                    and it.get("state") in ("pending", "running")
+                    for it in (mr_cur.get("items") or [])
+                )
             )
-        )
-        use_native_refresh = bool(
-            is_default_native
-            or (user_low in standalone_known and (user_low not in magpie_known or mp_lapsed_with_healthy_local))
-        )
-        if use_native_refresh:
-            try:
-                ok, msg = _call_native_refresh_quota(
-                    ag,
-                    user,
-                    detect_tier=(ag == "agy" and not is_default_native),
-                    also_in_magpie=self._is_also_in_magpie_or_unknown(ag, user_low, provider),
+            if in_batch_queue or key in inflight:
+                return 409, {"ok": False, "code": "busy", "error": "该账号正在刷新队列中，请稍候"}
+            inflight.add(key)
+        try:
+            with qr_lock:
+                last = max(self._quota_refresh_at.get(key, 0.0), self._quota_refresh_at.get(legacy_key, 0.0))
+                if now - last < REFRESH_COOLDOWN_SEC:
+                    wait = int(REFRESH_COOLDOWN_SEC - (now - last)) + 1
+                    return 429, {"ok": False, "error": f"刚刷新过，请 {wait} 秒后再试", "cooldown_left": wait}
+                prev_at = self._quota_refresh_at.get(key)
+                self._quota_refresh_at[key] = now
+            t0 = time.time()
+            mp_entry = next(
+                (a for a in cached_ag_items if a.get("source") != "native" and str(a.get("user") or "").strip().lower() == user_low),
+                None,
+            )
+            mp_lapsed_with_healthy_local = bool(
+                mp_entry
+                and mp_entry.get("lapsed")
+                and any(
+                    str(s.get("user") or "").strip().lower() == user_low
+                    and s.get("has_keychain_slot")
+                    and not s.get("lapsed")
+                    for s in standalone_slots_ag
                 )
-            except Exception as exc:
-                ok, msg = False, f"读取本地账号实时额度失败：{exc}"
-        else:
-            ok, msg = provider.refresh_quota(ag, user)
-        ms = int((time.time() - t0) * 1000)
-        is_busy_skip = (not ok) and str(msg or "").startswith("[BUSY]")
-        is_rate_limited = (not ok) and str(msg or "").startswith("[RATE_LIMITED]")
-        clean_err_msg = str(msg or "").replace("[BUSY]", "").replace("[RATE_LIMITED]", "").strip()
-        if not ok:
-            # 本地锁冲突或一般读取错误释放 30s 冷却以便重试；若远端明确返回 429 限流则保留 30s 冷却保护账号！
-            if not is_rate_limited:
-                with qr_lock:
-                    if prev_at is None:
-                        self._quota_refresh_at.pop(key, None)
-                    else:
-                        self._quota_refresh_at[key] = prev_at
-            if not is_busy_skip:
-                self._add_log("account", "warn" if is_rate_limited else "error", f"刷新 {ag.upper()} 账号额度失败", f"{user}：{clean_err_msg}", duration_ms=ms)
-        else:
-            aq_lock = getattr(self, "_auto_quota_lock", None)
-            if aq_lock is not None:
-                with aq_lock:
-                    for k_clr in (key, legacy_key):
-                        self._auto_quota_user_fail_streak.pop(k_clr, None)
-                        self._auto_quota_user_backoff_until.pop(k_clr, None)
-                    self._auto_quota_user_last_at[key] = time.time()
-            self._add_log("account", "ok", f"刷新 {ag.upper()} 账号额度", f"已更新 {user} 的实时额度", duration_ms=ms)
-        self._invalidate_accounts_cache(drop_data=False)
-        fresh_cfg = ui_config.load_ui_config()
-        if use_native_refresh and provider.name == "magpie":
-            with self._accounts_lock:
-                snap_map = dict(self._cached_accounts_by_agent or {})
-                snap_errs = dict(self._cached_errors_by_agent or {})
-            self._maybe_auto_switch(snap_map, snap_errs, fresh_cfg, async_run=True)
-        else:
-            try:
-                self._refresh_accounts_sync(
-                    fresh_cfg,
-                    passive=(provider.name == "native"),
-                    only_agent=ag,
-                )
-            except TypeError:
-                self._refresh_accounts_sync(fresh_cfg)
-        if is_busy_skip or is_rate_limited:
-            return 429, {"ok": False, "error": clean_err_msg, **({"cooldown_left": int(REFRESH_COOLDOWN_SEC)} if is_rate_limited else {})}
-        return (200 if ok else 502), ({"ok": True, "message": msg} if ok else {"ok": False, "error": clean_err_msg})
+            )
+            use_native_refresh = bool(
+                is_default_native
+                or (user_low in standalone_known and (user_low not in magpie_known or mp_lapsed_with_healthy_local))
+            )
+            if use_native_refresh:
+                try:
+                    ok, msg = _call_native_refresh_quota(
+                        ag,
+                        user,
+                        detect_tier=(ag == "agy" and not is_default_native),
+                        also_in_magpie=self._is_also_in_magpie_or_unknown(ag, user_low, provider),
+                    )
+                except Exception as exc:
+                    ok, msg = False, f"读取本地账号实时额度失败：{exc}"
+            else:
+                ok, msg = provider.refresh_quota(ag, user)
+            ms = int((time.time() - t0) * 1000)
+            is_busy_skip = (not ok) and str(msg or "").startswith("[BUSY]")
+            is_rate_limited = (not ok) and str(msg or "").startswith("[RATE_LIMITED]")
+            clean_err_msg = str(msg or "").replace("[BUSY]", "").replace("[RATE_LIMITED]", "").strip()
+            if not ok:
+                # 本地锁冲突或一般读取错误释放 30s 冷却以便重试；若远端明确返回 429 限流则保留 30s 冷却保护账号！
+                if not is_rate_limited:
+                    with qr_lock:
+                        if prev_at is None:
+                            self._quota_refresh_at.pop(key, None)
+                        else:
+                            self._quota_refresh_at[key] = prev_at
+                if not is_busy_skip:
+                    self._record_last_quota_refresh(ag, "manual_single", 0, 1, user=user, err_code=("rate_limited" if is_rate_limited else "error"))
+                    self._add_log("account", "warn" if is_rate_limited else "error", f"刷新 {ag.upper()} 账号额度失败", f"{user}：{clean_err_msg}", duration_ms=ms)
+            else:
+                aq_lock = getattr(self, "_auto_quota_lock", None)
+                if aq_lock is not None:
+                    with aq_lock:
+                        for k_clr in (key, legacy_key):
+                            self._auto_quota_user_fail_streak.pop(k_clr, None)
+                            self._auto_quota_user_backoff_until.pop(k_clr, None)
+                        self._auto_quota_user_last_at[key] = time.time()
+                self._record_last_quota_refresh(ag, "manual_single", 1, 0, user=user)
+                self._add_log("account", "ok", f"刷新 {ag.upper()} 账号额度", f"已更新 {user} 的实时额度", duration_ms=ms)
+            self._invalidate_accounts_cache(drop_data=False)
+            fresh_cfg = ui_config.load_ui_config()
+            if use_native_refresh and provider.name == "magpie":
+                with self._accounts_lock:
+                    snap_map = dict(self._cached_accounts_by_agent or {})
+                    snap_errs = dict(self._cached_errors_by_agent or {})
+                self._maybe_auto_switch(snap_map, snap_errs, fresh_cfg, async_run=True)
+            else:
+                try:
+                    self._refresh_accounts_sync(
+                        fresh_cfg,
+                        passive=(provider.name == "native"),
+                        only_agent=ag,
+                    )
+                except TypeError:
+                    self._refresh_accounts_sync(fresh_cfg)
+            if is_busy_skip or is_rate_limited:
+                return 429, {"ok": False, "error": clean_err_msg, **({"cooldown_left": int(REFRESH_COOLDOWN_SEC)} if is_rate_limited else {})}
+            return (200 if ok else 502), ({"ok": True, "message": msg} if ok else {"ok": False, "error": clean_err_msg})
+        finally:
+            with mr_lock:
+                inflight.discard(key)
 
     def delete_standalone_account(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         user = str(body.get("user") or "").strip()

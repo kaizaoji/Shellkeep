@@ -4468,6 +4468,119 @@ echo $! > {shlex.quote(str(upg_gc_file))}
             finally:
                 restore()
 
+    def test_last_quota_refresh_persistence_and_batch_progress_etag_regressions(self) -> None:
+        """最近一次刷新时间（含手动/自动持久化）+ 错峰刷新逐账号进度状态机 + ETag 防漏更 + 并发互斥回归测试。"""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                svc = server.AgyKeepStateService(preferred_provider="magpie")
+                svc._cached_accounts_by_agent = {ag: [] for ag in ("agy", "codex", "claude", "copilot", "kimi", "deepseek")}
+                svc._cached_accounts_by_agent["agy"] = [
+                    {
+                        "agent": "plugin:agy-cli",
+                        "user": "acc1@gmail.com",
+                        "active": True,
+                        "on": True,
+                        "readAt": "2026-12-14T21:40:00+08:00",
+                        "windows": [{"name": "Gemini · 7 days", "remaining": 50.0}],
+                    },
+                    {
+                        "agent": "plugin:agy-cli",
+                        "user": "acc2@gmail.com",
+                        "active": False,
+                        "on": True,
+                        "readAt": "2026-12-14T21:45:00+08:00",
+                        "windows": [{"name": "Gemini · 7 days", "remaining": 80.0}],
+                    },
+                ]
+                svc._cached_accounts_at = time.time()
+                svc._cached_instances = []
+                svc._cached_unmanaged = []
+                svc._cached_procs_at = time.time()
+
+                # 1) 无 refresh_state.json 时自动回退到账号最大 quota_read_at（source=cached），绝不显示空白
+                with mock.patch.object(server.AgyKeepStateService, "_resolve_provider", return_value=DummyProvider()):
+                    st0 = svc.get_status(agent="agy")
+                    lr0 = st0["last_quota_refresh"].get("agy")
+                    self.assertIsNotNone(lr0)
+                    self.assertEqual(lr0["source"], "cached")
+                    self.assertGreater(lr0["success_at"], 0)
+
+                    # 2) 记录自动刷新与后续失败：失败不得覆盖上次成功时间 success_at，且持久化到 refresh_state.json
+                    etag_before = svc._compute_status_ver_tuple("agy", True)
+                    svc._record_last_quota_refresh("agy", "auto", 1, 0, user="acc1@gmail.com")
+                    etag_after_auto = svc._compute_status_ver_tuple("agy", True)
+                    self.assertNotEqual(etag_before, etag_after_auto, "自动刷新更新最近刷新时间后 ETag 必须变化")
+                    saved_ok_at = svc._last_quota_refresh["agy"]["success_at"]
+                    svc._record_last_quota_refresh("agy", "manual_single", 0, 1, user="acc2@gmail.com", err_code="timeout")
+                    self.assertEqual(svc._last_quota_refresh["agy"]["success_at"], saved_ok_at)
+                    self.assertEqual(svc._last_quota_refresh["agy"]["fail_count"], 1)
+
+                    # 重建服务实例验证从 refresh_state.json 恢复持久化记录
+                    svc2 = server.AgyKeepStateService(preferred_provider="magpie")
+                    self.assertIn("agy", svc2._last_quota_refresh)
+                    self.assertEqual(svc2._last_quota_refresh["agy"]["success_at"], saved_ok_at)
+
+                    # 3) 错峰刷新逐账号 items 进度、current_user 变化触发 ETag、队列中单刷 409 互斥、以及 8 秒保留期到期自动清零
+                    in_acc1 = threading.Event()
+                    release_acc1 = threading.Event()
+
+                    def _slow_refresh(ag_in: str, u_in: str | None = None):
+                        if u_in == "acc1@gmail.com":
+                            in_acc1.set()
+                            release_acc1.wait(timeout=2.5)
+                            return True, "ok"
+                        return False, "timeout error"
+
+                    dp = DummyProvider()
+                    dp.name = "magpie"  # type: ignore[assignment]
+                    dp.refresh_quota = _slow_refresh  # type: ignore[attr-defined]
+                    with (
+                        mock.patch.object(server.AgyKeepStateService, "_resolve_provider", return_value=dp),
+                        mock.patch("random.uniform", return_value=0.01),
+                    ):
+                        svc._last_manual_refresh_at = 0.0
+                        code_st, res_st = svc.start_staggered_refresh({"agent": "agy"})
+                        self.assertEqual(code_st, 200)
+                        self.assertTrue(res_st.get("staggered"))
+                        self.assertEqual(len(res_st.get("items") or []), 2)
+                        self.assertTrue(in_acc1.wait(timeout=2.0))
+
+                        # 进行中校验：acc1=running、acc2=pending、current_user=acc1@gmail.com
+                        prog_mid = svc._build_manual_refresh_payload()
+                        self.assertTrue(prog_mid["active"])
+                        self.assertEqual(prog_mid["current_user"], "acc1@gmail.com")
+                        st_map_mid = {it["user"]: it["state"] for it in prog_mid["items"]}
+                        self.assertEqual(st_map_mid, {"acc1@gmail.com": "running", "acc2@gmail.com": "pending"})
+
+                        # 队列中账号单刷必须 409 互斥拦截
+                        c_busy, r_busy = svc.refresh_account_quota({"agent": "agy", "user": "acc2@gmail.com"})
+                        self.assertEqual(c_busy, 409)
+                        self.assertEqual(r_busy.get("code"), "busy")
+
+                        # 放行完成：校验最终 items 状态（acc1=ok, acc2=fail/timeout）与 8s 保留期到期 ETag 变化
+                        release_acc1.set()
+                        deadline_f = time.time() + 3.0
+                        while time.time() < deadline_f and svc._manual_refresh_state.get("active"):
+                            time.sleep(0.03)
+                        prog_done = svc._build_manual_refresh_payload()
+                        self.assertFalse(prog_done["active"])
+                        self.assertEqual(prog_done["ok_count"], 1)
+                        self.assertEqual(prog_done["fail_count"], 1)
+                        st_map_done = {it["user"]: (it["state"], it["code"]) for it in prog_done["items"]}
+                        self.assertEqual(st_map_done["acc1@gmail.com"], ("ok", ""))
+                        self.assertEqual(st_map_done["acc2@gmail.com"], ("fail", "timeout"))
+
+                        ver_retained = svc._compute_status_ver_tuple("agy", True)
+                        svc._manual_refresh_state["finished_at"] = time.time() - 10.0
+                        ver_expired = svc._compute_status_ver_tuple("agy", True)
+                        self.assertNotEqual(ver_retained, ver_expired, "8 秒完成态保留期到期后 ETag 必须立即失效")
+                        self.assertEqual(svc._build_manual_refresh_payload()["items"], [])
+            finally:
+                restore()
+
 
 if __name__ == "__main__":
     unittest.main()

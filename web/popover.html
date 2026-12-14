@@ -107,6 +107,22 @@
     align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
   }
   .banner.show { display: flex; }
+  .pop-rf-bar { display: none; flex-direction: column; gap: 4px; margin: 6px 12px 0; padding: 6px 9px; border-radius: 10px; font-size: 10.5px; background: rgba(59,130,246,0.09); border: 1px solid rgba(59,130,246,0.22); color: var(--text); font-variant-numeric: tabular-nums; }
+  .pop-rf-bar.show { display: flex; }
+  .pop-rf-bar.done-ok { background: rgba(22,163,74,0.09); border-color: rgba(22,163,74,0.24); }
+  .pop-rf-bar.done-warn { background: rgba(217,119,6,0.1); border-color: rgba(217,119,6,0.26); }
+  .pop-rf-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .pop-rf-track { height: 2.5px; width: 100%; border-radius: 99px; background: rgba(148,163,184,0.24); overflow: hidden; }
+  .pop-rf-fill { height: 100%; width: 100%; background: #3b82f6; transform-origin: left center; transform: scaleX(0); transition: transform .25s ease; }
+  .pop-rf-bar.done-ok .pop-rf-fill { background: var(--green); }
+  .pop-rf-bar.done-warn .pop-rf-fill { background: var(--amber); }
+  .pop-rf-badge { display: inline-flex; align-items: center; gap: 2px; padding: 1px 5px; border-radius: 99px; font-size: 9.5px; font-weight: 600; white-space: nowrap; }
+  .pop-rf-badge.pending { color: var(--muted); background: rgba(148,163,184,0.16); }
+  .pop-rf-badge.running { color: #2563eb; background: rgba(59,130,246,0.15); }
+  .pop-rf-badge.ok { color: var(--green); background: rgba(22,163,74,0.14); }
+  .pop-rf-badge.fail { color: var(--red); background: rgba(220,38,38,0.14); }
+  .pop-rf-badge.skipped { color: var(--muted); background: rgba(148,163,184,0.14); }
+  .pop-last-rf { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: 4px; }
   .banner.warn { background: rgba(207, 64, 64, 0.12); color: var(--red); border: 1px solid rgba(207, 64, 64, 0.28); }
   .banner.info { background: rgba(63, 110, 232, 0.12); color: var(--blue-deep); border: 1px solid rgba(63, 110, 232, 0.28); }
 
@@ -330,6 +346,7 @@
 
   <div class="banner warn" id="wildBanner"></div>
   <div class="banner info" id="toastBanner"></div>
+  <div class="pop-rf-bar" id="popBatchRefreshBar"></div>
   <div class="block-alert" id="switchBlockAlert" role="alert" hidden></div>
 
   <div class="body" id="mainBody"></div>
@@ -346,6 +363,7 @@
     <div class="brand">
       <span class="brand-mark-tile" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
       <span>ShellKeep</span>
+      <span class="pop-last-rf" id="popLastRefreshLabel" title="最近一次额度刷新时间"></span>
     </div>
     <div class="foot-btns">
       <button class="icon-btn" id="btnToggleTheme" title="切换深浅色主题"></button>
@@ -602,8 +620,42 @@
       body.innerHTML = '<div style="text-align:center;padding:30px;color:var(--muted);font-size:12px;">正在连接本机 ShellKeep 引擎…</div>';
       return;
     }
+    const mpNow = (d && d.manual_refresh_progress) || { active: false, done: 0, total: 0, items: [] };
+    const popLastEl = document.getElementById('popLastRefreshLabel');
+    if (popLastEl) {
+      const lrRec = (d.last_quota_refresh && d.last_quota_refresh[activeAgent]) || (d.agents && d.agents[activeAgent] && d.agents[activeAgent].last_quota_refresh) || null;
+      if (mpNow.active && mpNow.agent === activeAgent && mpNow.total > 0) {
+        popLastEl.textContent = `· 刷新中 ${mpNow.done}/${mpNow.total}`;
+      } else if (lrRec && (lrRec.success_at || lrRec.attempt_at)) {
+        const dt = new Date((lrRec.success_at || lrRec.attempt_at) * 1000);
+        const hm = `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+        const srcTxt = lrRec.source === 'cached' ? '数据' : (String(lrRec.source || '').startsWith('manual') ? '手动' : '自动');
+        popLastEl.textContent = `· ${hm} ${srcTxt}`;
+        popLastEl.title = `最近刷新：${hm}（${srcTxt}）`;
+      } else {
+        popLastEl.textContent = '';
+      }
+    }
+    const popRfBar = document.getElementById('popBatchRefreshBar');
+    if (popRfBar) {
+      const hasItems = Array.isArray(mpNow.items) && mpNow.items.length > 0;
+      if (mpNow.active || (hasItems && mpNow.total > 0)) {
+        const tot = Math.max(1, Number(mpNow.total || 0));
+        const dn = Math.min(tot, Number(mpNow.done || 0));
+        const ratio = mpNow.active ? Math.max(dn / tot, mpNow.current_user ? Math.min(0.95, (dn + 0.35) / tot) : 0.05) : 1;
+        const okC = Number(mpNow.ok_count || 0), failC = Number(mpNow.fail_count || 0);
+        popRfBar.className = `pop-rf-bar show${mpNow.active ? '' : (failC > 0 ? ' done-warn' : ' done-ok')}`;
+        const leftTxt = mpNow.active
+          ? (mpNow.agent !== activeAgent ? `后台刷新 ${String(mpNow.agent || '').toUpperCase()} (${dn}/${tot})` : (mpNow.current_user ? `刷新中 ${fmtEmail(mpNow.current_user)}` : '准备刷新队列…'))
+          : (failC > 0 ? `刷新完成：成功 ${okC}/${tot}，失败 ${failC}` : `✓ 全部 ${tot} 个账号已刷新`);
+        popRfBar.innerHTML = `<div class="pop-rf-head"><span>${esc(leftTxt)}</span><span>${dn}/${tot}</span></div><div class="pop-rf-track"><div class="pop-rf-fill" style="transform:scaleX(${ratio.toFixed(4)})"></div></div>`;
+      } else {
+        popRfBar.className = 'pop-rf-bar';
+        popRfBar.innerHTML = '';
+      }
+    }
     const sigSlice = activeTab === 'accounts'
-      ? JSON.stringify([(d.agents && d.agents[activeAgent]) || null, d.busy, showEmails, Array.from(expandedAccs), Array.from(collapsedAccs), Array.from(refreshingUsers), (d.unmanaged || []).length, (d.instances || []).length])
+      ? JSON.stringify([(d.agents && d.agents[activeAgent]) || null, d.busy, showEmails, Array.from(expandedAccs), Array.from(collapsedAccs), Array.from(refreshingUsers), mpNow.run_id, mpNow.done, mpNow.current_user, mpNow.active, (d.unmanaged || []).length, (d.instances || []).length])
       : (activeTab === 'terminals'
           ? JSON.stringify([d.instances, d.unmanaged, d.busy])
           : JSON.stringify([d.busy, (d.instances || []).length]));
@@ -711,6 +763,16 @@
           const refBusy = refreshingUsers.has(accKey);
           const readShort = fmtReadTimeShort(acc.quota_read_at || '');
           const readAgo = fmtAgo(acc.quota_read_at || '');
+          const batchIt = (mpNow && mpNow.agent === activeAgent && Array.isArray(mpNow.items))
+            ? mpNow.items.find(it => String(it.user || '').trim().toLowerCase() === String(acc.user || '').trim().toLowerCase())
+            : null;
+          const batchBadge = batchIt
+            ? (batchIt.state === 'running' ? '<span class="pop-rf-badge running">刷新中</span>'
+              : (batchIt.state === 'pending' ? '<span class="pop-rf-badge pending">排队中</span>'
+              : (batchIt.state === 'ok' ? '<span class="pop-rf-badge ok">✓ 已刷新</span>'
+              : (batchIt.state === 'fail' ? '<span class="pop-rf-badge fail">失败</span>'
+              : (batchIt.state === 'skipped' ? '<span class="pop-rf-badge skipped">跳过</span>' : '')))))
+            : '';
           const freshChip = (readShort && !acc.sign_in_expired && !String(acc.read_error || acc.readError || '').trim())
             ? `<span class="acc-sub" title="上次同步额度时间：${esc(readShort)}${readAgo ? `（${esc(readAgo)}）` : ''}">· ${esc(readShort)}</span>`
             : '';
@@ -740,6 +802,7 @@
                   ${fmtTier ? `<span class="tier-pill">${esc(fmtTier)}</span>` : ''}
                   ${acc.alias ? `<span class="acc-sub">${esc(fmtEmail(acc.user))}</span>` : ''}
                   ${freshChip}
+                  ${batchBadge}
                 </div>
               </div>
               <div class="acc-head-actions">${refBtn}${btn}${foldBtn}</div>
@@ -947,6 +1010,28 @@
       }
       render();
       if (bodyEl) bodyEl.scrollTop = prevScroll;
+      const mpLoaded = statusData && statusData.manual_refresh_progress;
+      if (mpLoaded && (mpLoaded.active || (Array.isArray(mpLoaded.items) && mpLoaded.items.length > 0)) && !popStaggerTimer) {
+        let ticks = 0;
+        popStaggerTimer = setInterval(async () => {
+          if (popStaggerInFlight || document.hidden) return;
+          popStaggerInFlight = true;
+          ticks += 1;
+          try {
+            await load(false);
+            const mp = statusData && statusData.manual_refresh_progress;
+            const stillHas = mp && (mp.active || (Array.isArray(mp.items) && mp.items.length > 0));
+            if (!stillHas || ticks >= 50) {
+              clearPopStaggerTimer();
+              lastStatusEtag = '';
+              await load(false);
+              postNative('refreshBadge');
+            }
+          } finally {
+            popStaggerInFlight = false;
+          }
+        }, 2200);
+      }
     } catch (e) {
       if (e && e.name === 'AbortError') return;
       showToast(e.message);

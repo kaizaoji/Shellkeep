@@ -2166,6 +2166,119 @@
     .manage-quota-item .mq-reset.danger { color: var(--red); font-weight: 600; }
     .quota-refreshing .ui-icon { animation: quotaSpin 0.9s linear infinite; }
     @keyframes quotaSpin { to { transform: rotate(360deg); } }
+    .last-refresh-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      color: var(--text-muted);
+      background: rgba(100, 116, 139, 0.08);
+      border: 1px solid rgba(100, 116, 139, 0.14);
+      flex-shrink: 0;
+    }
+    .last-refresh-pill.warn {
+      color: var(--amber);
+      background: rgba(217, 119, 6, 0.1);
+      border-color: rgba(217, 119, 6, 0.25);
+    }
+    .last-refresh-pill.compact {
+      font-size: 10px;
+      padding: 2px 7px;
+    }
+    .batch-refresh-banner {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 12px 9px;
+      margin-bottom: 8px;
+      border-radius: 12px;
+      background: rgba(59, 130, 246, 0.075);
+      border: 1px solid rgba(59, 130, 246, 0.22);
+      color: var(--text-primary);
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    .batch-refresh-banner.show { display: flex; }
+    .batch-refresh-banner.done-ok {
+      background: rgba(22, 163, 74, 0.08);
+      border-color: rgba(22, 163, 74, 0.24);
+    }
+    .batch-refresh-banner.done-warn {
+      background: rgba(217, 119, 6, 0.09);
+      border-color: rgba(217, 119, 6, 0.28);
+    }
+    .batch-refresh-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+    .batch-refresh-msg {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 600;
+    }
+    .batch-refresh-stats {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+      font-size: 11px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .batch-refresh-track {
+      height: 3px;
+      width: 100%;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.22);
+      overflow: hidden;
+    }
+    .batch-refresh-fill {
+      height: 100%;
+      width: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #3b82f6 0%, #6366f1 100%);
+      transform-origin: left center;
+      transform: scaleX(0);
+      transition: transform 0.28s ease;
+    }
+    .batch-refresh-banner.done-ok .batch-refresh-fill { background: var(--green); }
+    .batch-refresh-banner.done-warn .batch-refresh-fill { background: var(--amber); }
+    .rf-card-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .rf-card-badge.pending { color: var(--text-muted); background: rgba(148, 163, 184, 0.14); border: 1px solid rgba(148, 163, 184, 0.25); }
+    .rf-card-badge.running { color: #2563eb; background: rgba(59, 130, 246, 0.13); border: 1px solid rgba(59, 130, 246, 0.28); }
+    .rf-card-badge.running .ui-icon { animation: quotaSpin 0.9s linear infinite; }
+    .rf-card-badge.ok { color: var(--green); background: rgba(22, 163, 74, 0.12); border: 1px solid rgba(22, 163, 74, 0.25); }
+    .rf-card-badge.fail { color: var(--red); background: rgba(220, 38, 38, 0.12); border: 1px solid rgba(220, 38, 38, 0.26); }
+    .rf-card-badge.skipped { color: var(--text-muted); background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.22); }
+    [data-theme="dark"] .rf-card-badge.running { color: #60a5fa; background: rgba(59, 130, 246, 0.2); }
+    .app-unfocused .rf-card-badge.running .ui-icon,
+    .app-unfocused .batch-refresh-banner .ui-icon { animation: none !important; }
+    @media (max-width: 720px) {
+      .last-refresh-pill .lr-src { display: none; }
+    }
     .account-collapse-summary {
       display: flex;
       align-items: center;
@@ -5698,6 +5811,7 @@
           <div class="section-head" style="margin-bottom:2px; flex-wrap:nowrap; gap:6px;">
             <div style="display:flex; align-items:center; gap:6px; min-width:0; flex:1; overflow:hidden;">
               <span class="pool-stats-chip" id="dashPoolStats" style="min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">读取中…</span>
+              <span class="last-refresh-pill compact" id="dashLastRefreshPill" title="最近一次额度刷新时间">尚未刷新</span>
             </div>
             <div style="display:flex; align-items:center; gap:4px; flex-shrink:0;">
               <button type="button" class="pill-btn neutral xs" id="dashRefreshAllBtn" title="重新读取当前池全部账号的模型额度（约 10 秒，30 秒冷却）" aria-label="刷新全部模型额度"><svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg></button>
@@ -5710,6 +5824,7 @@
             </div>
           </div>
 
+          <div class="batch-refresh-banner" id="dashBatchRefreshBanner" role="status" aria-live="polite"></div>
           <div class="account-list glass-scroll compact-mode" id="dashAccountList">
             <div class="empty-state">正在从本机 agy-keep 引擎加载账号配额…</div>
           </div>
@@ -5877,6 +5992,7 @@
               <button type="button" class="filter-pill" data-acc-filter="enabled" title="仅显示已开启右侧「备选」开关、可参与自动切号与一键智能切号的账号">参与备选 (0)</button>
               <button type="button" class="filter-pill" data-acc-filter="disabled" title="仅显示已关闭右侧「备选」开关、不参与自动切号的账号">已停用 (0)</button>
             </div>
+            <span class="last-refresh-pill" id="manageLastRefreshPill" title="最近一次额度刷新时间（含手动与系统自动刷新）">尚未刷新</span>
             <div class="manage-toolbar-right">
               <div class="logs-search-wrap">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
@@ -5895,6 +6011,7 @@
             </div>
           </div>
 
+          <div class="batch-refresh-banner" id="manageBatchRefreshBanner" role="status" aria-live="polite"></div>
           <div class="manage-account-list glass-scroll" id="manageAccountList"></div>
         </div>
       </div>
@@ -6027,7 +6144,7 @@
           <span class="brand-mark-tile about-hero-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
           <div class="about-hero-title-row">
             <span class="about-hero-title" id="aboutPageAppName">ShellKeep</span>
-            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.23</span></span>
+            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.24</span></span>
           </div>
           <div class="about-hero-sub">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
           <div class="about-hero-actions">
@@ -7526,8 +7643,10 @@
       const disabledReason = !isQuotaPlatform
         ? "API Key 平台无订阅窗口配额"
         : (!canRefresh ? "该本地槽位未保存 Keychain 凭据，请重新录入后刷新" : "");
-      const busy = Boolean(state.refreshingQuota && state.refreshingQuota[quotaRefreshKey(acc)]);
-      const disabled = busy || Boolean(disabledReason);
+      const batchItem = getBatchItemForAccount(acc);
+      const inBatchQueue = Boolean(batchItem && (batchItem.state === "pending" || batchItem.state === "running"));
+      const busy = Boolean((state.refreshingQuota && state.refreshingQuota[quotaRefreshKey(acc)]) || (batchItem && batchItem.state === "running"));
+      const disabled = busy || inBatchQueue || Boolean(disabledReason);
       const nativeTip = ag === "agy"
         ? (acc && acc.active
             ? "读取当前激活账号的实时配额"
@@ -7537,8 +7656,184 @@
             : "独立读取该备用账号的实时配额（自动安全续期，不影响当前使用中的账号）");
       const readAtStr = acc && acc.quota_read_at ? `${formatClockFromIso(acc.quota_read_at)}（${formatAgoFromIso(acc.quota_read_at)}）` : "";
       const freshSuffix = readAtStr ? ` · 上次更新：${readAtStr}` : "";
-      const title = (disabledReason || (isMagpie ? "立即重新读取这个账号的实时额度（约 10 秒）" : nativeTip)) + freshSuffix;
+      const title = (disabledReason || (inBatchQueue ? "该账号已在全部刷新队列中，请稍候" : (isMagpie ? "立即重新读取这个账号的实时额度（约 10 秒）" : nativeTip))) + freshSuffix;
       return `<button type="button" class="pill-btn neutral xs ${busy ? "quota-refreshing" : ""}" data-refresh-quota="${escapeHtml(acc.user)}" ${disabled ? "disabled" : ""} title="${escapeHtml(title)}">${icon("refresh", "xs")}${withText ? `<span>${busy ? "刷新中" : "刷新"}</span>` : ""}</button>`;
+    }
+    const RF_CODE_TEXT = {
+      busy: "该账号正在单独刷新中，已跳过",
+      removed: "账号已移除",
+      shutdown: "服务正在退出",
+      rate_limited: "远端接口限流（429），请稍后重试",
+      expired: "登录凭据已过期，请重新授权",
+      timeout: "读取额度超时，请稍后重试",
+      error: "读取额度失败，详见运行日志",
+    };
+    const RF_SOURCE_LABEL = {
+      manual_all: "手动全部",
+      manual_single: "手动单个",
+      auto: "自动刷新",
+      reset_recheck: "自动复核",
+      cached: "缓存数据",
+    };
+    function fmtRefreshClock(tsSec) {
+      if (!tsSec || !Number.isFinite(tsSec)) return "";
+      const offsetMs = Number(state.serverClockOffsetMs || 0);
+      const dt = new Date(tsSec * 1000 - offsetMs);
+      if (Number.isNaN(dt.getTime())) return "";
+      const now = new Date();
+      const pad2 = n => String(n).padStart(2, "0");
+      const hm = `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+      const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+      const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+      if (sameDay(dt, now)) return hm;
+      if (sameDay(dt, yest)) return `昨天 ${hm}`;
+      return `${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${hm}`;
+    }
+    function fmtRefreshAgo(tsSec) {
+      if (!tsSec || !Number.isFinite(tsSec)) return "";
+      const offsetMs = Number(state.serverClockOffsetMs || 0);
+      const mins = Math.max(0, Math.floor((Date.now() - (tsSec * 1000 - offsetMs)) / 60000));
+      if (mins < 1) return "刚刚";
+      if (mins < 60) return `${mins} 分钟前`;
+      if (mins < 1440) return `${Math.floor(mins / 60)} 小时前`;
+      return `${Math.floor(mins / 1440)} 天前`;
+    }
+    function formatLastRefreshInfo(ag) {
+      const k = ag || state.activeAgent || "agy";
+      const rec = (state.lastQuotaRefresh && state.lastQuotaRefresh[k])
+        || (state.agents && state.agents[k] && state.agents[k].last_quota_refresh)
+        || null;
+      if (!rec) {
+        return { html: "尚未刷新", shortText: "尚未刷新", title: "当前平台尚未执行过额度刷新", warn: false };
+      }
+      const attemptAt = Number(rec.attempt_at || 0);
+      const successAt = Number(rec.success_at || rec.latest_data_at || 0);
+      const src = String(rec.source || "auto");
+      const srcShort = src === "cached" ? "数据" : (src.startsWith("manual") ? "手动" : "自动");
+      const srcFull = RF_SOURCE_LABEL[src] || "自动刷新";
+      const okCnt = Number(rec.ok_count || 0);
+      const failCnt = Number(rec.fail_count || 0);
+      if (attemptAt > 0 && okCnt === 0 && failCnt > 0) {
+        const attStr = fmtRefreshClock(attemptAt);
+        const sucStr = successAt > 0 ? fmtRefreshClock(successAt) : "";
+        return {
+          html: `尝试 ${escapeHtml(attStr)} 失败${sucStr ? ` <span class="lr-src">· 上次 ${escapeHtml(sucStr)}</span>` : ""}`,
+          shortText: `刷新失败 ${attStr}`,
+          title: `最近一次尝试于 ${attStr}（${fmtRefreshAgo(attemptAt)} · ${srcFull}）失败${sucStr ? `；上次成功：${sucStr}（${fmtRefreshAgo(successAt)}）` : ""}`,
+          warn: true,
+        };
+      }
+      const refTs = Math.max(successAt, attemptAt);
+      if (!refTs) {
+        return { html: "尚未刷新", shortText: "尚未刷新", title: "当前平台尚未执行过额度刷新", warn: false };
+      }
+      const clk = fmtRefreshClock(refTs);
+      const ago = fmtRefreshAgo(refTs);
+      const prefix = src === "cached" ? "最近数据" : "最近刷新";
+      const countNote = okCnt > 0 ? ` · 成功 ${okCnt} 个${failCnt > 0 ? `，失败 ${failCnt} 个` : ""}` : "";
+      const userNote = rec.user ? ` · ${displayEmail(rec.user)}` : "";
+      return {
+        html: `${prefix} ${escapeHtml(clk)}<span class="lr-src"> · ${escapeHtml(srcShort)}</span>`,
+        shortText: `刷新于 ${clk}`,
+        title: `${prefix}：${clk}（${ago}）· 来源：${srcFull}${countNote}${userNote}`,
+        warn: false,
+      };
+    }
+    function getBatchItemForAccount(acc) {
+      const mp = state.manualRefreshProgress;
+      if (!mp || !Array.isArray(mp.items) || !mp.items.length) return null;
+      const curAg = state.activeAgent || "agy";
+      if (!mp.agent || mp.agent !== curAg) return null;
+      const uLow = String((acc && acc.user) || "").trim().toLowerCase();
+      if (!uLow) return null;
+      return mp.items.find(it => String(it.user || "").trim().toLowerCase() === uLow) || null;
+    }
+    function batchItemBadgeHtml(acc) {
+      const it = getBatchItemForAccount(acc);
+      if (!it) return "";
+      const st = String(it.state || "");
+      const reason = it.code ? (RF_CODE_TEXT[it.code] || RF_CODE_TEXT.error) : "";
+      if (st === "running") {
+        return `<span class="rf-card-badge running" title="正在读取该账号的实时额度…">${icon("refresh", "xs")}<span>刷新中</span></span>`;
+      }
+      if (st === "pending") {
+        return `<span class="rf-card-badge pending" title="排队等待错峰刷新">排队中</span>`;
+      }
+      if (st === "ok") {
+        return `<span class="rf-card-badge ok" title="本轮全部刷新已完成该账号额度更新">✓ 已刷新</span>`;
+      }
+      if (st === "fail") {
+        return `<span class="rf-card-badge fail" title="${escapeHtml(reason || "刷新失败")}">刷新失败</span>`;
+      }
+      if (st === "skipped") {
+        return `<span class="rf-card-badge skipped" title="${escapeHtml(reason || "已跳过")}">已跳过</span>`;
+      }
+      return "";
+    }
+    function renderLastRefreshAndBatchBanners() {
+      const curAg = state.activeAgent || "agy";
+      const info = formatLastRefreshInfo(curAg);
+      const mp = state.manualRefreshProgress || { active: false, done: 0, total: 0, items: [] };
+      const managePill = document.getElementById("manageLastRefreshPill");
+      if (managePill) {
+        managePill.innerHTML = info.html;
+        managePill.title = info.title;
+        managePill.classList.toggle("warn", Boolean(info.warn));
+      }
+      const dashPill = document.getElementById("dashLastRefreshPill");
+      if (dashPill) {
+        dashPill.textContent = (mp.active && mp.agent === curAg && mp.total > 0) ? `刷新中 ${mp.done}/${mp.total}` : info.shortText;
+        dashPill.title = info.title;
+        dashPill.classList.toggle("warn", Boolean(info.warn));
+      }
+      const agLabelMap = { agy: "Antigravity", codex: "Codex", claude: "Claude Code", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek" };
+      const hasItems = Array.isArray(mp.items) && mp.items.length > 0;
+      const showBanner = Boolean(mp.active || (hasItems && mp.total > 0));
+      ["manageBatchRefreshBanner", "dashBatchRefreshBanner"].forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        if (!showBanner) {
+          el.className = "batch-refresh-banner";
+          el.innerHTML = "";
+          return;
+        }
+        const total = Math.max(1, Number(mp.total || 0));
+        const done = Math.min(total, Number(mp.done || 0));
+        const okCnt = Number(mp.ok_count || 0);
+        const failCnt = Number(mp.fail_count || 0);
+        const skipCnt = Number(mp.skipped_count || 0);
+        const ratio = mp.active ? Math.max(done / total, mp.current_user ? Math.min(0.95, (done + 0.35) / total) : 0.05) : 1;
+        const pctInt = Math.round(ratio * 100);
+        const isOtherAgent = Boolean(mp.agent && mp.agent !== curAg);
+        const targetAgName = agLabelMap[mp.agent] || String(mp.agent || "").toUpperCase();
+        let cls = "batch-refresh-banner show";
+        let leftHtml = "";
+        let rightHtml = "";
+        if (mp.active) {
+          if (isOtherAgent) {
+            leftHtml = `<span class="batch-refresh-msg">${icon("refresh", "xs")}<span>正在后台错峰刷新 ${escapeHtml(targetAgName)}（${done}/${total}）</span></span>`;
+            rightHtml = `<span class="batch-refresh-stats"><button type="button" class="pill-btn neutral xs" data-jump-refresh-agent="${escapeHtml(mp.agent)}">查看进度</button></span>`;
+          } else {
+            const curUserTxt = mp.current_user ? `正在刷新 ${escapeHtml(displayEmail(mp.current_user))}` : "准备刷新队列…";
+            leftHtml = `<span class="batch-refresh-msg">${icon("refresh", "xs")}<span>${curUserTxt}</span></span>`;
+            rightHtml = `<span class="batch-refresh-stats"><strong>${done}/${total}</strong><span>成功 ${okCnt}${failCnt ? ` · 失败 ${failCnt}` : ""}${skipCnt ? ` · 跳过 ${skipCnt}` : ""}</span></span>`;
+          }
+        } else {
+          cls += failCnt > 0 ? " done-warn" : " done-ok";
+          const agPrefix = isOtherAgent ? `${escapeHtml(targetAgName)} ` : "";
+          leftHtml = failCnt > 0
+            ? `<span class="batch-refresh-msg"><span>${agPrefix}错峰刷新完成：成功 ${okCnt}/${total}，${failCnt} 个失败</span></span>`
+            : `<span class="batch-refresh-msg"><span>✓ ${agPrefix}全部 ${total} 个账号已刷新完成${skipCnt ? `（跳过 ${skipCnt} 个）` : ""}</span></span>`;
+          rightHtml = `<span class="batch-refresh-stats">${mp.finished_at ? `<span>${escapeHtml(fmtRefreshClock(mp.finished_at))}</span>` : ""}</span>`;
+        }
+        el.className = cls;
+        el.innerHTML = `
+          <div class="batch-refresh-head">${leftHtml}${rightHtml}</div>
+          <div class="batch-refresh-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pctInt}">
+            <div class="batch-refresh-fill" style="transform:scaleX(${ratio.toFixed(4)})"></div>
+          </div>
+        `;
+      });
     }
     function windowDurationRank(win) {
       const s = String((win && win.name) || "").toLowerCase();
@@ -8306,7 +8601,17 @@
       window.__accountSourceBadgeHtml = accountSourceBadgeHtml;
 
       function sortAccountsForDisplay(list) {
-        return [...list].sort((a, b) => {
+        const mp = state.manualRefreshProgress;
+        const curAg = state.activeAgent || "agy";
+        if (mp && mp.active && mp.agent === curAg && Array.isArray(state.frozenAccountOrder) && state.frozenAccountOrder.length) {
+          const rankMap = new Map(state.frozenAccountOrder.map((u, i) => [u, i]));
+          return [...list].sort((a, b) => {
+            const ra = rankMap.has(a.user) ? rankMap.get(a.user) : 9999;
+            const rb = rankMap.has(b.user) ? rankMap.get(b.user) : 9999;
+            return ra - rb;
+          });
+        }
+        const sorted = [...list].sort((a, b) => {
           const actA = a.active ? 1 : 0;
           const actB = b.active ? 1 : 0;
           if (actA !== actB) return actB - actA;
@@ -8324,6 +8629,12 @@
           if (priA !== priB) return priB - priA;
           return String(a.user || "").localeCompare(String(b.user || ""));
         });
+        if (mp && mp.active && mp.agent === curAg) {
+          state.frozenAccountOrder = sorted.map(a => a.user);
+        } else {
+          state.frozenAccountOrder = null;
+        }
+        return sorted;
       }
       window.__sortAccountsForDisplay = sortAccountsForDisplay;
       const orderedDashAccounts = sortAccountsForDisplay(state.accounts);
@@ -8340,6 +8651,10 @@
         Array.from(state.revealedEmails || []),
         state.dashExpandedMap,
         Object.keys(state.refreshingQuota || {}),
+        state.manualRefreshProgress && state.manualRefreshProgress.run_id,
+        state.manualRefreshProgress && state.manualRefreshProgress.done,
+        state.manualRefreshProgress && state.manualRefreshProgress.current_user,
+        state.manualRefreshProgress && state.manualRefreshProgress.active,
         orderedDashAccounts.map(a => [a.user, a.active, a.enabled, a.auto_excluded_zero, a.priority, a.alias, a.tier, a.plan, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
       ]);
       if (accContainer.dataset.renderSig !== dashAccSig) {
@@ -8402,6 +8717,7 @@
                   ${acc.priority ? `<span title="优先账号" style="color:var(--amber); display:inline-flex; flex-shrink:0;">${icon("starFilled", "xs")}</span>` : ""}
                   ${low ? `<span class="badge badge-danger" style="font-size:9.5px; padding:1px 5px; flex-shrink:0;">余量低</span>` : ""}
                   ${quotaFreshnessBadgeHtml(acc, true)}
+                  ${batchItemBadgeHtml(acc)}
                   ${acc.enabled ? "" : `<span class="badge badge-neutral" style="font-size:9.5px; padding:1px 5px; flex-shrink:0;" title="${acc.auto_excluded_zero ? "额度为 0%，已自动移出备选池（重置恢复后自动重新加入）" : "已手动停用备选"}">${acc.auto_excluded_zero ? "额度耗尽" : "已停用"}</span>`}
                 </div>
                 ${quotaHtml}
@@ -8488,6 +8804,7 @@
                     ${acc.priority ? `<span title="优先账号" style="color:var(--amber); display:inline-flex;">${icon("starFilled", "xs")}</span>` : ""}
                     ${low ? `<span class="badge badge-danger" style="font-size:10px;">低额提醒</span>` : ""}
                     ${quotaFreshnessBadgeHtml(acc)}
+                    ${batchItemBadgeHtml(acc)}
                   </div>
                   <div class="account-tier">
                     ${accountSourceBadgeHtml(acc, false)}
@@ -9122,6 +9439,10 @@
         state.showAllEmails,
         Array.from(state.revealedEmails || []),
         Object.keys(state.refreshingQuota || {}),
+        state.manualRefreshProgress && state.manualRefreshProgress.run_id,
+        state.manualRefreshProgress && state.manualRefreshProgress.done,
+        state.manualRefreshProgress && state.manualRefreshProgress.current_user,
+        state.manualRefreshProgress && state.manualRefreshProgress.active,
         state.provider && state.provider.supports_direct_switch,
         state.provider && state.provider.error,
         filtered.map(a => [a.user, a.active, a.enabled, a.auto_excluded_zero, a.priority, a.alias, a.tier, a.tier_live, a.tier_override, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
@@ -9181,6 +9502,7 @@
                   ${isActive ? `<span class="acc-crown-badge sm" title="当前使用中账号" aria-label="当前使用中账号">${icon("crown", "xs")}</span>` : ""}
                   ${low ? '<span class="badge badge-danger" style="font-size:10px; padding:1px 6px;">余量低</span>' : ""}
                   ${quotaFreshnessBadgeHtml(acc)}
+                  ${batchItemBadgeHtml(acc)}
                 </div>
               </div>
               <div style="margin-top:6px;">
@@ -9727,8 +10049,12 @@
         const nextEtag = resp.headers.get("ETag") || "";
         if (nextEtag) lastStatusEtag = nextEtag;
         state.lastRefreshCooldownBlocked = Boolean(data.refresh_cooldown_blocked);
+        if (typeof data.server_now === "number" && Number.isFinite(data.server_now)) {
+          state.serverClockOffsetMs = data.server_now * 1000 - Date.now();
+        }
+        state.lastQuotaRefresh = (data.last_quota_refresh && typeof data.last_quota_refresh === "object") ? data.last_quota_refresh : {};
         const prevMpActive = Boolean(state.manualRefreshProgress && state.manualRefreshProgress.active);
-        state.manualRefreshProgress = data.manual_refresh_progress || { active: false, done: 0, total: 0 };
+        state.manualRefreshProgress = data.manual_refresh_progress || { active: false, done: 0, total: 0, items: [] };
         if (prevMpActive && !state.manualRefreshProgress.active && state.manualRefreshProgress.total > 0) {
           const mpTot = state.manualRefreshProgress.total;
           const mpOk = typeof state.manualRefreshProgress.ok_count === "number" ? state.manualRefreshProgress.ok_count : mpTot;
@@ -9740,7 +10066,9 @@
           );
           if (state.refreshCooldown <= 0) startRefreshCooldown(30);
         }
+        ensureStaggeredRefreshPoller();
         updateRefreshAllBtnUI();
+        renderLastRefreshAndBatchBanners();
         setAuthError("");
         state.loaded = true;
         if (maybeReloadForNewUi(data.ui_version)) return;
@@ -9973,6 +10301,8 @@
         state.provider = Object.assign({}, state.provider, { error: curAgObj.error || "" });
       }
       syncAgentSwitcherUI();
+      updateRefreshAllBtnUI();
+      renderLastRefreshAndBatchBanners();
       renderAll();
     }
 
@@ -10466,6 +10796,34 @@
       renderManageAccounts();
     });
     let staggeredRefreshPollTimer = null;
+    let staggerPollBusy = false;
+    function ensureStaggeredRefreshPoller() {
+      const mp = state.manualRefreshProgress || {};
+      const needPoll = Boolean(mp.active || (Array.isArray(mp.items) && mp.items.length > 0 && mp.total > 0));
+      if (!needPoll) {
+        if (staggeredRefreshPollTimer) {
+          clearInterval(staggeredRefreshPollTimer);
+          staggeredRefreshPollTimer = null;
+        }
+        return;
+      }
+      if (staggeredRefreshPollTimer) return;
+      staggeredRefreshPollTimer = setInterval(async () => {
+        if (staggerPollBusy || document.hidden) return;
+        staggerPollBusy = true;
+        try {
+          await fetchStatus(false, true);
+        } finally {
+          staggerPollBusy = false;
+        }
+      }, 2200);
+    }
+    document.addEventListener("click", (e) => {
+      const jumpBtn = e.target.closest("[data-jump-refresh-agent]");
+      if (jumpBtn && jumpBtn.dataset.jumpRefreshAgent) {
+        switchActiveAgent(jumpBtn.dataset.jumpRefreshAgent);
+      }
+    });
     async function triggerRefreshAllAccounts() {
       const mp = state.manualRefreshProgress || {};
       if (state.refreshingAllAccounts || mp.active) return;
@@ -10478,25 +10836,24 @@
       try {
         const res = await apiFetch("/api/accounts/refresh-all", "POST", { agent: state.activeAgent || "agy" });
         if (res.staggered) {
-          state.manualRefreshProgress = { active: true, agent: state.activeAgent || "agy", done: res.done || 0, total: res.total || 0 };
+          state.manualRefreshProgress = {
+            active: true,
+            run_id: res.run_id || "",
+            agent: res.agent || state.activeAgent || "agy",
+            done: res.done || 0,
+            total: res.total || 0,
+            ok_count: 0,
+            fail_count: 0,
+            skipped_count: 0,
+            current_user: "",
+            items: Array.isArray(res.items) ? res.items : [],
+          };
           updateRefreshAllBtnUI();
+          renderLastRefreshAndBatchBanners();
+          renderManageAccounts();
+          renderDashboard();
           showToast(res.message || `开始错峰刷新 ${res.total || ""} 个账号…`);
-          if (staggeredRefreshPollTimer) clearInterval(staggeredRefreshPollTimer);
-          let staggerPollBusy = false;
-          staggeredRefreshPollTimer = setInterval(async () => {
-            if (staggerPollBusy) return;
-            staggerPollBusy = true;
-            try {
-              await fetchStatus(false, true);
-              if (!state.manualRefreshProgress || !state.manualRefreshProgress.active) {
-                clearInterval(staggeredRefreshPollTimer);
-                staggeredRefreshPollTimer = null;
-                await fetchStatus(false, true);
-              }
-            } finally {
-              staggerPollBusy = false;
-            }
-          }, 2200);
+          ensureStaggeredRefreshPoller();
         } else {
           if (res && res.cooldown_left) startRefreshCooldown(res.cooldown_left);
           await fetchStatus(false, true);
