@@ -2166,6 +2166,40 @@
     .manage-quota-item .mq-reset.danger { color: var(--red); font-weight: 600; }
     .quota-refreshing .ui-icon { animation: quotaSpin 0.9s linear infinite; }
     @keyframes quotaSpin { to { transform: rotate(360deg); } }
+    .strategy-pool-hints {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .pool-hint-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      color: var(--text-secondary);
+      background: rgba(100, 116, 139, 0.08);
+      border: 1px solid rgba(100, 116, 139, 0.16);
+    }
+    .pool-hint-chip.recovery {
+      color: #059669;
+      background: rgba(16, 185, 129, 0.09);
+      border-color: rgba(16, 185, 129, 0.22);
+    }
+    .pool-hint-chip.deferred {
+      color: var(--amber);
+      background: rgba(217, 119, 6, 0.11);
+      border-color: rgba(217, 119, 6, 0.28);
+    }
+    [data-theme="dark"] .pool-hint-chip.recovery {
+      color: #34d399;
+      background: rgba(16, 185, 129, 0.16);
+    }
     .last-refresh-pill {
       display: inline-flex;
       align-items: center;
@@ -5947,6 +5981,7 @@
                 <button type="button" class="mini-seg-btn" data-threshold="20">≤ 20%</button>
               </div>
               <span id="strategyLivePreview" style="font-size:11.5px; color:var(--text-secondary);">等待计算推荐账号…</span>
+              <span class="strategy-pool-hints" id="strategyPoolHints"></span>
             </div>
             <div class="strategy-summary-actions">
               <div id="quotaAutoRefreshSelectHost" style="display:inline-flex; align-items:center;" title="默认每 30 分钟错峰单账号自动刷新额度（账号间随机间隔 45~90 秒，防高频风控）"></div>
@@ -6144,7 +6179,7 @@
           <span class="brand-mark-tile about-hero-logo" aria-hidden="true"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI1NiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9InQiPjx0aXRsZSBpZD0idCI+YWd5LWtlZXAg5Li75Zu+5b2iIOeVjOmdouWGheiTneiJsueJiDwvdGl0bGU+CiAgPGcgZmlsbD0iIzVCOENGRiI+CiAgICA8cmVjdCB4PSI3MCIgeT0iMTc2IiB3aWR0aD0iMTgiIGhlaWdodD0iNDQiIHJ4PSI5Ii8+CiAgICA8cmVjdCB4PSIxMDAiIHk9IjE4MCIgd2lkdGg9IjE4IiBoZWlnaHQ9IjQwIiByeD0iOSIvPgogICAgPHJlY3QgeD0iNDgiIHk9IjEyNCIgd2lkdGg9IjEyNCIgaGVpZ2h0PSI2NiIgcng9IjMzIi8+CiAgICA8cmVjdCB4PSI2NiIgeT0iOTIiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0NCIgcng9IjciLz4KICAgIDxyZWN0IHg9Ijk2IiB5PSI4NiIgd2lkdGg9IjE0IiBoZWlnaHQ9IjQ4IiByeD0iNyIvPgogICAgPHJlY3QgeD0iNDQiIHk9IjE0MCIgd2lkdGg9IjMwIiBoZWlnaHQ9IjE4IiByeD0iOSIvPgogICAgPHBhdGggZD0iTTE0LjcgMTI5LjIgQTIyIDMwIDAgMSAxIDE0LjcgMTQ0LjggTDMyIDEzNyBaIi8+CiAgICA8Y2lyY2xlIGN4PSI3MyIgY3k9Ijg4IiByPSIxNyIvPgogICAgPGNpcmNsZSBjeD0iMTAzIiBjeT0iODIiIHI9IjE3Ii8+CiAgPC9nPgogIDxyZWN0IHg9IjExNiIgeT0iNDQiIHdpZHRoPSIxMjQiIGhlaWdodD0iMTQwIiByeD0iMzAiIGZpbGw9IiMxRTNFOUUiLz4KICA8cmVjdCB4PSIxODIiIHk9Ijk2IiB3aWR0aD0iMjIiIGhlaWdodD0iMzgiIHJ4PSI2IiBmaWxsPSIjRkZGRkZGIi8+CiAgPGNpcmNsZSBjeD0iNzAiIGN5PSI4OCIgcj0iNi41IiBmaWxsPSIjMUUzRTlFIi8+CiAgPGNpcmNsZSBjeD0iMTAwIiBjeT0iODIiIHI9IjYuNSIgZmlsbD0iIzFFM0U5RSIvPgo8L3N2Zz4K" alt="" /></span>
           <div class="about-hero-title-row">
             <span class="about-hero-title" id="aboutPageAppName">ShellKeep</span>
-            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.24</span></span>
+            <span class="about-ver-pill">v<span id="aboutPageVersion">0.2.25</span></span>
           </div>
           <div class="about-hero-sub">换壳不换身 · 多平台 AI 终端会话托管与无缝切号</div>
           <div class="about-hero-actions">
@@ -7661,6 +7696,7 @@
     }
     const RF_CODE_TEXT = {
       busy: "该账号正在单独刷新中，已跳过",
+      co_managed: "该账号由 Magpie 共管，已通过 Magpie 通道维护",
       removed: "账号已移除",
       shutdown: "服务正在退出",
       rate_limited: "远端接口限流（429），请稍后重试",
@@ -8840,9 +8876,15 @@
       const dashAutoToggle = document.getElementById("dashAutoSwitchToggle");
       const dashAutoPill = document.getElementById("dashAutoSwitchPill");
       const dashAutoLbl = document.getElementById("dashAutoSwitchLabel");
+      const curAgInfoForDash = state.agents && state.agents[state.activeAgent || "agy"];
+      const defSwDash = curAgInfoForDash && curAgInfoForDash.deferred_switch;
       if (dashAutoToggle) dashAutoToggle.checked = autoSwitchOn;
       if (dashAutoPill) dashAutoPill.classList.toggle("active", autoSwitchOn);
-      if (dashAutoLbl) dashAutoLbl.textContent = autoSwitchOn ? `自动 ≤${thDash}%` : "自动切号";
+      if (dashAutoLbl) {
+        dashAutoLbl.textContent = (autoSwitchOn && defSwDash && defSwDash.busy_terminals > 0)
+          ? `等 ${defSwDash.busy_terminals} 空闲后切`
+          : (autoSwitchOn ? `自动 ≤${thDash}%` : "自动切号");
+      }
 
       const switchBestBtn = document.getElementById("switchBestBtn");
       switchBestBtn.title = `当前策略：${stratText}`;
@@ -8894,8 +8936,17 @@
       const curAgInstances = state.instances.filter(i => (i.agent || "agy") === dashAg);
       const curAgUnmanaged = state.unmanaged.filter(u => (u.agent || "agy") === dashAg);
       const curAgUnmanagedCount = curAgUnmanaged.length;
-      const termFilterVal = state.termFilter || "current";
-      const scopeInstances = termFilterVal === "all" ? state.instances : curAgInstances;
+      let termFilterVal = state.termFilter || "current";
+      let scopeInstances = termFilterVal === "all" ? state.instances : curAgInstances;
+      if (termFilterVal.startsWith("proj:")) {
+        const wantedCwd = termFilterVal.slice(5);
+        const stillHasProj = scopeInstances.some(i => ((i.cwd || i.project || "workspace").trim()) === wantedCwd)
+          || curAgUnmanaged.some(u => ((u.cwd || u.project || "workspace").trim()) === wantedCwd);
+        if (!stillHasProj) {
+          termFilterVal = "current";
+          state.termFilter = "current";
+        }
+      }
       const runningCount = scopeInstances.filter(i => i.state === "running").length;
       const pausedCount = state.instances.filter(i => i.state !== "running").length;
       const overrideCount = curAgInstances.filter(i => Boolean(i.is_override)).length;
@@ -8935,6 +8986,9 @@
       const dashTermSig = JSON.stringify([
         dashAg,
         termFilterVal,
+        state.termSearch || "",
+        state.showAllTermPrivacy,
+        Array.from(state.revealedTerms || []),
         state.busy,
         state.isWorkflowRunning,
         state.defaultPresetId,
@@ -8953,15 +9007,37 @@
       if (filterPillsEl) {
         const pausedCnt = scopeInstances.filter(i => i.state === "paused").length;
         const appCounts = {};
+        const projMap = new Map();
+        const baseNameFreq = {};
         scopeInstances.forEach(i => {
           const a = i.app || "Terminal";
           appCounts[a] = (appCounts[a] || 0) + 1;
+          const cwdKey = (i.cwd || i.project || "workspace").trim();
+          const baseName = i.project || (cwdKey.split("/").filter(Boolean).pop()) || "workspace";
+          if (!projMap.has(cwdKey)) {
+            projMap.set(cwdKey, { cwdKey, baseName, count: 0 });
+            baseNameFreq[baseName] = (baseNameFreq[baseName] || 0) + 1;
+          }
+          projMap.get(cwdKey).count += 1;
         });
         const pills = [{ key: "current", label: `${curAgShort} (${curAgInstances.length})` }];
         if (state.instances.length > curAgInstances.length) {
           pills.push({ key: "all", label: `全部三端 (${state.instances.length})` });
         }
         if (pausedCnt > 0) pills.push({ key: "paused", label: `已暂停 (${pausedCnt})` });
+        if (projMap.size >= 2) {
+          Array.from(projMap.values())
+            .sort((a, b) => (b.count - a.count) || a.baseName.localeCompare(b.baseName))
+            .forEach(pObj => {
+              let rawLbl = pObj.baseName;
+              if ((baseNameFreq[pObj.baseName] || 0) > 1 && pObj.cwdKey.includes("/")) {
+                const segs = pObj.cwdKey.split("/").filter(Boolean);
+                rawLbl = segs.length >= 2 ? `${segs[segs.length - 2]}/${pObj.baseName}` : pObj.baseName;
+              }
+              const dispLbl = state.showAllTermPrivacy ? rawLbl : maskProjectName(rawLbl);
+              pills.push({ key: `proj:${pObj.cwdKey}`, label: `${dispLbl} (${pObj.count})` });
+            });
+        }
         Object.keys(appCounts).sort().forEach(a => {
           if (Object.keys(appCounts).length > 1 || a === "agux") {
             pills.push({ key: `app:${a}`, label: `${a} (${appCounts[a]})` });
@@ -8979,12 +9055,17 @@
       const visibleInstances = scopeInstances.filter(inst => {
         if (termFilterVal === "paused" && inst.state !== "paused") return false;
         if (termFilterVal.startsWith("app:") && (inst.app || "Terminal") !== termFilterVal.slice(4)) return false;
+        if (termFilterVal.startsWith("proj:") && ((inst.cwd || inst.project || "workspace").trim()) !== termFilterVal.slice(5)) return false;
         if (termSearchVal) {
           const hay = [inst.agent, inst.agent_label, inst.project, inst.note, inst.app, inst.tty, inst.cwd, inst.last_conversation_id, inst.wrap_pid].join(" ").toLowerCase();
           if (!hay.includes(termSearchVal)) return false;
         }
         return true;
       });
+      if (termFilterVal.startsWith("proj:") || termFilterVal.startsWith("app:") || termFilterVal === "paused" || termSearchVal) {
+        const visRun = visibleInstances.filter(i => i.state === "running").length;
+        document.getElementById("terminalCountTitle").innerHTML = `<span class="cli-badge ${escapeHtml(dashAg)}" style="margin-right:5px; vertical-align:1px;">${escapeHtml(curAgShort)}</span>受管终端 (${visRun}/${visibleInstances.length} · 共 ${scopeInstances.length})`;
+      }
 
       // 当前工具的未纳管窗口也直接展示在右侧列表（带「未纳管」灰标签、隐私打码、一键定位与复制接管命令）
       const showUnmanagedHere = termFilterVal !== "paused";
@@ -8992,6 +9073,7 @@
       const visibleUnmanaged = showUnmanagedHere
         ? unmanagedScope.filter(u => {
             if (termFilterVal.startsWith("app:") && (u.app || "Terminal") !== termFilterVal.slice(4)) return false;
+            if (termFilterVal.startsWith("proj:") && ((u.cwd || u.project || "workspace").trim()) !== termFilterVal.slice(5)) return false;
             if (termSearchVal) {
               const hay = [u.agent, u.project, u.app, u.tty, u.cwd, u.conversation_id, u.pid].join(" ").toLowerCase();
               if (!hay.includes(termSearchVal)) return false;
@@ -9377,6 +9459,33 @@
           : "独立模式请手动重登";
         previewEl.textContent = fallbackTxt;
         previewEl.title = fallbackTxt;
+      }
+
+      const hintsEl = document.getElementById("strategyPoolHints");
+      if (hintsEl) {
+        const curAgObj = state.agents && state.agents[state.activeAgent || "agy"];
+        const ph = (curAgObj && curAgObj.pool_hint) || null;
+        const defSw = (curAgObj && curAgObj.deferred_switch) || null;
+        const chips = [];
+        if (defSw && defSw.busy_terminals > 0) {
+          const tgtTxt = defSw.target ? displayEmail(defSw.target) : "";
+          chips.push(`<span class="pool-hint-chip deferred" title="当前账号余量 ${escapeHtml(String(defSw.active_rem ?? ""))}% 尚高于紧急硬下限，正在等待 ${defSw.busy_terminals} 个生成中终端完成当前轮输出后再无缝切换${tgtTxt ? `至 ${escapeHtml(tgtTxt)}` : ""}">等 ${defSw.busy_terminals} 个终端空闲后切号</span>`);
+        }
+        if (ph && ph.soonest_reset_at) {
+          const rstCompact = formatResetIso(ph.soonest_reset_at, true);
+          const rstFull = formatResetIso(ph.soonest_reset_at, false);
+          const uLabel = ph.soonest_user ? displayEmail(ph.soonest_user) : "";
+          if (rstCompact) {
+            chips.push(`<span class="pool-hint-chip recovery" title="最近回血账号：${escapeHtml(uLabel || "-")} · ${escapeHtml(rstFull)}">最快回血 ${escapeHtml(rstCompact)}</span>`);
+          }
+        }
+        if (ph && ph.last_switch && ph.last_switch.time) {
+          const ls = ph.last_switch;
+          const tgt = ls.target ? displayEmail(ls.target) : "";
+          const tip = `上次成功切号：${ls.date ? ls.date + " " : ""}${ls.time}${tgt ? ` → ${tgt}` : ""}${ls.summary ? `（${ls.summary}）` : ""}`;
+          chips.push(`<span class="pool-hint-chip" title="${escapeHtml(tip)}">上次切号 ${escapeHtml(ls.time)}${tgt ? ` → ${escapeHtml(tgt)}` : ""}</span>`);
+        }
+        hintsEl.innerHTML = chips.join("");
       }
     }
 

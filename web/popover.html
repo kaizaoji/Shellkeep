@@ -123,6 +123,14 @@
   .pop-rf-badge.fail { color: var(--red); background: rgba(220,38,38,0.14); }
   .pop-rf-badge.skipped { color: var(--muted); background: rgba(148,163,184,0.14); }
   .pop-last-rf { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: 4px; }
+  .pop-rot-btn { border: 1px solid var(--border); background: rgba(148,163,184,0.1); color: var(--muted); border-radius: 99px; padding: 1.5px 7px; font-size: 10px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+  .pop-rot-btn.on { background: rgba(59,130,246,0.13); border-color: rgba(59,130,246,0.3); color: #2563eb; }
+  [data-theme="dark"] .pop-rot-btn.on { color: #60a5fa; background: rgba(59,130,246,0.22); }
+  .pop-rot-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .pop-auto-pill { border: 1px solid var(--border); background: rgba(148,163,184,0.1); color: var(--muted); border-radius: 99px; padding: 2px 7px; font-size: 10px; font-weight: 600; cursor: pointer; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .pop-auto-pill.on { background: rgba(16,185,129,0.12); border-color: rgba(16,185,129,0.28); color: var(--green); }
+  .pop-auto-pill.deferred { background: rgba(217,119,6,0.13); border-color: rgba(217,119,6,0.3); color: var(--amber); }
+  .term-proj-hdr { font-size: 10.5px; font-weight: 700; color: var(--muted); padding: 4px 2px 2px; display: flex; align-items: center; justify-content: space-between; }
   .banner.warn { background: rgba(207, 64, 64, 0.12); color: var(--red); border: 1px solid rgba(207, 64, 64, 0.28); }
   .banner.info { background: rgba(63, 110, 232, 0.12); color: var(--blue-deep); border: 1px solid rgba(63, 110, 232, 0.28); }
 
@@ -366,6 +374,7 @@
       <span class="pop-last-rf" id="popLastRefreshLabel" title="最近一次额度刷新时间"></span>
     </div>
     <div class="foot-btns">
+      <button type="button" class="pop-auto-pill" id="btnPopAutoSwitch" title="低额度自动切号状态">自动:关</button>
       <button class="icon-btn" id="btnToggleTheme" title="切换深浅色主题"></button>
       <button class="icon-btn" id="btnToggleEmail" title="显示/隐藏账号"></button>
       <button class="icon-btn" id="btnRefresh" title="立即刷新配额与状态">
@@ -654,10 +663,30 @@
         popRfBar.innerHTML = '';
       }
     }
+    const popAutoBtn = document.getElementById('btnPopAutoSwitch');
+    if (popAutoBtn) {
+      const sp = (d.config && d.config.switch_policy) || d.switch_policy || {};
+      const autoOn = Boolean(sp.auto_switch_enabled) && Number(sp.low_quota_threshold || 0) > 0;
+      const curAgObj = d.agents && d.agents[activeAgent];
+      const defSw = curAgObj && curAgObj.deferred_switch;
+      if (autoOn && defSw && defSw.busy_terminals > 0) {
+        popAutoBtn.className = 'pop-auto-pill deferred';
+        popAutoBtn.textContent = `等${defSw.busy_terminals}空闲`;
+        popAutoBtn.title = `正在等待 ${defSw.busy_terminals} 个生成中终端空闲后自动切号（点击可关闭自动切号）`;
+      } else if (autoOn) {
+        popAutoBtn.className = 'pop-auto-pill on';
+        popAutoBtn.textContent = `自动≤${sp.low_quota_threshold}%`;
+        popAutoBtn.title = `已开启低额度自动切号（≤${sp.low_quota_threshold}%）· 点击可临时关闭`;
+      } else {
+        popAutoBtn.className = 'pop-auto-pill';
+        popAutoBtn.textContent = '自动:关';
+        popAutoBtn.title = '低额度自动切号未开启 · 点击打开主窗口配置开启';
+      }
+    }
     const sigSlice = activeTab === 'accounts'
-      ? JSON.stringify([(d.agents && d.agents[activeAgent]) || null, d.busy, showEmails, Array.from(expandedAccs), Array.from(collapsedAccs), Array.from(refreshingUsers), mpNow.run_id, mpNow.done, mpNow.current_user, mpNow.active, (d.unmanaged || []).length, (d.instances || []).length])
+      ? JSON.stringify([(d.agents && d.agents[activeAgent]) || null, d.config && d.config.switch_policy, d.busy, showEmails, Array.from(expandedAccs), Array.from(collapsedAccs), Array.from(refreshingUsers), mpNow.run_id, mpNow.done, mpNow.current_user, mpNow.active, (d.unmanaged || []).length, (d.instances || []).length])
       : (activeTab === 'terminals'
-          ? JSON.stringify([d.instances, d.unmanaged, d.busy])
+          ? JSON.stringify([d.instances, d.unmanaged, d.busy, d.client_is_local])
           : JSON.stringify([d.busy, (d.instances || []).length]));
     const nextSig = `${activeTab}|${activeAgent}|${fastHash(sigSlice)}`;
     if (!forceDom && nextSig === lastRenderSig) {
@@ -793,6 +822,11 @@
             : (lowT === 'max' || (lowT === 'ultra' && ag === 'claude') ? 'Claude Max'
             : (lowT === 'ultra' ? 'Google AI Ultra'
             : (lowT === 'free' && ag === 'copilot' ? 'Copilot Free' : rawTier)))))));
+          const autoZero = Boolean(acc.auto_excluded_zero);
+          const rotTip = autoZero
+            ? '额度已为 0%，已自动移出备选（配额重置恢复后将自动回到备选）'
+            : (acc.enabled ? '已加入智能切号备选池（点击切换为停用）' : '已停用备选（点击重新加入备选池）');
+          const rotBtn = `<button type="button" class="pop-rot-btn ${acc.enabled ? 'on' : ''}" data-toggle-rot="${esc(acc.user)}" ${d.busy || autoZero ? 'disabled' : ''} title="${esc(rotTip)}">${acc.enabled ? '备选' : (autoZero ? '耗尽' : '停用')}</button>`;
           return `<article class="acc-card ${isAct ? 'active' : ''}">
             <div class="acc-head">
               <div style="min-width:0; flex:1;">
@@ -805,7 +839,7 @@
                   ${batchBadge}
                 </div>
               </div>
-              <div class="acc-head-actions">${refBtn}${btn}${foldBtn}</div>
+              <div class="acc-head-actions">${rotBtn}${refBtn}${btn}${foldBtn}</div>
             </div>
             ${isExpanded ? `${freshNoteHtml(acc)}${groupsHtml || '<div class="acc-sub" style="margin-top:6px;">无额度窗口数据</div>'}` : collapseSummaryHtml}
           </article>`;
@@ -823,20 +857,49 @@
     } else if (activeTab === 'terminals') {
       document.getElementById('cliBar').style.display = 'none';
       bestBtn.style.display = 'none';
-      body.innerHTML = d.instances.length
-        ? d.instances.map(inst => {
+      if (!d.instances.length) {
+        body.innerHTML = '<div style="text-align:center;padding:30px;color:var(--muted);font-size:12px;">当前无受管终端（agy-wrap / codex-wrap / claude-wrap）</div>';
+      } else {
+        const groupsByCwd = new Map();
+        const baseFreq = {};
+        d.instances.forEach((inst, idx) => {
+          const ck = (inst.cwd || inst.project || 'workspace').trim();
+          const bn = inst.project || ck.split('/').filter(Boolean).pop() || 'workspace';
+          if (!groupsByCwd.has(ck)) {
+            groupsByCwd.set(ck, { ck, bn, items: [] });
+            baseFreq[bn] = (baseFreq[bn] || 0) + 1;
+          }
+          groupsByCwd.get(ck).items.push({ inst, idx });
+        });
+        const showGroupHdr = groupsByCwd.size >= 2;
+        const canFocusLocal = d.client_is_local !== false;
+        body.innerHTML = Array.from(groupsByCwd.values()).map(grp => {
+          let hdrLbl = grp.bn;
+          if ((baseFreq[grp.bn] || 0) > 1 && grp.ck.includes('/')) {
+            const segs = grp.ck.split('/').filter(Boolean);
+            hdrLbl = segs.length >= 2 ? `${segs[segs.length - 2]}/${grp.bn}` : grp.bn;
+          }
+          const hdrHtml = showGroupHdr
+            ? `<div class="term-proj-hdr"><span>${esc(hdrLbl)}</span><span>${grp.items.length} 个终端</span></div>`
+            : '';
+          const cardsHtml = grp.items.map(({ inst, idx }) => {
             const paused = inst.state === 'paused';
             const ag = inst.agent || 'agy';
             const agLbl = inst.agent_label || ag.toUpperCase();
+            const locBtn = canFocusLocal
+              ? `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-focus-inst="${idx}" title="切换到该终端窗口">定位</button>`
+              : '';
             return `<div class="term-card">
               <div class="term-top">
                 <div class="term-name"><span class="dot ${paused ? 'paused' : ''}"></span><span class="cli-tag ${esc(ag)}">${esc(agLbl)}</span><span>${esc(inst.project)}</span></div>
-                <span class="term-env">${esc(inst.app || 'Terminal')} · ${esc(inst.tty || '')}</span>
+                <div style="display:flex;align-items:center;gap:5px;"><span class="term-env">${esc(inst.app || 'Terminal')} · ${esc(inst.tty || '')}</span>${locBtn}</div>
               </div>
               <div class="cmd-line" data-copy="${esc(inst.resume_command)}" title="点击复制恢复命令">${esc(inst.resume_command)}</div>
             </div>`;
-          }).join('')
-        : '<div style="text-align:center;padding:30px;color:var(--muted);font-size:12px;">当前无受管终端（agy-wrap / codex-wrap / claude-wrap）</div>';
+          }).join('');
+          return hdrHtml + cardsHtml;
+        }).join('');
+      }
     } else {
       document.getElementById('cliBar').style.display = 'none';
       bestBtn.style.display = 'none';
@@ -1078,6 +1141,30 @@
       }
       return;
     }
+    const rotBtn = e.target.closest('[data-toggle-rot]');
+    if (rotBtn) {
+      const user = rotBtn.dataset.toggleRot;
+      const curList = (statusData && statusData.agents && statusData.agents[activeAgent] && statusData.agents[activeAgent].accounts) || (statusData && statusData.accounts) || [];
+      const acc = curList.find(a => a.user === user);
+      if (!acc || rotBtn.disabled) return;
+      const nextEnabled = !acc.enabled;
+      try {
+        await api('/api/config', 'POST', { account_meta_patch: { user, agent: activeAgent, enabled: nextEnabled } });
+        showToast(nextEnabled ? '已加入备选池' : '已停用备选');
+        lastStatusEtag = '';
+        await load(false);
+      } catch (err) {
+        showToast(err.message || '更新备选状态失败');
+      }
+      return;
+    }
+    const focInst = e.target.closest('[data-focus-inst]');
+    if (focInst) {
+      const idx = Number(focInst.dataset.focusInst);
+      const inst = statusData && Array.isArray(statusData.instances) ? statusData.instances[idx] : null;
+      if (inst) focusBlocker(inst);
+      return;
+    }
     const sw = e.target.closest('[data-switch]');
     if (sw) { runPost('/api/switch', { target: sw.dataset.switch, agent: activeAgent }); return; }
     const tog = e.target.closest('[data-toggle-acc]');
@@ -1103,6 +1190,22 @@
     }
   });
 
+  document.getElementById('btnPopAutoSwitch').addEventListener('click', async () => {
+    const sp = (statusData && statusData.config && statusData.config.switch_policy) || (statusData && statusData.switch_policy) || {};
+    const autoOn = Boolean(sp.auto_switch_enabled) && Number(sp.low_quota_threshold || 0) > 0;
+    if (autoOn) {
+      try {
+        await api('/api/config', 'POST', { switch_policy: { auto_switch_enabled: false } });
+        showToast('已关闭低额度自动切号');
+        lastStatusEtag = '';
+        await load(false);
+      } catch (err) {
+        showToast(err.message || '操作失败');
+      }
+    } else {
+      if (!postNative('openAppWindow')) window.open(`/#token=${TOKEN}`, '_blank');
+    }
+  });
   document.getElementById('bestSwitchBtn').addEventListener('click', () => runPost('/api/switch', { auto_best: true, agent: activeAgent }));
   document.getElementById('btnToggleTheme').addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';

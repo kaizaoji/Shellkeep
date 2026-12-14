@@ -2019,7 +2019,7 @@ def _query_codex_usage_from_secret(
         err_obj = data_json.get("error")
         err_code = str(err_obj.get("code") if isinstance(err_obj, dict) else "").lower()
         if not allow_refresh and refresh_tok and "revoked" not in err_code:
-            return [], rotated_secret, jwt_plan, False, "当前活跃/共管 Codex 令牌待官方 CLI 自动续期后再读取"
+            return [], rotated_secret, jwt_plan, False, "[CO_MANAGED] 当前活跃/共管 Codex 令牌待官方 CLI 自动续期后再读取"
         return [], rotated_secret, jwt_plan, True, "Codex 登录已过期或令牌失效，请重新登录该账号"
     if status_code == 403:
         return [], rotated_secret, jwt_plan, False, "该 Codex 账号无订阅配额读取权限"
@@ -2315,7 +2315,7 @@ def _query_claude_usage_from_secret(
         return [], rotated_secret, plan_lbl, False, "该 Claude 凭据权限受限（如长期受限令牌），不支持读取订阅配额窗口"
     if u_st == 401:
         if not allow_refresh and refresh_tok:
-            return [], rotated_secret, plan_lbl, False, "当前活跃/共管 Claude 令牌待官方 CLI 自动续期后再读取"
+            return [], rotated_secret, plan_lbl, False, "[CO_MANAGED] 当前活跃/共管 Claude 令牌待官方 CLI 自动续期后再读取"
         return [], rotated_secret, plan_lbl, True, "Claude 登录已过期，请重新登录该账号"
     return [], rotated_secret, plan_lbl, False, u_err or "读取 Claude 额度暂未成功，请稍后重试"
 
@@ -2786,7 +2786,7 @@ class NativeProvider(AccountProvider):
                         return False, "当前活跃 AGY 登录态尚未就绪，请确认官方登录状态后再刷新"
                     else:
                         if also_in_magpie and str(target_slot.get("token_origin") or "") != "isolated_oauth":
-                            return False, "该账号当前由 Magpie 共管，请使用 Magpie 刷新以免令牌冲突"
+                            return False, "[CO_MANAGED] 该账号当前由 Magpie 共管，请使用 Magpie 刷新以免令牌冲突"
                         windows, raw, new_tier = self._query_slot_usage_isolated(target_user, detect_tier=need_tier)
                 else:
                     windows, raw = self._query_current_usage(allow_recent=False)

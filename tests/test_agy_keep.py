@@ -4581,6 +4581,169 @@ echo $! > {shlex.quote(str(upg_gc_file))}
             finally:
                 restore()
 
+    def test_joint_agy_opus55_v0225_council_enhancements(self) -> None:
+        """AGY + Claude Opus 5.5 联合打造 v0.2.25 专项回归测试：
+        1) [CO_MANAGED] 冷启动与同邮箱 Magpie 过期共管槽位绝不触发虚假 warn、不污染最近刷新时间、不进入 15m 退避；而 isolated_oauth 独立槽位照常刷新；
+        2) pool_hint 精准提取当前维度瓶颈窗口的 soonest_reset_at 与最近一次成功切号 last_switch，且不影响 15s ETag 缓存；
+        3) 自动切号忙碌终端礼貌避让：余量高于硬下限且有生成中受管终端时延后切号并暴露 deferred_switch；终端转空闲或跌破硬下限时立即切号。
+        """
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                # --- 1) 冷启动 (_cached_accounts_by_agent=None) 与 Magpie 共管槽位防误报 ---
+                ui_config.update_ui_config_atomic(
+                    lambda c: (
+                        c["switch_policy"].__setitem__("quota_auto_refresh_minutes", 15),
+                        c.__setitem__(
+                            "standalone_slots",
+                            [
+                                {
+                                    "user": "shared_mp@gmail.com",
+                                    "cli_agent": "agy",
+                                    "has_keychain_slot": True,
+                                    "token_origin": "live_import",
+                                    "cached_windows": [{"name": "Gemini · 7 days", "remaining": 20.0}],
+                                    "updated_at": time.time() - 7200.0,
+                                },
+                                {
+                                    "user": "pure_iso@gmail.com",
+                                    "cli_agent": "agy",
+                                    "has_keychain_slot": True,
+                                    "token_origin": "isolated_oauth",
+                                    "cached_windows": [{"name": "Gemini · 7 days", "remaining": 50.0}],
+                                    "updated_at": time.time() - 7200.0,
+                                },
+                            ],
+                        ),
+                    )
+                )
+                svc = server.AgyKeepStateService(preferred_provider="magpie")
+                svc._cached_accounts_by_agent = None  # 模拟冷启动 Magpie 尚未完成首次扫描
+                svc._cached_instances = []
+                svc._cached_unmanaged = []
+                svc._cached_procs_at = time.time()
+
+                native_calls: list[str] = []
+
+                def _fake_nat_ref(ag_in: str, u_in: str | None = None, **kw):
+                    native_calls.append(str(u_in or ""))
+                    if u_in == "shared_mp@gmail.com":
+                        return False, "[CO_MANAGED] 该账号当前由 Magpie 共管，请使用 Magpie 刷新以免令牌冲突"
+                    return True, "ok"
+
+                dp = DummyProvider()
+                dp.name = "magpie"  # type: ignore[assignment]
+                dp.refresh_quota = lambda ag_in, user=None: (True, "ok")  # type: ignore[attr-defined]
+                with (
+                    mock.patch.object(server.AgyKeepStateService, "_resolve_provider", return_value=dp),
+                    mock.patch.object(svc, "_trigger_accounts_refresh_async"),
+                    mock.patch.object(svc, "_trigger_procs_refresh_async"),
+                    mock.patch.object(server, "_call_native_refresh_quota", side_effect=_fake_nat_ref),
+                ):
+                    svc._run_auto_quota_tick()
+                    deadline_c = time.time() + 1.5
+                    while time.time() < deadline_c and svc._auto_quota_running:
+                        time.sleep(0.02)
+                    # 冷启动期间：shared_mp 被挑号阶段直接跳过，绝不调 native 触发共管报错；而 isolated_oauth 槽位照常刷新
+                    self.assertNotIn("shared_mp@gmail.com", native_calls)
+                    self.assertIn("pure_iso@gmail.com", native_calls)
+                    self.assertEqual(svc._auto_quota_user_fail_streak.get("agy:shared_mp@gmail.com", 0), 0)
+
+                    # Magpie 水合后同邮箱 Magpie 账号处于 lapsed 过期态、_merge_hybrid_accounts 改回显本地非 isolated_oauth 槽位时，依然不误报共管 warn
+                    native_calls.clear()
+                    svc._cached_accounts_by_agent = {ag: [] for ag in ("agy", "codex", "claude", "copilot", "kimi", "deepseek")}
+                    svc._cached_accounts_by_agent["agy"] = [
+                        {"user": "shared_mp@gmail.com", "lapsed": "expired", "windows": []}
+                    ]
+                    svc._cached_accounts_at = time.time()
+                    svc._next_auto_quota_check_at = 0.0
+                    svc._auto_quota_next_allowed_at = 0.0
+                    svc._run_auto_quota_tick()
+                    time.sleep(0.05)
+                    self.assertNotIn("shared_mp@gmail.com", native_calls)
+
+                    # 手动单刷遇到 [CO_MANAGED] 时返回 409 co_managed，且绝不污染 last_quota_refresh 失败计数
+                    c_cm, r_cm = svc.refresh_account_quota({"agent": "agy", "user": "shared_mp@gmail.com"})
+                    self.assertEqual(c_cm, 409)
+                    self.assertEqual(r_cm.get("code"), "co_managed")
+                    self.assertEqual((svc._last_quota_refresh.get("agy") or {}).get("fail_count", 0), 0)
+
+                # --- 2) pool_hint（最快回血 + 上次切号）计算准确性 ---
+                future_7d = "2027-01-05T10:00:00Z"
+                future_5h_healthy = "2027-01-01T12:00:00Z"
+                svc._add_log("switch", "ok", "AGY 切号成功 → ray@gmail.com", "已无损恢复 9 个终端")
+                svc._cached_accounts_by_agent["agy"] = [
+                    {
+                        "user": "ray@gmail.com",
+                        "active": True,
+                        "on": True,
+                        "windows": [
+                            {"name": "Gemini · 5 hours", "pool": "Gemini", "remaining": 90.0, "resetsAt": future_5h_healthy},
+                            {"name": "Gemini · 7 days", "pool": "Gemini", "remaining": 0.0, "resetsAt": future_7d},
+                        ],
+                    }
+                ]
+                with mock.patch.object(server.AgyKeepStateService, "_resolve_provider", return_value=dp):
+                    st_ph = svc.get_status(agent="agy")
+                    ph = st_ph["agents"]["agy"]["pool_hint"]
+                    self.assertEqual(ph["soonest_reset_at"], future_7d, "必须仅取真正耗尽/低额瓶颈窗口的 resetsAt，不得误取 90% 健康 5h 窗口")
+                    self.assertEqual(ph["soonest_user"], "ray@gmail.com")
+                    self.assertEqual(ph["last_switch"]["target"], "ray@gmail.com")
+
+                # --- 3) 自动切号忙碌终端礼貌避让与硬下限紧急切号 ---
+                ui_config.update_ui_config_atomic(
+                    lambda c: (
+                        c["switch_policy"].__setitem__("auto_switch_enabled", True),
+                        c["switch_policy"].__setitem__("low_quota_threshold", 10),
+                        c.__setitem__("standalone_slots", []),
+                    )
+                )
+                now_iso = "2026-12-14T23:10:00+08:00"
+                ag_map = {ag: [] for ag in ("agy", "codex", "claude", "copilot", "kimi", "deepseek")}
+                ag_map["agy"] = [
+                    {
+                        "user": "cur@gmail.com",
+                        "active": True,
+                        "on": True,
+                        "readAt": now_iso,
+                        "windows": [{"name": "Gemini · 5 hours", "pool": "Gemini", "remaining": 6.5}],
+                    },
+                    {
+                        "user": "backup@gmail.com",
+                        "active": False,
+                        "on": True,
+                        "readAt": now_iso,
+                        "windows": [{"name": "Gemini · 5 hours", "pool": "Gemini", "remaining": 95.0}],
+                    },
+                ]
+                svc._cached_instances = [
+                    {"agent": "agy", "state": "running", "wrap_pid": 1001, "last_conversation_id": "cid-busy-1"}
+                ]
+                dp.supports_direct_switch = True  # type: ignore[attr-defined]
+                dp.supports_multi_quota = True  # type: ignore[attr-defined]
+                cfg_now = ui_config.load_ui_config()
+                agy_adapter = server.get_adapter("agy")
+                with (
+                    mock.patch.object(server.AgyKeepStateService, "_resolve_provider", return_value=dp),
+                    mock.patch.object(agy_adapter, "detect_activity", return_value="generating"),
+                    mock.patch.object(svc, "switch_account", return_value=(200, {"ok": True})) as mock_sw,
+                ):
+                    trig1 = svc._maybe_auto_switch(ag_map, {}, cfg_now, async_run=False)
+                    self.assertEqual(trig1, [], "6.5% > 硬下限 3.0% 且有 1 个生成中终端时必须礼貌延后切号")
+                    mock_sw.assert_not_called()
+                    self.assertEqual(svc._deferred_auto_switch["agy"]["busy_terminals"], 1)
+
+                    # 余量跌破硬下限（1.2% <= 3.0%）时，即便终端仍在生成也立即紧急切号防 0% 硬中断
+                    ag_map["agy"][0]["windows"][0]["remaining"] = 1.2
+                    svc._last_auto_switch_at.clear()
+                    trig2 = svc._maybe_auto_switch(ag_map, {}, cfg_now, async_run=False)
+                    self.assertEqual(trig2, [("agy", "backup@gmail.com")])
+                    self.assertNotIn("agy", svc._deferred_auto_switch)
+            finally:
+                restore()
+
 
 if __name__ == "__main__":
     unittest.main()

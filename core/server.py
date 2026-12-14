@@ -451,6 +451,7 @@ class AgyKeepStateService:
         self._quota_refresh_at: dict[str, float] = {}
         self._auto_switch_lock = threading.Lock()
         self._last_auto_switch_at: dict[str, float] = {}
+        self._deferred_auto_switch: dict[str, dict[str, Any]] = {}
         self._recently_switched_from: dict[str, float] = {}
         self._last_block_notify_at: dict[str, float] = {}
         self._last_no_backup_log_at: dict[str, float] = {}
@@ -638,6 +639,76 @@ class AgyKeepStateService:
                     "fail_count": 0,
                 }
         return out
+
+    def _build_pool_hint(
+        self,
+        ag: str,
+        enr_list: list[dict[str, Any]],
+        cfg: dict[str, Any],
+        now_ts: float,
+    ) -> dict[str, Any]:
+        """在 15s ETag 缓存内预计算当前平台号池的「最快回血窗口」与「上次成功切号」，零前端每秒定时器、零空闲 CPU。"""
+        from datetime import datetime
+        sp = cfg.get("switch_policy") or {}
+        dimension = str(sp.get("dimension") or "combined")
+        low_thr = max(15.0, float(int(sp.get("low_quota_threshold") or 10)))
+        soonest_ts: float | None = None
+        soonest_iso: str = ""
+        soonest_user: str = ""
+        for acc in enr_list or []:
+            if acc.get("sign_in_expired"):
+                continue
+            bn_rem = _account_bottleneck_remaining(acc, dimension)
+            if bn_rem is None or bn_rem > low_thr:
+                continue
+            for w in (acc.get("windows") or []):
+                rem = w.get("remaining")
+                if not isinstance(rem, (int, float)) or float(rem) > low_thr:
+                    continue
+                pk = _window_pool_key(w)
+                if dimension == "gemini-5h" and pk != "gemini":
+                    continue
+                if dimension == "claude-5h" and pk != "claude-gpt":
+                    continue
+                r_iso = str(w.get("resetsAt") or w.get("resets_at") or "").strip()
+                if not r_iso:
+                    continue
+                try:
+                    rts = datetime.fromisoformat(r_iso.replace("Z", "+00:00")).timestamp()
+                except Exception:
+                    continue
+                if rts <= now_ts:
+                    continue
+                if soonest_ts is None or rts < soonest_ts:
+                    soonest_ts = rts
+                    soonest_iso = r_iso
+                    soonest_user = str(acc.get("user") or "")
+
+        last_sw: dict[str, Any] | None = None
+        ag_short_low = get_adapter(ag).short_label.lower()
+        with self._logs_lock:
+            logs_snap = list(self._logs)
+        for lg in logs_snap:
+            if lg.get("category") != "switch" or lg.get("level") != "ok":
+                continue
+            title_s = str(lg.get("title") or "")
+            if ag_short_low not in title_s.lower() and ag.lower() not in title_s.lower():
+                continue
+            target_u = ""
+            if "→" in title_s:
+                target_u = title_s.split("→", 1)[1].strip()
+            last_sw = {
+                "date": str(lg.get("date") or ""),
+                "time": str(lg.get("time") or ""),
+                "target": target_u,
+                "summary": str(lg.get("summary") or ""),
+            }
+            break
+        return {
+            "soonest_reset_at": soonest_iso or None,
+            "soonest_user": soonest_user,
+            "last_switch": last_sw,
+        }
 
     def _run_auto_quota_tick(self, fallback_agent: str | None = None) -> None:
         """独立定时与后台徽标共用的全平台自动刷额调度节拍：不依赖任何前端窗口聚焦或 HTTP 请求触发。"""
@@ -1164,6 +1235,8 @@ class AgyKeepStateService:
         """
         policy = cfg.get("switch_policy") or {}
         if not policy.get("auto_switch_enabled"):
+            if getattr(self, "_deferred_auto_switch", None):
+                self._deferred_auto_switch.clear()
             return []
         threshold = int(policy.get("low_quota_threshold") or 0)
         if threshold <= 0:
@@ -1195,6 +1268,9 @@ class AgyKeepStateService:
                 active_rem is not None and active_rem <= float(threshold)
             )
             if not need_switch:
+                if getattr(self, "_deferred_auto_switch", None) and ag in self._deferred_auto_switch:
+                    self._deferred_auto_switch.pop(ag, None)
+                    self._bump_state_rev()
                 continue
             # 选号时直接排除 10 分钟内刚切走的账号与过期超过 15 分钟的本地独立槽位，让次优健康备选账号自然接替（避免饿死其他备选）
             recent_excluded: set[str] = set()
@@ -1265,6 +1341,53 @@ class AgyKeepStateService:
                 and hasattr(provider, "refresh_quota")
                 and best_is_stale
             )
+            # 忙碌终端礼貌避让：若当前号尚未触及硬下限（max(1.5%, min(3%, 阈值*0.4))）且未登录过期，
+            # 检测当前平台是否有正在流式生成的受管终端（零子进程 stat 检测）；若有则最多礼貌等待 5 分钟（每 30s 复查），避免中途打断长任务输出！
+            hard_floor = max(1.5, min(3.0, float(threshold) * 0.4))
+            def_map = getattr(self, "_deferred_auto_switch", None)
+            if def_map is None:
+                def_map = {}
+                self._deferred_auto_switch = def_map
+            if (
+                not active_acc.get("sign_in_expired")
+                and active_rem is not None
+                and active_rem > hard_floor
+            ):
+                live_insts = getattr(self, "_cached_instances", None) or []
+                ag_adapter = get_adapter(ag)
+                busy_terms = sum(
+                    1
+                    for inst in live_insts
+                    if normalize_agent_id(inst.get("agent") or "agy") == ag
+                    and inst.get("state") == "running"
+                    and ag_adapter.detect_activity(inst.get("last_conversation_id"), active_window_sec=8.0) == "generating"
+                )
+                prev_def = def_map.get(ag)
+                since_ts = float(prev_def["since"]) if isinstance(prev_def, dict) and prev_def.get("since") else now
+                deadline_ts = since_ts + 300.0
+                if busy_terms > 0 and now < deadline_ts:
+                    with self._auto_switch_lock:
+                        self._last_auto_switch_at[ag] = now - max(0, cooldown - 30)
+                    def_map[ag] = {
+                        "busy_terminals": busy_terms,
+                        "target": best,
+                        "since": since_ts,
+                        "deadline": deadline_ts,
+                        "active_rem": _format_quota_pct_num(active_rem),
+                    }
+                    if not prev_def:
+                        self._add_log(
+                            "switch",
+                            "info",
+                            f"礼貌延后自动切号（{ag_adapter.short_label}）",
+                            f"当前余量 {_format_quota_pct_str(active_rem)}% 高于硬下限 {_format_quota_pct_str(hard_floor)}%，等待 {busy_terms} 个生成中终端空闲后再切至 {best}（最多等 5 分钟）",
+                        )
+                    self._bump_state_rev()
+                    continue
+            if ag in def_map:
+                def_map.pop(ag, None)
+                self._bump_state_rev()
+
             with self._auto_switch_lock:
                 if now - self._last_auto_switch_at.get(ag, 0.0) < cooldown:
                     continue
@@ -1709,6 +1832,7 @@ class AgyKeepStateService:
                 ]
                 if rems:
                     min_rem = _format_quota_pct_num(min(rems))
+            def_map_cur = getattr(self, "_deferred_auto_switch", None) or {}
             agents_summary[ag] = {
                 **adapter.to_meta_dict(),
                 "accounts": enr_list,
@@ -1719,6 +1843,8 @@ class AgyKeepStateService:
                 "managed_count": sum(1 for i in enriched_instances if i["agent"] == ag),
                 "unmanaged_count": sum(1 for u in unmanaged if normalize_agent_id(u.get("agent") or "agy") == ag),
                 "switch_state": _read_switch_state_cached(ag),
+                "deferred_switch": dict(def_map_cur[ag]) if ag in def_map_cur else None,
+                "pool_hint": self._build_pool_hint(ag, enr_list, cfg, now),
                 "error": ag_err,
             }
 
@@ -1806,6 +1932,8 @@ class AgyKeepStateService:
         mr_fin = float(mr.get("finished_at") or 0.0)
         mr_retained = mr_active or (mr_fin > 0.0 and (time.time() - mr_fin) < 8.0)
         cfg_stamp, sw_stamp, ui_ver = self._get_disk_stamps_fast()
+        def_cur = (getattr(self, "_deferred_auto_switch", None) or {}).get(req_agent)
+        def_sig = (int(def_cur.get("busy_terminals") or 0), str(def_cur.get("target") or "")) if isinstance(def_cur, dict) else None
         base = (
             getattr(self, "_state_rev", 0),
             getattr(self, "_refresh_seq", 0),
@@ -1819,6 +1947,7 @@ class AgyKeepStateService:
             str(mr.get("run_id") or ""),
             int(mr.get("done") or 0),
             int(mr.get("total") or 0),
+            def_sig,
             cfg_stamp,
             sw_stamp,
         )
@@ -2774,6 +2903,8 @@ class AgyKeepStateService:
                 if self._cached_accounts_by_agent and ag in self._cached_accounts_by_agent:
                     for item in self._cached_accounts_by_agent[ag]:
                         item["active"] = str(item.get("user") or "").strip().lower() == target_low
+            if getattr(self, "_deferred_auto_switch", None):
+                self._deferred_auto_switch.pop(ag, None)
             self._invalidate_accounts_cache(drop_data=False)
             self._trigger_accounts_refresh_async()
             ms = int((time.time() - t0) * 1000)
@@ -2991,6 +3122,16 @@ class AgyKeepStateService:
         # 挑选启用且未过期的四大配额平台（AGY / Codex / Claude Code / GitHub Copilot）账号（含 Magpie 与本地独立 Keychain 槽位，跳过 kimi/deepseek）
         # 优先级：-1=到点重置 > 0=活跃账号(当前页或有活终端) > 1=当前页备选 > 2=其他平台兜底定期保鲜
         candidates: list[tuple[int, float, str, str, bool, float, bool, bool]] = []
+        # 预建本地槽位 origin 映射（用于识别同邮箱与 Magpie 共管且非 isolated_oauth 的槽位，在挑号阶段直接跳过后台 native 抢跑）
+        slot_origin_by_key: dict[str, str] = {}
+        for s_item in (cfg.get("standalone_slots") or []):
+            if isinstance(s_item, dict) and s_item.get("user"):
+                s_ag = normalize_agent_id(s_item.get("cli_agent") or "agy")
+                s_u = str(s_item.get("user") or "").strip().lower()
+                slot_origin_by_key[f"{s_ag}:{s_u}"] = str(s_item.get("token_origin") or "")
+        mp_hydrated = self._cached_accounts_by_agent is not None
+        mp_errs = self._cached_errors_by_agent or {}
+
         for ag_key, acc_list in scan_map.items():
             norm_ag = normalize_agent_id(ag_key)
             if norm_ag not in ("agy", "codex", "claude", "copilot") or not acc_list:
@@ -3000,6 +3141,16 @@ class AgyKeepStateService:
             for acc in acc_list:
                 is_native_acc = acc.get("source") == "native"
                 user = str(acc.get("user") or "").strip()
+                # Magpie 混合池模式下：
+                # 1) 首次 Magpie 账号列表尚未加载完成（None）或该平台 Magpie 查询报错时，挑号阶段直接跳过非 isolated_oauth 的本地槽位，杜绝冷启动误判为纯本地槽位后触发共管拦截；
+                # 2) 若同邮箱在 Magpie 已存在（例如 Magpie 端过期而改回显本地槽位）且本地槽位非 isolated_oauth，跳过后台 native 刷新，避免循环共管拦截与虚假 warn 退避。
+                if is_native_acc and provider.name == "magpie":
+                    s_orig = slot_origin_by_key.get(f"{norm_ag}:{user.lower()}", "")
+                    if s_orig != "isolated_oauth":
+                        if (not mp_hydrated) or bool(mp_errs.get(norm_ag)):
+                            continue
+                        if self._is_also_in_magpie_or_unknown(norm_ag, user.lower(), provider):
+                            continue
                 # 四大配额平台的本地 Keychain 槽位均支持后台无损独立查额（不篡改当前活跃号），激活与备选槽位均可参与自动错峰巡检；
                 # 仅跳过未录入凭据的占位槽位或默认未入槽临时标签（尤其是 Claude 未入槽默认标签，后台绝不读第三方钥匙串亦不空转重试）。
                 if is_native_acc and norm_ag == "claude" and user.startswith("当前官方登录账号"):
@@ -3171,10 +3322,11 @@ class AgyKeepStateService:
                     else:
                         detail_msg = f"账号 {target_user} 额度已更新，可参与备选切号"
                     self._add_log("account", "ok" if (is_reset_refresh and recovered_quota) else "info", title_prefix, detail_msg, duration_ms=ms)
-                elif str(msg or "").startswith("[BUSY]"):
-                    # 本地单飞互斥或后台已有探针活跃导致的源头避让：不属于外部接口错误，仅推迟 120s 再看，绝不累计失败退避
+                elif str(msg or "").startswith("[BUSY]") or str(msg or "").startswith("[CO_MANAGED]"):
+                    # 本地单飞互斥、后台探针活跃或 Magpie 共管礼貌避让：不属于外部接口错误，推迟一个周期（或 120s），绝不写 warn、不记失败、不累计退避
+                    defer_back = 0.0 if str(msg or "").startswith("[CO_MANAGED]") else max(0.0, target_interval - 120.0)
                     with self._auto_quota_lock:
-                        self._auto_quota_user_last_at[target_key] = time.time() - max(0.0, target_interval - 120.0)
+                        self._auto_quota_user_last_at[target_key] = time.time() - defer_back
                 elif str(msg or "").startswith("[RATE_LIMITED]"):
                     # 远端接口 429 限流：自动礼貌退避 15 分钟后再巡检
                     with self._auto_quota_lock:
@@ -4933,10 +5085,10 @@ class AgyKeepStateService:
                                     self._auto_quota_user_fail_streak.pop(ukey, None)
                                     self._auto_quota_user_backoff_until.pop(ukey, None)
                                 self._auto_quota_user_last_at[ukey_low] = time.time()
-                        elif str(msg_u or "").startswith("[BUSY]"):
+                        elif str(msg_u or "").startswith("[BUSY]") or str(msg_u or "").startswith("[CO_MANAGED]"):
                             skip_cnt += 1
                             item_final_state = "skipped"
-                            item_err_code = "busy"
+                            item_err_code = "co_managed" if str(msg_u or "").startswith("[CO_MANAGED]") else "busy"
                         else:
                             clean_m = str(msg_u or "").replace("[RATE_LIMITED]", "").strip()
                             fail_msgs.append(f"{user}：{clean_m}")
@@ -5127,17 +5279,18 @@ class AgyKeepStateService:
                 ok, msg = provider.refresh_quota(ag, user)
             ms = int((time.time() - t0) * 1000)
             is_busy_skip = (not ok) and str(msg or "").startswith("[BUSY]")
+            is_co_managed = (not ok) and str(msg or "").startswith("[CO_MANAGED]")
             is_rate_limited = (not ok) and str(msg or "").startswith("[RATE_LIMITED]")
-            clean_err_msg = str(msg or "").replace("[BUSY]", "").replace("[RATE_LIMITED]", "").strip()
+            clean_err_msg = str(msg or "").replace("[BUSY]", "").replace("[CO_MANAGED]", "").replace("[RATE_LIMITED]", "").strip()
             if not ok:
-                # 本地锁冲突或一般读取错误释放 30s 冷却以便重试；若远端明确返回 429 限流则保留 30s 冷却保护账号！
+                # 本地锁冲突、共管避让或一般读取错误释放 30s 冷却以便重试；若远端明确返回 429 限流则保留 30s 冷却保护账号！
                 if not is_rate_limited:
                     with qr_lock:
                         if prev_at is None:
                             self._quota_refresh_at.pop(key, None)
                         else:
                             self._quota_refresh_at[key] = prev_at
-                if not is_busy_skip:
+                if not is_busy_skip and not is_co_managed:
                     self._record_last_quota_refresh(ag, "manual_single", 0, 1, user=user, err_code=("rate_limited" if is_rate_limited else "error"))
                     self._add_log("account", "warn" if is_rate_limited else "error", f"刷新 {ag.upper()} 账号额度失败", f"{user}：{clean_err_msg}", duration_ms=ms)
             else:
@@ -5166,6 +5319,8 @@ class AgyKeepStateService:
                     )
                 except TypeError:
                     self._refresh_accounts_sync(fresh_cfg)
+            if is_co_managed:
+                return 409, {"ok": False, "code": "co_managed", "error": clean_err_msg or "该账号由 Magpie 共管，请稍候通过 Magpie 同步额度"}
             if is_busy_skip or is_rate_limited:
                 return 429, {"ok": False, "error": clean_err_msg, **({"cooldown_left": int(REFRESH_COOLDOWN_SEC)} if is_rate_limited else {})}
             return (200 if ok else 502), ({"ok": True, "message": msg} if ok else {"ok": False, "error": clean_err_msg})
