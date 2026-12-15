@@ -3565,6 +3565,38 @@ class AgyKeepStateService:
                     defer_back = 0.0 if str(msg or "").startswith("[CO_MANAGED]") else max(0.0, target_interval - 120.0)
                     with self._auto_quota_lock:
                         self._auto_quota_user_last_at[target_key] = time.time() - defer_back
+                elif str(msg or "").startswith("[TIMEOUT]"):
+                    # 偶发超时轻量化处理：首次仅记普通日志并在 2 分钟后重试（不记硬失败）；连续 ≥2 次再写 warn，且活跃账号退避封顶 10 分钟
+                    clean_to = str(msg).replace("[TIMEOUT]", "").strip() or "读取额度超时"
+                    with self._auto_quota_lock:
+                        streak = self._auto_quota_user_fail_streak.get(target_key, 0) + 1
+                        self._auto_quota_user_fail_streak[target_key] = streak
+                        now_to = time.time()
+                        if streak == 1:
+                            retry_in = 120.0
+                            self._auto_quota_user_last_at[target_key] = now_to - max(0.0, target_interval - retry_in)
+                            self._auto_quota_user_backoff_until[target_key] = now_to + retry_in
+                        else:
+                            max_cap = 600.0 if (is_active_fast or candidates[0][0] <= 0) else 1800.0
+                            retry_in = min(max_cap, 300.0 * (2 ** min(streak - 2, 2)))
+                            self._auto_quota_user_last_at[target_key] = now_to
+                            self._auto_quota_user_backoff_until[target_key] = now_to + retry_in
+                    if streak == 1:
+                        self._add_log(
+                            "account",
+                            "info",
+                            f"{title_prefix}超时（稍后自动重试）",
+                            f"账号 {target_user}：{clean_to}（保留上次有效额度，约 2 分钟后自动重试）",
+                            duration_ms=ms,
+                        )
+                    else:
+                        self._add_log(
+                            "account",
+                            "warn",
+                            f"{title_prefix}连续超时",
+                            f"账号 {target_user}：{clean_to}（连续第 {streak} 次超时，已退避 {int(retry_in // 60)} 分钟后再试，保留上次有效额度）",
+                            duration_ms=ms,
+                        )
                 elif str(msg or "").startswith("[RATE_LIMITED]"):
                     # 远端接口 429 限流：自动礼貌退避 15 分钟后再巡检
                     with self._auto_quota_lock:

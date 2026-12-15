@@ -2511,12 +2511,42 @@ class NativeProvider(AccountProvider):
             ):
                 return NativeProvider._RECENT_USAGE_RESULT
 
+        # 当 home_dir 为 None（活跃账号查额）且本机存在 OAuth 令牌文件时，优先在 0 会话空隔离目录中运行 `agy usage`：
+        # 跳过本机数千条历史会话索引、SQLite 锁竞争与 MCP 插件加载，平均提速 ~3 秒且不打扰正在运行的 agy 终端。
+        ephemeral_fast_home: Path | None = None
+        if home_dir is None:
+            try:
+                live_cli_dir = Path.home() / ".gemini" / "antigravity-cli"
+                tok_candidates = [
+                    fn for fn in ("antigravity-oauth-token-unified", "antigravity-oauth-token")
+                    if (live_cli_dir / fn).is_file()
+                ]
+                if tok_candidates:
+                    tmp_fast = Path(tempfile.mkdtemp(prefix="shellkeep-agy-fast-"))
+                    os.chmod(tmp_fast, 0o700)
+                    fast_cli_dir = tmp_fast / ".gemini" / "antigravity-cli"
+                    fast_cli_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    for fn in tok_candidates:
+                        shutil.copy2(live_cli_dir / fn, fast_cli_dir / fn)
+                        os.chmod(fast_cli_dir / fn, 0o600)
+                    uni_marker = Path.home() / ".gemini" / "antigravity-unified-session"
+                    if uni_marker.is_file():
+                        shutil.copy2(uni_marker, tmp_fast / ".gemini" / "antigravity-unified-session")
+                        os.chmod(tmp_fast / ".gemini" / "antigravity-unified-session", 0o600)
+                    ephemeral_fast_home = tmp_fast
+            except Exception:
+                if ephemeral_fast_home is not None:
+                    shutil.rmtree(ephemeral_fast_home, ignore_errors=True)
+                    ephemeral_fast_home = None
+
+        run_home = home_dir if home_dir is not None else ephemeral_fast_home
+
         def _exec_agy_usage(args_tail: list[str]) -> tuple[int, str, str, bool]:
             p_local: subprocess.Popen[str] | None = None
             try:
                 agy_bin = engine.resolve_agy_binary()
-                env = _isolated_agy_env(home_dir) if home_dir is not None else None
-                safe_cwd = str(home_dir) if home_dir is not None else _safe_subprocess_cwd()
+                env = _isolated_agy_env(run_home) if run_home is not None else None
+                safe_cwd = str(run_home) if run_home is not None else _safe_subprocess_cwd()
                 p_local = subprocess.Popen(
                     [agy_bin, "usage", *args_tail],
                     stdin=subprocess.DEVNULL,
@@ -2530,7 +2560,7 @@ class NativeProvider(AccountProvider):
                 )
                 with _ACTIVE_NATIVE_LOCK:
                     _ACTIVE_NATIVE_PROCS.add(p_local)
-                eff_timeout = timeout_sec if timeout_sec is not None else (12 if home_dir is not None else 8)
+                eff_timeout = timeout_sec if timeout_sec is not None else (25 if home_dir is not None else 20)
                 try:
                     o_s, e_s = p_local.communicate(timeout=eff_timeout)
                     return int(p_local.returncode or 0), (o_s or ""), (e_s or ""), False
@@ -2551,12 +2581,12 @@ class NativeProvider(AccountProvider):
         try:
             rc, out_s, err_s, timed_out = _exec_agy_usage(["--json"])
             if timed_out:
-                return [], "读取 agy usage 超时，可稍后点击刷新重试。"
+                return [], "[TIMEOUT] 读取 agy usage 超时，可稍后点击刷新重试。"
             wins = parse_agy_usage_output(out_s) if rc == 0 else []
             if not wins:
                 rc2, out_s2, err_s2, timed_out2 = _exec_agy_usage([])
                 if timed_out2:
-                    return [], "读取 agy usage 超时，可稍后点击刷新重试。"
+                    return [], "[TIMEOUT] 读取 agy usage 超时，可稍后点击刷新重试。"
                 if rc2 == 0:
                     wins = parse_agy_usage_output(out_s2)
                 if out_s2 or err_s2 or rc != 0:
@@ -2572,6 +2602,9 @@ class NativeProvider(AccountProvider):
             return res
         except Exception:
             return [], "无法读取 agy usage"
+        finally:
+            if ephemeral_fast_home is not None:
+                shutil.rmtree(ephemeral_fast_home, ignore_errors=True)
 
     def _query_slot_usage_isolated(
         self,
@@ -2654,7 +2687,7 @@ class NativeProvider(AccountProvider):
                     else:
                         if is_lapsed:
                             s["lapsed"] = True
-                        if read_error and not read_error.startswith(("[BUSY]", "[RATE_LIMITED]")):
+                        if read_error and not read_error.startswith(("[BUSY]", "[RATE_LIMITED]", "[TIMEOUT]")):
                             s["read_error"] = read_error[:200]
                     if new_tier:
                         s["detected_tier"] = new_tier
@@ -2791,12 +2824,20 @@ class NativeProvider(AccountProvider):
                 else:
                     windows, raw = self._query_current_usage(allow_recent=False)
                 if not windows:
+                    if str(raw or "").startswith("[TIMEOUT]"):
+                        # 单次超时保留上次有效额度，绝不写入 read_error 挂红卡或将健康备选账号误踢出智能切号池
+                        return False, str(raw)
                     low_raw = (raw or "").lower()
                     lapsed_agy = any(k in low_raw for k in ("not signed in", "not logged in", "invalid_grant", "re-authenticate", "unauthenticated"))
+                    safe_raw = bool(
+                        raw
+                        and len(raw) <= 140
+                        and not any(s_tok in low_raw for s_tok in ("token", "bearer", "secret", "refresh_token", "access_token", "{"))
+                    )
                     clean_err = (
                         "AGY 登录已过期或未授权，请重新登录该账号"
                         if lapsed_agy
-                        else (raw if raw and len(raw) <= 120 and "token" not in low_raw and "keychain" in low_raw else "未能读取到 AGY 实时额度，请稍后重试")
+                        else (raw if safe_raw else "未能读取到 AGY 实时额度，请稍后重试")
                     )
                     if raw and "中止" in raw:
                         clean_err = raw[:160]

@@ -4986,6 +4986,136 @@ echo $! > {shlex.quote(str(upg_gc_file))}
             finally:
                 restore()
 
+    def test_agy_usage_timeout_and_empty_home_isolation_regressions(self) -> None:
+        """AGY + Claude Opus 5.5 联合回归：0 会话空隔离目录查额、超时 [TIMEOUT] 不写 read_error / 不踢备选池、首次超时 2 分钟轻重试与活跃号 10 分钟封顶。"""
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+        from core.providers import native as native_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                fake_home = Path(tmp) / "real_home"
+                cli_dir = fake_home / ".gemini" / "antigravity-cli"
+                cli_dir.mkdir(parents=True, exist_ok=True)
+                (cli_dir / "antigravity-oauth-token").write_text('{"refresh_token":"rt-demo"}', encoding="utf-8")
+
+                seen_envs: list[dict[str, str] | None] = []
+                seen_timeouts: list[float | None] = []
+                mode = {"timeout": False}
+
+                class _FakeProc:
+                    def __init__(self, args, **kw):
+                        seen_envs.append(kw.get("env"))
+                        self.returncode = 0
+                        self.pid = 999999
+                        self.stdout = None
+                        self.stderr = None
+                        self.stdin = None
+
+                    def communicate(self, timeout=None):
+                        seen_timeouts.append(timeout)
+                        if mode["timeout"]:
+                            raise subprocess.TimeoutExpired(cmd="agy usage", timeout=timeout)
+                        return (
+                            '{"status":"SUCCESS","response":"Gemini Models\\tWeekly Limit Remaining\\t82%\\t2026-12-21T02:51:53Z\\n"}',
+                            "",
+                        )
+
+                np = native_mod.NativeProvider()
+                with (
+                    mock.patch.object(Path, "home", return_value=fake_home),
+                    mock.patch.object(engine, "resolve_agy_binary", return_value="/usr/local/bin/agy"),
+                    mock.patch.object(subprocess, "Popen", side_effect=_FakeProc),
+                    mock.patch.object(native_mod, "_terminate_native_pgrp_safely"),
+                ):
+                    # 1) 活跃 AGY 查额自动使用 0 会话空隔离 HOME，且默认超时放宽至 20s
+                    wins, _ = np._query_current_usage(allow_recent=False)
+                    self.assertTrue(wins)
+                    self.assertTrue(seen_envs and isinstance(seen_envs[0], dict))
+                    used_home = seen_envs[0].get("HOME", "")
+                    self.assertNotEqual(used_home, str(fake_home), "应使用 0 会话空隔离临时目录，不加载真实 HOME 历史索引")
+                    self.assertFalse(Path(used_home).exists(), "临时隔离目录结束后必须自动清理")
+                    self.assertEqual(seen_timeouts[0], 20)
+
+                    # 2) 超时返回 [TIMEOUT] 且 refresh_quota 绝不落盘 read_error，保留上次有效额度
+                    mode["timeout"] = True
+                    old_win = [{"name": "Gemini · 7 days", "pool": "Gemini", "remaining": 82.0}]
+                    ui_config.update_ui_config_atomic(
+                        lambda c: (
+                            c.__setitem__(
+                                "standalone_slots",
+                                [
+                                    {
+                                        "user": "ray@gmail.com",
+                                        "cli_agent": "agy",
+                                        "has_keychain_slot": True,
+                                        "cred_fingerprint": "fp-ray",
+                                        "cached_windows": old_win,
+                                        "updated_at": time.time() - 600.0,
+                                        "read_error": "",
+                                    }
+                                ],
+                            ),
+                            c.__setitem__("standalone_active_users", {"agy": "ray@gmail.com"}),
+                        )
+                    )
+                    with mock.patch.object(np, "_current_live_agy_identity", return_value="fp-ray"):
+                        ok_to, msg_to = np.refresh_quota("agy", "ray@gmail.com")
+                    self.assertFalse(ok_to)
+                    self.assertTrue(msg_to.startswith("[TIMEOUT]"), msg_to)
+                    slot_after = ui_config.load_ui_config()["standalone_slots"][0]
+                    self.assertEqual(slot_after.get("read_error") or "", "", "单次超时绝不可写入 read_error 挂红卡或误踢备选池")
+                    self.assertEqual(slot_after.get("cached_windows"), old_win)
+
+                # 3) _maybe_auto_refresh_quota 遇到 [TIMEOUT]：首次 2 分钟轻重试 + info 日志；连续第 2 次活跃号退避封顶 10 分钟
+                ui_config.update_ui_config_atomic(
+                    lambda c: c["switch_policy"].__setitem__("quota_auto_refresh_minutes", 15)
+                )
+                svc = server.AgyKeepStateService(preferred_provider="native")
+                svc._cached_instances = [{"agent": "agy", "state": "running", "wrap_pid": 1234}]
+                old_read = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+                acc_act = {
+                    "user": "ray@gmail.com",
+                    "cli_agent": "agy",
+                    "active": True,
+                    "on": True,
+                    "source": "native",
+                    "has_keychain_slot": True,
+                    "enabled": True,
+                    "auto_refresh_enabled": True,
+                    "manual_auto_refresh": True,
+                    "quota_read_at": old_read,
+                    "windows": [{"name": "Gemini · 7 days", "pool": "Gemini", "remaining": 50.0}],
+                }
+                cfg_now = ui_config.load_ui_config()
+                with mock.patch.object(
+                    server,
+                    "_call_native_refresh_quota",
+                    return_value=(False, "[TIMEOUT] 读取 agy usage 超时，可稍后点击刷新重试。"),
+                ):
+                    svc._maybe_auto_refresh_quota(cfg_now, "agy", np, [acc_act], all_agents_accounts={"agy": [acc_act]})
+                    deadline = time.time() + 1.5
+                    while svc._auto_quota_running and time.time() < deadline:
+                        time.sleep(0.02)
+                    b1 = svc._auto_quota_user_backoff_until.get("agy:ray@gmail.com", 0.0) - time.time()
+                    self.assertTrue(60.0 <= b1 <= 130.0, f"首次超时应轻退避 ~2 分钟，实际={b1:.1f}s")
+                    self.assertEqual(svc._logs[-1]["level"], "info")
+
+                    # 模拟第 2 次连续超时：活跃账号退避封顶 10 分钟（<= 600s），不得飙到 30 分钟
+                    svc._auto_quota_next_allowed_at = 0.0
+                    svc._auto_quota_user_backoff_until.clear()
+                    svc._auto_quota_user_last_at.clear()
+                    svc._maybe_auto_refresh_quota(cfg_now, "agy", np, [acc_act], all_agents_accounts={"agy": [acc_act]})
+                    deadline = time.time() + 1.5
+                    while svc._auto_quota_running and time.time() < deadline:
+                        time.sleep(0.02)
+                    b2 = svc._auto_quota_user_backoff_until.get("agy:ray@gmail.com", 0.0) - time.time()
+                    self.assertTrue(200.0 <= b2 <= 610.0, f"活跃账号连续超时退避应封顶 10 分钟内，实际={b2:.1f}s")
+                    self.assertEqual(svc._logs[-1]["level"], "warn")
+            finally:
+                restore()
+
 
 if __name__ == "__main__":
     unittest.main()
