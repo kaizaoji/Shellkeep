@@ -7129,6 +7129,7 @@
       copy: '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>',
       trash: '<polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>',
       externalLink: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line>',
+      mapPin: '<path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"></path><circle cx="12" cy="10" r="3"></circle>',
       pause: '<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" fill-opacity="0.14"></rect><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" fill-opacity="0.14"></rect>',
       play: '<polygon points="6 4 20 12 6 20 6 4" fill="currentColor" fill-opacity="0.18"></polygon>'
     };
@@ -9267,8 +9268,8 @@
         state.isWorkflowRunning,
         state.defaultPresetId,
         (state.presets || []).map(p => [p.id, p.name, p.risk]),
-        scopeInstances.map(i => [i.wrap_pid, i.child_pid, i.agent, i.state, i.activity, i.cwd, i.tty, i.app, i.note, i.effective_preset_id, i.is_override, i.resume_command, i.last_conversation_id]),
-        (termFilterVal === "all" ? state.unmanaged : curAgUnmanaged).map(u => [u.pid, u.agent, u.cwd, u.tty, u.app, u.adopt_command]),
+        scopeInstances.map(i => [i.wrap_pid, i.child_pid, i.agent, i.state, i.activity, i.cwd, i.tty, i.app, i.terminal_id, i.note, i.effective_preset_id, i.is_override, i.resume_command, i.last_conversation_id]),
+        (termFilterVal === "all" ? state.unmanaged : curAgUnmanaged).map(u => [u.pid, u.agent, u.cwd, u.tty, u.app, u.terminal_id, u.adopt_command]),
       ]);
       if (termList && termList.dataset.renderSig === dashTermSig) {
         updateRestartBtnLabel();
@@ -9303,7 +9304,7 @@
         const pHash = hashTermProj(normTermCwd(inst.cwd));
         if (selProjHash && pHash !== selProjHash) return false;
         if (termSearchVal) {
-          const hay = [inst.agent, inst.agent_label, inst.project, inst.note, inst.app, inst.tty, inst.cwd, inst.last_conversation_id, inst.wrap_pid].join(" ").toLowerCase();
+          const hay = [inst.agent, inst.agent_label, inst.project, inst.note, inst.app, inst.terminal_id ? `#${inst.terminal_id}` : "", inst.terminal_id, inst.tty, inst.cwd, inst.last_conversation_id, inst.wrap_pid].join(" ").toLowerCase();
           if (!hay.includes(termSearchVal)) return false;
         }
         return true;
@@ -9321,7 +9322,7 @@
             if (termFilterVal.startsWith("app:") && (u.app || "Terminal") !== termFilterVal.slice(4)) return false;
             if (selProjHash && hashTermProj(normTermCwd(u.cwd)) !== selProjHash) return false;
             if (termSearchVal) {
-              const hay = [u.agent, u.project, u.app, u.tty, u.cwd, u.conversation_id, u.pid].join(" ").toLowerCase();
+              const hay = [u.agent, u.project, u.app, u.terminal_id ? `#${u.terminal_id}` : "", u.terminal_id, u.tty, u.cwd, u.conversation_id, u.pid].join(" ").toLowerCase();
               if (!hay.includes(termSearchVal)) return false;
             }
             return true;
@@ -9393,13 +9394,16 @@
                 <span class="cli-badge ${escapeHtml(termAg)}">${escapeHtml(termAgLbl)}</span>
                 ${projInlineHtml}
                 ${noteHtml}
-                <button type="button" class="term-env-link" data-focus-term="${escapeHtml(pidStr)}" title="点击立即跳转到该终端窗口">${escapeHtml(inst.app || "Terminal")} · ${escapeHtml(inst.tty || "-")}</button>
+                <button type="button" class="term-env-link" data-focus-term="${escapeHtml(pidStr)}" title="点击立即跳转到该终端窗口">${escapeHtml(formatTerminalAppLabel(inst))} · ${escapeHtml(inst.tty || "-")}</button>
               </div>
               <div class="term-right-group">
                 ${statusBadgeHtml}
                 <div class="term-action-group" role="group" aria-label="终端操作">
                   <button type="button" class="term-act-btn act-locate local-only" data-focus-term="${escapeHtml(pidStr)}" title="定位终端窗口" aria-label="定位此终端">
                     ${icon("externalLink", "xs")}
+                  </button>
+                  <button type="button" class="term-act-btn act-copy-loc" data-copy-term-loc="${escapeHtml(pidStr)}" title="复制终端位置与编号（发给 AI 精准识别窗口）" aria-label="复制终端位置">
+                    ${icon("mapPin", "xs")}
                   </button>
                   <button type="button" class="term-act-btn act-restart" data-restart-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="无损重启此终端" aria-label="重启此终端">
                     ${icon("refresh", "xs")}
@@ -9491,10 +9495,11 @@
                     <span class="cli-badge ${escapeHtml(uAg)}">${escapeHtml(uAgLbl)}</span>
                     <span class="term-project email-toggle" data-toggle-term-privacy="${escapeHtml(wildKey)}" title="${uShown ? escapeHtml((u.cwd || rawProj) + "（点击重新打码）") : "已隐私打码（点击显示完整项目名与会话 ID）"}">${escapeHtml(shownProj)}</span>
                     <span class="badge badge-neutral" style="font-size:9.5px; padding:1px 6px;">未纳管</span>
-                    <button type="button" class="term-env-link" data-focus-wild="${escapeHtml(String(u.pid))}" title="点击立即跳转到该终端窗口">${escapeHtml(u.app || "Terminal")} · ${escapeHtml(u.tty || "-")} · PID ${escapeHtml(String(u.pid))}</button>
+                    <button type="button" class="term-env-link" data-focus-wild="${escapeHtml(String(u.pid))}" title="点击立即跳转到该终端窗口">${escapeHtml(formatTerminalAppLabel(u))} · ${escapeHtml(u.tty || "-")} · PID ${escapeHtml(String(u.pid))}</button>
                   </div>
                   <div class="term-right-group">
-                    <button type="button" class="pill-btn neutral xs" data-focus-wild="${escapeHtml(String(u.pid))}" title="前置定位到该终端窗口">定位</button>
+                    <button type="button" class="pill-btn neutral xs local-only" data-focus-wild="${escapeHtml(String(u.pid))}" title="前置定位到该终端窗口">定位</button>
+                    <button type="button" class="pill-btn neutral xs" data-copy-wild-loc="${escapeHtml(String(u.pid))}" title="复制终端位置与编号（发给 AI 精准识别窗口）">${icon("mapPin", "xs")}<span>复制位置</span></button>
                   </div>
                 </div>
                 <button type="button" class="term-cmd-copy" data-copy-cmd="${escapeHtml(adoptCmd)}" title="点击复制接管命令（在原窗口退出后粘贴运行即可纳管）">
@@ -12241,7 +12246,7 @@
         const wAgLbl = w.agent_label || (wAg === "codex" ? "Codex" : (wAg === "claude" ? "Claude" : "AGY"));
         const adoptCmd = w.adopt_command || (wAg === "codex" ? "codex-wrap" : (wAg === "claude" ? "claude-wrap" : "agy-wrap"));
         const projectName = w.project || (w.cwd ? w.cwd.split("/").filter(Boolean).pop() : "") || "未知项目";
-        const appName = w.app || "Terminal";
+        const appName = formatTerminalAppLabel(w);
         const shortPath = w.cwd ? w.cwd.replace(/^\/Users\/[^/]+/, "~") : "";
         const checked = wildSelectedPids.has(String(w.pid)) ? "checked" : "";
         return `
@@ -12260,7 +12265,8 @@
           <div style="display:flex; align-items:center; gap:6px; min-width:0;">
             <div class="cmd-box" style="flex:1; min-width:0; font-size:11px; padding:4px 8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(adoptCmd)}">${escapeHtml(adoptCmd)}</div>
             <button type="button" class="pill-btn primary xs local-only" style="flex-shrink:0;" data-adopt-wild="${escapeHtml(w.pid)}" title="优雅结束原进程并在原项目目录以受管窗口恢复同一会话"><span>一键纳管</span></button>
-            <button type="button" class="pill-btn neutral xs" style="flex-shrink:0;" data-focus-wild="${escapeHtml(w.pid)}" title="把这个终端窗口切到最前面">${icon("externalLink", "xs")}<span>定位</span></button>
+            <button type="button" class="pill-btn neutral xs local-only" style="flex-shrink:0;" data-focus-wild="${escapeHtml(w.pid)}" title="把这个终端窗口切到最前面">${icon("externalLink", "xs")}<span>定位</span></button>
+            <button type="button" class="pill-btn neutral xs" style="flex-shrink:0;" data-copy-wild-loc="${escapeHtml(w.pid)}" title="复制终端位置与编号（发给 AI 精准识别窗口）">${icon("mapPin", "xs")}<span>复制位置</span></button>
             <button type="button" class="pill-btn neutral xs" style="flex-shrink:0;" data-copy-cmd="${escapeHtml(adoptCmd)}" title="在该终端 /exit 退出后粘贴此命令即可恢复对话并纳管">${icon("copy", "xs")}<span>复制命令</span></button>
           </div>
         </div>`;
@@ -12270,17 +12276,43 @@
     const WILD_MODAL_DEFAULT_TITLE = document.getElementById("wildModalTitle").innerHTML;
 
     // blockInfo 传入时表示刚刚有操作被拦下：标题改红，并写明「没有执行」和挡住的窗口
-    // 受管终端和野生进程共用：前置对应的终端窗口，定位不到时复制 cd 路径兜底
+    function formatTerminalAppLabel(term) {
+      const rawApp = String((term && term.app) || "Terminal").trim();
+      const tid = String((term && term.terminal_id) || "").trim();
+      const dispApp = rawApp.toLowerCase() === "ighostvt" ? "iGhostVT" : rawApp;
+      return tid ? `${dispApp} #${tid}` : dispApp;
+    }
+
+    function formatTerminalLocation(term, isUnmanaged = false) {
+      if (!term) return "";
+      const ag = String(term.agent || "agy").toLowerCase();
+      const agLbl = term.agent_label || ({ agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek" }[ag] || ag.toUpperCase());
+      const project = String(term.project || (term.cwd ? String(term.cwd).split("/").filter(Boolean).pop() : "") || "workspace").trim();
+      const note = String(term.note || "").trim();
+      const projHead = note ? `${project}（${note}）` : project;
+      const tag = isUnmanaged ? `[${agLbl} · ${projHead} · 未纳管]` : `[${agLbl} · ${projHead}]`;
+      const parts = [formatTerminalAppLabel(term)];
+      if (term.tty) parts.push(`TTY ${term.tty}`);
+      const pid = term.child_pid || term.wrap_pid || term.pid;
+      if (pid) parts.push(`PID ${pid}`);
+      if (term.cwd) parts.push(`目录 ${term.cwd}`);
+      const cid = term.last_conversation_id || term.conversation_id || "";
+      if (cid) parts.push(`会话 ${cid}`);
+      return `${tag} ${parts.join(" · ")}`;
+    }
+
+    // 受管终端和野生进程共用：前置对应的终端窗口，定位不到时复制位置信息兜底
     function focusTerminalWindow(term) {
       const project = term.project || (term.cwd ? term.cwd.split("/").filter(Boolean).pop() : "") || "";
       apiFetch("/api/terminal/focus", "POST", {
         app: term.app || "Terminal",
         tty: term.tty || "",
         cwd: term.cwd || "",
-        project
+        project,
+        terminal_id: term.terminal_id || ""
       })
         .then(r => {
-          showToast(r.message || `已定位到 ${term.app || "Terminal"} · ${term.tty || project}`);
+          showToast(r.message || `已定位到 ${formatTerminalAppLabel(term)} · ${term.tty || project}`);
           if (!r.focused && term.cwd) copyText(`cd ${term.cwd}`, `没能切到窗口，已复制 cd ${term.cwd}`);
         })
         .catch(() => {
@@ -12300,7 +12332,7 @@
         titleEl.innerHTML = `${icon("alertTriangle", "md", "color:var(--red);")}<span style="color:var(--red);">${escapeHtml(action)}被拦截，没有执行</span>`;
         const windows = state.unmanaged.map(w => {
           const project = w.project || (w.cwd ? w.cwd.split("/").filter(Boolean).pop() : "") || "未知项目";
-          return `<li><strong>${escapeHtml(project)}</strong> · ${escapeHtml(w.app || "终端")} 窗口（${escapeHtml(w.tty || "-")}）
+          return `<li><strong>${escapeHtml(project)}</strong> · ${escapeHtml(formatTerminalAppLabel(w))} 窗口（${escapeHtml(w.tty || "-")}）
             <button type="button" class="pill-btn neutral xs wba-locate" data-focus-wild="${escapeHtml(w.pid)}">${icon("externalLink", "xs")}<span>定位</span></button></li>`;
         }).join("");
         const currentLine = blockInfo.current
@@ -13118,11 +13150,31 @@
         return;
       }
 
-      // 3. 终端快速定位（直接前置对应 macOS 终端窗口/标签页 + 顺带复制 cd 路径）
+      // 3. 终端快速定位（直接前置对应 macOS 终端窗口/标签页）
       const focusTermBtn = e.target.closest("[data-focus-term]");
       if (focusTermBtn) {
         const inst = state.instances.find(i => String(i.wrap_pid) === String(focusTermBtn.dataset.focusTerm));
         if (inst) focusTerminalWindow(inst);
+        return;
+      }
+
+      // 3a. 一键复制终端位置与编号（方便发给 AI 精准识别对应窗口）
+      const copyTermLocBtn = e.target.closest("[data-copy-term-loc]");
+      if (copyTermLocBtn) {
+        const inst = state.instances.find(i => String(i.wrap_pid) === String(copyTermLocBtn.dataset.copyTermLoc));
+        if (inst) {
+          const locText = formatTerminalLocation(inst, false);
+          copyText(locText, `已复制终端位置：${formatTerminalAppLabel(inst)}${inst.tty ? ` · ${inst.tty}` : ""}`);
+        }
+        return;
+      }
+      const copyWildLocBtn = e.target.closest("[data-copy-wild-loc]");
+      if (copyWildLocBtn) {
+        const wild = state.unmanaged.find(w => String(w.pid) === String(copyWildLocBtn.dataset.copyWildLoc));
+        if (wild) {
+          const locText = formatTerminalLocation(wild, true);
+          copyText(locText, `已复制终端位置：${formatTerminalAppLabel(wild)}${wild.tty ? ` · ${wild.tty}` : ""}`);
+        }
         return;
       }
 

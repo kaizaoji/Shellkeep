@@ -5116,6 +5116,151 @@ echo $! > {shlex.quote(str(upg_gc_file))}
             finally:
                 restore()
 
+    def test_ighostvt_sid_mapping_focus_and_status_terminal_id(self) -> None:
+        """回归验证 iGhostVT 精准 TTY->SID 映射、focus_terminal 激活与前端复制终端位置支持。"""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                cli_path = "/Applications/iGhostVT.app/Contents/MacOS/ighostvt-cli"
+
+                # 1) 数量一致时按运行时间倒序 1:1 精准映射（真实 ighostvt-cli list 为 6 列：ID PROCESS COLS ROWS STATE CWD）
+                list_exact = (
+                    "ID   PROCESS     COLS  ROWS  STATE     CWD\n"
+                    "67   python3.14  120   40    attached  ~/Desktop/26agux\n"
+                    "75   python3.14  120   40    attached  ~/Desktop/agy-keep\n"
+                    "80   python3.14  120   40    attached  ~/Desktop/hubline\n"
+                )
+                ps_exact = (
+                    "747     1       ??   05:00:00 /Applications/iGhostVT.app/Contents/MacOS/ighostvtd-io\n"
+                    "1001  747  ttys019   02:10:00 /bin/zsh\n"
+                    "1002  747  ttys022   01:30:00 /bin/zsh\n"
+                    "1003  747  ttys023   00:25:00 /bin/zsh\n"
+                )
+
+                def _fake_subproc_exact(cmd, **kwargs):
+                    if cmd[:2] == [cli_path, "list"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=list_exact, stderr="")
+                    if cmd[:2] == ["ps", "-eo"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=ps_exact, stderr="")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+                with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value=cli_path), \
+                     mock.patch.object(engine.subprocess, "run", side_effect=_fake_subproc_exact):
+                    sid_map, rows = engine.resolve_ighostvt_sid_map(ttl_sec=0.0)
+                    self.assertEqual(sid_map, {
+                        "/dev/ttys019": "67",
+                        "/dev/ttys022": "75",
+                        "/dev/ttys023": "80",
+                    })
+                    self.assertEqual(len(rows), 3)
+
+                # 2) 数量不一致时（存在一个 detached 会话 99），按目录分桶 + lsof cwd 精准区分同项目双标签页
+                home_dir = str(Path.home())
+                list_mismatch = (
+                    "ID   PROCESS     COLS  ROWS  STATE     CWD\n"
+                    "80   python3.14  120   40    attached  ~/Desktop/hubline\n"
+                    "85   python3.14  120   40    attached  ~/Desktop/hubline\n"
+                    "99   zsh         120   40    detached  ~/Desktop/detached\n"
+                )
+                ps_mismatch = (
+                    "747     1       ??   05:00:00 /Applications/iGhostVT.app/Contents/MacOS/ighostvtd-io\n"
+                    "2001  747  ttys023   01:00:00 /bin/zsh\n"
+                    "2002  747  ttys031   00:10:00 /bin/zsh\n"
+                )
+                lsof_out = (
+                    f"p2001\nn{home_dir}/Desktop/hubline\n"
+                    f"p2002\nn{home_dir}/Desktop/hubline\n"
+                )
+
+                def _fake_subproc_mismatch(cmd, **kwargs):
+                    if cmd[:2] == [cli_path, "list"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=list_mismatch, stderr="")
+                    if cmd[:2] == ["ps", "-eo"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=ps_mismatch, stderr="")
+                    if cmd[:1] == ["lsof"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=lsof_out, stderr="")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+                with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value=cli_path), \
+                     mock.patch.object(engine.subprocess, "run", side_effect=_fake_subproc_mismatch):
+                    sid_map2, _ = engine.resolve_ighostvt_sid_map(ttl_sec=0.0)
+                    self.assertEqual(sid_map2.get("/dev/ttys023"), "80")
+                    self.assertEqual(sid_map2.get("/dev/ttys031"), "85")
+
+                # 3) focus_terminal：优先实时 TTY->SID、过滤非法 terminal_id 注入、走 open -a 前置并返回 terminal_id
+                svc = server.AgyKeepStateService(preferred_provider="native")
+                executed_cmds: list[list[str]] = []
+
+                def _fake_focus_run(cmd, **kwargs):
+                    executed_cmds.append(list(cmd))
+                    return subprocess.CompletedProcess(cmd, 0, stdout="attached\n", stderr="")
+
+                with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value=cli_path), \
+                     mock.patch.object(
+                         engine,
+                         "resolve_ighostvt_sid_map",
+                         return_value=({"/dev/ttys023": "80"}, [("80", "python3.14", "~/Desktop/hubline")]),
+                     ), \
+                     mock.patch.object(server.subprocess, "run", side_effect=_fake_focus_run):
+                    code, resp = svc.focus_terminal({
+                        "app": "ighostvt",
+                        "tty": "/dev/ttys023",
+                        "cwd": f"{home_dir}/Desktop/hubline",
+                        "project": "hubline",
+                        "terminal_id": "80; rm -rf /",
+                    })
+                self.assertEqual(code, 200)
+                self.assertTrue(resp["focused"])
+                self.assertEqual(resp["terminal_id"], "80")
+                self.assertIn("#80", resp["message"])
+                self.assertIn([cli_path, "app", "attach", "80"], executed_cmds)
+                self.assertTrue(any(c[:2] == ["open", "-a"] for c in executed_cmds), f"应使用 open -a 前置 iGhostVT，实际={executed_cmds}")
+
+                # 4) get_status 自动为 ighostvt 受管/未纳管终端补充 terminal_id
+                inst_sample = [{
+                    "wrap_pid": 44340,
+                    "child_pid": 44341,
+                    "agent": "agy",
+                    "state": "running",
+                    "cwd": f"{home_dir}/Desktop/hubline",
+                    "project": "hubline",
+                    "tty": "/dev/ttys023",
+                    "app": "ighostvt",
+                    "last_conversation_id": "a652c328-389d-47e9-b387-d4ede2a177c4",
+                    "resume_command": "agy --conversation a652c328-389d-47e9-b387-d4ede2a177c4",
+                }]
+                wild_sample = [{
+                    "pid": 55001,
+                    "agent": "agy",
+                    "cwd": f"{home_dir}/Desktop/hubline",
+                    "project": "hubline",
+                    "tty": "/dev/ttys031",
+                    "app": "ighostvt",
+                    "adopt_command": "agy-wrap",
+                }]
+                with mock.patch.object(svc, "_refresh_procs_sync", return_value=(inst_sample, wild_sample)), \
+                     mock.patch.object(
+                         engine,
+                         "resolve_ighostvt_sid_map",
+                         return_value=({"/dev/ttys023": "80", "/dev/ttys031": "85"}, []),
+                     ), \
+                     mock.patch.object(svc, "_resolve_provider", return_value=DummyProvider()):
+                    st = svc.get_status(force_procs=True)
+                self.assertEqual(st["instances"][0].get("terminal_id"), "80")
+                self.assertEqual(st["unmanaged"][0].get("terminal_id"), "85")
+
+                # 5) 前端页面均具备「复制终端位置」与编号格式化能力
+                idx_html = (Path(__file__).resolve().parents[1] / "web" / "index.html").read_text(encoding="utf-8")
+                pop_html = (Path(__file__).resolve().parents[1] / "web" / "popover.html").read_text(encoding="utf-8")
+                for marker in ("formatTerminalAppLabel", "formatTerminalLocation", "data-copy-term-loc", "data-copy-wild-loc"):
+                    self.assertIn(marker, idx_html)
+                for marker in ("formatPopTermApp", "formatPopTermLocation", "data-copy-inst-loc"):
+                    self.assertIn(marker, pop_html)
+            finally:
+                restore()
+
 
 if __name__ == "__main__":
     unittest.main()

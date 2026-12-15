@@ -914,11 +914,12 @@
             const locBtn = canFocusLocal
               ? `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-focus-inst="${idx}" title="切换到该终端窗口">定位</button>`
               : '';
+            const copyLocBtn = `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-copy-inst-loc="${idx}" title="复制终端位置与编号（发给 AI 精准识别窗口）">复制位置</button>`;
             const projSpan = (showGroupHdr && grp.isReal) ? '' : `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(inst.project)}</span>`;
             return `<div class="term-card">
               <div class="term-top">
                 <div class="term-name" style="min-width:0;"><span class="dot ${paused ? 'paused' : ''}"></span><span class="cli-tag ${esc(ag)}">${esc(agLbl)}</span>${projSpan}</div>
-                <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;"><span class="term-env">${esc(inst.app || 'Terminal')} · ${esc(inst.tty || '')}</span>${locBtn}</div>
+                <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;"><span class="term-env">${esc(formatPopTermApp(inst))} · ${esc(inst.tty || '')}</span>${locBtn}${copyLocBtn}</div>
               </div>
               <div class="cmd-line" data-copy="${esc(inst.resume_command)}" title="点击复制恢复命令">${esc(inst.resume_command)}</div>
             </div>`;
@@ -944,11 +945,36 @@
     }
   }
 
-  function copyStr(text) {
+  function formatPopTermApp(term) {
+    const rawApp = String((term && term.app) || 'Terminal').trim();
+    const tid = String((term && term.terminal_id) || '').trim();
+    const dispApp = rawApp.toLowerCase() === 'ighostvt' ? 'iGhostVT' : rawApp;
+    return tid ? `${dispApp} #${tid}` : dispApp;
+  }
+
+  function formatPopTermLocation(term, isUnmanaged = false) {
+    if (!term) return '';
+    const ag = String(term.agent || 'agy').toLowerCase();
+    const agLbl = term.agent_label || ({ agy: 'AGY', codex: 'Codex', claude: 'Claude', copilot: 'Copilot', kimi: 'Kimi', deepseek: 'DeepSeek' }[ag] || ag.toUpperCase());
+    const project = String(term.project || (term.cwd ? String(term.cwd).split('/').filter(Boolean).pop() : '') || 'workspace').trim();
+    const note = String(term.note || '').trim();
+    const projHead = note ? `${project}（${note}）` : project;
+    const tag = isUnmanaged ? `[${agLbl} · ${projHead} · 未纳管]` : `[${agLbl} · ${projHead}]`;
+    const parts = [formatPopTermApp(term)];
+    if (term.tty) parts.push(`TTY ${term.tty}`);
+    const pid = term.child_pid || term.wrap_pid || term.pid;
+    if (pid) parts.push(`PID ${pid}`);
+    if (term.cwd) parts.push(`目录 ${term.cwd}`);
+    const cid = term.last_conversation_id || term.conversation_id || '';
+    if (cid) parts.push(`会话 ${cid}`);
+    return `${tag} ${parts.join(' · ')}`;
+  }
+
+  function copyStr(text, toastMsg = '已复制到剪贴板') {
     if (!postNative('copy', { text })) {
       navigator.clipboard && navigator.clipboard.writeText(text).catch(() => {});
     }
-    showToast('已复制到剪贴板');
+    showToast(toastMsg || '已复制到剪贴板');
   }
 
   let postBusy = false;
@@ -957,7 +983,13 @@
     if (!w) return;
     const project = w.project || (w.cwd ? w.cwd.split('/').filter(Boolean).pop() : '') || '';
     try {
-      const r = await api('/api/terminal/focus', 'POST', { app: w.app || 'Terminal', tty: w.tty || '', cwd: w.cwd || '', project });
+      const r = await api('/api/terminal/focus', 'POST', {
+        app: w.app || 'Terminal',
+        tty: w.tty || '',
+        cwd: w.cwd || '',
+        project,
+        terminal_id: w.terminal_id || ''
+      });
       if (!r.focused && w.cwd) {
         copyStr(`cd ${w.cwd}`);
         showToast(`${r.message || '没能切到窗口'}，已复制 cd 路径`);
@@ -980,7 +1012,7 @@
     const el = document.getElementById('switchBlockAlert');
     const items = blockers.map((w, idx) => {
       const project = w.project || (w.cwd ? w.cwd.split('/').filter(Boolean).pop() : '') || '未知项目';
-      return `<li><strong>${esc(project)}</strong> · ${esc(w.app || '终端')} 窗口（${esc(w.tty || '-')}）
+      return `<li><strong>${esc(project)}</strong> · ${esc(formatPopTermApp(w))} 窗口（${esc(w.tty || '-')}）
         <button type="button" class="ba-locate" data-block-idx="${idx}">定位</button></li>`;
     }).join('');
     const pids = blockers.map(w => Number(w.pid || 0)).filter(p => p > 1);
@@ -1198,6 +1230,15 @@
       const idx = Number(focInst.dataset.focusInst);
       const inst = statusData && Array.isArray(statusData.instances) ? statusData.instances[idx] : null;
       if (inst) focusBlocker(inst);
+      return;
+    }
+    const copyInstLoc = e.target.closest('[data-copy-inst-loc]');
+    if (copyInstLoc) {
+      const idx = Number(copyInstLoc.dataset.copyInstLoc);
+      const inst = statusData && Array.isArray(statusData.instances) ? statusData.instances[idx] : null;
+      if (inst) {
+        copyStr(formatPopTermLocation(inst, false), `已复制终端位置：${formatPopTermApp(inst)}${inst.tty ? ` · ${inst.tty}` : ''}`);
+      }
       return;
     }
     const sw = e.target.closest('[data-switch]');

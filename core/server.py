@@ -2017,6 +2017,30 @@ class AgyKeepStateService:
             )
             enriched_instances.append(enriched)
 
+        # 为 iGhostVT 受管/未纳管终端补充实时标签编号（terminal_id = SID，如 #80），便于一键定位与复制给 AI 识别
+        has_ighostvt = any(
+            str(x.get("app") or "").lower() == "ighostvt"
+            for x in (*enriched_instances, *(unmanaged or []))
+        )
+        sid_map: dict[str, str] = {}
+        if has_ighostvt:
+            sid_map, _ = engine.resolve_ighostvt_sid_map(ttl_sec=10.0)
+        if sid_map:
+            for item in enriched_instances:
+                if str(item.get("app") or "").lower() == "ighostvt":
+                    s_tty = normalize_tty_path(str(item.get("tty") or ""))
+                    if s_tty and s_tty in sid_map:
+                        item["terminal_id"] = sid_map[s_tty]
+        enriched_unmanaged: list[dict[str, Any]] = []
+        for u_item in (unmanaged or []):
+            u_copy = dict(u_item)
+            if sid_map and str(u_copy.get("app") or "").lower() == "ighostvt":
+                s_tty = normalize_tty_path(str(u_copy.get("tty") or ""))
+                if s_tty and s_tty in sid_map:
+                    u_copy["terminal_id"] = sid_map[s_tty]
+            enriched_unmanaged.append(u_copy)
+        unmanaged = enriched_unmanaged
+
         agents_summary: dict[str, Any] = {}
         for ag in AGENT_ORDER:
             adapter = get_adapter(ag)
@@ -4296,6 +4320,7 @@ class AgyKeepStateService:
         safe_tty = normalize_tty_path(tty)
         focused = False
         detail = ""
+        matched_sid = ""
 
         if app == "Terminal" and safe_tty:
             script = (
@@ -4339,75 +4364,26 @@ class AgyKeepStateService:
             focused = r.returncode == 0 and r.stdout.strip() == "OK"
             detail = f"已切到 iTerm2 · {safe_tty}" if focused else f"iTerm2 里没找到 {safe_tty}，可能已关闭"
         elif app in ("ighostvt", "iGhostVT"):
-            cli_bin = shutil.which("ighostvt-cli") or (
-                "/Applications/iGhostVT.app/Contents/MacOS/ighostvt-cli"
-                if Path("/Applications/iGhostVT.app/Contents/MacOS/ighostvt-cli").is_file()
-                else None
-            )
+            cli_bin = engine.resolve_ighostvt_cli_bin()
             target_cwd = str(body.get("cwd") or "").strip()
-            norm_target_cwd = str(Path(target_cwd).expanduser()) if target_cwd else ""
-            matched_sid = ""
+            norm_target_cwd = os.path.normpath(str(Path(target_cwd).expanduser())) if target_cwd else ""
+            req_tid = str(body.get("terminal_id") or "").strip()
+            if req_tid and not re.fullmatch(r"\d{1,8}", req_tid):
+                req_tid = ""
             if cli_bin:
-                r_list = subprocess.run([cli_bin, "list"], capture_output=True, text=True, timeout=4, check=False)
-                rows: list[tuple[str, str, str]] = []
-                if r_list.returncode == 0:
-                    for line in r_list.stdout.splitlines()[1:]:
-                        parts = line.split(None, 5)
-                        if len(parts) >= 6 and parts[0].isdigit():
-                            rows.append((parts[0], parts[1], parts[5].strip()))
-
-                # 优先按 TTY → ighostvtd-io 直接子 Shell 启动顺序做 1:1 精准映射（区分同目录多标签）
-                if safe_tty and rows:
-                    ps_out = subprocess.run(
-                        ["ps", "-eo", "pid=,ppid=,tty=,etime=,comm="],
-                        capture_output=True,
-                        text=True,
-                        timeout=4,
-                        check=False,
-                    )
-                    if ps_out.returncode == 0:
-                        def _etime_to_sec(et: str) -> int:
-                            days = 0
-                            rest = et.strip()
-                            if "-" in rest:
-                                d_s, rest = rest.split("-", 1)
-                                days = int(d_s) if d_s.isdigit() else 0
-                            nums = [int(x) for x in rest.split(":") if x.isdigit()]
-                            if len(nums) == 3:
-                                return days * 86400 + nums[0] * 3600 + nums[1] * 60 + nums[2]
-                            if len(nums) == 2:
-                                return days * 86400 + nums[0] * 60 + nums[1]
-                            return days * 86400 + (nums[0] if nums else 0)
-
-                        parsed_ps: list[tuple[int, int, str, int, str]] = []
-                        io_pids: set[int] = set()
-                        for pline in ps_out.stdout.splitlines():
-                            p = pline.split(None, 4)
-                            if len(p) < 5 or not p[0].isdigit() or not p[1].isdigit():
-                                continue
-                            pid_i, ppid_i, tty_s, et_s, comm_s = int(p[0]), int(p[1]), p[2], p[3], p[4].strip()
-                            parsed_ps.append((pid_i, ppid_i, tty_s, _etime_to_sec(et_s), comm_s))
-                            if Path(comm_s).name == "ighostvtd-io":
-                                io_pids.add(pid_i)
-                        children = [
-                            (et_sec, pid_i, f"/dev/{tty_s}")
-                            for pid_i, ppid_i, tty_s, et_sec, _ in parsed_ps
-                            if ppid_i in io_pids and tty_s not in ("??", "?")
-                        ]
-                        # 按运行时间从长到短（创建时间从早到晚）排序，与 SID 升序一一对应
-                        children.sort(key=lambda x: (-x[0], x[1]))
-                        sids_sorted = sorted([r[0] for r in rows], key=int)
-                        if len(children) == len(sids_sorted):
-                            for idx, (_et, _pid, c_tty) in enumerate(children):
-                                if c_tty == safe_tty:
-                                    matched_sid = sids_sorted[idx]
-                                    break
-
-                # 回退按目录 + 进程名匹配
+                sid_map, rows = engine.resolve_ighostvt_sid_map(ttl_sec=0.0)
+                valid_sids = {r[0] for r in rows}
+                # 1) 优先用实时 TTY -> SID 精准映射
+                if safe_tty and safe_tty in sid_map:
+                    matched_sid = sid_map[safe_tty]
+                # 2) 次选前端传入的已验证数字 SID（且仍在当前会话列表中）
+                if not matched_sid and req_tid and req_tid in valid_sids:
+                    matched_sid = req_tid
+                # 3) 回退按目录 + 进程名匹配
                 if not matched_sid and rows and (norm_target_cwd or project):
                     candidates_sid: list[tuple[int, str]] = []
                     for sid, proc_name, row_cwd in rows:
-                        row_cwd_exp = str(Path(row_cwd).expanduser())
+                        row_cwd_exp = os.path.normpath(str(Path(row_cwd).expanduser()))
                         score = 0
                         if norm_target_cwd and row_cwd_exp == norm_target_cwd:
                             score += 10
@@ -4420,27 +4396,33 @@ class AgyKeepStateService:
                     if candidates_sid:
                         candidates_sid.sort(key=lambda x: (-x[0], -int(x[1])))
                         matched_sid = candidates_sid[0][1]
-            if cli_bin and matched_sid:
-                r_att = subprocess.run([cli_bin, "app", "attach", matched_sid], capture_output=True, text=True, timeout=4, check=False)
-                if r_att.returncode == 0:
-                    subprocess.run(
-                        ["osascript", "-e", 'tell application "iGhostVT" to activate'],
-                        capture_output=True,
-                        text=True,
-                        timeout=3,
-                        check=False,
-                    )
-                    focused = True
-                    detail = f"已切到 iGhostVT 标签 #{matched_sid}（{project or safe_tty}）"
-            if not focused:
-                r = subprocess.run(
+
+            def _activate_ighostvt() -> bool:
+                app_bundle = "/Applications/iGhostVT.app"
+                if Path(app_bundle).exists():
+                    r_open = subprocess.run(["open", "-a", app_bundle], capture_output=True, text=True, timeout=3, check=False)
+                    if r_open.returncode == 0:
+                        return True
+                r_open2 = subprocess.run(["open", "-a", "iGhostVT"], capture_output=True, text=True, timeout=3, check=False)
+                if r_open2.returncode == 0:
+                    return True
+                r_osa = subprocess.run(
                     ["osascript", "-e", 'tell application "iGhostVT" to activate'],
                     capture_output=True,
                     text=True,
                     timeout=3,
                     check=False,
                 )
-                focused = r.returncode == 0
+                return r_osa.returncode == 0
+
+            if cli_bin and matched_sid:
+                r_att = subprocess.run([cli_bin, "app", "attach", matched_sid], capture_output=True, text=True, timeout=4, check=False)
+                if r_att.returncode == 0:
+                    _activate_ighostvt()
+                    focused = True
+                    detail = f"已切到 iGhostVT #{matched_sid}（{project or safe_tty}）"
+            if not focused:
+                focused = _activate_ighostvt()
                 detail = f"已前置 iGhostVT（{project or safe_tty}）" if focused else f"未找到运行中的 iGhostVT（{project or safe_tty}）"
         else:
             # 仅允许白名单内的终端宿主应用，防止任意字符串注入 AppleScript
@@ -4485,6 +4467,7 @@ class AgyKeepStateService:
         return 200, {
             "ok": True,
             "focused": focused,
+            "terminal_id": matched_sid,
             "message": detail or f"已复制定位路径（{app} · {safe_tty or project}）",
         }
 

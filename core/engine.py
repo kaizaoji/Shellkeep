@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import termios
+import threading
 import time
 from typing import Any
 
@@ -340,6 +341,145 @@ def _detect_current_terminal_from_env() -> str | None:
     if "tmux" in tp:
         return "tmux"
     return None
+
+
+_IGHOSTVT_SID_LOCK = threading.Lock()
+_IGHOSTVT_SID_CACHE_AT: float = 0.0
+_IGHOSTVT_SID_CACHE_VAL: tuple[dict[str, str], list[tuple[str, str, str]]] = ({}, [])
+
+
+def resolve_ighostvt_cli_bin() -> str | None:
+    found = shutil.which("ighostvt-cli")
+    if found:
+        return found
+    app_cli = "/Applications/iGhostVT.app/Contents/MacOS/ighostvt-cli"
+    return app_cli if Path(app_cli).is_file() else None
+
+
+def _parse_ps_etime_sec(et: str) -> int:
+    days = 0
+    rest = (et or "").strip()
+    if "-" in rest:
+        d_s, rest = rest.split("-", 1)
+        days = int(d_s) if d_s.isdigit() else 0
+    nums = [int(x) for x in rest.split(":") if x.isdigit()]
+    if len(nums) == 3:
+        return days * 86400 + nums[0] * 3600 + nums[1] * 60 + nums[2]
+    if len(nums) == 2:
+        return days * 86400 + nums[0] * 60 + nums[1]
+    return days * 86400 + (nums[0] if nums else 0)
+
+
+def resolve_ighostvt_sid_map(ttl_sec: float = 8.0) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
+    """解析本机 iGhostVT 的 `/dev/ttysXXX -> SID` 精准映射（带短 TTL 缓存）：
+    1) 当 `ighostvtd-io` 直接子 Shell 数与 `ighostvt-cli list` 行数一致时，按创建时间从早到晚与 SID 升序做 1:1 映射；
+    2) 若存在分离/退出中的会话导致总数不等，则批量 `lsof -d cwd` 按项目目录分组后在各目录内做 1:1 时间序映射，避免同目录多标签切错窗口。
+    返回 `(tty_to_sid, rows)`，其中 `rows` 为 `(sid_str, proc_name, raw_cwd)` 列表。
+    """
+    global _IGHOSTVT_SID_CACHE_AT, _IGHOSTVT_SID_CACHE_VAL
+    now = time.monotonic()
+    if ttl_sec > 0.0:
+        with _IGHOSTVT_SID_LOCK:
+            if _IGHOSTVT_SID_CACHE_AT > 0.0 and (now - _IGHOSTVT_SID_CACHE_AT) < ttl_sec:
+                m_c, r_c = _IGHOSTVT_SID_CACHE_VAL
+                return dict(m_c), list(r_c)
+
+    cli_bin = resolve_ighostvt_cli_bin()
+    if not cli_bin:
+        return {}, []
+    try:
+        r_list = subprocess.run([cli_bin, "list"], capture_output=True, text=True, timeout=3, check=False)
+    except Exception:
+        return {}, []
+    if r_list.returncode != 0:
+        return {}, []
+
+    rows: list[tuple[str, str, str]] = []
+    for line in r_list.stdout.splitlines()[1:]:
+        parts = line.split(None, 5)
+        if len(parts) >= 6 and parts[0].isdigit():
+            rows.append((parts[0], parts[1], parts[5].strip()))
+    if not rows:
+        with _IGHOSTVT_SID_LOCK:
+            _IGHOSTVT_SID_CACHE_AT = time.monotonic()
+            _IGHOSTVT_SID_CACHE_VAL = ({}, [])
+        return {}, []
+
+    tty_to_sid: dict[str, str] = {}
+    try:
+        ps_out = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,tty=,etime=,comm="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        ps_out = None
+
+    if ps_out is not None and ps_out.returncode == 0:
+        parsed_ps: list[tuple[int, int, str, int, str]] = []
+        io_pids: set[int] = set()
+        for pline in ps_out.stdout.splitlines():
+            p = pline.split(None, 4)
+            if len(p) < 5 or not p[0].isdigit() or not p[1].isdigit():
+                continue
+            pid_i, ppid_i, tty_s, et_s, comm_s = int(p[0]), int(p[1]), p[2], p[3], p[4].strip()
+            parsed_ps.append((pid_i, ppid_i, tty_s, _parse_ps_etime_sec(et_s), comm_s))
+            if Path(comm_s).name == "ighostvtd-io":
+                io_pids.add(pid_i)
+        children = [
+            (et_sec, pid_i, f"/dev/{tty_s}")
+            for pid_i, ppid_i, tty_s, et_sec, _ in parsed_ps
+            if ppid_i in io_pids and tty_s not in ("??", "?")
+        ]
+        children.sort(key=lambda x: (-x[0], x[1]))
+        rows_sorted = sorted(rows, key=lambda r: int(r[0]))
+        if len(children) == len(rows_sorted):
+            for idx, (_et, _pid, c_tty) in enumerate(children):
+                tty_to_sid[c_tty] = rows_sorted[idx][0]
+        elif children:
+            # 容错：按目录分组后在同目录内按创建时间序与 SID 升序 1:1 对齐
+            try:
+                pids_csv = ",".join(str(c[1]) for c in children)
+                lo = subprocess.run(
+                    ["lsof", "-a", "-d", "cwd", "-Fn", "-p", pids_csv],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                cwd_by_pid: dict[int, str] = {}
+                cur_p = 0
+                if lo.returncode == 0:
+                    for ln in lo.stdout.splitlines():
+                        if ln.startswith("p") and ln[1:].isdigit():
+                            cur_p = int(ln[1:])
+                        elif ln.startswith("n") and cur_p:
+                            cwd_by_pid[cur_p] = os.path.normpath(ln[1:])
+                ch_by_cwd: dict[str, list[tuple[int, int, str]]] = {}
+                for ch in children:
+                    c_cwd = cwd_by_pid.get(ch[1])
+                    if c_cwd:
+                        ch_by_cwd.setdefault(c_cwd, []).append(ch)
+                rows_by_cwd: dict[str, list[tuple[str, str, str]]] = {}
+                for r in rows_sorted:
+                    r_cwd = os.path.normpath(str(Path(r[2]).expanduser()))
+                    rows_by_cwd.setdefault(r_cwd, []).append(r)
+                for d_cwd, c_grp in ch_by_cwd.items():
+                    r_grp = rows_by_cwd.get(d_cwd) or []
+                    if len(c_grp) == len(r_grp):
+                        for i_g, ch_item in enumerate(c_grp):
+                            tty_to_sid[ch_item[2]] = r_grp[i_g][0]
+                    elif len(c_grp) == 1 and len(r_grp) >= 1:
+                        tty_to_sid[c_grp[0][2]] = r_grp[-1][0]
+            except Exception:
+                pass
+
+    with _IGHOSTVT_SID_LOCK:
+        _IGHOSTVT_SID_CACHE_AT = time.monotonic()
+        _IGHOSTVT_SID_CACHE_VAL = (dict(tty_to_sid), list(rows))
+    return tty_to_sid, rows
 
 
 def detect_terminal_app(
