@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/kaizaoji/Shellkeep?color=3f6ee8&label=Release)](https://github.com/kaizaoji/Shellkeep/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-34%20Passed-2e9549.svg)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-53%20Passed-2e9549.svg)](#development--testing)
 [![macOS](https://img.shields.io/badge/macOS-13%2B-111827.svg)](#installation)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20Stdlib%20Only-3776AB.svg)](#installation)
 [![Website](https://img.shields.io/badge/Website-shellkeep.kaizaoji.com-2563eb.svg)](https://shellkeep.kaizaoji.com)
@@ -43,7 +43,7 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 | **Model Traffic** | Intercepts & forwards API traffic through a local proxy or gateway | **Direct official CLI connection** — ShellKeep never touches model traffic |
 | **CLI Binary** | Patches, wraps internals, or injects into official binaries | **100% untouched official binaries** (`agy` / `codex` / `claude`) |
 | **Switch Timing** | Hot-swaps tokens mid-request, risking corrupted sessions or flags | **Graceful `SIGUSR1` pause first**, verifies 0 unmanaged processes, then switches |
-| **Quota Checks** | Concurrently sweeps all accounts on aggressive timers | **Serial single-account checks** (15–30 min staggered for idle backups; 5–10 min for the 1 active account) |
+| **Quota Checks** | Concurrently sweeps all accounts on aggressive timers | **Serial single-account staggered checks** with per-account `Auto Refresh` switches & automatic hibernation for exhausted (`0%`) accounts until reset |
 | **Context Recovery** | Reconstructs or replays synthetic prompts | Uses official **`--conversation` / `-i` / `resume`** flags natively |
 
 > **Disclaimer:** Using native CLI flows and conservative single-account polling significantly reduces risk compared to API proxies or binary patches, but cannot guarantee account immunity. Please always respect each provider's Terms of Service.
@@ -66,12 +66,12 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ## Visual Tour
 
 ### Web Console & Hybrid Account Pool
-Both the native macOS desktop window and browser Web console (`http://127.0.0.1:19527`) share the same glassmorphic UI. Manage Magpie accounts and local Keychain slots in one unified Hybrid Pool, configure low-quota auto-switching (`≤5% / ≤10% / ≤20%`), and calibrate plans inline.
+Both the native macOS desktop window and browser Web console (`http://127.0.0.1:19527`) share the same glassmorphic UI. Manage Magpie accounts and local Keychain slots in one unified Hybrid Pool with official decimal quota precision, live per-account batch refresh progress, independent **Auto Refresh** switches (auto-pausing `0%` / near-zero accounts until reset), low-quota auto-switching (`≤5% / ≤10% / ≤20%`), and inline plan calibration.
 
 ![ShellKeep Account Management](docs/screenshots/accounts.png)
 
 ### macOS Menubar Popover
-Always one click away in your menu bar — showing live managed terminal counts, bottleneck remaining quota, collapsible 5h/7d quota sub-cards, and real-time step-by-step switch progress.
+Always one click away in your menu bar — showing live managed terminal counts, bottleneck remaining quota, collapsible 5h/7d quota sub-cards, quick backup/auto-switch toggles, project-grouped terminal controls, and real-time step-by-step switch progress.
 
 <p align="center">
   <img src="docs/screenshots/popover.png" alt="ShellKeep Menubar Popover" width="420" />
@@ -86,16 +86,18 @@ Every switch, pause, resume, snapshot, and adoption event is persisted locally (
 
 ## Key Capabilities
 
-- **Zero-Context-Loss Antigravity (`agy`) Switching**
+- **Zero-Context-Loss Antigravity (`agy`) Switching & Finder-Style Project Grouping**
   - Captures active `presence/<uuid>.lock` session IDs and full launch flags (`--model`, `--effort`, `--dangerously-skip-permissions`, etc.) before pausing.
-  - Detects terminals in `generating` state before pause and injects `agy`'s official one-shot `-i` (`--prompt-interactive`) flag after a successful switch to resume interrupted tasks and revive subagents (`subagents / swarm`), while leaving idle terminals quiet.
-  - Built-in exponential retry (~35s) for transient `in the middle of a turn` locks when `agy` or the Antigravity app is finishing a turn.
+  - Detects terminals in `generating` state before pause: during low-quota auto-switching, politely defers switching (up to 5 minutes while above the hard floor) so active generations aren't interrupted mid-stream; after switching, injects `agy`'s official one-shot `-i` (`--prompt-interactive`) flag to resume interrupted tasks and revive subagents (`subagents / swarm`), while leaving idle terminals quiet.
+  - Organizes managed terminals into Finder-style collapsible project groups with 3-state group checkboxes, `Option+Click` collapse/expand all, and a compact project filter dropdown.
+  - Built-in exponential retry (~35s) for transient `in the middle of a turn` locks, plus automatic quarantine for targets with broken/unreadable credentials (skips bad accounts & fails over to the next healthy backup instead of looping).
 - **Per-CLI Isolation & Transparent Wrapping (`shell-init`)**
   - Strict isolation across `agy`, `codex`, and `claude` — switching AGY never interrupts running Codex or Claude terminals.
   - Add `eval "$(shellkeep shell-init)"` to `~/.zshrc` or `~/.bashrc` and type `agy` / `codex` / `claude` as usual (non-interactive scripts pass straight through). Wrapper processes automatically self-reload in-place (`os.execv`) on resume when ShellKeep updates.
-- **Magpie Integration + Standalone Hybrid Pool**
-  - Pairs with **Magpie** for live multi-account 5h/7d quota tracking, automatic plan sync (upgrades/downgrades update on refresh), and direct account switching.
-  - Works standalone without Magpie via native macOS Keychain account slots and API Key slots; when both exist, ShellKeep merges them into a single Hybrid Pool with clear source badges (`Magpie` / `Local`) and automatic routing.
+- **Standalone Local Multi-Account Pool + Optional Magpie Hybrid Pool**
+  - Works completely standalone without Magpie across all 4 quota platforms (**Antigravity**, **Codex**, **Claude Code**, **GitHub Copilot**) via isolated macOS Keychain slots, non-destructive background quota refresh for inactive slots, and API Key slots for Kimi / DeepSeek.
+  - When **Magpie** is installed, ShellKeep merges Magpie accounts and local slots into one unified Hybrid Pool with clear source badges (`Magpie` / `Local`) and automatic routing.
+  - Supports official decimal quota precision, persisted last-refresh timestamps, per-account **Auto Refresh** switches, automatic `0%` backup exclusion & reset hibernation (auto-rechecks once when reset arrives), and ultra-low-CPU ETag/304 status caching.
 - **One-Click In-App Auto-Update**
   - Checks GitHub Releases from the About page, downloads the latest `.dmg`, silently replaces `/Applications/ShellKeep.app`, cleans up duplicate copies, and relaunches automatically.
 
@@ -189,7 +191,7 @@ bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.2.28-macOS.
 python3 -m unittest discover -s tests -v
 ```
 
-All 34 unit & end-to-end tests run against isolated temporary state directories (`STATE_ROOT`) with `DummyProvider` and never touch real credentials or live terminal sessions. PRs and issue reports are welcome!
+All 53 unit & end-to-end tests run against isolated temporary state directories (`STATE_ROOT`) with `DummyProvider` and never touch real credentials or live terminal sessions. PRs and issue reports are welcome!
 
 ---
 

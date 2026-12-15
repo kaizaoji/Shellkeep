@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/kaizaoji/Shellkeep?color=3f6ee8&label=Release)](https://github.com/kaizaoji/Shellkeep/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-34%20Passed-2e9549.svg)](#开发与测试)
+[![Tests](https://img.shields.io/badge/Tests-53%20Passed-2e9549.svg)](#开发与测试)
 [![macOS](https://img.shields.io/badge/macOS-13%2B-111827.svg)](#安装与使用)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20纯标准库-3776AB.svg)](#安装与使用)
 [![Website](https://img.shields.io/badge/Website-shellkeep.kaizaoji.com-2563eb.svg)](https://shellkeep.kaizaoji.com)
@@ -26,7 +26,7 @@
 ### 30 秒快速上手
 
 ```bash
-# 方式一：前往 Releases 下载 ShellKeep-v0.2.10-macOS.dmg 拖入 Applications 启动
+# 方式一：前往 Releases 下载 ShellKeep-v0.2.28-macOS.dmg 拖入 Applications 启动
 # 方式二：直接运行源码脚本（纯 Web 控制台，无需安装 DMG）
 git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
@@ -43,7 +43,7 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 | **模型请求流量** | 走本地代理或第三方网关转发 | **100% 由官方 CLI 直连**，ShellKeep 不经手任何模型流量 |
 | **CLI 程序本身** | 对官方二进制打补丁或内存注入 | **完全不修改官方原版程序**（`agy` / `codex` / `claude`） |
 | **切号时机** | 请求进行中强行热替换 Token，易损坏会话或触发异常 | **先通过 `SIGUSR1` 让全部受管进程正常暂停**，确认 0 未纳管进程后再切凭据 |
-| **额度刷新方式** | 多个账号高频并发扫接口 | **全局串行单账号错峰刷新**（闲置号 15~30 分钟；仅当前 1 个活跃号 5~10 分钟） |
+| **额度刷新方式** | 多个账号高频并发扫接口 | **全局串行单账号错峰刷新**，支持按账号独立「自动刷新」开关，耗尽（`0%`）账号自动休眠至重置时间 |
 | **上下文恢复** | 自行拼接历史或重放上下文 | 直接调用官方 **`--conversation` / `-i` / `resume`** 参数原位恢复 |
 
 > **免责说明：** 坚持走官方原生 CLI 流程与单账号保守刷新，相比代理转发或补丁方案能显著降低风控风险，但无法承诺账号绝对安全。请始终遵守各平台服务条款。
@@ -66,12 +66,12 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ## 界面预览
 
 ### Web 控制台 · 混合账号池与自动切号策略
-原生桌面窗口与浏览器 Web 端（`http://127.0.0.1:19527`）共享同一套玻璃态界面。支持将 Magpie 账号与本地 Keychain 独立槽位融合为统一混合池，配置低额度自动切号（`≤5% / ≤10% / ≤20%`）并在线校准套餐标签：
+原生桌面窗口与浏览器 Web 端（`http://127.0.0.1:19527`）共享同一套玻璃态界面。支持将 Magpie 账号与本地 Keychain 独立槽位融合为统一混合池，提供官方一致的小数精度额度、持久化最近刷新时间、逐账号批量刷新进度、按账号独立「自动刷新」开关（`0%`/近零账号自动休眠待重置）、低额度自动切号（`≤5% / ≤10% / ≤20%`）与坏号凭据自动隔离：
 
 ![ShellKeep 账号管理与自动切号策略](docs/screenshots/accounts.png)
 
 ### macOS 顶部菜单栏下拉弹窗
-常驻顶部菜单栏，实时显示受管终端数与当前最低剩余额度；点开即可切换平台、展开/折叠 5h/7d 额度子卡、一键智能切号并查看实时分步进度：
+常驻顶部菜单栏，实时显示受管终端数与当前最低剩余额度；点开即可切换平台、展开/折叠 5h/7d 额度子卡、一键切换备选/自动切号策略、按项目分组定位终端并查看实时分步进度：
 
 <p align="center">
   <img src="docs/screenshots/popover.png" alt="ShellKeep 顶部菜单栏下拉弹窗" width="420" />
@@ -86,16 +86,18 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 
 ## 核心能力详解
 
-- **Antigravity (`agy` / Gemini 反重力) 无损切号与上下文恢复**
+- **Antigravity (`agy` / Gemini 反重力) 无损切号与项目分组托管**
   - 暂停前通过 `lsof` 精准读取每个终端的 `presence/<uuid>.lock` 会话 ID 与完整启动参数（`--model`、`--effort`、`--dangerously-skip-permissions` 等）。
-  - 自动检测切号前正在「生成中」的 `agy` 终端，切号成功后仅对这些被中断的终端注入官方一次性 `-i`（`--prompt-interactive`）续跑指令，自动唤醒被重启中断的子智能体（`subagents / swarm`）；闲置终端静默恢复不白耗额度。
-  - 内置瞬态对话锁退避重试（最长约 35 秒），遇到 `in the middle of a turn` 自动等待轮次结束再切。
+  - 自动检测切号前正在「生成中」的终端：低额度自动切号在高于硬下限时礼貌延后等待空闲（最长 5 分钟），避免打断长任务；切号成功后仅对被中断的 `agy` 终端注入官方一次性 `-i` 续跑指令唤醒子智能体（`subagents / swarm`），闲置终端静默恢复。
+  - 总览工作台采用类 Finder 折叠式项目分组与定宽项目下拉筛选器，支持三态分组勾选与 `Option+点击` 一键折叠/展开全部。
+  - 内置瞬态对话锁退避重试（最长约 35 秒），并对凭据不可读/失效的坏号自动临时隔离、直接改选下一个健康备选账号，彻底杜绝反复重启死循环。
 - **多 CLI 分池隔离与零感自动纳管（`shell-init`）**
   - `agy`、`codex`、`claude` 严格分池隔离，切换 AGY 账号绝不打断正在运行的 Codex 或 Claude 终端。
   - 在 `~/.zshrc` / `~/.bashrc` 加入 `eval "$(shellkeep shell-init)"` 后，日常直接输入 `agy` / `codex` / `claude` 即可透明纳管（非交互脚本自动透传）；更新 ShellKeep 后托管进程支持 `os.execv` 原地热重载。
-- **深度配合 Magpie + 无 Magpie 独立混合池**
-  - 安装 **Magpie** 时自动联动多账号 5h/7d 实时额度、套餐升级/降级自动同步与一键直切。
-  - 未安装 Magpie 亦可独立使用 macOS Keychain 槽位与全品牌 API Key 槽位；两者共存时自动合并为统一混合池，来源徽章（`Magpie` / `本地`）清晰区分，切号自动路由。
+- **纯本地多账号独立运行 + 可选 Magpie 混合池**
+  - 不依赖 Magpie 即可在四大配额平台（**Antigravity / Codex / Claude Code / GitHub Copilot**）独立录入多个本地 Keychain 槽位、后台无损查额与直接切号，同时支持 Kimi / DeepSeek API Key 槽位。
+  - 与 **Magpie** 共存时自动合并为统一混合池，来源徽章（`本地` / `Magpie`）清晰区分，切号自动路由。
+  - 支持官方小数额度精度、持久化最近刷新时间、按账号独立「自动刷新」开关、`0%` 耗尽自动移出备选与待重置休眠（到点自动单次复核恢复）及 ETag/304 极低 CPU 轮询。
 - **应用内一键自动更新**
   - 关于页直连 GitHub Releases 检查更新，发现新版本点击「下载并自动更新」即可自动下载 `.dmg`、静默替换 `/Applications/ShellKeep.app`、清理重复旧副本并自动重启。
 
@@ -124,7 +126,7 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 
 ### 方式一：安装 macOS DMG 客户端（推荐）
 
-1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.2.10-macOS.dmg`**；
+1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.2.28-macOS.dmg`**；
 2. 双击打开 DMG，将 `ShellKeep.app` 拖入 `Applications` 文件夹；
 3. **首次打开提示**：由于开源构建未做 Apple 公证签名，首次打开请**右键点击 `ShellKeep.app` → 选择「打开」**（或在终端执行 `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`）；
 4. `ShellKeep.app` 内置了 ShellKeep 的 Python 源码运行时（调用本机已安装的 `python3`），首次启动会自动安装 `~/.local/bin/shellkeep` 并拉起本地 Web 服务（`127.0.0.1:19527`），同时提供桌面客户端、菜单栏弹窗与浏览器 Web 控制台。
@@ -144,7 +146,7 @@ shellkeep ui                     # 自动在浏览器打开 http://127.0.0.1:195
 ```bash
 bash macos-menubar/build_app.sh            # 仅编译本地 .app
 bash macos-menubar/build_app.sh --install  # 安装至 /Applications/ShellKeep.app
-bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.2.10-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.2.28-macOS.dmg
 ```
 
 ---
@@ -189,7 +191,7 @@ bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.2.10-macOS
 python3 -m unittest discover -s tests -v
 ```
 
-全部 34 项单元与端到端测试均在临时隔离状态目录（`STATE_ROOT`）下配合 `DummyProvider` 运行，绝不读写真实账号凭据或打扰运行中的真实终端。欢迎提交 Issue 与 Pull Request！
+全部 53 项单元与端到端测试均在临时隔离状态目录（`STATE_ROOT`）下配合 `DummyProvider` 运行，绝不读写真实账号凭据或打扰运行中的真实终端。欢迎提交 Issue 与 Pull Request！
 
 ---
 
