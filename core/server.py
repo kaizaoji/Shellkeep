@@ -350,6 +350,67 @@ def _account_min_remaining(account: dict[str, Any]) -> float | None:
     return _account_effective_remaining(account, "combined")
 
 
+def _inspect_exhausted_reset_state(
+    account: dict[str, Any],
+    *,
+    dimension: str = "combined",
+    low_threshold: int = 10,
+    is_active: bool = False,
+    raw_enabled: bool = True,
+    now: float | None = None,
+) -> tuple[bool, str]:
+    """判定账号是否处于「额度已耗尽 / 几乎耗尽且等待到点重置」的休眠窗口：
+    1) 全部可用池归零（`eff_rem <= 0`）：直接休眠停刷（携带最近未来重置时间，若有）；
+    2) 非当前活跃账号且可用池或瓶颈池已几乎耗尽（`<= 1.0%`）并带有未来 `resetsAt`：自动关闭周期刷新，待到点后执行单次重置复核；
+    3) 非当前活跃且已停用备选（`raw_enabled=False`），同时瓶颈池处于低额阈值内（`<= max(1%, threshold)`）并带有未来 `resetsAt`：自动休眠停刷。
+    返回 `(should_pause_periodic_refresh, earliest_future_reset_iso)`。
+    """
+    from datetime import datetime
+
+    now_ts = time.time() if now is None else float(now)
+    eff_rem = _account_effective_remaining(account, dimension)
+    bn_rem = _account_bottleneck_remaining(account, dimension)
+    if eff_rem is None and bn_rem is None:
+        return False, ""
+
+    low_cap = max(1.0, float(low_threshold or 0))
+    future_near_zero: list[tuple[float, str]] = []
+    future_low: list[tuple[float, str]] = []
+    for w in (account.get("windows") or []):
+        rem = w.get("remaining")
+        if not isinstance(rem, (int, float)):
+            continue
+        rem_f = float(rem)
+        resets_raw = str(w.get("resetsAt") or w.get("resets_at") or "").strip()
+        if not resets_raw:
+            continue
+        try:
+            rts = datetime.fromisoformat(resets_raw.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            continue
+        if rts > now_ts:
+            if rem_f <= 1.0:
+                future_near_zero.append((rts, resets_raw))
+            if rem_f <= low_cap:
+                future_low.append((rts, resets_raw))
+
+    future_near_zero.sort(key=lambda it: it[0])
+    future_low.sort(key=lambda it: it[0])
+    earliest_near_iso = future_near_zero[0][1] if future_near_zero else ""
+    earliest_low_iso = future_low[0][1] if future_low else ""
+
+    if eff_rem is not None and eff_rem <= 0.0:
+        return True, (earliest_near_iso or earliest_low_iso)
+    if not is_active:
+        if eff_rem is not None and eff_rem <= 1.0 and earliest_near_iso:
+            return True, earliest_near_iso
+        if bn_rem is not None and bn_rem <= 1.0 and earliest_near_iso:
+            return True, earliest_near_iso
+        if (not raw_enabled) and bn_rem is not None and bn_rem <= low_cap and earliest_low_iso:
+            return True, earliest_low_iso
+    return False, ""
+
+
 def _format_quota_pct_num(val: float) -> int | float:
     """与官方 CLI/TUI 一致的配额百分比数值格式化：
     - 精确整数（如 0 / 100 / Codex 31 / Claude 92）返回 int；
@@ -1677,7 +1738,10 @@ class AgyKeepStateService:
 
     def _enrich_accounts(self, raw_list: list[dict[str, Any]], cfg: dict[str, Any], ag: str) -> list[dict[str, Any]]:
         meta = cfg.get("account_meta") or {}
-        dimension = str((cfg.get("switch_policy") or {}).get("dimension") or "combined")
+        sp = cfg.get("switch_policy") or {}
+        dimension = str(sp.get("dimension") or "combined")
+        low_thr = int(sp.get("low_quota_threshold") or 0)
+        now_ts = time.time()
         norm_ag = normalize_agent_id(ag)
         enriched: list[dict[str, Any]] = []
         for acc in raw_list or []:
@@ -1705,6 +1769,23 @@ class AgyKeepStateService:
             item["manual_enabled"] = raw_enabled
             item["auto_excluded_zero"] = bool(raw_enabled and is_quota_zero)
             item["enabled"] = bool(raw_enabled and not is_quota_zero)
+            # 按账号独立控制自动刷新：默认开启；当额度耗尽（或瓶颈池几乎耗尽且有未来重置时间）时自动关闭周期刷新，直到重置时间到点后单次复核恢复
+            raw_ar = m.get("auto_refresh", True)
+            manual_ar = raw_ar is not False
+            force_ar = (raw_ar == "force") and not is_quota_zero
+            exhausted_wait, pause_reset_at = _inspect_exhausted_reset_state(
+                acc,
+                dimension=dimension,
+                low_threshold=low_thr,
+                is_active=bool(acc.get("active")),
+                raw_enabled=raw_enabled,
+                now=now_ts,
+            )
+            item["manual_auto_refresh"] = manual_ar
+            item["auto_refresh_force"] = bool(raw_ar == "force")
+            item["auto_refresh_paused_reset"] = bool(manual_ar and not force_ar and exhausted_wait)
+            item["auto_refresh_pause_reset_at"] = pause_reset_at if item["auto_refresh_paused_reset"] else ""
+            item["auto_refresh_enabled"] = bool(manual_ar and (force_ar or not exhausted_wait))
             item["priority"] = bool(m.get("priority", False))
             # 登录过期或读取错误统一透出给页面，避免把几小时前的旧额度或读取失败静默吞掉
             item["sign_in_expired"] = bool(acc.get("lapsed"))
@@ -2203,9 +2284,12 @@ class AgyKeepStateService:
                     if patch_ag == "agy" and isinstance(cfg["account_meta"].get(user), dict):
                         for k_old, v_old in cfg["account_meta"][user].items():
                             cur.setdefault(k_old, v_old)
-                    for field in ("alias", "tier", "enabled", "priority"):
+                    for field in ("alias", "tier", "enabled", "priority", "auto_refresh"):
                         if field in patch:
-                            cur[field] = patch[field]
+                            if field == "auto_refresh":
+                                cur[field] = "force" if patch[field] == "force" else bool(patch[field])
+                            else:
+                                cur[field] = patch[field]
                     changes.append(f"更新账号备注/状态 {user} ({patch_ag})")
 
             if isinstance(body.get("session_override_patch"), dict):
@@ -2225,6 +2309,8 @@ class AgyKeepStateService:
         if invalidate_accounts:
             self._invalidate_accounts_cache(drop_data=True)
             self._refresh_accounts_sync(saved)
+        else:
+            self._bump_state_rev()
         summary = "；".join(changes) if changes else "配置已保存"
         self._add_log("config", "info", "更新本地配置", summary)
         return 200, {"ok": True, "message": summary, "config": ui_config.sanitize_config_for_response(saved)}
@@ -3163,6 +3249,27 @@ class AgyKeepStateService:
                 if not user or acc.get("sign_in_expired"):
                     continue
                 is_enabled_acc = bool(acc.get("enabled", True))
+                raw_enabled_acc = bool(acc.get("manual_enabled", is_enabled_acc))
+                if "auto_refresh_enabled" in acc:
+                    manual_ar_acc = bool(acc.get("manual_auto_refresh", True))
+                    eff_ar_acc = bool(acc.get("auto_refresh_enabled", True))
+                else:
+                    m_ar_raw = _get_account_meta(cfg.get("account_meta") or {}, user, norm_ag).get("auto_refresh", True)
+                    manual_ar_acc = m_ar_raw is not False
+                    exh_w, _ = _inspect_exhausted_reset_state(
+                        acc,
+                        dimension=dimension,
+                        low_threshold=threshold,
+                        is_active=bool(acc.get("active")),
+                        raw_enabled=raw_enabled_acc,
+                        now=now,
+                    )
+                    eff_oz = _account_effective_remaining(acc, dimension)
+                    force_ar_acc = (m_ar_raw == "force") and not (eff_oz is not None and eff_oz <= 0.0)
+                    eff_ar_acc = bool(manual_ar_acc and (force_ar_acc or not exh_w))
+                # 用户已手动关闭该账号自动刷新：完全跳过后台定时刷新与到点复核
+                if not manual_ar_acc:
+                    continue
                 read_ts = _parse_read_ts(acc)
                 user_key = f"{norm_ag}:{user.lower()}"
                 legacy_key = f"{norm_ag}:{user}"
@@ -3215,6 +3322,9 @@ class AgyKeepStateService:
                             acc_interval = min(base_interval, 600.0)
                         is_active_fast = acc_interval < base_interval
 
+                # 额度已耗尽/几乎耗尽且有未来重置时间的账号：在重置时间到点前自动休眠停刷，仅在到点（reset_due）时放行单次重置复核
+                if not eff_ar_acc and not reset_due:
+                    continue
                 if not reset_due and latest_ts > 0 and (now - latest_ts) < acc_interval:
                     continue
                 if reset_due and (is_enabled_acc or acc.get("auto_excluded_zero") or acc.get("active")):

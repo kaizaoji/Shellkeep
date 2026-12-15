@@ -505,9 +505,12 @@ def import_light_config(
                 if allow is not None and key not in allow:
                     continue
                 cur = cfg["account_meta"].setdefault(key, {})
-                for field in ("alias", "tier", "enabled", "priority"):
+                for field in ("alias", "tier", "enabled", "priority", "auto_refresh"):
                     if field in v:
-                        cur[field] = v[field]
+                        if field == "auto_refresh":
+                            cur[field] = "force" if v[field] == "force" else bool(v[field])
+                        else:
+                            cur[field] = v[field]
         if isinstance(payload.get("conversation_overrides"), dict):
             for k, v in payload["conversation_overrides"].items():
                 key = str(k).strip()

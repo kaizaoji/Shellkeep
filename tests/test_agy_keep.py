@@ -4685,6 +4685,7 @@ echo $! > {shlex.quote(str(upg_gc_file))}
                         ],
                     }
                 ]
+                svc._cached_accounts_at = time.time()
                 with mock.patch.object(server.AgyKeepStateService, "_resolve_provider", return_value=dp):
                     st_ph = svc.get_status(agent="agy")
                     ph = st_ph["agents"]["agy"]["pool_hint"]
@@ -4741,6 +4742,165 @@ echo $! > {shlex.quote(str(upg_gc_file))}
                     trig2 = svc._maybe_auto_switch(ag_map, {}, cfg_now, async_run=False)
                     self.assertEqual(trig2, [("agy", "backup@gmail.com")])
                     self.assertNotIn("agy", svc._deferred_auto_switch)
+            finally:
+                restore()
+
+    def test_per_account_auto_refresh_toggle_and_exhausted_reset_pause(self) -> None:
+        """回归验证：按账号独立自动刷新开关 + 耗尽/近零且带未来重置时间的账号自动暂停周期刷新（仅到点复核一次）。"""
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            restore = self._with_temp_state(tmp)
+            try:
+                now_dt = datetime.now(timezone.utc)
+                stale_read = (now_dt - timedelta(hours=3)).isoformat()
+                future_reset = (now_dt + timedelta(hours=18)).isoformat()
+                past_reset = (now_dt - timedelta(minutes=10)).isoformat()
+
+                ui_config.update_ui_config_atomic(
+                    lambda c: (
+                        c["switch_policy"].__setitem__("quota_auto_refresh_minutes", 15),
+                        c["switch_policy"].__setitem__("low_quota_threshold", 5),
+                    )
+                )
+
+                class _TrackProvider(DummyProvider):
+                    name = "magpie"
+                    supports_direct_switch = True
+                    supports_multi_quota = True
+
+                    def __init__(self, accs: list[dict]) -> None:
+                        super().__init__()
+                        self._accs = list(accs)
+                        self.refreshed: list[tuple[str, str | None]] = []
+
+                    def list_accounts(self, agent: str = "agy", passive: bool = True) -> list[dict]:
+                        return list(self._accs) if agent == "agy" else []
+
+                    def refresh_quota(self, agent: str = "agy", user: str | None = None) -> tuple[bool, str]:
+                        self.refreshed.append((agent, user))
+                        return True, "ok"
+
+                raw_accs = [
+                    {
+                        "user": "zero@gmail.com",
+                        "active": False,
+                        "on": True,
+                        "readAt": stale_read,
+                        "windows": [
+                            {"name": "Gemini · 7 days", "pool": "Gemini", "remaining": 0.0, "resetsAt": future_reset},
+                            {"name": "Claude & GPT · 7 days", "pool": "Claude & GPT", "remaining": 0.0, "resetsAt": future_reset},
+                        ],
+                    },
+                    {
+                        "user": "nearzero@gmail.com",
+                        "active": False,
+                        "on": True,
+                        "readAt": stale_read,
+                        "windows": [
+                            {"name": "Gemini · 7 days", "pool": "Gemini", "remaining": 0.26, "resetsAt": future_reset},
+                            {"name": "Claude & GPT · 7 days", "pool": "Claude & GPT", "remaining": 43.33, "resetsAt": future_reset},
+                        ],
+                    },
+                    {
+                        "user": "manualoff@gmail.com",
+                        "active": False,
+                        "on": True,
+                        "readAt": stale_read,
+                        "windows": [
+                            {"name": "Gemini · 7 days", "pool": "Gemini", "remaining": 68.0, "resetsAt": future_reset},
+                        ],
+                    },
+                    {
+                        "user": "healthy@gmail.com",
+                        "active": False,
+                        "on": True,
+                        "readAt": stale_read,
+                        "windows": [
+                            {"name": "Gemini · 7 days", "pool": "Gemini", "remaining": 50.0, "resetsAt": future_reset},
+                        ],
+                    },
+                ]
+                dp = _TrackProvider(raw_accs)
+                svc = server.AgyKeepStateService()
+                svc._cached_accounts_by_agent = {ag: [] for ag in ("agy", "codex", "claude", "copilot", "kimi", "deepseek")}
+                svc._cached_accounts_by_agent["agy"] = list(raw_accs)
+
+                # 1) 手动关闭 manualoff@gmail.com 的自动刷新开关
+                code_cfg, res_cfg = svc.update_config(
+                    {"account_meta_patch": {"user": "manualoff@gmail.com", "agent": "agy", "auto_refresh": False}}
+                )
+                self.assertEqual(code_cfg, 200, res_cfg)
+
+                cfg = ui_config.load_ui_config()
+                enriched = svc._enrich_accounts(raw_accs, cfg, "agy")
+                by_u = {a["user"]: a for a in enriched}
+
+                self.assertFalse(by_u["zero@gmail.com"]["auto_refresh_enabled"])
+                self.assertTrue(by_u["zero@gmail.com"]["auto_refresh_paused_reset"])
+                self.assertEqual(by_u["zero@gmail.com"]["auto_refresh_pause_reset_at"], future_reset)
+
+                self.assertFalse(by_u["nearzero@gmail.com"]["auto_refresh_enabled"])
+                self.assertTrue(by_u["nearzero@gmail.com"]["auto_refresh_paused_reset"])
+
+                self.assertFalse(by_u["manualoff@gmail.com"]["auto_refresh_enabled"])
+                self.assertFalse(by_u["manualoff@gmail.com"]["manual_auto_refresh"])
+                self.assertFalse(by_u["manualoff@gmail.com"]["auto_refresh_paused_reset"])
+
+                self.assertTrue(by_u["healthy@gmail.com"]["auto_refresh_enabled"])
+                self.assertFalse(by_u["healthy@gmail.com"]["auto_refresh_paused_reset"])
+
+                # 2) 仅放 zero / nearzero / manualoff 给自动刷新调度：3 个都必须被跳过（0 次刷额）
+                only_paused = [by_u["zero@gmail.com"], by_u["nearzero@gmail.com"], by_u["manualoff@gmail.com"]]
+                with mock.patch.object(server.AgyKeepStateService, "_resolve_provider", return_value=dp):
+                    svc._maybe_auto_refresh_quota(cfg, "agy", dp, only_paused, all_agents_accounts={"agy": only_paused})
+                    time.sleep(0.08)
+                self.assertEqual(dp.refreshed, [], "已耗尽待重置与手动关刷账号绝不可触发周期自动刷新")
+
+                # 3) 对非 0% 局部近零账号（nearzero@gmail.com）显式开启 auto_refresh="force" 后可恢复参与自动刷新
+                svc.update_config({"account_meta_patch": {"user": "nearzero@gmail.com", "agent": "agy", "auto_refresh": "force"}})
+                cfg2 = ui_config.load_ui_config()
+                enr2 = {a["user"]: a for a in svc._enrich_accounts(raw_accs, cfg2, "agy")}
+                self.assertTrue(enr2["nearzero@gmail.com"]["auto_refresh_enabled"])
+                self.assertFalse(enr2["nearzero@gmail.com"]["auto_refresh_paused_reset"])
+
+                # 4) 当 zero@gmail.com 的重置时间已到点（past_reset）且上次读额早于重置时间：
+                #    - manual_auto_refresh=True 的 zero@gmail.com 必须放行单次 reset_due 复核；
+                #    - manual_auto_refresh=False 的账号即便到点也不得被自动刷新。
+                due_accs = [
+                    {
+                        "user": "zero@gmail.com",
+                        "active": False,
+                        "on": True,
+                        "readAt": stale_read,
+                        "windows": [{"name": "Gemini · 7 days", "pool": "Gemini", "remaining": 0.0, "resetsAt": past_reset}],
+                    },
+                    {
+                        "user": "manualoff@gmail.com",
+                        "active": False,
+                        "on": True,
+                        "readAt": stale_read,
+                        "windows": [{"name": "Gemini · 7 days", "pool": "Gemini", "remaining": 0.0, "resetsAt": past_reset}],
+                    },
+                ]
+                enr_due = svc._enrich_accounts(due_accs, cfg2, "agy")
+                svc._auto_quota_next_allowed_at = 0.0
+                svc._auto_quota_running = False
+                with mock.patch.object(server.AgyKeepStateService, "_resolve_provider", return_value=dp):
+                    svc._maybe_auto_refresh_quota(cfg2, "agy", dp, enr_due, all_agents_accounts={"agy": enr_due})
+                    deadline = time.time() + 1.5
+                    while not dp.refreshed and time.time() < deadline:
+                        time.sleep(0.03)
+                self.assertEqual(dp.refreshed, [("agy", "zero@gmail.com")], "重置时间到点后应仅对未手动关闭的耗尽账号执行单次复核")
+
+                # 5) 导出/导入轻量配置保留 auto_refresh 字段
+                exported = ui_config.export_light_config(cfg2)
+                self.assertFalse(exported["account_meta"]["agy:manualoff@gmail.com"]["auto_refresh"])
+                self.assertEqual(exported["account_meta"]["agy:nearzero@gmail.com"]["auto_refresh"], "force")
+                imported = ui_config.import_light_config(exported, merge_mode="overwrite")
+                self.assertFalse(imported["account_meta"]["agy:manualoff@gmail.com"]["auto_refresh"])
+                self.assertEqual(imported["account_meta"]["agy:nearzero@gmail.com"]["auto_refresh"], "force")
             finally:
                 restore()
 

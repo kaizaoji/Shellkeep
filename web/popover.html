@@ -470,7 +470,7 @@
       return `<div class="fresh-note expired">额度读取异常：${esc(readErr)}</div>`;
     }
     const t = new Date(readAt).getTime();
-    if (readAt && !isNaN(t) && Date.now() - t > 2 * 3600 * 1000) {
+    if (acc.auto_refresh_enabled !== false && readAt && !isNaN(t) && Date.now() - t > 2 * 3600 * 1000) {
       return `<div class="fresh-note">额度数据更新于 ${esc(ago)}，可能不是最新。</div>`;
     }
     return '';
@@ -805,8 +805,14 @@
               : (batchIt.state === 'fail' ? '<span class="pop-rf-badge fail">失败</span>'
               : (batchIt.state === 'skipped' ? '<span class="pop-rf-badge skipped">跳过</span>' : '')))))
             : '';
+          const arPaused = Boolean(acc.auto_refresh_paused_reset);
+          const arManualOff = Boolean(acc.manual_auto_refresh === false);
+          const arChipSuffix = arPaused ? ' · 待重置' : (arManualOff ? ' · 停刷' : '');
+          const arTipSuffix = arPaused
+            ? ' · 额度已耗尽，已自动暂停定时刷新（将在重置到点后自动复核恢复）'
+            : (arManualOff ? ' · 已手动关闭自动刷新' : '');
           const freshChip = (readShort && !acc.sign_in_expired && !String(acc.read_error || acc.readError || '').trim())
-            ? `<span class="acc-sub" title="上次同步额度时间：${esc(readShort)}${readAgo ? `（${esc(readAgo)}）` : ''}">· ${esc(readShort)}</span>`
+            ? `<span class="acc-sub" title="上次同步额度时间：${esc(readShort)}${readAgo ? `（${esc(readAgo)}）` : ''}${esc(arTipSuffix)}">· ${esc(readShort)}${esc(arChipSuffix)}</span>`
             : '';
           const refTipBase = isNative && !isAct ? '独立读取该非激活本地槽位实时配额（不影响当前运行账号）' : '立即刷新该账号额度';
           const refTip = readShort ? `${refTipBase} · 上次更新 ${readShort}${readAgo ? `（${readAgo}）` : ''}` : refTipBase;

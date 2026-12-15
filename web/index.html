@@ -3947,11 +3947,16 @@
       padding: 10px 13px;
       box-shadow: var(--card-shadow);
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 174px 132px;
-      gap: 14px;
+      grid-template-columns: minmax(0, 1fr) 254px 128px;
+      gap: 12px;
       align-items: center;
       position: relative;
       transition: all 0.18s var(--ease);
+    }
+
+    .manage-account-card.single-switch-card {
+      grid-template-columns: minmax(0, 1fr) 174px 132px;
+      gap: 14px;
     }
 
     .manage-account-card.elevated {
@@ -3989,6 +3994,10 @@
 
     .manage-account-list.grid-layout .manage-mid-controls {
       width: auto;
+      grid-template-columns: minmax(88px, 1fr) auto auto;
+    }
+
+    .manage-account-list.grid-layout .manage-mid-controls.single-switch {
       grid-template-columns: minmax(96px, 1fr) auto;
     }
 
@@ -4038,10 +4047,20 @@
 
     .manage-mid-controls {
       display: grid;
-      grid-template-columns: 112px 56px;
+      grid-template-columns: 100px 56px 84px;
       align-items: center;
+      gap: 7px;
+      width: 254px;
+    }
+
+    .manage-mid-controls.single-switch {
+      grid-template-columns: 112px 56px;
       gap: 6px;
       width: 174px;
+    }
+
+    .switch-wrap.auto-paused {
+      opacity: 0.82;
     }
 
     .manage-mid-controls .inline-input {
@@ -5759,6 +5778,9 @@
       }
       .manage-mid-controls {
         width: auto;
+        grid-template-columns: minmax(88px, 1fr) auto auto;
+      }
+      .manage-mid-controls.single-switch {
         grid-template-columns: minmax(96px, 1fr) auto;
       }
       .manage-actions {
@@ -7776,8 +7798,9 @@
       const expired = Boolean(acc && acc.sign_in_expired);
       const readAt = (acc && acc.quota_read_at) || "";
       const t = new Date(readAt).getTime();
-      const stale = !expired && readAt && !Number.isNaN(t) && (Date.now() - t) > QUOTA_STALE_MS;
-      return { expired, stale: Boolean(stale), readAt };
+      const autoRefreshOff = Boolean(acc && (acc.auto_refresh_paused_reset || acc.auto_refresh_enabled === false));
+      const stale = !expired && !autoRefreshOff && readAt && !Number.isNaN(t) && (Date.now() - t) > QUOTA_STALE_MS;
+      return { expired, stale: Boolean(stale), readAt, autoRefreshOff };
     }
     // 单个账号「刷新额度」按钮：
     // - 四大配额平台（AGY / Codex / Claude Code / GitHub Copilot）：Magpie 账号与本地独立槽位（激活与非激活）全部支持无损独立查额；
@@ -8032,13 +8055,26 @@
       const readErr = String((acc && (acc.read_error || acc.readError)) || "").trim();
       if (readErr) return `<span class="badge badge-danger" style="${sz}" title="读取额度失败：${escapeHtml(readErr)}">读取异常</span>`;
       if (f.stale) return `<span class="badge badge-amber" style="${sz}" title="额度数据更新于 ${escapeHtml(formatClockFromIso(f.readAt))}">额度 ${escapeHtml(formatAgoFromIso(f.readAt))}</span>`;
+      const pausedReset = Boolean(acc && acc.auto_refresh_paused_reset);
+      const manualOff = Boolean(acc && acc.manual_auto_refresh === false);
+      const pauseResetTxt = (pausedReset && acc && acc.auto_refresh_pause_reset_at)
+        ? formatResetIso(acc.auto_refresh_pause_reset_at, true)
+        : "";
+      const pauseReasonTip = pausedReset
+        ? `额度已耗尽（或不足 1%），已自动关闭定时刷新${pauseResetTxt ? `；将在 ${pauseResetTxt} 到点后自动复核恢复` : "（重置恢复后自动开启）"}`
+        : (manualOff ? "已手动关闭该账号的定时自动刷新" : "");
       if (f.readAt) {
         const clk = formatClockFromIso(f.readAt);
         const ago = formatAgoFromIso(f.readAt);
         const shortClk = clk.replace(/^今天\s*/, "");
         if (shortClk) {
-          return `<span class="badge badge-neutral" style="${sz} opacity:0.78;" title="额度实时更新于 ${escapeHtml(clk)}（${escapeHtml(ago)}）">${escapeHtml(compact ? shortClk : `${shortClk} 更新`)}</span>`;
+          const suffix = compact ? "" : (pausedReset ? " · 待重置" : (manualOff ? " · 停刷" : " 更新"));
+          const tip = `额度更新于 ${clk}（${ago}）` + (pauseReasonTip ? ` · ${pauseReasonTip}` : "");
+          return `<span class="badge badge-neutral" style="${sz} opacity:0.78;" title="${escapeHtml(tip)}">${escapeHtml(`${shortClk}${suffix}`)}</span>`;
         }
+      }
+      if (!compact && (pausedReset || manualOff)) {
+        return `<span class="badge badge-neutral" style="${sz} opacity:0.78;" title="${escapeHtml(pauseReasonTip)}">${pausedReset ? "待重置停刷" : "已关自动刷"}</span>`;
       }
       return "";
     }
@@ -8815,7 +8851,7 @@
         state.manualRefreshProgress && state.manualRefreshProgress.done,
         state.manualRefreshProgress && state.manualRefreshProgress.current_user,
         state.manualRefreshProgress && state.manualRefreshProgress.active,
-        orderedDashAccounts.map(a => [a.user, a.active, a.enabled, a.auto_excluded_zero, a.priority, a.alias, a.tier, a.plan, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
+        orderedDashAccounts.map(a => [a.user, a.active, a.enabled, a.auto_excluded_zero, a.auto_refresh_enabled, a.auto_refresh_paused_reset, a.manual_auto_refresh, a.priority, a.alias, a.tier, a.plan, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
       ]);
       if (accContainer.dataset.renderSig !== dashAccSig) {
         accContainer.dataset.renderSig = dashAccSig;
@@ -9809,7 +9845,7 @@
         state.manualRefreshProgress && state.manualRefreshProgress.active,
         state.provider && state.provider.supports_direct_switch,
         state.provider && state.provider.error,
-        filtered.map(a => [a.user, a.active, a.enabled, a.auto_excluded_zero, a.priority, a.alias, a.tier, a.tier_live, a.tier_override, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
+        filtered.map(a => [a.user, a.active, a.enabled, a.auto_excluded_zero, a.auto_refresh_enabled, a.auto_refresh_paused_reset, a.manual_auto_refresh, a.priority, a.alias, a.tier, a.tier_live, a.tier_override, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
       ]);
       if (container.dataset.renderSig === manageSig) {
         return;
@@ -9853,8 +9889,24 @@
           extraData: `data-acc-user="${escapeHtml(acc.user)}"`
         })}</span>`;
 
+        const isQuotaAgCard = ["agy", "codex", "claude", "copilot"].includes(state.activeAgent || "agy");
+        const arOn = acc.auto_refresh_enabled !== false;
+        const arPausedReset = Boolean(acc.auto_refresh_paused_reset);
+        const arResetWhen = (arPausedReset && acc.auto_refresh_pause_reset_at)
+          ? formatResetIso(acc.auto_refresh_pause_reset_at, true)
+          : "";
+        const arTip = arPausedReset
+          ? `额度已耗尽（或不足 1%），已自动关闭定时刷新${arResetWhen ? `；将在 ${arResetWhen} 重置到点后自动复核恢复` : "（重置恢复后自动开启）"}`
+          : (arOn ? "已开启：跟随系统周期自动刷新此账号额度（点击关闭）" : "已手动关闭：不跟随系统自动刷新此账号额度（点击开启）");
+        const autoRefreshToggleHtml = isQuotaAgCard
+          ? `<label class="switch-wrap ${arPausedReset ? "auto-paused" : ""}" title="${escapeHtml(arTip)}">
+                <input type="checkbox" class="switch-input" data-toggle-auto-refresh="${escapeHtml(acc.user)}" ${arOn ? "checked" : ""} />
+                <span>自动刷新</span>
+              </label>`
+          : "";
+
         return `
-          <div class="manage-account-card ${isActive ? "active" : ""} ${acc.enabled ? "" : "disabled-rot"}">
+          <div class="manage-account-card ${isQuotaAgCard ? "" : "single-switch-card"} ${isActive ? "active" : ""} ${acc.enabled ? "" : "disabled-rot"}">
             <div style="min-width:0;">
               <div class="manage-acc-head">
                 <div class="manage-acc-email-cell">
@@ -9875,12 +9927,13 @@
               ${quotaFreshnessNoteHtml(acc)}
             </div>
 
-            <div class="manage-mid-controls">
+            <div class="manage-mid-controls ${isQuotaAgCard ? "" : "single-switch"}">
               <input class="inline-input" data-edit-alias="${escapeHtml(acc.user)}" value="${escapeHtml(acc.alias || "")}" placeholder="备注别名" title="编辑备注别名（失焦或回车保存）" />
               <label class="switch-wrap" title="${acc.auto_excluded_zero ? "额度已为 0%，已自动移出备选池（额度重置恢复后将自动重新加入备选）" : "是否加入智能切号备选池"}">
                 <input type="checkbox" class="switch-input" data-toggle-enabled="${escapeHtml(acc.user)}" ${acc.enabled ? "checked" : ""} />
                 <span>${acc.enabled ? "备选" : "停用"}</span>
               </label>
+              ${autoRefreshToggleHtml}
             </div>
 
             <div class="manage-actions">
@@ -13270,6 +13323,39 @@
           { account_meta_patch: { user, agent: state.activeAgent || "agy", enabled } },
           enabled ? "已加入多账号备选池" : "已停用该账号备选状态"
         );
+        return;
+      }
+
+      const arToggle = e.target.closest("[data-toggle-auto-refresh]");
+      if (arToggle) {
+        const user = arToggle.dataset.toggleAutoRefresh;
+        const wantOn = arToggle.checked;
+        const accObj = (state.accounts || []).find(a => a.user === user);
+        const curRem = accObj ? getAccountRemainingPct(accObj) : null;
+        if (!wantOn) {
+          patchConfig(
+            { account_meta_patch: { user, agent: state.activeAgent || "agy", auto_refresh: false } },
+            "已关闭该账号的自动刷新"
+          );
+          return;
+        }
+        if (accObj && (accObj.auto_excluded_zero || (curRem !== null && curRem <= 0))) {
+          arToggle.checked = false;
+          if (accObj.manual_auto_refresh === false) {
+            patchConfig(
+              { account_meta_patch: { user, agent: state.activeAgent || "agy", auto_refresh: true } },
+              "当前额度为 0% 暂不轮询，已设为重置恢复后自动开启刷新"
+            );
+          } else {
+            showToast("该账号当前额度为 0%，已自动关闭定时刷新（将在重置时间到点后自动复核恢复）", "info");
+          }
+          return;
+        }
+        const nextVal = (accObj && accObj.auto_refresh_paused_reset) ? "force" : true;
+        patchConfig(
+          { account_meta_patch: { user, agent: state.activeAgent || "agy", auto_refresh: nextVal } },
+          "已开启该账号的自动刷新"
+        );
       }
     });
 
@@ -13434,6 +13520,9 @@
       "生成中": "Active",
       "备注": "Note",
       "当前": "Active",
+      "自动刷新": "Auto Refresh",
+      "待重置停刷": "Paused till reset",
+      "已关自动刷": "Auto-refresh off",
       "登录已过期": "Sign-in expired",
       "切换": "Switch",
       "立即切换": "Switch Now",
