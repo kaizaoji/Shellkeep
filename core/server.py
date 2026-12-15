@@ -426,6 +426,59 @@ def _format_quota_pct_num(val: float) -> int | float:
     return min(99.99, max(0.01, round(v, 2)))
 
 
+# 切号失败分类：目标账号自身不可用（登录凭据失效等）时临时隔离，避免自动切号每个冷却周期都选中同一坏号、
+# 反复暂停/重启全部受管终端（2026-12-15 事故：baocekeji 凭据不可读导致每 5 分钟重启 9 个 agy）。
+_SWITCH_CREDENTIAL_MARKERS = (
+    "sign-in can't be read",
+    "sign-in cannot be read",
+    "sign in to it again",
+    "sign in again",
+    "signed out",
+    "not signed in",
+    "re-login",
+    "relogin",
+    "login expired",
+    "token expired",
+    "invalid_grant",
+    "unauthorized",
+    "account not found",
+    "no such account",
+    "credential",
+    "未保存 keychain",
+    "凭据已失效",
+    "凭据损坏",
+    "凭据格式",
+    "登录已过期",
+    "找不到账号",
+    "未找到该账号",
+)
+# 与目标账号无关的瞬时阻塞（生成中、残留进程、未纳管阻塞、超时），不隔离账号
+_SWITCH_TRANSIENT_MARKERS = (
+    "middle of a turn",
+    "once it has finished",
+    "(pid ",
+    "未受管",
+    "未纳管",
+    "阻塞进程",
+    "进程表",
+    "timed out",
+    "timeout",
+    "超时",
+)
+SWITCH_QUARANTINE_CREDENTIAL_SEC = 6 * 3600
+SWITCH_QUARANTINE_OTHER_SEC = 30 * 60
+
+
+def _classify_switch_failure(msg: str) -> tuple[str, int] | None:
+    """返回 (隔离类型, 隔离秒数)；瞬时阻塞返回 None 表示不隔离。"""
+    low = str(msg or "").lower()
+    if any(m in low for m in _SWITCH_CREDENTIAL_MARKERS):
+        return "credential", SWITCH_QUARANTINE_CREDENTIAL_SEC
+    if any(m in low for m in _SWITCH_TRANSIENT_MARKERS):
+        return None
+    return "other", SWITCH_QUARANTINE_OTHER_SEC
+
+
 def _format_quota_pct_str(val: float) -> str:
     """与官方 CLI/TUI（AGY `%.2f%%`、Codex/Claude 整数 `%`）一致的百分比文本（不含 `%` 号）。"""
     num = _format_quota_pct_num(val)
@@ -514,6 +567,8 @@ class AgyKeepStateService:
         self._last_auto_switch_at: dict[str, float] = {}
         self._deferred_auto_switch: dict[str, dict[str, Any]] = {}
         self._recently_switched_from: dict[str, float] = {}
+        # 切号失败临时隔离表：key = "agent:user(小写)"，value = {"until", "kind", "reason"}
+        self._switch_quarantine: dict[str, dict[str, Any]] = {}
         self._last_block_notify_at: dict[str, float] = {}
         self._last_no_backup_log_at: dict[str, float] = {}
         self._quota_refresh_lock = threading.Lock()
@@ -1281,6 +1336,58 @@ class AgyKeepStateService:
         self._bump_state_rev()
         self._maybe_auto_switch(accounts_by_agent, errors_by_agent, c, async_run=True)
 
+    def _quarantined_users(self, ag: str) -> set[str]:
+        """当前仍在隔离期内的账号（小写），过期条目顺手清理。"""
+        qmap = getattr(self, "_switch_quarantine", None)
+        if not qmap:
+            return set()
+        now_q = time.time()
+        out: set[str] = set()
+        pruned = False
+        with self._auto_switch_lock:
+            for key in list(qmap.keys()):
+                if float(qmap[key].get("until") or 0) <= now_q:
+                    qmap.pop(key, None)
+                    pruned = True
+                elif key.startswith(f"{ag}:"):
+                    out.add(key[len(ag) + 1 :])
+        if pruned and hasattr(self, "_bump_state_rev"):
+            self._bump_state_rev()
+        return out
+
+    def _quarantine_switch_target(self, ag: str, user: str, msg: str) -> bool:
+        """按失败原因隔离切号目标账号；返回是否已隔离。"""
+        verdict = _classify_switch_failure(msg)
+        if not verdict or not user:
+            return False
+        kind, ttl = verdict
+        if not hasattr(self, "_switch_quarantine"):
+            self._switch_quarantine = {}
+        with self._auto_switch_lock:
+            self._switch_quarantine[f"{ag}:{user.strip().lower()}"] = {
+                "until": time.time() + ttl,
+                "kind": kind,
+                "reason": str(msg or "")[:300],
+            }
+        if hasattr(self, "_bump_state_rev"):
+            self._bump_state_rev()
+        hint = "登录凭据失效，请重新登录该账号" if kind == "credential" else "切换失败"
+        self._add_log(
+            "switch",
+            "warn",
+            f"{get_adapter(ag).short_label} 账号 {user} 已暂停参与自动切号",
+            f"{hint}；{ttl // 60} 分钟内自动切号不再选它（手动切到该账号成功或重登后立即恢复）",
+        )
+        return True
+
+    def _clear_switch_quarantine(self, ag: str, user: str) -> None:
+        qmap = getattr(self, "_switch_quarantine", None)
+        if qmap and user:
+            with self._auto_switch_lock:
+                removed = qmap.pop(f"{ag}:{user.strip().lower()}", None) is not None
+            if removed and hasattr(self, "_bump_state_rev"):
+                self._bump_state_rev()
+
     def _maybe_auto_switch(
         self,
         accounts_by_agent: dict[str, list[dict[str, Any]]],
@@ -1338,6 +1445,7 @@ class AgyKeepStateService:
             for rk, rts in getattr(self, "_recently_switched_from", {}).items():
                 if rk.startswith(f"{ag}:") and (now - rts) < 600.0:
                     recent_excluded.add(rk[len(ag) + 1 :])
+            recent_excluded |= self._quarantined_users(ag)
             best = self._select_recommended_account(
                 enr,
                 cfg,
@@ -1543,6 +1651,10 @@ class AgyKeepStateService:
                 elif code != 200 and ("middle of a turn" in err_txt or "once it has finished" in err_txt):
                     with self._auto_switch_lock:
                         self._last_auto_switch_at[target_ag] = time.time() - max(0, cd - 30)
+                elif code != 200 and isinstance(res, dict) and res.get("quarantined"):
+                    # 坏号已隔离，下一轮必然改选其他账号；60s 后再试，既不白等 5 分钟也不连续暂停终端
+                    with self._auto_switch_lock:
+                        self._last_auto_switch_at[target_ag] = time.time() - max(0, cd - 60)
 
             if async_run:
                 threading.Thread(target=_run_auto_switch, daemon=True).start()
@@ -1743,6 +1855,14 @@ class AgyKeepStateService:
         low_thr = int(sp.get("low_quota_threshold") or 0)
         now_ts = time.time()
         norm_ag = normalize_agent_id(ag)
+        q_map: dict[str, dict[str, Any]] = {}
+        if self._quarantined_users(norm_ag):
+            with self._auto_switch_lock:
+                q_map = {
+                    k[len(norm_ag) + 1 :]: dict(v)
+                    for k, v in getattr(self, "_switch_quarantine", {}).items()
+                    if k.startswith(f"{norm_ag}:")
+                }
         enriched: list[dict[str, Any]] = []
         for acc in raw_list or []:
             user = str(acc.get("user") or "")
@@ -1796,6 +1916,12 @@ class AgyKeepStateService:
                     item["relogin_command"] = f"magpie accounts add {get_adapter(item_ag).magpie_agent}"
                 else:
                     item["relogin_hint"] = "请点击「+ 添加账号」重新授权或更新本地凭据"
+            # 切号失败临时隔离：透出给账号卡片显示「已隔离」，与自动切号排除口径一致
+            q_entry = q_map.get(str(item.get("user") or "").strip().lower())
+            if q_entry:
+                from datetime import datetime, timezone
+                item["switch_quarantine_until"] = datetime.fromtimestamp(float(q_entry["until"]), timezone.utc).isoformat()
+                item["switch_quarantine_kind"] = str(q_entry.get("kind") or "other")
             enriched.append(item)
         return enriched
 
@@ -1899,7 +2025,7 @@ class AgyKeepStateService:
             enr_list = self._enrich_accounts(hybrid_list, cfg, ag)
             ag_err = errors_map.get(ag) or ""
             ag_best = (
-                self._select_recommended_account(enr_list, cfg, ag=ag)
+                self._select_recommended_account(enr_list, cfg, ag=ag, exclude_users=self._quarantined_users(ag))
                 if provider.supports_multi_quota and not ag_err
                 else None
             )
@@ -2544,7 +2670,7 @@ class AgyKeepStateService:
                     for rk, rts in getattr(self, "_recently_switched_from", {}).items()
                     if rk.startswith(f"{ag}:") and (now_pick - rts) < 600.0
                 }
-                failed_verify_excl: set[str] = set()
+                failed_verify_excl: set[str] = self._quarantined_users(ag)
                 sp_pick = cfg.get("switch_policy") or {}
                 low_thr_pick = float(int(sp_pick.get("low_quota_threshold") or 0))
                 dim_pick = str(sp_pick.get("dimension") or "combined")
@@ -2950,7 +3076,8 @@ class AgyKeepStateService:
             if not ok:
                 steps.append({"label": "3. 切换账号凭据", "status": "error", "detail": msg})
                 self._add_log("switch", "error", f"{adapter.short_label} 切换至 {target} 失败", msg, duration_ms=int((time.time() - t0) * 1000), steps=steps, sessions=self._build_log_sessions(instances))
-                return 500, {"ok": False, "error": msg}
+                quarantined = self._quarantine_switch_target(ag, str(target or ""), msg)
+                return 500, {"ok": False, "error": msg, "quarantined": quarantined}
             steps.append({"label": "3. 切换账号凭据", "status": "ok", "detail": msg})
             self._progress_mark(2, "ok")
 
@@ -2966,6 +3093,7 @@ class AgyKeepStateService:
             # 2) 记录刚离开的账号，10 分钟内禁止自动切回防乒乓；
             # 3) 若切入本地独立 AGY 槽位，立即异步读取一次官方 agy usage 刷新其最新额度。
             now_done = time.time()
+            self._clear_switch_quarantine(ag, str(target or ""))
             with self._auto_switch_lock:
                 self._last_auto_switch_at[ag] = now_done
                 if prev_active_user and prev_active_user != target:
@@ -4568,6 +4696,9 @@ class AgyKeepStateService:
             if getattr(self, "_login_stashed_agent", "") == ag and self._login_session_seq == my_seq:
                 self._login_stashed_agent = ""
         self._cleanup_login_proc(remove_temp_home=True, expected_seq=my_seq, rollback_stash=False)
+        saved_slot_u = str((slot or {}).get("user") or user or "").strip()
+        if saved_slot_u:
+            self._clear_switch_quarantine(ag, saved_slot_u)
         self._refresh_accounts_after_local_change(ag)
         if body.get("resume_terminals"):
             engine.wake_all_instances(reason="standalone_add_complete", agent=ag)

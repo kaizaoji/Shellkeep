@@ -21,6 +21,16 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+# 兜底隔离：在导入 core 之前把状态目录指向临时目录，任何忘了自行重定向的测试都不会写坏
+# 真实的 ~/.local/state/agy-switch（2026-12-15 曾被测试覆盖 run_logs.json）。
+import atexit
+import shutil
+
+_TEST_STATE_DIR = tempfile.mkdtemp(prefix="agy-keep-test-state-")
+os.environ["AGY_KEEP_STATE_DIR"] = _TEST_STATE_DIR
+os.environ.pop("AGY_SWITCH_STATE_DIR", None)
+atexit.register(shutil.rmtree, _TEST_STATE_DIR, True)
+
 from core import config as ui_config, engine, server
 from core.providers.base import AccountProvider
 from core.providers.magpie import parse_magpie_accounts_json
@@ -827,6 +837,78 @@ class TestMultiCliAdaptersAndIsolation(unittest.TestCase):
         accounts_map["agy"][1]["windows"][0]["remaining"] = 4
         self.assertEqual(svc._maybe_auto_switch(accounts_map, errs, cfg_on, async_run=False), [])
         self.assertEqual(len(switched), 1)
+
+    def test_auto_switch_quarantines_target_with_broken_sign_in(self) -> None:
+        """复现 2026-12-15 事故：目标号凭据不可读 → 必须隔离，冷却过后改选下一个健康号，不得反复选中坏号。"""
+        import threading as _threading
+        from core.server import AgyKeepStateService, _classify_switch_failure
+
+        class FakeProvider:
+            name = "magpie"
+            supports_direct_switch = True
+            supports_multi_quota = True
+
+        svc = AgyKeepStateService.__new__(AgyKeepStateService)
+        svc._busy = False
+        svc._logs_lock = _threading.Lock()
+        svc._logs = []
+        svc._auto_switch_lock = _threading.Lock()
+        svc._last_auto_switch_at = {}
+        svc._switch_quarantine = {}
+        svc._add_log = lambda *a, **k: None
+        svc._resolve_provider = lambda cfg: FakeProvider()
+        bad_msg = "Magpie 切换 AGY 失败（退出码 1）：magpie: bad@gmail.com's sign-in can't be read; sign in to it again"
+        attempts: list[str] = []
+
+        def fake_switch(target=None, auto_best=False, agent="agy", **kw):
+            attempts.append(target)
+            if target == "bad@gmail.com":
+                return 500, {"ok": False, "error": bad_msg, "quarantined": svc._quarantine_switch_target(agent, target, bad_msg)}
+            svc._clear_switch_quarantine(agent, target)
+            return 200, {"ok": True}
+
+        svc.switch_account = fake_switch
+        accounts_map = {
+            "agy": [
+                {"user": "low@gmail.com", "cli_agent": "agy", "active": True, "on": True,
+                 "windows": [{"name": "Gemini · 7d", "pool": "Gemini", "remaining": 3}]},
+                {"user": "bad@gmail.com", "cli_agent": "agy", "active": False, "on": True,
+                 "windows": [{"name": "Gemini · 7d", "pool": "Gemini", "remaining": 95}]},
+                {"user": "ok@gmail.com", "cli_agent": "agy", "active": False, "on": True,
+                 "windows": [{"name": "Gemini · 7d", "pool": "Gemini", "remaining": 60}]},
+            ],
+            "codex": [],
+            "claude": [],
+        }
+        errs = {"agy": "", "codex": "", "claude": ""}
+        cfg = {"account_meta": {}, "switch_policy": {"strategy": "max-remaining", "dimension": "combined", "low_quota_threshold": 5, "auto_switch_enabled": True, "auto_switch_cooldown_sec": 300}}
+
+        # 1. 首轮选中余量最高的坏号，失败后被隔离，冷却缩短为 60s
+        self.assertEqual(svc._maybe_auto_switch(accounts_map, errs, cfg, async_run=False), [("agy", "bad@gmail.com")])
+        self.assertIn("bad@gmail.com", svc._quarantined_users("agy"))
+        left = 300 - (time.time() - svc._last_auto_switch_at["agy"])
+        self.assertLessEqual(left, 61)
+        # 2. 冷却过后改选健康号，不再碰坏号
+        svc._last_auto_switch_at.clear()
+        self.assertEqual(svc._maybe_auto_switch(accounts_map, errs, cfg, async_run=False), [("agy", "ok@gmail.com")])
+        self.assertEqual(attempts, ["bad@gmail.com", "ok@gmail.com"])
+        # 3. 账号卡片数据带上隔离信息（页面据此显示「已隔离」）
+        svc._clear_switch_quarantine("agy", "ok@gmail.com")
+        svc._quarantine_switch_target("agy", "bad@gmail.com", bad_msg)
+        enr = {a["user"]: a for a in svc._enrich_accounts(accounts_map["agy"], cfg, "agy")}
+        self.assertEqual(enr["bad@gmail.com"]["switch_quarantine_kind"], "credential")
+        self.assertTrue(enr["bad@gmail.com"]["switch_quarantine_until"])
+        self.assertNotIn("switch_quarantine_until", enr["ok@gmail.com"])
+        # 4. 隔离到期后自动恢复参与
+        svc._switch_quarantine["agy:bad@gmail.com"]["until"] = time.time() - 1
+        self.assertEqual(svc._quarantined_users("agy"), set())
+        # 5. 分类：瞬时阻塞不隔离，凭据失效长隔离（含本地中文凭据报错与未纳管阻塞）
+        self.assertIsNone(_classify_switch_failure("agy is in the middle of a turn"))
+        self.assertIsNone(_classify_switch_failure("quit agy (pid 123) first"))
+        self.assertIsNone(_classify_switch_failure("检测到 1 个未纳管进程阻塞"))
+        self.assertEqual(_classify_switch_failure(bad_msg)[0], "credential")
+        self.assertEqual(_classify_switch_failure("槽位 test@gmail.com 未保存 Keychain 凭据")[0], "credential")
+        self.assertEqual(_classify_switch_failure("该本地账号凭据已失效")[0], "credential")
 
     def test_extra_brand_adapters_and_api_key_slots(self) -> None:
         from unittest import mock

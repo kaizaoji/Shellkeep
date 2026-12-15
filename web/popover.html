@@ -831,6 +831,14 @@
             : (lowT === 'max' || (lowT === 'ultra' && ag === 'claude') ? 'Claude Max'
             : (lowT === 'ultra' ? 'Google AI Ultra'
             : (lowT === 'free' && ag === 'copilot' ? 'Copilot Free' : rawTier)))))));
+          const qUntil = acc.switch_quarantine_until ? new Date(acc.switch_quarantine_until) : null;
+          const quarantined = Boolean(qUntil && !isNaN(qUntil.getTime()) && qUntil.getTime() > Date.now());
+          const qWhy = acc.switch_quarantine_kind === 'credential'
+            ? (isNative ? '切到这个本地账号时凭据不可用，请打开主窗口重新授权或更新本地凭据' : '切到这个账号时登录凭据读不出来，请在 Magpie 中重新登录它')
+            : '切到这个账号失败';
+          const quarantineBadge = quarantined
+            ? `<span class="pop-rf-badge fail" title="${esc(qWhy)}。${esc(String(qUntil.getHours()).padStart(2, '0') + ':' + String(qUntil.getMinutes()).padStart(2, '0'))} 前自动切号不会选它">已隔离</span>`
+            : '';
           const autoZero = Boolean(acc.auto_excluded_zero);
           const rotTip = autoZero
             ? '额度已为 0%，已自动移出备选（配额重置恢复后将自动回到备选）'
@@ -845,6 +853,7 @@
                   ${fmtTier ? `<span class="tier-pill">${esc(fmtTier)}</span>` : ''}
                   ${acc.alias ? `<span class="acc-sub">${esc(fmtEmail(acc.user))}</span>` : ''}
                   ${freshChip}
+                  ${quarantineBadge}
                   ${batchBadge}
                 </div>
               </div>

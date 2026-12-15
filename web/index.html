@@ -1325,7 +1325,8 @@
       border-radius: 13px;
       border: 1px solid rgba(114, 146, 232, 0.22);
       background: rgba(255, 255, 255, 0.44);
-      overflow: hidden;
+      flex-shrink: 0;
+      overflow: visible;
       margin-bottom: 8px;
     }
     .term-proj-group:last-child { margin-bottom: 0; }
@@ -1340,10 +1341,12 @@
       padding: 6px 10px;
       background: rgba(100, 116, 139, 0.055);
       border-bottom: 1px solid rgba(114, 146, 232, 0.14);
+      border-radius: 12px 12px 0 0;
       min-width: 0;
     }
     .term-proj-group.collapsed .term-proj-group-head {
       border-bottom-color: transparent;
+      border-radius: 12px;
     }
     [data-theme="dark"] .term-proj-group-head {
       background: rgba(255, 255, 255, 0.035);
@@ -8048,6 +8051,21 @@
         </div>`;
       }).join("") + `</div>`;
     }
+    // 切号失败临时隔离：该账号暂时不参与自动切号，悬停说明原因和恢复时间
+    function switchQuarantineBadgeHtml(acc, compact = false) {
+      const until = acc && acc.switch_quarantine_until;
+      const t = until ? new Date(until).getTime() : NaN;
+      if (Number.isNaN(t) || t <= Date.now()) return "";
+      const sz = compact ? "font-size:9.5px; padding:1px 5px; flex-shrink:0;" : "font-size:10px; padding:1px 6px;";
+      const isNativeSrc = acc && (acc.source === "native" || String(acc.agent || "").endsWith("-native"));
+      const why = acc.switch_quarantine_kind === "credential"
+        ? (isNativeSrc
+            ? "切到这个本地账号时凭据不可用，请点击「+ 添加账号」重新授权或更新本地凭据"
+            : "切到这个账号时登录凭据读不出来，请在 Magpie 中重新登录它")
+        : "切到这个账号失败";
+      const tip = `${why}。${formatClockFromIso(until)} 前自动切号不会选它；手动切到它成功后立即恢复。`;
+      return `<span class="badge badge-danger" style="${sz}" title="${escapeHtml(tip)}">已隔离</span>`;
+    }
     function quotaFreshnessBadgeHtml(acc, compact = false) {
       const f = getQuotaFreshness(acc);
       const sz = compact ? "font-size:9.5px; padding:1px 5px; flex-shrink:0;" : "font-size:10px; padding:1px 6px;";
@@ -8851,7 +8869,7 @@
         state.manualRefreshProgress && state.manualRefreshProgress.done,
         state.manualRefreshProgress && state.manualRefreshProgress.current_user,
         state.manualRefreshProgress && state.manualRefreshProgress.active,
-        orderedDashAccounts.map(a => [a.user, a.active, a.enabled, a.auto_excluded_zero, a.auto_refresh_enabled, a.auto_refresh_paused_reset, a.manual_auto_refresh, a.priority, a.alias, a.tier, a.plan, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
+        orderedDashAccounts.map(a => [a.user, a.active, a.enabled, a.auto_excluded_zero, a.auto_refresh_enabled, a.auto_refresh_paused_reset, a.manual_auto_refresh, a.priority, a.alias, a.tier, a.plan, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.switch_quarantine_until, a.windows]),
       ]);
       if (accContainer.dataset.renderSig !== dashAccSig) {
         accContainer.dataset.renderSig = dashAccSig;
@@ -8913,6 +8931,7 @@
                   ${acc.priority ? `<span title="优先账号" style="color:var(--amber); display:inline-flex; flex-shrink:0;">${icon("starFilled", "xs")}</span>` : ""}
                   ${low ? `<span class="badge badge-danger" style="font-size:9.5px; padding:1px 5px; flex-shrink:0;">余量低</span>` : ""}
                   ${quotaFreshnessBadgeHtml(acc, true)}
+                  ${switchQuarantineBadgeHtml(acc, true)}
                   ${batchItemBadgeHtml(acc)}
                   ${acc.enabled ? "" : `<span class="badge badge-neutral" style="font-size:9.5px; padding:1px 5px; flex-shrink:0;" title="${acc.auto_excluded_zero ? "额度为 0%，已自动移出备选池（重置恢复后自动重新加入）" : "已手动停用备选"}">${acc.auto_excluded_zero ? "额度耗尽" : "已停用"}</span>`}
                 </div>
@@ -9005,6 +9024,7 @@
                   <div class="account-tier">
                     ${accountSourceBadgeHtml(acc, false)}
                     <span>${escapeHtml(formatPlanBadge(acc))}</span>
+                    ${switchQuarantineBadgeHtml(acc)}
                     ${acc.enabled ? "" : `<span class="badge badge-neutral" style="font-size:10px;" title="${acc.auto_excluded_zero ? "额度为 0%，已自动移出备选池（重置恢复后自动重新加入）" : "已手动停用备选"}">${acc.auto_excluded_zero ? "额度耗尽 · 自动移出备选" : "未参与备选"}</span>`}
                   </div>
                 </div>
@@ -9845,7 +9865,7 @@
         state.manualRefreshProgress && state.manualRefreshProgress.active,
         state.provider && state.provider.supports_direct_switch,
         state.provider && state.provider.error,
-        filtered.map(a => [a.user, a.active, a.enabled, a.auto_excluded_zero, a.auto_refresh_enabled, a.auto_refresh_paused_reset, a.manual_auto_refresh, a.priority, a.alias, a.tier, a.tier_live, a.tier_override, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.windows]),
+        filtered.map(a => [a.user, a.active, a.enabled, a.auto_excluded_zero, a.auto_refresh_enabled, a.auto_refresh_paused_reset, a.manual_auto_refresh, a.priority, a.alias, a.tier, a.tier_live, a.tier_override, a.source, a.sign_in_expired, a.read_error, a.quota_read_at, a.switch_quarantine_until, a.windows]),
       ]);
       if (container.dataset.renderSig === manageSig) {
         return;
@@ -9918,6 +9938,7 @@
                   ${isActive ? `<span class="acc-crown-badge sm" title="当前使用中账号" aria-label="当前使用中账号">${icon("crown", "xs")}</span>` : ""}
                   ${low ? '<span class="badge badge-danger" style="font-size:10px; padding:1px 6px;">余量低</span>' : ""}
                   ${quotaFreshnessBadgeHtml(acc)}
+                  ${switchQuarantineBadgeHtml(acc)}
                   ${batchItemBadgeHtml(acc)}
                 </div>
               </div>
