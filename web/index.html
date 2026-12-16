@@ -5220,6 +5220,11 @@
       display: flex;
     }
 
+    /* 二次确认弹窗必须永远盖在所有其他弹窗之上（避免从设置 / AI 接入弹窗触发时被压在底下） */
+    #confirmActionModal {
+      z-index: 120;
+    }
+
     .modal-card {
       width: 100%;
       max-width: 460px;
@@ -5600,7 +5605,7 @@
       opacity: 0;
       pointer-events: none;
       transition: opacity 0.22s var(--ease), transform 0.22s var(--ease);
-      z-index: 95;
+      z-index: 140;
     }
 
     .toast.show {

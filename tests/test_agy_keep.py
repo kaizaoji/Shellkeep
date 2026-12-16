@@ -6858,6 +6858,7 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         idx_html = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
         pop_html = (PROJECT_ROOT / "web" / "popover.html").read_text(encoding="utf-8")
         self.assertIn('data-ai-mode="${val}" role="radio" aria-checked="${mode === val}" ${isRemote ? "disabled" : ""}', idx_html)
+        self.assertIn("#confirmActionModal {\n      z-index: 120;\n    }", idx_html)
         self.assertIn('class="switch-input local-only" data-ai-toggle="require_first_send_confirm"', idx_html)
         self.assertIn('class="switch-input local-only" data-ai-toggle="flash_on_send"', idx_html)
         self.assertIn("termProjHashOf", idx_html)
