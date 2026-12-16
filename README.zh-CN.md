@@ -26,7 +26,7 @@
 ### 30 秒快速上手
 
 ```bash
-# 方式一：前往 Releases 下载 ShellKeep-v0.2.33-macOS.dmg 拖入 Applications 启动
+# 方式一：前往 Releases 下载 ShellKeep-v0.2.34-macOS.dmg 拖入 Applications 启动
 # 方式二：直接运行源码脚本（纯 Web 控制台，无需安装 DMG）
 git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
@@ -69,6 +69,11 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 内置零依赖 Stdio MCP 服务（`shellkeep mcp`），右下角常驻「AI 接入」状态按钮与独立配置弹窗。**Antigravity (`agy`)**、**Claude Code**、**Codex** 接入后可实时查询当前项目全部终端（双编号 `#K1` + `iGhostVT #80` / `iTerm2 W1:T2` / `tmux S:W.P`、任务备注、精准的 `闲置 / 思考中 / 执行工具` 状态），默认同项目隔离防串台；支持「关闭 / 只读 / 同项目可发送」三档开关、同项目首次确认、一键合并写入三家 MCP 配置，以及全终端**一键定位窗口**与**一键复制终端位置**：
 
 ![ShellKeep AI 接入（MCP）弹窗](docs/screenshots/ai-mcp.png)
+
+> **使用提示 —— 如何让 AGY / Claude Code / Codex 自动使用 ShellKeep MCP：**
+> 1. 点击软件右下角 **「AI 接入」**，选择 **「只读」** 或 **「同项目可发送」**，点击对应工具的 **「写入配置」** 并重启该 AI 终端；
+> 2. 平时直接说：*「用 shellkeep 看看当前项目有哪些终端，哪个空闲」* 或 *「用 shellkeep 给本项目的 Claude（备注 T4）发消息」*；
+> 3. 想让所有项目里的 AI 永久自动防误发，可在 AI 接入弹窗底部点击 **「复制规则」**，粘贴到全局 `AGENTS.md` / `CLAUDE.md` 中。
 
 ### Web 控制台 · 混合账号池与自动切号策略
 原生桌面窗口与浏览器 Web 端（`http://127.0.0.1:19527`）共享同一套玻璃态界面。支持将 Magpie 账号与本地 Keychain 独立槽位融合为统一混合池，提供官方一致的小数精度额度、持久化最近刷新时间、逐账号批量刷新进度、按账号独立「自动刷新」开关（`0%`/近零账号自动休眠待重置）、低额度自动切号（`≤5% / ≤10% / ≤20%`）与坏号凭据自动隔离：
@@ -136,7 +141,7 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 
 ### 方式一：安装 macOS DMG 客户端（推荐）
 
-1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.2.33-macOS.dmg`**；
+1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.2.34-macOS.dmg`**；
 2. 双击打开 DMG，将 `ShellKeep.app` 拖入 `Applications` 文件夹；
 3. **首次打开提示**：由于开源构建未做 Apple 公证签名，首次打开请**右键点击 `ShellKeep.app` → 选择「打开」**（或在终端执行 `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`）；
 4. `ShellKeep.app` 内置了 ShellKeep 的 Python 源码运行时（调用本机已安装的 `python3`），首次启动会自动安装 `~/.local/bin/shellkeep` 并拉起本地 Web 服务（`127.0.0.1:19527`），同时提供桌面客户端、菜单栏弹窗与浏览器 Web 控制台。
@@ -156,7 +161,7 @@ shellkeep ui                     # 自动在浏览器打开 http://127.0.0.1:195
 ```bash
 bash macos-menubar/build_app.sh            # 仅编译本地 .app
 bash macos-menubar/build_app.sh --install  # 安装至 /Applications/ShellKeep.app
-bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.2.33-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.2.34-macOS.dmg
 ```
 
 ---

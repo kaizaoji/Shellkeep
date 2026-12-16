@@ -26,7 +26,7 @@
 ### 30-Second Quick Start
 
 ```bash
-# Option A: Download ShellKeep-v0.2.33-macOS.dmg from Releases & drag to Applications
+# Option A: Download ShellKeep-v0.2.34-macOS.dmg from Releases & drag to Applications
 # Option B: Run directly from source (Web console only, no DMG needed)
 git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
@@ -69,6 +69,11 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 Built-in zero-dependency Stdio MCP server (`shellkeep mcp`) with a dedicated bottom-right **AI Access** button & modal. Let **Antigravity (`agy`)**, **Claude Code**, and **Codex** query live project terminals (dual IDs `#K1` + `iGhostVT #80` / `iTerm2 W1:T2` / `tmux S:W.P`, task notes, and accurate `idle / thinking / running_tool` states) with default current-project isolation, optional same-project guarded forwarding (fail-closed idle check, first-send confirmation, zero access to switching/login/screens), and one-click **Locate Window** + **Copy Terminal Location** across all major macOS terminals.
 
 ![ShellKeep AI Access (MCP)](docs/screenshots/ai-mcp.png)
+
+> **Tip — Teaching AI agents to use ShellKeep MCP automatically:**
+> 1. Click **AI Access** in the bottom-right footer, choose **Read-Only** or **Same-Project Send**, click **Write Config** for Antigravity / Claude Code / Codex, and restart the CLI.
+> 2. In chat, simply say *"Use shellkeep to list terminals in this project and see which one is idle"* or *"Use shellkeep to send a message to Claude (note T4) in this project"*.
+> 3. For automatic protection across all repos, click **Copy Rule** in the AI Access modal and paste it into your global `AGENTS.md` / `CLAUDE.md`.
 
 ### Web Console & Hybrid Account Pool
 Both the native macOS desktop window and browser Web console (`http://127.0.0.1:19527`) share the same glassmorphic UI. Manage Magpie accounts and local Keychain slots in one unified Hybrid Pool with official decimal quota precision, live per-account batch refresh progress, independent **Auto Refresh** switches (auto-pausing `0%` / near-zero accounts until reset), low-quota auto-switching (`≤5% / ≤10% / ≤20%`), and inline plan calibration.
@@ -136,7 +141,7 @@ Every switch, pause, resume, snapshot, and adoption event is persisted locally (
 
 ### Option 1: macOS DMG App (Recommended)
 
-1. Download **`ShellKeep-v0.2.33-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
+1. Download **`ShellKeep-v0.2.34-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
 2. Open the DMG and drag `ShellKeep.app` into `Applications`.
 3. **First-launch Gatekeeper note:** Because this open-source build is not Apple-notarized, right-click `ShellKeep.app` → **Open** on first launch (or run `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`).
 4. `ShellKeep.app` bundles ShellKeep's Python source runtime (calling your local `python3`), automatically installs `~/.local/bin/shellkeep`, and starts the local Web server (`127.0.0.1:19527`) powering both the desktop app and browser Web console.
@@ -156,7 +161,7 @@ shellkeep ui                     # Opens http://127.0.0.1:19527 in your browser
 ```bash
 bash macos-menubar/build_app.sh            # Build local .app
 bash macos-menubar/build_app.sh --install  # Install to /Applications/ShellKeep.app
-bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.2.33-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.2.34-macOS.dmg
 ```
 
 ---
