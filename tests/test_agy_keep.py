@@ -6105,7 +6105,7 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         # 前端标识
         idx_html = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
         pop_html = (PROJECT_ROOT / "web" / "popover.html").read_text(encoding="utf-8")
-        for marker in ("aiAccessSection", "data-ai-confirm", "data-ai-mcp-client", "formatKeepId", "activityBadgeLabel",
+        for marker in ("aiAccessModalBody", "footerAiBtn", "openAiAccessFromSettingsBtn", "data-ai-confirm", "data-ai-mcp-client", "formatKeepId", "activityBadgeLabel",
                        "ai-flash", "/api/ai/confirm", "/api/ai/mcp-config", "shellkeep:project=", "prefers-reduced-motion"):
             self.assertIn(marker, idx_html)
         for marker in ("data-ai-confirm", "formatKeepId", "ai-flash", "shellkeep:project="):
@@ -6645,7 +6645,10 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         try:
             env = {"SHELLKEEP_UI_PORT": str(httpd.server_address[1]), "http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9",
                    "no_proxy": "", "NO_PROXY": "", "SHELLKEEP_WRAP_ID": "1:2", "SHELLKEEP_SECRET_TOKEN": "leak", "SHELLKEEP_CWD": "/x"}
-            with mock.patch.dict(os.environ, env):
+            # 先清掉运行测试的终端自己带的 SHELLKEEP_*（在受管终端里跑测试时会被继承），只留本用例注入的
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("SHELLKEEP_")}
+            clean_env.update(env)
+            with mock.patch.dict(os.environ, clean_env, clear=True):
                 self.assertTrue(mcp_server.call_daemon("/api/ai/whoami", {})["ok"], "必须绕过系统代理直连回环")
                 self.assertEqual(seen["env"], {"SHELLKEEP_WRAP_ID": "1:2"})
                 self.assertEqual(mcp_server.call_daemon("/redir", {})["code"], "HTTP_ERROR", "不跟随重定向")
@@ -6854,7 +6857,7 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         # 前端：AI 接入控件本机专用、确认按钮 finally 恢复、按 project_key 分组、stop_failed 独立失败态
         idx_html = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
         pop_html = (PROJECT_ROOT / "web" / "popover.html").read_text(encoding="utf-8")
-        self.assertIn('class="mini-seg local-only" id="aiAccessModeSeg"', idx_html)
+        self.assertIn('data-ai-mode="${val}" role="radio" aria-checked="${mode === val}" ${isRemote ? "disabled" : ""}', idx_html)
         self.assertIn('class="switch-input local-only" data-ai-toggle="require_first_send_confirm"', idx_html)
         self.assertIn('class="switch-input local-only" data-ai-toggle="flash_on_send"', idx_html)
         self.assertIn("termProjHashOf", idx_html)

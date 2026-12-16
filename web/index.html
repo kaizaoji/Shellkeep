@@ -5734,6 +5734,176 @@
       gap: 7px;
     }
 
+    .mac-settings-row > :first-child { min-width: 0; }
+
+    /* 偏好设置 / AI 接入弹窗：固定头尾，中间滚动 */
+    .modal-card.settings-card {
+      max-width: 560px;
+      max-height: calc(100vh - 40px);
+      display: flex;
+      flex-direction: column;
+    }
+    .settings-card > .modal-head,
+    .settings-card > .modal-foot { flex-shrink: 0; }
+    .settings-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      margin: 0 -8px;
+      padding: 2px 8px 4px;
+    }
+    .mac-settings-note {
+      padding: 9px 13px 11px;
+      font-size: 11.5px;
+      line-height: 1.6;
+      color: var(--text-secondary);
+      background: rgba(63, 110, 232, 0.045);
+    }
+    .mac-settings-note strong { color: var(--text-primary); }
+
+    .ai-state-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      font-weight: 700;
+      line-height: 1;
+      padding: 3px 8px;
+      border-radius: 99px;
+      background: rgba(130, 136, 148, 0.14);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .ai-state-pill[data-state="read_only"] { background: var(--blue-soft); color: var(--blue); }
+    .ai-state-pill[data-state="same_project_send"] { background: var(--green-soft); color: var(--green); }
+
+    /* 底栏 AI 接入状态按钮 */
+    .footer-ai-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 11px;
+      border-radius: 99px;
+      border: 1px solid rgba(114, 146, 232, 0.3);
+      background: rgba(255, 255, 255, 0.72);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.18s var(--ease), border-color 0.18s var(--ease), color 0.18s var(--ease);
+    }
+    .footer-ai-btn:hover { background: rgba(63, 110, 232, 0.08); color: var(--text-primary); }
+    .footer-ai-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #a3a9b5;
+      flex-shrink: 0;
+    }
+    .footer-ai-btn[data-ai-state="read_only"] { color: var(--blue); border-color: rgba(63, 110, 232, 0.38); }
+    .footer-ai-btn[data-ai-state="read_only"] .footer-ai-dot { background: var(--blue); box-shadow: 0 0 0 3px rgba(63, 110, 232, 0.16); }
+    .footer-ai-btn[data-ai-state="same_project_send"] { color: var(--green); border-color: rgba(56, 153, 72, 0.4); }
+    .footer-ai-btn[data-ai-state="same_project_send"] .footer-ai-dot { background: var(--green); box-shadow: 0 0 0 3px rgba(56, 153, 72, 0.16); }
+    .footer-ai-count {
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 99px;
+      background: var(--red, #dc2626);
+      color: #fff;
+      font-size: 10px;
+      font-weight: 700;
+      line-height: 16px;
+      text-align: center;
+    }
+    .footer-ai-count[hidden] { display: none; }
+
+    /* AI 接入弹窗内容 */
+    .ai-intro {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .ai-intro-box {
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-size: 11.5px;
+      line-height: 1.65;
+      color: var(--text-secondary);
+      background: rgba(56, 153, 72, 0.07);
+      border: 1px solid rgba(56, 153, 72, 0.2);
+    }
+    .ai-intro-box.deny { background: rgba(130, 136, 148, 0.08); border-color: rgba(130, 136, 148, 0.22); }
+    .ai-intro-box b { display: block; font-size: 12px; color: var(--text-primary); margin-bottom: 3px; }
+    .ai-intro-box ul { margin: 0; padding-left: 16px; }
+    .ai-mode-cards {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      padding: 11px 13px;
+    }
+    .ai-mode-card {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+      text-align: left;
+      padding: 10px 11px;
+      border-radius: 12px;
+      border: 1px solid rgba(114, 146, 232, 0.24);
+      background: rgba(255, 255, 255, 0.8);
+      cursor: pointer;
+      font: inherit;
+      color: var(--text-primary);
+      transition: border-color 0.18s var(--ease), box-shadow 0.18s var(--ease), background 0.18s var(--ease);
+    }
+    .ai-mode-card:hover:not(:disabled) { border-color: rgba(63, 110, 232, 0.5); }
+    .ai-mode-card.active { border-color: var(--blue); background: rgba(63, 110, 232, 0.07); box-shadow: 0 0 0 3px rgba(63, 110, 232, 0.14); }
+    .ai-mode-card:disabled { cursor: not-allowed; opacity: 0.7; }
+    .ai-mode-card .ai-mode-name { font-size: 12.5px; font-weight: 700; display: flex; align-items: center; gap: 5px; }
+    .ai-mode-card .ai-mode-desc { font-size: 11px; color: var(--text-muted); line-height: 1.5; }
+    .ai-mode-radio {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      border: 1.5px solid rgba(100, 116, 139, 0.5);
+      flex-shrink: 0;
+    }
+    .ai-mode-card.active .ai-mode-radio { border-color: var(--blue); background: radial-gradient(circle, var(--blue) 0 3px, transparent 3.5px); }
+    .ai-client-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 13px;
+      border-bottom: 1px solid rgba(15, 23, 42, 0.065);
+    }
+    .ai-client-row:last-child { border-bottom: none; }
+    .ai-client-name { font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+    .ai-client-path { font-size: 10.5px; color: var(--text-muted); font-family: var(--font-mono); }
+    .ai-client-actions { display: inline-flex; gap: 6px; flex-shrink: 0; }
+    .ai-cmd-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 6px 6px 10px;
+      border-radius: 9px;
+      background: rgba(24, 32, 52, 0.048);
+      border: 1px solid rgba(24, 32, 52, 0.06);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: #24304a;
+    }
+    .ai-foot-hint { font-size: 11px; color: var(--text-muted); line-height: 1.4; }
+    .ai-pending-list { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; }
+    @media (max-width: 560px) {
+      .ai-intro, .ai-mode-cards { grid-template-columns: 1fr; }
+    }
+
     .mac-row-label {
       font-size: 12.5px;
       font-weight: 600;
@@ -6462,6 +6632,11 @@
       </div>
 
       <div class="footer-actions">
+        <button type="button" class="footer-ai-btn" id="footerAiBtn" data-ai-state="off" title="AI 接入（MCP）：点击查看和设置" aria-label="AI 接入设置">
+          <span class="footer-ai-dot" aria-hidden="true"></span>
+          <span id="footerAiLabel">AI 接入 · 关闭</span>
+          <span class="footer-ai-count" id="footerAiCount" hidden>0</span>
+        </button>
         <button type="button" class="pill-btn primary xs" id="footerUpdateBadgeBtn" style="display:none; gap:5px; padding:4px 10px;" title="点击查看更新日志并一键自动升级">
           <svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="16 12 12 8 8 12"></polyline><line x1="12" y1="16" x2="12" y2="8"></line></svg>
           <span id="footerUpdateBadgeLabel">发现新版本</span>
@@ -7002,7 +7177,7 @@
 
   <!-- 弹窗：偏好设置与浏览器访问 -->
   <div class="modal-backdrop" id="settingsModal" role="dialog" aria-modal="true">
-    <div class="modal-card wide" style="max-width:520px;">
+    <div class="modal-card wide settings-card">
       <div class="modal-head">
         <span class="modal-title inline-icon-text">
           <svg class="ui-icon md" style="color:var(--blue);" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
@@ -7011,6 +7186,7 @@
         <button type="button" class="icon-btn" id="closeSettingsModal" aria-label="关闭"><svg class="ui-icon md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>
       </div>
 
+      <div class="settings-scroll glass-scroll">
       <div class="mac-group-title">
         <span>账号引擎模式</span>
       </div>
@@ -7025,7 +7201,7 @@
             <button type="button" class="mini-seg-btn" data-provider-mode="native">纯本地独立</button>
           </div>
         </div>
-        <div class="mac-settings-row" id="providerModeStatusHint" style="font-size:11.5px; color:var(--text-secondary); line-height:1.5; padding-top:8px; padding-bottom:8px;">
+        <div class="mac-settings-note" id="providerModeStatusHint">
           自动兼容：若本机装有外部账号工具则自动合并兼容，同时支持本地独立槽位；若后期外部工具受限，可随时切为「纯本地独立」完全靠本机 Keychain 登录、查额与切号。
         </div>
       </div>
@@ -7033,7 +7209,15 @@
       <div class="mac-group-title">
         <span>AI 接入（MCP）</span>
       </div>
-      <div class="mac-settings-group" id="aiAccessSection" style="margin-bottom:14px;"></div>
+      <div class="mac-settings-group" style="margin-bottom:14px;">
+        <div class="mac-settings-row">
+          <div style="min-width:0;">
+            <div class="mac-row-label" style="display:flex; align-items:center; gap:7px;">让 AI 工具查看终端 <span class="ai-state-pill" id="settingsAiStatePill">已关闭</span></div>
+            <div class="mac-row-sub">AGY、Claude Code、Codex 可通过 <code>shellkeep mcp</code> 查询同项目终端，避免把指令发错窗口</div>
+          </div>
+          <button type="button" class="pill-btn sm" id="openAiAccessFromSettingsBtn" style="flex-shrink:0;">管理</button>
+        </div>
+      </div>
 
       <div class="mac-group-title">
         <span>浏览器访问</span>
@@ -7083,10 +7267,30 @@
           <span>未加密 HTTP（仅建议本机回环或受信任内网使用）</span>
         </div>
       </div>
+      </div>
 
       <div class="modal-foot" style="justify-content:space-between;">
         <button type="button" class="pill-btn neutral sm" id="jumpPolicyFromSettingsBtn">前往智能切号策略</button>
         <button type="button" class="pill-btn primary sm" id="doneSettingsModalBtn">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：AI 接入（MCP） -->
+  <div class="modal-backdrop" id="aiAccessModal" role="dialog" aria-modal="true" aria-labelledby="aiAccessModalTitle">
+    <div class="modal-card wide settings-card ai-access-card">
+      <div class="modal-head">
+        <span class="modal-title inline-icon-text" id="aiAccessModalTitle">
+          <svg class="ui-icon md" style="color:var(--blue);" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="3"></rect><path d="M9 11v2"></path><path d="M15 11v2"></path><path d="M12 3v3"></path><path d="M2 12h2"></path><path d="M20 12h2"></path></svg>
+          <span>AI 接入（MCP）</span>
+          <span class="ai-state-pill" id="aiModalStatePill">已关闭</span>
+        </span>
+        <button type="button" class="icon-btn" id="closeAiAccessModal" aria-label="关闭"><svg class="ui-icon md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>
+      </div>
+      <div class="settings-scroll glass-scroll" id="aiAccessModalBody"></div>
+      <div class="modal-foot" style="justify-content:space-between;">
+        <span class="ai-foot-hint">设置只在这台电脑上生效，AI 无法切号、登录或读取其他终端屏幕</span>
+        <button type="button" class="pill-btn primary sm" id="doneAiAccessModalBtn">完成</button>
       </div>
     </div>
   </div>
@@ -10442,6 +10646,8 @@
 
     function renderAll() {
       renderAiConfirmBanner();
+      renderAiStateIndicators();
+      if (document.getElementById("aiAccessModal").classList.contains("open")) renderAiAccessSection();
       renderFooterEngine();
       renderActiveViewOnly();
       updateNavBadges();
@@ -11818,56 +12024,151 @@
     }
 
     const AI_MCP_CLIENTS = [
-      { key: "antigravity", name: "Antigravity" },
-      { key: "claude", name: "Claude Code" },
-      { key: "codex", name: "Codex" },
+      { key: "antigravity", name: "Antigravity", path: "~/.gemini/config/mcp_config.json" },
+      { key: "claude", name: "Claude Code", path: "claude mcp add --scope user" },
+      { key: "codex", name: "Codex", path: "~/.codex/config.toml" },
     ];
-    function renderAiAccessSection() {
-      const host = document.getElementById("aiAccessSection");
+    const AI_MODE_META = {
+      off: { label: "关闭", short: "关闭", desc: "AI 工具连不上 ShellKeep，什么都看不到" },
+      read_only: { label: "只读", short: "只读", desc: "AI 可查看本项目的终端、编号和闲置/忙碌，不能发消息" },
+      same_project_send: { label: "同项目可发送", short: "可发送", desc: "在只读基础上，可在对方空闲时给同项目终端转发一句话" },
+    };
+    function currentAiMode() {
+      const m = (state.aiAccess || {}).mode;
+      return AI_MODE_META[m] ? m : "off";
+    }
+
+    // 底栏、设置入口、弹窗标题三处共用同一状态显示
+    function renderAiStateIndicators() {
+      const mode = currentAiMode();
+      const meta = AI_MODE_META[mode];
+      const pending = Array.isArray(state.pendingAiConfirms) ? state.pendingAiConfirms.length : 0;
+      const btn = document.getElementById("footerAiBtn");
+      if (btn) {
+        btn.dataset.aiState = mode;
+        const lbl = document.getElementById("footerAiLabel");
+        if (lbl) lbl.textContent = mode === "off" ? "AI 接入 · 关闭" : `AI 接入 · ${meta.short}`;
+        const cnt = document.getElementById("footerAiCount");
+        if (cnt) {
+          cnt.hidden = pending === 0;
+          cnt.textContent = String(pending);
+        }
+        btn.title = mode === "off"
+          ? "AI 接入已关闭：点击查看说明并开启"
+          : `AI 接入已开启（${meta.label}）${pending ? `，有 ${pending} 条发送请求等你确认` : ""}：点击查看和设置`;
+      }
+      ["settingsAiStatePill", "aiModalStatePill"].forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.dataset.state = mode;
+        el.textContent = mode === "off" ? "已关闭" : `已开启 · ${meta.label}`;
+      });
+    }
+
+    function openAiAccessModal() {
+      renderAiAccessSection(true);
+      document.getElementById("aiAccessModal").classList.add("open");
+    }
+    function closeAiAccessModal() {
+      document.getElementById("aiAccessModal").classList.remove("open");
+    }
+
+    function renderAiAccessSection(force = false) {
+      renderAiStateIndicators();
+      const host = document.getElementById("aiAccessModalBody");
       if (!host) return;
       const ai = state.aiAccess || {};
-      const mode = ["off", "read_only", "same_project_send"].includes(ai.mode) ? ai.mode : "off";
-      const modes = [["off", "关闭"], ["read_only", "只读观测"], ["same_project_send", "同项目受保护发送"]];
+      const mode = currentAiMode();
+      const pending = Array.isArray(state.pendingAiConfirms) ? state.pendingAiConfirms : [];
+      const isRemote = document.body.classList.contains("remote-client");
+      const sig = JSON.stringify([mode, ai.require_first_send_confirm, ai.flash_on_send, ai.token_configured, ai.mcp_command, isRemote, state.showAllTermPrivacy, pending.map(c => [c.confirm_id, c.caller, c.target])]);
+      if (!force && host.dataset.sig === sig) return;
+      host.dataset.sig = sig;
+      const mcpCmd = ai.mcp_command || "shellkeep mcp";
       const keyHint = ai.token_configured === false
-        ? `<div class="mac-row-sub" style="color:var(--amber);">本机访问密钥尚未就绪，AI 工具暂时连不上，请重启 ShellKeep 后再试。</div>`
+        ? `<div class="amber-notice-row" style="margin-bottom:12px;">${icon("alertTriangle", "sm", "color:var(--amber);")}<span>本机访问密钥尚未就绪，AI 工具暂时连不上，请重启 ShellKeep 后再试。</span></div>`
         : "";
+      const pendingHtml = pending.length
+        ? `<div class="mac-group-title"><span>等你确认的发送请求（${pending.length}）</span></div>
+           <div class="ai-pending-list" style="padding:0 0 14px;">
+             ${pending.map(c => `
+               <div class="ai-confirm-item">
+                 <span>${icon("alertCircle", "sm")} <strong>${escapeHtml(formatAiPartyLabel(c.caller))}</strong> 想向 <strong>${escapeHtml(formatAiPartyLabel(c.target))}</strong> 发送消息</span>
+                 <span class="ai-confirm-actions">
+                   <button type="button" class="pill-btn primary xs local-only" data-ai-confirm="${escapeHtml(c.confirm_id)}" data-ai-decision="allow">允许本会话</button>
+                   <button type="button" class="pill-btn neutral xs local-only" data-ai-confirm="${escapeHtml(c.confirm_id)}" data-ai-decision="deny">拒绝</button>
+                 </span>
+               </div>`).join("")}
+           </div>`
+        : "";
+      const sendOff = mode !== "same_project_send";
       host.innerHTML = `
-        <div class="mac-settings-row col-layout">
-          <div>
-            <div class="mac-row-label">允许本机 AI 工具查看和协作</div>
-            <div class="mac-row-sub">开启后，本机的 AI 工具可以通过 <code>${escapeHtml(ai.mcp_command || "shellkeep mcp")}</code> 查看同一项目下的终端；选「同项目受保护发送」后，还能在对方空闲时转发一句话。不能跨项目，也不能发送命令。</div>
-            ${keyHint}
+        ${keyHint}
+        <div class="ai-intro">
+          <div class="ai-intro-box">
+            <b>开启后 AI 能做什么</b>
+            <ul>
+              <li>查看当前项目有哪些终端、各自是 AGY / Claude / Codex</li>
+              <li>看到编号（#K 号）、备注，以及闲置还是忙碌</li>
+              <li>「同项目可发送」时，给空闲的同项目终端转发一句话</li>
+            </ul>
           </div>
-          <div class="mini-seg local-only" id="aiAccessModeSeg" role="radiogroup" aria-label="AI 接入档位" style="align-self:flex-start;">
-            ${modes.map(([val, lbl]) => `<button type="button" class="mini-seg-btn local-only ${mode === val ? "active" : ""}" data-ai-mode="${val}">${lbl}</button>`).join("")}
+          <div class="ai-intro-box deny">
+            <b>无论哪一档都做不到</b>
+            <ul>
+              <li>跨项目发送，或发给自己</li>
+              <li>发 / 或 ! 开头的命令，打断忙碌、草稿、确认中的终端</li>
+              <li>切号、登录、暂停恢复、读取其他终端屏幕</li>
+            </ul>
           </div>
-          <div class="mac-row-sub remote-only-hint">AI 接入设置只能在这台电脑上修改。</div>
         </div>
-        <div class="mac-settings-row">
-          <div>
-            <div class="mac-row-label">同项目首次发送需确认</div>
-            <div class="mac-row-sub">AI 第一次向另一个终端发消息时，先弹出提示等你点「允许」</div>
+        ${pendingHtml}
+        <div class="mac-group-title"><span>接入档位</span></div>
+        <div class="mac-settings-group" style="margin-bottom:14px;">
+          <div class="ai-mode-cards" role="radiogroup" aria-label="AI 接入档位">
+            ${Object.entries(AI_MODE_META).map(([val, m]) => `
+              <button type="button" class="ai-mode-card ${mode === val ? "active" : ""}" data-ai-mode="${val}" role="radio" aria-checked="${mode === val}" ${isRemote ? "disabled" : ""}>
+                <span class="ai-mode-name"><span class="ai-mode-radio" aria-hidden="true"></span>${escapeHtml(m.label)}</span>
+                <span class="ai-mode-desc">${escapeHtml(m.desc)}</span>
+              </button>`).join("")}
           </div>
-          <label class="switch-wrap local-only"><input type="checkbox" class="switch-input local-only" data-ai-toggle="require_first_send_confirm" ${ai.require_first_send_confirm !== false ? "checked" : ""} /></label>
+          <div class="mac-settings-note remote-only-hint">AI 接入设置只能在这台电脑上修改。</div>
         </div>
-        <div class="mac-settings-row">
-          <div>
-            <div class="mac-row-label">发送时闪烁目标终端</div>
-            <div class="mac-row-sub">消息发出的瞬间，让对应的终端卡片闪一下，方便你看到</div>
+        <div class="mac-group-title"><span>发送保护</span>${sendOff ? `<span class="ai-foot-hint" style="font-weight:500;">（仅「同项目可发送」时生效）</span>` : ""}</div>
+        <div class="mac-settings-group" style="margin-bottom:14px;${sendOff ? " opacity:0.62;" : ""}">
+          <div class="mac-settings-row">
+            <div>
+              <div class="mac-row-label">首次发送需我确认</div>
+              <div class="mac-row-sub">AI 第一次给某个终端发消息时，先在控制台弹出提示，你点「允许」后本会话内不再询问</div>
+            </div>
+            <label class="switch-wrap local-only"><input type="checkbox" class="switch-input local-only" data-ai-toggle="require_first_send_confirm" ${ai.require_first_send_confirm !== false ? "checked" : ""} /></label>
           </div>
-          <label class="switch-wrap local-only"><input type="checkbox" class="switch-input local-only" data-ai-toggle="flash_on_send" ${ai.flash_on_send !== false ? "checked" : ""} /></label>
+          <div class="mac-settings-row">
+            <div>
+              <div class="mac-row-label">发送时闪烁目标终端</div>
+              <div class="mac-row-sub">消息发出时，对应的终端卡片闪一下，方便你看到是谁收到了</div>
+            </div>
+            <label class="switch-wrap local-only"><input type="checkbox" class="switch-input local-only" data-ai-toggle="flash_on_send" ${ai.flash_on_send !== false ? "checked" : ""} /></label>
+          </div>
         </div>
-        <div class="mac-settings-row col-layout">
-          <div>
-            <div class="mac-row-label">接入配置</div>
-            <div class="mac-row-sub">把 ShellKeep 加到 AI 工具的 MCP 列表里；写入时只合并，不会覆盖你已有的其他服务</div>
+        <div class="mac-group-title"><span>接入到 AI 工具</span></div>
+        <div class="mac-settings-group" style="margin-bottom:6px;">
+          <div class="mac-settings-row col-layout">
+            <div class="mac-row-sub" style="margin-top:0;">写入时只合并，不会覆盖你已有的其他 MCP 服务；写入后重启对应工具生效。也可以手动把下面的命令加进去：</div>
+            <div class="ai-cmd-box">
+              <span>${escapeHtml(mcpCmd)}</span>
+              <button type="button" class="term-icon-btn" data-copy-cmd="${escapeHtml(mcpCmd)}" title="复制命令" aria-label="复制命令">${icon("copy", "xs")}</button>
+            </div>
           </div>
           ${AI_MCP_CLIENTS.map(c => `
-            <div class="ai-mcp-client-row">
-              <span style="font-size:12.5px; font-weight:600;">${escapeHtml(c.name)}</span>
-              <span style="display:inline-flex; gap:6px;">
+            <div class="ai-client-row">
+              <div style="min-width:0;">
+                <div class="ai-client-name">${escapeHtml(c.name)}</div>
+                <div class="ai-client-path">${escapeHtml(c.path)}</div>
+              </div>
+              <span class="ai-client-actions">
                 <button type="button" class="pill-btn neutral xs local-only" data-ai-mcp-client="${c.key}" data-ai-mcp-action="preview">复制配置</button>
-                <button type="button" class="pill-btn xs local-only" data-ai-mcp-client="${c.key}" data-ai-mcp-action="write">写入配置</button>
+                <button type="button" class="pill-btn primary xs local-only" data-ai-mcp-client="${c.key}" data-ai-mcp-action="write">写入配置</button>
               </span>
             </div>`).join("")}
         </div>
@@ -11883,7 +12184,7 @@
         renderAiAccessSection();
         showToast((res && res.message) || okFallback);
       } catch (err) {
-        renderAiAccessSection();
+        renderAiAccessSection(true);
         showToast(`AI 接入设置保存失败：${err.message || "请稍后重试"}`);
       }
     }
@@ -11933,6 +12234,7 @@
         }
         await fetchStatus(false, true);
         renderAiConfirmBanner();
+        renderAiAccessSection(true);
         return;
       }
       const modeBtn = e.target.closest("[data-ai-mode]");
@@ -12251,6 +12553,16 @@
     document.getElementById("footerSettingsBtn").addEventListener("click", () => {
       renderSettingsModal();
       document.getElementById("settingsModal").classList.add("open");
+    });
+    document.getElementById("footerAiBtn").addEventListener("click", openAiAccessModal);
+    document.getElementById("openAiAccessFromSettingsBtn").addEventListener("click", () => {
+      document.getElementById("settingsModal").classList.remove("open");
+      openAiAccessModal();
+    });
+    document.getElementById("closeAiAccessModal").addEventListener("click", closeAiAccessModal);
+    document.getElementById("doneAiAccessModalBtn").addEventListener("click", closeAiAccessModal);
+    document.getElementById("aiAccessModal").addEventListener("click", e => {
+      if (e.target.id === "aiAccessModal") closeAiAccessModal();
     });
     document.getElementById("closeSettingsModal").addEventListener("click", () => document.getElementById("settingsModal").classList.remove("open"));
     document.getElementById("doneSettingsModalBtn").addEventListener("click", () => document.getElementById("settingsModal").classList.remove("open"));
