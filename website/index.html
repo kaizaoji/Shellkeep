@@ -33,7 +33,7 @@
       --nav-bg: rgba(4, 6, 13, 0.72);
       --ink: #f8fafc;
       --ink-2: #94a3b8;
-      --ink-3: #64748b;
+      --ink-3: #7e8fa6;
       --border: rgba(148, 163, 184, 0.12);
       --border-strong: rgba(148, 163, 184, 0.22);
       --inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.09);
@@ -82,7 +82,7 @@
       --nav-bg: rgba(243, 246, 252, 0.82);
       --ink: #0b1120;
       --ink-2: #475569;
-      --ink-3: #64748b;
+      --ink-3: #526075;
       --border: rgba(15, 23, 42, 0.09);
       --border-strong: rgba(15, 23, 42, 0.16);
       --inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.95);
@@ -132,9 +132,12 @@
       color: var(--ink);
       line-height: 1.6;
       font-size: 16px;
-      overflow-x: hidden;
+      overflow-x: clip;
       position: relative;
     }
+
+    .nowrap { white-space: nowrap; }
+    section[id] { scroll-margin-top: 76px; }
 
     /* Deep Space Micro-Grid & Aurora Backdrop */
     .cosmos-bg {
@@ -171,8 +174,7 @@
       width: 640px;
       height: 420px;
       top: -160px;
-      left: 50%;
-      transform: translateX(-55%);
+      left: calc(50% - 350px);
       background: radial-gradient(circle, rgba(56, 189, 248, 0.55) 0%, rgba(59, 130, 246, 0.2) 55%, transparent 75%);
     }
 
@@ -415,6 +417,10 @@
       color: var(--ink);
     }
 
+    html[lang="en"] .hero h1 {
+      max-width: 24ch;
+    }
+
     .hero-gradient-text {
       background: linear-gradient(120deg, #38bdf8 0%, #60a5fa 42%, #a78bfa 100%);
       -webkit-background-clip: text;
@@ -517,15 +523,44 @@
       gap: 12px;
       text-align: left;
       box-shadow: var(--shadow-card);
+      min-width: 0;
+      max-width: 100%;
     }
 
     .hero-gatekeeper-box code {
+      flex: 1 1 0%;
+      min-width: 0;
       font-family: var(--font-mono);
       font-size: 12px;
       color: #7dd3fc;
       overflow-x: auto;
       white-space: nowrap;
     }
+
+    .code-copy-inline {
+      flex-shrink: 0;
+      appearance: none;
+      background: rgba(255, 255, 255, 0.09);
+      color: #f8fafc;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      border-radius: 8px;
+      padding: 5px 11px;
+      font-family: var(--font-body);
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1.2;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease, transform 0.15s var(--ease-out);
+    }
+
+    .code-copy-inline:hover {
+      background: rgba(56, 189, 248, 0.24);
+      border-color: rgba(56, 189, 248, 0.5);
+      color: #ffffff;
+    }
+
+    .code-copy-inline:active { transform: translateY(1px); }
 
     /* Hardware Studio Showcase */
     .stage-section {
@@ -535,9 +570,9 @@
 
     .stage-tabs-wrap {
       display: flex;
-      justify-content: center;
       overflow-x: auto;
-      padding: 4px 0 18px;
+      -webkit-overflow-scrolling: touch;
+      padding: 4px 12px 18px;
       scrollbar-width: none;
     }
     .stage-tabs-wrap::-webkit-scrollbar { display: none; }
@@ -547,6 +582,8 @@
       align-items: center;
       gap: 6px;
       padding: 5px;
+      margin-inline: auto;
+      flex-shrink: 0;
       border-radius: 999px;
       background: var(--surface);
       border: 1px solid var(--border-strong);
@@ -618,9 +655,9 @@
       padding: 0 16px;
       background: var(--bezel-bar);
       border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-      display: flex;
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
       align-items: center;
-      justify-content: space-between;
       gap: 12px;
       color: #94a3b8;
       font-family: var(--font-mono);
@@ -631,6 +668,7 @@
       display: inline-flex;
       align-items: center;
       gap: 7px;
+      justify-self: start;
     }
 
     .tl { width: 11px; height: 11px; border-radius: 50%; display: block; }
@@ -648,12 +686,14 @@
       border: 1px solid rgba(255, 255, 255, 0.08);
       color: #cbd5e1;
       font-size: 11.5px;
+      justify-self: center;
     }
 
     .hardware-controls {
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      justify-self: end;
     }
 
     .hw-btn {
@@ -847,6 +887,7 @@
 
     .bento-card {
       position: relative;
+      min-width: 0;
       border-radius: var(--radius-xl);
       background: var(--surface);
       border: 1px solid var(--border);
@@ -1084,12 +1125,16 @@
     .sim-title-wrap {
       display: flex;
       align-items: center;
-      gap: 12px;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+      min-width: 0;
+      flex: 1 1 260px;
     }
 
     .sim-live-pill {
       display: inline-flex;
       align-items: center;
+      flex-shrink: 0;
       gap: 7px;
       font-family: var(--font-mono);
       font-size: 11.5px;
@@ -1110,6 +1155,7 @@
 
     .sim-step {
       position: relative;
+      min-width: 0;
       padding: 18px;
       border-radius: var(--radius-md);
       background: var(--surface-subtle);
@@ -1159,6 +1205,7 @@
     }
 
     .sim-term {
+      min-width: 0;
       border-radius: var(--radius-md);
       background: var(--code-bg);
       border: 1px solid rgba(148, 163, 184, 0.16);
@@ -1230,10 +1277,12 @@
       box-shadow: var(--shadow-card), var(--inner-highlight);
       backdrop-filter: blur(18px);
       overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
     }
 
     table {
       width: 100%;
+      min-width: 620px;
       border-collapse: collapse;
       font-size: 14px;
       text-align: left;
@@ -1319,12 +1368,13 @@
     /* Install Section */
     .install-grid {
       display: grid;
-      grid-template-columns: 1fr 1.15fr;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
       gap: 22px;
       align-items: stretch;
     }
 
     .install-panel {
+      min-width: 0;
       background: var(--surface);
       border: 1px solid var(--border-strong);
       border-radius: var(--radius-xl);
@@ -1333,8 +1383,16 @@
       padding: 30px;
       display: flex;
       flex-direction: column;
-      justify-content: space-between;
+      justify-content: flex-start;
       gap: 20px;
+    }
+
+    .install-panel-body {
+      margin-top: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-width: 0;
     }
 
     .install-panel h3 {
@@ -1353,41 +1411,81 @@
     }
 
     .code-block {
-      position: relative;
+      min-width: 0;
       background: var(--code-bg);
       color: var(--code-ink);
-      border: 1px solid rgba(56, 189, 248, 0.2);
+      border: 1px solid rgba(56, 189, 248, 0.22);
       border-radius: var(--radius-md);
-      padding: 18px 20px;
+      overflow: hidden;
+    }
+
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 14px;
+      background: rgba(255, 255, 255, 0.04);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .code-head-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: #94a3b8;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .code-head-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--brand);
+      box-shadow: 0 0 8px rgba(56, 189, 248, 0.6);
+      flex-shrink: 0;
+    }
+
+    .code-pre {
+      margin: 0;
+      padding: 16px 18px;
       font-family: var(--font-mono);
       font-size: 12.5px;
       line-height: 1.75;
       overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      color: var(--code-ink);
     }
 
-    .code-block .cmd-comment { color: #64748b; }
+    .code-block .cmd-comment { color: #7e8fa6; }
     .code-block .cmd-bin { color: #38bdf8; font-weight: 600; }
     .code-block .cmd-arg { color: #a78bfa; }
+    .code-block .cmd-cont { color: #64748b; }
 
     .copy-btn {
-      position: absolute;
-      top: 10px;
-      right: 10px;
+      flex-shrink: 0;
       background: rgba(255, 255, 255, 0.09);
       color: #f8fafc;
-      border: 1px solid rgba(255, 255, 255, 0.16);
+      border: 1px solid rgba(255, 255, 255, 0.18);
       border-radius: 8px;
-      padding: 5px 11px;
+      padding: 4px 11px;
       font-family: var(--font-body);
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
-      transition: background 0.18s ease, border-color 0.18s ease;
+      white-space: nowrap;
+      transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease;
     }
 
-    .copy-btn:hover { background: rgba(56, 189, 248, 0.22); border-color: rgba(56, 189, 248, 0.45); }
+    .copy-btn:hover { background: rgba(56, 189, 248, 0.24); border-color: rgba(56, 189, 248, 0.5); color: #ffffff; }
 
-    .gatekeeper-note {
+    .gatekeeper-note,
+    .source-note {
       font-size: 13px;
       color: var(--ink-2);
       background: var(--surface-subtle);
@@ -1398,6 +1496,43 @@
       display: flex;
       flex-direction: column;
       gap: 10px;
+      min-width: 0;
+    }
+
+    .source-note-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+
+    .source-note-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 7px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink);
+    }
+
+    .source-note-uninstall {
+      font-size: 12px;
+      color: var(--ink-3);
+    }
+
+    .source-note-uninstall code {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--ink);
     }
 
     .gk-cmd-row {
@@ -1406,12 +1541,16 @@
       justify-content: space-between;
       gap: 10px;
       background: var(--code-bg);
-      border: 1px solid rgba(255, 255, 255, 0.1);
+      border: 1px solid rgba(255, 255, 255, 0.12);
       border-radius: 9px;
       padding: 8px 12px;
+      min-width: 0;
+      max-width: 100%;
     }
 
     .gk-cmd-row code {
+      flex: 1 1 0%;
+      min-width: 0;
       font-family: var(--font-mono);
       font-size: 11.5px;
       color: #7dd3fc;
@@ -1617,14 +1756,76 @@
       width: 36px;
       height: 36px;
       border-radius: 50%;
-      border: 1px solid rgba(255, 255, 255, 0.2);
-      background: rgba(15, 23, 42, 0.92);
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      background: rgba(15, 23, 42, 0.94);
       color: #f8fafc;
       font-size: 18px;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       justify-content: center;
+      transition: background 0.18s ease, border-color 0.18s ease;
+    }
+
+    .lightbox-close:hover {
+      background: rgba(56, 189, 248, 0.28);
+      border-color: rgba(56, 189, 248, 0.6);
+    }
+
+    .lightbox-nav {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .lightbox-nav-btn {
+      appearance: none;
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(15, 23, 42, 0.92);
+      color: #f8fafc;
+      font-size: 20px;
+      line-height: 1;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.18s ease, border-color 0.18s ease;
+    }
+
+    .lightbox-nav-btn:hover {
+      background: rgba(56, 189, 248, 0.28);
+      border-color: rgba(56, 189, 248, 0.6);
+    }
+
+    /* Light Theme Refinements */
+    html[data-theme="light"] .stage-tab.active {
+      background: #ffffff;
+      color: var(--ink);
+      border-color: rgba(2, 132, 199, 0.35);
+      box-shadow: 0 4px 14px -4px rgba(15, 23, 42, 0.12), inset 0 1px 0 #ffffff;
+    }
+
+    html[data-theme="light"] .stage-halo-wrap {
+      background: linear-gradient(135deg, rgba(2, 132, 199, 0.36), rgba(99, 102, 241, 0.22) 48%, rgba(37, 99, 235, 0.16) 100%);
+    }
+
+    html[data-theme="light"] .stage-img {
+      box-shadow: 0 22px 54px -16px rgba(15, 23, 42, 0.24), 0 0 0 1px rgba(15, 23, 42, 0.1);
+    }
+
+    html[data-theme="light"] .stage-img.is-popover {
+      box-shadow: 0 28px 64px -14px rgba(15, 23, 42, 0.28), 0 0 0 1px rgba(15, 23, 42, 0.12);
+    }
+
+    html[data-theme="light"] .sim-term,
+    html[data-theme="light"] .code-block,
+    html[data-theme="light"] .signal-pill-row,
+    html[data-theme="light"] .gk-cmd-row,
+    html[data-theme="light"] .hero-gatekeeper-box {
+      border-color: rgba(15, 23, 42, 0.22);
     }
 
     /* Scroll Reveal */
@@ -1643,13 +1844,13 @@
     @media (max-width: 1024px) {
       .span-7, .span-5, .span-6 { grid-column: span 12; }
       .sim-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .sim-deck { grid-template-columns: 1fr; }
-      .install-grid { grid-template-columns: 1fr; }
+      .sim-deck { grid-template-columns: minmax(0, 1fr); }
+      .install-grid { grid-template-columns: minmax(0, 1fr); }
       .nav-links { display: none; }
     }
 
     @media (max-width: 640px) {
-      html, body { max-width: 100vw; overflow-x: hidden; }
+      body { overflow-x: clip; }
       .container { padding: 0 14px; max-width: 100%; }
       .nav { height: 58px; gap: 8px; }
       .brand-ver { display: none; }
@@ -1664,11 +1865,10 @@
       .hero-ctas .btn { width: 100%; justify-content: center; }
       .hero-telemetry { padding: 10px 12px; gap: 6px 10px; font-size: 11px; flex-wrap: wrap; justify-content: center; max-width: 100%; }
       .tele-sep { display: none; }
-      .stage-tabs { max-width: 100%; overflow-x: auto; justify-content: flex-start; }
       .stage-canvas { aspect-ratio: auto; min-height: 220px; padding: 10px; }
+      .hardware-topbar { grid-template-columns: 1fr auto; }
       .hardware-url { display: none; }
       .section { padding: 56px 0; }
-      .bento-grid > * { min-width: 0; }
       .bento-card { padding: 20px 16px; }
       .mcp-tiers { grid-template-columns: 1fr; }
       .sim-steps { grid-template-columns: 1fr; padding: 16px; }
@@ -1763,7 +1963,7 @@
           <summary data-i18n="gk_summary">首次打开提示「无法验证开发者」？展开复制一行解锁命令 ▾</summary>
           <div class="hero-gatekeeper-box">
             <code>xattr -dr com.apple.quarantine /Applications/ShellKeep.app</code>
-            <button type="button" class="btn btn-ghost" id="copyGkHeroBtn" style="padding:4px 10px; font-size:12px; color:#e2e8f0; border-color:rgba(255,255,255,0.18);" data-i18n="copy_btn">复制</button>
+            <button type="button" class="code-copy-inline" id="copyGkHeroBtn" data-i18n="copy_btn">复制</button>
           </div>
         </details>
       </div>
@@ -1774,11 +1974,11 @@
       <div class="container">
         <div class="stage-tabs-wrap">
           <div class="stage-tabs" role="tablist" aria-label="ShellKeep Interface Views">
-            <button type="button" class="stage-tab active" role="tab" aria-selected="true" data-shot="dashboard"><span class="tab-dot"></span><span data-i18n="tab_dash">总览工作台</span></button>
-            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="aimcp"><span class="tab-dot"></span><span data-i18n="tab_aimcp">AI 接入 · MCP</span></button>
-            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="accounts"><span class="tab-dot"></span><span data-i18n="tab_accounts">账号混合池</span></button>
-            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="popover"><span class="tab-dot"></span><span data-i18n="tab_popover">顶部菜单栏弹窗</span></button>
-            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="logs"><span class="tab-dot"></span><span data-i18n="tab_logs">持久化审计日志</span></button>
+            <button type="button" class="stage-tab active" role="tab" aria-selected="true" aria-controls="stageCanvas" tabindex="0" data-shot="dashboard"><span class="tab-dot"></span><span data-i18n="tab_dash">总览工作台</span></button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="stageCanvas" tabindex="-1" data-shot="aimcp"><span class="tab-dot"></span><span data-i18n="tab_aimcp">AI 接入 · MCP</span></button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="stageCanvas" tabindex="-1" data-shot="accounts"><span class="tab-dot"></span><span data-i18n="tab_accounts">账号混合池</span></button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="stageCanvas" tabindex="-1" data-shot="popover"><span class="tab-dot"></span><span data-i18n="tab_popover">顶部菜单栏弹窗</span></button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="stageCanvas" tabindex="-1" data-shot="logs"><span class="tab-dot"></span><span data-i18n="tab_logs">持久化审计日志</span></button>
           </div>
         </div>
 
@@ -1800,7 +2000,7 @@
 
             <div class="stage-canvas" id="stageCanvas">
               <div class="mac-menubar" aria-hidden="true">
-                <span> &nbsp;ShellKeep &nbsp;File &nbsp;Edit &nbsp;Window</span>
+                <span style="display:inline-flex; align-items:center; gap:9px;"><svg width="11" height="13" viewBox="0 0 14 17" fill="currentColor" aria-hidden="true"><path d="M11.6 9.03c-.02-1.82 1.49-2.7 1.56-2.74-.85-1.25-2.18-1.41-2.65-1.43-1.12-.11-2.2.66-2.77.66-.57 0-1.45-.65-2.39-.63-1.23.02-2.37.72-3 1.82-1.28 2.22-.33 5.51.92 7.31.61.88 1.34 1.87 2.3 1.84.92-.04 1.27-.6 2.38-.6 1.11 0 1.43.6 2.4.58.99-.02 1.62-.9 2.22-1.78.7-1.02.99-2.01 1.01-2.06-.02-.01-1.95-.75-1.98-2.97zM9.77 3.7C10.28 3.08 10.62 2.22 10.52 1.35c-.74.03-1.64.49-2.17 1.11-.47.55-.89 1.42-.78 2.26.83.06 1.68-.42 2.2-1.02z"/></svg><span>ShellKeep</span><span>File</span><span>Edit</span><span>Window</span></span>
                 <span class="mac-menubar-right">
                   <span class="mac-menubar-badge">● ShellKeep · #K1-K4</span>
                   <span>21:50</span>
@@ -1823,7 +2023,7 @@
       <div class="container">
         <div class="section-head reveal">
           <div class="section-kicker">ARCHITECTURE · CORE CAPABILITIES</div>
-          <h2 data-i18n="bento_title">为高并发多终端 AI 开发而生的六大硬核能力</h2>
+          <h2 data-i18n="bento_title">为高并发多终端 <span class="nowrap">AI 开发</span>而生的六大硬核能力</h2>
           <p data-i18n="bento_sub">从 POSIX 信号原位恢复到内置零依赖 MCP 协议，再到 kqueue 零闲置功耗，每一行代码都只用 Python 3.11+ 标准库与原生 macOS 系统框架构建。</p>
         </div>
 
@@ -1836,13 +2036,13 @@
               <p data-i18n="b1_d">绝不拦截模型流量、绝不篡改官方二进制。切号前先通过 SIGUSR1 优雅暂停全部受管终端并快照会话 ID，完成凭据切换后通过 SIGUSR2 原位恢复；仅对切号瞬间仍在「生成中」的 Antigravity 终端注入一次性 <code>-i</code> 续跑指令唤醒子智能体，闲置标签静默恢复零额度浪费。</p>
             </div>
             <div class="signal-pill-row" aria-label="Native signal sequence">
-              <span class="sig-node">SIGUSR1 暂停</span>
-              <span class="sig-arrow">→</span>
-              <span class="sig-node">lsof 锁快照</span>
-              <span class="sig-arrow">→</span>
-              <span class="sig-node">本地凭据切换</span>
-              <span class="sig-arrow">→</span>
-              <span class="sig-node ok">SIGUSR2 + -i 唤醒</span>
+              <span class="sig-node" data-i18n="sig_1">SIGUSR1 暂停</span>
+              <span class="sig-arrow" aria-hidden="true">→</span>
+              <span class="sig-node" data-i18n="sig_2">lsof 锁快照</span>
+              <span class="sig-arrow" aria-hidden="true">→</span>
+              <span class="sig-node" data-i18n="sig_3">本地凭据切换</span>
+              <span class="sig-arrow" aria-hidden="true">→</span>
+              <span class="sig-node ok" data-i18n="sig_4">SIGUSR2 + -i 唤醒</span>
             </div>
           </article>
 
@@ -1926,35 +2126,35 @@
         <div class="section-head reveal">
           <div class="section-kicker">ATOMIC PIPELINE · REAL-TIME SIMULATION</div>
           <h2 data-i18n="wf_title">四步原子信号闭环：亲眼看见切号全过程</h2>
-          <p data-i18n="wf_desc">在 ~/.zshrc 写入一行 shell-init 后，照常输入 agy、codex 或 claude 即自动受管。点击任意阶段或「触发模拟切号」，实时观察多终端如何优雅暂停、切换并原位唤醒。</p>
+          <p data-i18n="wf_desc">在 ~/.zshrc 写入一行 shell-init 后，照常输入 agy、codex 或 claude 即自动受管。点击任意阶段或「模拟一次原子切号」，实时观察多终端如何优雅暂停、切换并原位唤醒。</p>
         </div>
 
-        <div class="sim-shell reveal">
+        <div class="sim-shell reveal" id="simShell">
           <div class="sim-header">
             <div class="sim-title-wrap">
               <span class="sim-live-pill"><span class="beacon" style="width:6px;height:6px;"></span><span id="simPhaseLabel">STEP 01 · GUARD</span></span>
-              <span style="font-size:13.5px; color:var(--ink-2);" id="simStatusDesc">正在隔离检查野生进程（1.2s 复检防误拦）…</span>
+              <span style="font-size:13.5px; color:var(--ink-2);" id="simStatusDesc">按 CLI 分池隔离预检野生进程（1.2s 复检防误拦）→ 确认 0 未纳管窗口，放行切号。</span>
             </div>
             <button type="button" class="btn btn-secondary" id="simReplayBtn" style="padding:7px 14px; font-size:12.5px;" data-i18n="sim_replay">▶ 模拟一次原子切号</button>
           </div>
 
           <div class="sim-steps" id="simSteps">
-            <div class="sim-step is-active" data-step="0">
+            <div class="sim-step is-active" data-step="0" role="button" tabindex="0" aria-pressed="true">
               <div class="sim-step-code"><span>STEP 01</span><span>GUARD</span></div>
               <h4 data-i18n="s1_t">预检未纳管进程</h4>
               <p data-i18n="s1_d">按 CLI 分池隔离检查野生进程，1.2s 复检防误拦；发现野生窗口立即拦截并支持一键定位纳管。</p>
             </div>
-            <div class="sim-step" data-step="1">
+            <div class="sim-step" data-step="1" role="button" tabindex="0" aria-pressed="false">
               <div class="sim-step-code"><span>STEP 02</span><span>SIGUSR1</span></div>
               <h4 data-i18n="s2_t">优雅暂停并快照</h4>
               <p data-i18n="s2_d">通过 lsof 捕获每个终端真实会话 ID（presence/*.lock）、完整启动参数与生成中状态并落盘。</p>
             </div>
-            <div class="sim-step" data-step="2">
+            <div class="sim-step" data-step="2" role="button" tabindex="0" aria-pressed="false">
               <div class="sim-step-code"><span>STEP 03</span><span>SWITCH</span></div>
               <h4 data-i18n="s3_t">混合池路由切号</h4>
               <p data-i18n="s3_d">自动路由 Magpie 或本机 Keychain 槽位；瞬态锁自动重试，坏号自动隔离并改选健康备选号。</p>
             </div>
-            <div class="sim-step" data-step="3">
+            <div class="sim-step" data-step="3" role="button" tabindex="0" aria-pressed="false">
               <div class="sim-step-code"><span>STEP 04</span><span>SIGUSR2</span></div>
               <h4 data-i18n="s4_t">原位恢复与 -i 唤醒</h4>
               <p data-i18n="s4_d">原目录原标签页无缝恢复；仅对中断的 AGY 终端注入一次性 -i 续跑指令唤醒子智能体。</p>
@@ -2118,7 +2318,7 @@
       <div class="container">
         <div class="section-head reveal">
           <div class="section-kicker">DEPLOY IN 30 SECONDS</div>
-          <h2 data-i18n="inst_title">两种部署方式，桌面客户端或纯 Web 控制台随心选</h2>
+          <h2 data-i18n="inst_title">两种部署方式，<span class="nowrap">桌面客户端</span>或<span class="nowrap">纯 Web 控制台</span>随心选</h2>
           <p data-i18n="inst_desc">桌面客户端与浏览器控制台共享同一套本地服务（127.0.0.1:19527）。要求 macOS 13+ 与本机 Python 3.11+，无需安装任何第三方依赖。</p>
         </div>
 
@@ -2129,7 +2329,7 @@
               <h3 data-i18n="inst_a_t">方式一：安装 macOS DMG 客户端</h3>
               <p data-i18n="inst_a_d">Apple Silicon &amp; Intel 通用包，内置 ShellKeep Python 运行时。首次启动自动安装 CLI 命令并拉起本地服务，同时提供顶部菜单栏弹窗、桌面控制台与应用内一键原地自动更新。</p>
             </div>
-            <div style="display:flex; flex-direction:column; gap:14px;">
+            <div class="install-panel-body">
               <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                 <a class="btn btn-primary" href="https://github.com/kaizaoji/Shellkeep/releases/download/v0.2.34/ShellKeep-v0.2.34-macOS.dmg" rel="noopener" data-i18n="cta_dmg">下载 macOS DMG (v0.2.34)</a>
                 <a class="btn btn-ghost" href="https://github.com/kaizaoji/Shellkeep/releases" target="_blank" rel="noopener" data-i18n="view_changelog">查看 Releases 更新日志 →</a>
@@ -2138,7 +2338,7 @@
                 <span data-i18n="gatekeeper_txt"><strong>首次打开解锁：</strong>开源构建未做 Apple 公证，右键打开或执行下方一行命令解除隔离属性：</span>
                 <div class="gk-cmd-row">
                   <code>xattr -dr com.apple.quarantine /Applications/ShellKeep.app</code>
-                  <button type="button" class="btn btn-ghost" id="copyGkInstallBtn" style="padding:4px 10px; font-size:11.5px; color:#e2e8f0; border-color:rgba(255,255,255,0.18);" data-i18n="copy_btn">复制</button>
+                  <button type="button" class="code-copy-inline" id="copyGkInstallBtn" data-i18n="copy_btn">复制</button>
                 </div>
               </div>
             </div>
@@ -2150,10 +2350,27 @@
               <h3 data-i18n="inst_b_t">方式二：源码一行命令启动纯 Web 控制台</h3>
               <p data-i18n="inst_b_d">无需下载 DMG，克隆仓库、安装软链接、开启零感终端自动纳管并直接打开本地 Web 控制台，一行命令搞定。</p>
             </div>
-            <div class="code-block">
-              <button type="button" class="copy-btn" id="copyInstallBtn" data-i18n="copy_btn">复制</button>
-<pre style="margin:0;"><span class="cmd-comment"># Clone, install CLI, enable transparent wrap &amp; launch Web UI</span>
-<span class="cmd-bin">git</span> clone https://github.com/kaizaoji/Shellkeep.git &amp;&amp; <span class="cmd-bin">cd</span> Shellkeep &amp;&amp; <span class="cmd-bin">./install.sh</span> &amp;&amp; <span class="cmd-bin">eval</span> <span class="cmd-arg">"$(shellkeep shell-init)"</span> &amp;&amp; <span class="cmd-bin">shellkeep</span> ui</pre>
+            <div class="install-panel-body">
+              <div class="code-block">
+                <div class="code-head">
+                  <span class="code-head-label"><span class="code-head-dot" aria-hidden="true"></span><span>zsh · one-line install</span></span>
+                  <button type="button" class="copy-btn" id="copyInstallBtn" data-i18n="copy_btn">复制</button>
+                </div>
+<pre class="code-pre"><span class="cmd-comment"># Clone, install CLI, enable transparent wrap &amp; launch Web UI</span>
+<span class="cmd-bin">git</span> clone https://github.com/kaizaoji/Shellkeep.git <span class="cmd-cont">\</span>
+  &amp;&amp; <span class="cmd-bin">cd</span> Shellkeep &amp;&amp; <span class="cmd-bin">./install.sh</span> <span class="cmd-cont">\</span>
+  &amp;&amp; <span class="cmd-bin">eval</span> <span class="cmd-arg">"$(shellkeep shell-init)"</span> <span class="cmd-cont">\</span>
+  &amp;&amp; <span class="cmd-bin">shellkeep</span> ui</pre>
+              </div>
+              <div class="source-note">
+                <span data-i18n="source_note_title"><strong>自动完成三步配置：</strong>点击右上角复制将自动复制完整单行命令。</span>
+                <div class="source-note-list">
+                  <span class="source-note-pill" data-i18n="source_pill_1">~/.local/bin/shellkeep 软链</span>
+                  <span class="source-note-pill" data-i18n="source_pill_2">shell-init 零感包装</span>
+                  <span class="source-note-pill" data-i18n="source_pill_3">127.0.0.1:19527 本地控制台</span>
+                </div>
+                <span class="source-note-uninstall" data-i18n="source_uninstall">随时可无痕卸载：<code>python3 agy_keep.py uninstall</code>（不触碰官方 CLI 配置与对话）。</span>
+              </div>
             </div>
           </div>
         </div>
@@ -2233,7 +2450,7 @@
     <div class="container footer-inner">
       <div style="display:flex; align-items:center; gap:10px;">
         <span class="brand-mark" style="width:26px; height:26px; border-radius:8px; padding:4px;"><img src="assets/logo.svg" alt="" /></span>
-        <span><strong>ShellKeep</strong> v0.2.34 · MIT License · Zero-dependency macOS Utility</span>
+        <span><strong>ShellKeep</strong> v0.2.34 · MIT License · <span data-i18n="footer_desc">零依赖 macOS 工具</span></span>
       </div>
       <div class="footer-links">
         <a href="https://x.com/kaizaoji" target="_blank" rel="noopener" aria-label="X @kaizaoji">
@@ -2257,8 +2474,12 @@
   <!-- Lightbox Modal -->
   <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot Preview">
     <div class="lightbox-inner">
-      <button type="button" class="lightbox-close" id="lightboxClose" aria-label="Close">×</button>
+      <button type="button" class="lightbox-close" id="lightboxClose" aria-label="关闭">×</button>
       <img id="lightboxImg" src="" alt="ShellKeep Fullscreen Preview" />
+      <div class="lightbox-nav">
+        <button type="button" class="lightbox-nav-btn" id="lightboxPrev" aria-label="上一张截图">‹</button>
+        <button type="button" class="lightbox-nav-btn" id="lightboxNext" aria-label="下一张截图">›</button>
+      </div>
     </div>
   </div>
 
@@ -2273,7 +2494,10 @@
         popover: false,
         url: "http://127.0.0.1:19527 · Dashboard",
         aura: "rgba(56, 189, 248, 0.28)",
-        tags: ["#K Dual IDs", "5h/7d Decimal Quota", "One-Click Locate"],
+        alt_zh: "ShellKeep 总览工作台截图",
+        alt_en: "ShellKeep Desktop Dashboard screenshot",
+        tags_zh: ["#K 双编号", "5h/7d 小数精度额度", "一键定位窗口"],
+        tags_en: ["#K Dual IDs", "5h/7d Decimal Quota", "One-Click Locate"],
         zh: "<strong>总览工作台：</strong>实时小数精度 5h/7d 额度、按项目分组的受管终端、#K 双编号、精准闲置/忙碌状态、一键定位与复制终端位置，以及右下角 AI 接入入口。",
         en: "<strong>Desktop Dashboard:</strong> Real-time decimal 5h/7d quotas, project-grouped terminals, #K dual IDs, live idle/busy badges, one-click Locate &amp; Copy Location, and bottom-right AI Access entry."
       },
@@ -2282,7 +2506,10 @@
         popover: false,
         url: "shellkeep mcp · AI Access & Guardrails",
         aura: "rgba(167, 139, 250, 0.30)",
-        tags: ["Off / Read / Same-Proj", "One-Click Merge", "Anti-Misroute"],
+        alt_zh: "ShellKeep AI 接入 MCP 配置截图",
+        alt_en: "ShellKeep AI Access MCP screenshot",
+        tags_zh: ["关闭 / 只读 / 同项目", "一键写入配置", "防 AI 发错终端"],
+        tags_en: ["Off / Read / Same-Proj", "One-Click Merge", "Anti-Misroute"],
         zh: "<strong>AI 接入（MCP）：</strong>内置零依赖 <code>shellkeep mcp</code>，关闭 / 只读 / 同项目可发送三档边界清晰，一键写入 Antigravity、Claude Code、Codex 配置并复制防误发规则。",
         en: "<strong>AI Access (MCP):</strong> Built-in zero-dependency <code>shellkeep mcp</code> with Off / Read-Only / Same-Project Send tiers, explicit capability boundaries, and one-click config write for Antigravity, Claude Code &amp; Codex."
       },
@@ -2291,7 +2518,10 @@
         popover: false,
         url: "http://127.0.0.1:19527/accounts · Hybrid Pool",
         aura: "rgba(52, 211, 153, 0.26)",
-        tags: ["Keychain + Magpie", "Per-Account Refresh", "0% Hibernation"],
+        alt_zh: "ShellKeep 账号混合池截图",
+        alt_en: "ShellKeep Hybrid Account Pool screenshot",
+        tags_zh: ["Keychain + Magpie", "按账号独立刷新", "0% 耗尽休眠"],
+        tags_en: ["Keychain + Magpie", "Per-Account Refresh", "0% Hibernation"],
         zh: "<strong>账号管理混合池：</strong>本地 Keychain 独立槽位与 Magpie 深度融合，支持按账号自动刷新开关、0% 耗尽休眠待重置、坏号自动隔离与低额度无缝切号。",
         en: "<strong>Hybrid Account Pool:</strong> Local Keychain slots fused with Magpie — per-account Auto Refresh switches, 0% exhausted reset hibernation, automatic bad-account quarantine, and seamless failover."
       },
@@ -2300,7 +2530,10 @@
         popover: true,
         url: "macOS Menubar · ShellKeep Popover",
         aura: "rgba(99, 102, 241, 0.30)",
-        tags: ["Menubar Native", "#K Dual IDs", "Instant Locate"],
+        alt_zh: "ShellKeep 顶部菜单栏弹窗截图",
+        alt_en: "ShellKeep macOS Menubar Popover screenshot",
+        tags_zh: ["原生菜单栏常驻", "#K 双编号", "瞬移定位窗口"],
+        tags_en: ["Menubar Native", "#K Dual IDs", "Instant Locate"],
         zh: "<strong>顶部菜单栏下拉弹窗：</strong>常驻 macOS 顶栏，一瞥掌控 #K 双编号、实时状态徽标、一键定位终端窗口与复制位置，无需切窗即可触发切号。",
         en: "<strong>macOS Menubar Popover:</strong> Always one click away — #K dual IDs, live status badges, one-click window Locate &amp; Copy Location, and instant switching without leaving your flow."
       },
@@ -2309,7 +2542,10 @@
         popover: false,
         url: "http://127.0.0.1:19527/logs · Audit & Recovery",
         aura: "rgba(251, 191, 36, 0.24)",
-        tags: ["SHA-256 Audit", "Session UUID", "One-Click Resume"],
+        alt_zh: "ShellKeep 持久化审计日志截图",
+        alt_en: "ShellKeep Persistent Run Logs screenshot",
+        tags_zh: ["SHA-256 审计", "会话 UUID 落盘", "秒级一键恢复"],
+        tags_en: ["SHA-256 Audit", "Session UUID", "One-Click Resume"],
         zh: "<strong>持久化运行日志：</strong>完整落盘切号步骤、AI 转发 SHA-256 审计摘要与关联会话 ID，即便异常重启也能秒级一键恢复对话上下文。",
         en: "<strong>Persistent Run Logs:</strong> Locally persisted switch timeline, SHA-256 AI forwarding audit digests, and linked session UUIDs for instant one-click conversation recovery."
       }
@@ -2380,6 +2616,13 @@
 
     const I18N = {
       zh: {
+        page_title: "ShellKeep — 换壳不换身 · 多平台 AI CLI 跨终端会话托管与原生切号",
+        theme_tip: "切换深浅色主题",
+        lang_tip: "切换为英文界面",
+        prev_shot_label: "上一张截图",
+        next_shot_label: "下一张截图",
+        close_label: "关闭大图预览",
+        lightbox_label: "截图大图预览",
         nav_showcase: "产品实景", nav_bento: "核心能力", nav_signal: "信号闭环", nav_matrix: "安全与平台", nav_install: "安装部署", nav_faq: "FAQ", nav_download: "下载 macOS",
         hero_pill: "v0.2.34 · 原生零代理切号 · 内置零依赖 MCP AI 接入",
         hero_title_1: "换壳不换身，", hero_title_2: "切号不断对话。",
@@ -2389,10 +2632,11 @@
         gk_summary: "首次打开提示「无法验证开发者」？展开复制一行解锁命令 ▾",
         copy_btn: "复制", zoom_btn: "放大查看",
         tab_dash: "总览工作台", tab_aimcp: "AI 接入 · MCP", tab_accounts: "账号混合池", tab_popover: "顶部菜单栏弹窗", tab_logs: "持久化审计日志",
-        bento_title: "为高并发多终端 AI 开发而生的六大硬核能力",
+        bento_title: '为高并发多终端 <span class="nowrap">AI 开发</span>而生的六大硬核能力',
         bento_sub: "从 POSIX 信号原位恢复到内置零依赖 MCP 协议，再到 kqueue 零闲置功耗，每一行代码都只用 Python 3.11+ 标准库与原生 macOS 系统框架构建。",
         b1_t: "原生零代理切号，中断子智能体自动唤醒",
         b1_d: "绝不拦截模型流量、绝不篡改官方二进制。切号前先通过 SIGUSR1 优雅暂停全部受管终端并快照会话 ID，完成凭据切换后通过 SIGUSR2 原位恢复；仅对切号瞬间仍在「生成中」的 Antigravity 终端注入一次性 <code>-i</code> 续跑指令唤醒子智能体，闲置标签静默恢复零额度浪费。",
+        sig_1: "SIGUSR1 暂停", sig_2: "lsof 锁快照", sig_3: "本地凭据切换", sig_4: "SIGUSR2 + -i 唤醒",
         b2_t: "0.00% 闲置 CPU，极简纯标准库",
         b2_d: "抛弃轮询空转，直接利用 macOS 原生 kqueue 事件监听进程与文件状态。整个安装包仅 ~845 KB，Python 3.11+ 零第三方依赖，常驻菜单栏几乎零存在感。",
         b2_unit: "闲置 CPU 占用", b2_s1: "Universal DMG 体积", b2_s2: "纯 Python 标准库",
@@ -2425,7 +2669,7 @@
         plat_desc: "Antigravity、Codex、Claude Code 支持完整终端会话托管与原位恢复；同时支持 GitHub Copilot 实时额度监控及 Kimi / DeepSeek 本机 Keychain API Key 统一槽位。",
         p_col1: "平台", p_col2: "原生命令", p_col3: "会话托管与原位恢复", p_col4: "实时额度监控", p_col5: "账号池模式", p_col6: "低额度自动切号",
         p_auto_full: "5h/7d 瓶颈触发", p_auto_yes: "支持", p_quota_only: "仅额度面板", p_key_only: "仅 Keychain 槽位",
-        inst_title: "两种部署方式，桌面客户端或纯 Web 控制台随心选",
+        inst_title: '两种部署方式，<span class="nowrap">桌面客户端</span>或<span class="nowrap">纯 Web 控制台</span>随心选',
         inst_desc: "桌面客户端与浏览器控制台共享同一套本地服务（127.0.0.1:19527）。要求 macOS 13+ 与本机 Python 3.11+，无需安装任何第三方依赖。",
         inst_a_t: "方式一：安装 macOS DMG 客户端",
         inst_a_d: "Apple Silicon & Intel 通用包，内置 ShellKeep Python 运行时。首次启动自动安装 CLI 命令并拉起本地服务，同时提供顶部菜单栏弹窗、桌面控制台与应用内一键原地自动更新。",
@@ -2433,6 +2677,11 @@
         gatekeeper_txt: "<strong>首次打开解锁：</strong>开源构建未做 Apple 公证，右键打开或执行下方一行命令解除隔离属性：",
         inst_b_t: "方式二：源码一行命令启动纯 Web 控制台",
         inst_b_d: "无需下载 DMG，克隆仓库、安装软链接、开启零感终端自动纳管并直接打开本地 Web 控制台，一行命令搞定。",
+        source_note_title: "<strong>自动完成三步配置：</strong>点击右上角复制将自动复制完整单行命令。",
+        source_pill_1: "~/.local/bin/shellkeep 软链",
+        source_pill_2: "shell-init 零感包装",
+        source_pill_3: "127.0.0.1:19527 本地控制台",
+        source_uninstall: "随时可无痕卸载：<code>python3 agy_keep.py uninstall</code>（不触碰官方 CLI 配置与对话）。",
         faq_title: "工程师最关心的五个问题",
         q1: "Magpie 是什么？必须安装才能用 ShellKeep 吗？",
         a1: "不是必须。不安装 Magpie 时，ShellKeep 可纯本地独立运行，支持 Antigravity / Codex / Claude Code / GitHub Copilot 四大配额平台的多账号 Keychain 独立槽位、后台无损查额与直接切号，以及 Kimi / DeepSeek API Key；安装 Magpie 后会自动融合为统一混合池。",
@@ -2446,9 +2695,17 @@
         a4: "不会。运行 <code>python3 agy_keep.py uninstall</code> 只会移除 <code>~/.local/bin</code> 下的命令软链接，绝不会触碰你的官方 CLI 配置、账号或历史对话。",
         close_title: "让每一次切号，都像从未中断过。",
         close_sub: "v0.2.34 · ~845 KB · MIT 开源 · 零第三方依赖 · 支持应用内一键原地更新。",
+        footer_desc: "零依赖 macOS 工具",
         toast_copied: "已复制到剪贴板", toast_failed: "复制失败，请手动复制"
       },
       en: {
+        page_title: "ShellKeep — Switch accounts, never break your terminal flow",
+        theme_tip: "Toggle light / dark theme",
+        lang_tip: "Switch to Chinese",
+        prev_shot_label: "Previous screenshot",
+        next_shot_label: "Next screenshot",
+        close_label: "Close fullscreen preview",
+        lightbox_label: "Screenshot fullscreen preview",
         nav_showcase: "Showcase", nav_bento: "Capabilities", nav_signal: "Signal Loop", nav_matrix: "Safety & Platforms", nav_install: "Install", nav_faq: "FAQ", nav_download: "Download macOS",
         hero_pill: "v0.2.34 · Native Zero-Proxy Switching · Built-in MCP Hub",
         hero_title_1: "Switch accounts, ", hero_title_2: "never break your flow.",
@@ -2462,6 +2719,7 @@
         bento_sub: "From POSIX signal orchestration to zero-dependency MCP guardrails and kqueue idle efficiency — built strictly on Python 3.11+ stdlib and native macOS frameworks.",
         b1_t: "Native Zero-Proxy Switching & Subagent Revival",
         b1_d: "Never proxies model traffic or patches official binaries. Gracefully pauses managed sessions via SIGUSR1, snapshots real conversation IDs, swaps local credentials, and resumes in place via SIGUSR2 — injecting one-shot <code>-i</code> only into interrupted AGY terminals so idle tabs waste zero quota.",
+        sig_1: "SIGUSR1 Pause", sig_2: "lsof Lock Snapshot", sig_3: "Local Credential Swap", sig_4: "SIGUSR2 + -i Wake",
         b2_t: "0.00% Idle CPU via macOS kqueue",
         b2_d: "Zero busy-polling loops. Driven natively by macOS kqueue kernel events. The universal macOS bundle weighs just ~845 KB with zero third-party Python packages.",
         b2_unit: "Idle CPU usage", b2_s1: "Universal DMG size", b2_s2: "Python 3.11+ stdlib",
@@ -2502,6 +2760,11 @@
         gatekeeper_txt: "<strong>First-launch unlock:</strong> Open-source builds are unsigned. Right-click to open, or run this one-line command:",
         inst_b_t: "Option 2: One-Line Source Install & Web Console",
         inst_b_d: "No DMG required — clone, link CLI commands, enable transparent terminal wrapping, and launch the local Web console in one command.",
+        source_note_title: "<strong>Automatically sets up 3 things:</strong> Clicking Copy copies the complete single-line command.",
+        source_pill_1: "~/.local/bin/shellkeep symlink",
+        source_pill_2: "shell-init transparent wrap",
+        source_pill_3: "127.0.0.1:19527 local UI",
+        source_uninstall: "Clean uninstall anytime: <code>python3 agy_keep.py uninstall</code> (never touches CLI data).",
         faq_title: "Frequently Asked Questions",
         q1: "What is Magpie? Do I have to install it to use ShellKeep?",
         a1: "No, Magpie is optional. Without Magpie, ShellKeep runs completely standalone across Antigravity, Codex, Claude Code & GitHub Copilot using isolated macOS Keychain slots and non-destructive background quota refresh; when Magpie is present, both merge seamlessly into one Hybrid Pool.",
@@ -2515,6 +2778,7 @@
         a4: "No. Running <code>python3 agy_keep.py uninstall</code> only removes command symlinks in <code>~/.local/bin</code> and never touches your CLI data.",
         close_title: "Make every switch feel like it never happened.",
         close_sub: "v0.2.34 · ~845 KB · MIT Licensed · Zero external dependencies · One-click in-app updater.",
+        footer_desc: "Zero-dependency macOS Utility",
         toast_copied: "Copied to clipboard", toast_failed: "Copy failed — please copy manually"
       }
     };
@@ -2523,7 +2787,11 @@
     let currentShot = "dashboard";
     let simIndex = 0;
     let simTimer = null;
+    let simPaused = false;
     let toastTimer = null;
+    let shotTimer = null;
+    let shotSeq = 0;
+    let lastFocusedEl = null;
 
     // Theme toggle (Dark default)
     function syncThemeIcons() {
@@ -2590,35 +2858,57 @@
       stageUrl.textContent = meta.url;
       stageCaption.innerHTML = meta[currentLang];
       stageHalo.style.setProperty("--stage-aura", meta.aura);
-      stageTags.innerHTML = meta.tags.map((t) => '<span class="stage-chip">' + t + "</span>").join("");
+      stageImg.alt = meta["alt_" + currentLang] || "ShellKeep Screenshot";
+      const tags = meta["tags_" + currentLang] || [];
+      stageTags.innerHTML = tags.map((t) => '<span class="stage-chip">' + t + "</span>").join("");
     }
 
     function selectShot(key, instant = false) {
       if (!SHOTS[key]) return;
+      clearTimeout(shotTimer);
+      const seq = ++shotSeq;
       currentShot = key;
       stageTabs.forEach((b) => {
         const active = b.dataset.shot === key;
         b.classList.toggle("active", active);
         b.setAttribute("aria-selected", active ? "true" : "false");
+        b.tabIndex = active ? 0 : -1;
       });
       const meta = SHOTS[key];
       const reveal = () => {
+        if (seq !== shotSeq) return;
+        stageImg.onload = null;
+        stageImg.onerror = null;
         stageImg.classList.toggle("is-popover", meta.popover);
         stageCanvas.classList.toggle("is-popover-mode", meta.popover);
         renderShotMeta(key);
         requestAnimationFrame(() => stageImg.classList.remove("fading"));
       };
       if (instant) {
+        stageImg.onload = null;
         stageImg.src = meta.src;
         reveal();
         return;
       }
       stageImg.classList.add("fading");
-      setTimeout(() => {
+      shotTimer = setTimeout(() => {
+        if (seq !== shotSeq) return;
         stageImg.onload = reveal;
+        stageImg.onerror = reveal;
         stageImg.src = meta.src;
         if (stageImg.complete) reveal();
       }, 130);
+    }
+
+    function stepShot(delta) {
+      const i = (SHOT_ORDER.indexOf(currentShot) + delta + SHOT_ORDER.length) % SHOT_ORDER.length;
+      const nextKey = SHOT_ORDER[i];
+      selectShot(nextKey);
+      if (lightbox.classList.contains("open")) {
+        const meta = SHOTS[nextKey];
+        lightboxImg.src = meta.src;
+        lightboxImg.alt = meta["alt_" + currentLang] || "ShellKeep Fullscreen Preview";
+      }
     }
 
     stageTabs.forEach((btn, idx) => {
@@ -2633,31 +2923,67 @@
       });
     });
 
-    document.getElementById("stagePrev").addEventListener("click", () => {
-      const i = (SHOT_ORDER.indexOf(currentShot) - 1 + SHOT_ORDER.length) % SHOT_ORDER.length;
-      selectShot(SHOT_ORDER[i]);
-    });
+    document.getElementById("stagePrev").addEventListener("click", () => stepShot(-1));
+    document.getElementById("stageNext").addEventListener("click", () => stepShot(1));
 
-    document.getElementById("stageNext").addEventListener("click", () => {
-      const i = (SHOT_ORDER.indexOf(currentShot) + 1) % SHOT_ORDER.length;
-      selectShot(SHOT_ORDER[i]);
-    });
-
-    // Lightbox
+    // Lightbox (with keyboard nav, focus trap, focus restore & scroll lock)
     const lightbox = document.getElementById("lightbox");
     const lightboxImg = document.getElementById("lightboxImg");
+    const lightboxClose = document.getElementById("lightboxClose");
+    const lightboxPrev = document.getElementById("lightboxPrev");
+    const lightboxNext = document.getElementById("lightboxNext");
+    const lightboxFocusables = [lightboxClose, lightboxPrev, lightboxNext];
+
     function openLightbox() {
-      lightboxImg.src = SHOTS[currentShot].src;
+      lastFocusedEl = document.activeElement;
+      const meta = SHOTS[currentShot];
+      lightboxImg.src = meta.src;
+      lightboxImg.alt = meta["alt_" + currentLang] || "ShellKeep Fullscreen Preview";
       lightbox.classList.add("open");
+      document.body.style.overflow = "hidden";
+      lightboxClose.focus();
     }
-    function closeLightbox() { lightbox.classList.remove("open"); }
+
+    function closeLightbox() {
+      if (!lightbox.classList.contains("open")) return;
+      lightbox.classList.remove("open");
+      document.body.style.overflow = "";
+      if (lastFocusedEl && typeof lastFocusedEl.focus === "function") {
+        lastFocusedEl.focus();
+      }
+      lastFocusedEl = null;
+    }
+
     stageImg.addEventListener("click", openLightbox);
     document.getElementById("stageZoomBtn").addEventListener("click", openLightbox);
-    document.getElementById("lightboxClose").addEventListener("click", closeLightbox);
+    lightboxClose.addEventListener("click", closeLightbox);
+    lightboxPrev.addEventListener("click", () => stepShot(-1));
+    lightboxNext.addEventListener("click", () => stepShot(1));
     lightbox.addEventListener("click", (e) => { if (e.target === lightbox) closeLightbox(); });
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeLightbox(); });
+
+    document.addEventListener("keydown", (e) => {
+      if (!lightbox.classList.contains("open")) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeLightbox();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        stepShot(-1);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        stepShot(1);
+      } else if (e.key === "Tab") {
+        const idx = lightboxFocusables.indexOf(document.activeElement);
+        e.preventDefault();
+        const nextIdx = e.shiftKey
+          ? (idx <= 0 ? lightboxFocusables.length - 1 : idx - 1)
+          : (idx + 1) % lightboxFocusables.length;
+        lightboxFocusables[nextIdx].focus();
+      }
+    });
 
     // Live Signal-Flow Simulator
+    const simShell = document.getElementById("simShell");
     const simStepEls = Array.from(document.querySelectorAll(".sim-step"));
     function applySimTerm(idNum, data) {
       const card = document.getElementById("simTerm" + idNum);
@@ -2672,7 +2998,11 @@
     function renderSim(idx) {
       simIndex = idx % 4;
       const state = SIM_STATES[currentLang][simIndex];
-      simStepEls.forEach((el, i) => el.classList.toggle("is-active", i === simIndex));
+      simStepEls.forEach((el, i) => {
+        const active = i === simIndex;
+        el.classList.toggle("is-active", active);
+        el.setAttribute("aria-pressed", active ? "true" : "false");
+      });
       document.getElementById("simPhaseLabel").textContent = state.phase;
       document.getElementById("simStatusDesc").textContent = state.desc;
       applySimTerm(1, state.t1);
@@ -2681,21 +3011,51 @@
     }
 
     const reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    function startSimAuto() {
+    function stopSimAuto() {
       clearInterval(simTimer);
-      if (reduceMotion) return;
+      simTimer = null;
+    }
+
+    function startSimAuto() {
+      stopSimAuto();
+      if (reduceMotion || simPaused || document.hidden) return;
       simTimer = setInterval(() => renderSim(simIndex + 1), 3200);
     }
 
     simStepEls.forEach((el) => {
-      el.addEventListener("click", () => {
+      const activate = () => {
         renderSim(Number(el.dataset.step));
         startSimAuto();
+      };
+      el.addEventListener("click", activate);
+      el.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          activate();
+        }
       });
+    });
+
+    if (simShell) {
+      simShell.addEventListener("mouseenter", () => { simPaused = true; stopSimAuto(); });
+      simShell.addEventListener("mouseleave", () => { simPaused = false; startSimAuto(); });
+      simShell.addEventListener("focusin", () => { simPaused = true; stopSimAuto(); });
+      simShell.addEventListener("focusout", (ev) => {
+        if (!simShell.contains(ev.relatedTarget)) {
+          simPaused = false;
+          startSimAuto();
+        }
+      });
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) stopSimAuto();
+      else startSimAuto();
     });
 
     document.getElementById("simReplayBtn").addEventListener("click", () => {
       renderSim(0);
+      simPaused = false;
       startSimAuto();
     });
 
@@ -2703,8 +3063,32 @@
     function applyLang(lang, persist = false) {
       currentLang = lang;
       document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
-      document.getElementById("langToggle").textContent = lang === "zh" ? "EN" : "中文";
       const dict = I18N[lang];
+      document.title = dict.page_title;
+      const langBtn = document.getElementById("langToggle");
+      langBtn.textContent = lang === "zh" ? "EN" : "中文";
+      langBtn.title = dict.lang_tip;
+      langBtn.setAttribute("aria-label", dict.lang_tip);
+
+      const themeBtn = document.getElementById("themeToggle");
+      themeBtn.title = dict.theme_tip;
+      themeBtn.setAttribute("aria-label", dict.theme_tip);
+
+      const stagePrev = document.getElementById("stagePrev");
+      const stageNext = document.getElementById("stageNext");
+      stagePrev.setAttribute("aria-label", dict.prev_shot_label);
+      stagePrev.title = dict.prev_shot_label;
+      stageNext.setAttribute("aria-label", dict.next_shot_label);
+      stageNext.title = dict.next_shot_label;
+
+      lightbox.setAttribute("aria-label", dict.lightbox_label);
+      lightboxClose.setAttribute("aria-label", dict.close_label);
+      lightboxClose.title = dict.close_label;
+      lightboxPrev.setAttribute("aria-label", dict.prev_shot_label);
+      lightboxPrev.title = dict.prev_shot_label;
+      lightboxNext.setAttribute("aria-label", dict.next_shot_label);
+      lightboxNext.title = dict.next_shot_label;
+
       document.querySelectorAll("[data-i18n]").forEach((el) => {
         const key = el.getAttribute("data-i18n");
         if (dict[key] !== undefined) {
@@ -2713,6 +3097,9 @@
         }
       });
       renderShotMeta(currentShot);
+      if (lightbox.classList.contains("open")) {
+        lightboxImg.alt = SHOTS[currentShot]["alt_" + currentLang] || "ShellKeep Fullscreen Preview";
+      }
       renderSim(simIndex);
       if (persist) {
         try { localStorage.setItem("sk-lang", lang); } catch (_) {}
