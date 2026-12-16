@@ -978,7 +978,7 @@
           </button>
         </div>
         <div class="hero-meta">
-          <span><span class="meta-dot"></span><span data-i18n="meta_dmg">v0.2.32 · ~766 KB · Apple Silicon &amp; Intel</span></span>
+          <span><span class="meta-dot"></span><span data-i18n="meta_dmg">v0.2.32 · ~844 KB · Apple Silicon &amp; Intel</span></span>
           <span data-i18n="meta_os">macOS 13+ · Python 3.11+ 纯标准库</span>
           <span data-i18n="meta_license">MIT 开源 · Magpie 可选</span>
         </div>
@@ -998,6 +998,7 @@
         <div class="stage-tabs-wrap">
           <div class="stage-tabs" role="tablist" aria-label="ShellKeep Screenshots">
             <button type="button" class="stage-tab active" role="tab" aria-selected="true" data-shot="dashboard" data-i18n="tab_dash">总览工作台</button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="aimcp" data-i18n="tab_aimcp">AI 接入 · MCP</button>
             <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="accounts" data-i18n="tab_accounts">Web 控制台 · 混合池</button>
             <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="popover" data-i18n="tab_popover">顶部菜单栏弹窗</button>
             <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="logs" data-i18n="tab_logs">持久化日志恢复</button>
@@ -1015,7 +1016,7 @@
             <img id="stageImage" class="stage-img" src="assets/screenshots/dashboard.png?v=0.2.32" alt="ShellKeep Dashboard" />
           </div>
           <div class="stage-caption">
-            <span id="stageCaptionText"><strong>总览工作台：</strong>一站式查看 Antigravity、Codex、Claude Code 实时小数精度 5h/7d 额度与按项目折叠分组的受管终端，一键暂停、切号、原位恢复。</span>
+            <span id="stageCaptionText"><strong>总览工作台：</strong>一站式查看实时小数精度 5h/7d 额度与按项目分组的受管终端，支持 #K 双编号、精准闲置/忙碌状态、一键定位终端窗口、复制终端位置与右下角 AI 接入入口。</span>
             <span style="font-family:var(--font-mono); font-size:12px; color:var(--ink-3);">http://127.0.0.1:19527</span>
           </div>
         </div>
@@ -1249,6 +1250,13 @@
           </details>
           <details class="faq-item">
             <summary>
+              <span data-i18n="q5">什么是 AI 接入（MCP）与全终端一键定位？会带来安全风险吗？</span>
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </summary>
+            <div class="faq-body" data-i18n="a5">ShellKeep 为所有 macOS 终端（iGhostVT、iTerm2、Terminal、tmux、Agux、Ghostty、Warp、Cursor、VS Code）分配持久 #K 编号并支持一键精准定位窗口与复制终端位置。开启右下角「AI 接入（MCP）」后，Antigravity / Claude Code / Codex 可通过 <code>shellkeep mcp</code> 查询当前项目的终端编号与闲置/忙碌状态，避免发错窗口；该功能默认关闭，提供「关闭 / 只读 / 同项目可发送」三档，绝不开放跨项目发送、斜杠命令、切号、登录或读取其他终端屏幕。</div>
+          </details>
+          <details class="faq-item">
+            <summary>
               <span data-i18n="q4">卸载 ShellKeep 会删除我原有的对话记录或 CLI 配置吗？</span>
               <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             </summary>
@@ -1302,8 +1310,14 @@
       dashboard: {
         src: "assets/screenshots/dashboard.png?v=0.2.32",
         popover: false,
-        zh: "<strong>总览工作台：</strong>一站式查看 Antigravity、Codex、Claude Code 实时小数精度 5h/7d 额度与按项目折叠分组的受管终端，一键暂停、切号、原位恢复。",
-        en: "<strong>Desktop Dashboard:</strong> Monitor official decimal 5h/7d quotas across Antigravity, Codex &amp; Claude Code with Finder-style collapsible project groups."
+        zh: "<strong>总览工作台：</strong>一站式查看实时小数精度 5h/7d 额度与按项目分组的受管终端，支持 #K 双编号、精准闲置/忙碌状态、一键定位终端窗口、复制终端位置与右下角 AI 接入入口。",
+        en: "<strong>Desktop Dashboard:</strong> Monitor 5h/7d quotas and project-grouped terminals with #K dual IDs, live idle/busy states, one-click window locate, copy terminal location, and footer AI Access pill."
+      },
+      aimcp: {
+        src: "assets/screenshots/ai-mcp.png?v=0.2.32",
+        popover: false,
+        zh: "<strong>AI 接入（MCP）：</strong>内置零依赖 <code>shellkeep mcp</code>，三档开关（关闭 / 只读 / 同项目可发送），一键合并写入 Antigravity、Claude Code、Codex 配置，让 AI 实时查终端防发错窗口。",
+        en: "<strong>AI Access (MCP):</strong> Built-in zero-dependency <code>shellkeep mcp</code> with 3-tier access control and one-click config merge for Antigravity, Claude Code &amp; Codex — preventing misrouted terminal commands."
       },
       accounts: {
         src: "assets/screenshots/accounts.png?v=0.2.32",
@@ -1314,14 +1328,14 @@
       popover: {
         src: "assets/screenshots/popover.png?v=0.2.32",
         popover: true,
-        zh: "<strong>顶部菜单栏下拉弹窗：</strong>常驻 macOS 顶栏，折叠式 5h/7d 额度子卡，支持快速开关备选/自动切号与按项目定位受管终端。",
-        en: "<strong>macOS Menubar Popover:</strong> One click from your menu bar — collapsible quota cards, backup &amp; auto-switch toggles, and project-grouped terminals."
+        zh: "<strong>顶部菜单栏下拉弹窗：</strong>常驻 macOS 顶栏，支持双编号展示、精准活动态徽标、一键定位终端窗口与复制位置，快速开关备选与自动切号。",
+        en: "<strong>macOS Menubar Popover:</strong> One click from your menu bar — #K dual IDs, live activity badges, one-click Locate &amp; Copy Location, and quick quota/switch controls."
       },
       logs: {
         src: "assets/screenshots/logs.png?v=0.2.32",
         popover: false,
-        zh: "<strong>持久化运行日志：</strong>自动落盘切号步骤、隔离告警与全部关联会话 ID，即使电脑意外重启也能一键复制恢复命令找回对话。",
-        en: "<strong>Persistent Run Logs:</strong> Locally persisted switch steps, quarantine alerts, session UUIDs, and one-click resume commands."
+        zh: "<strong>持久化运行日志：</strong>自动落盘切号步骤、AI 转发审计摘要（含 SHA-256）、隔离告警与关联会话 ID，即使意外重启也能秒级找回对话。",
+        en: "<strong>Persistent Run Logs:</strong> Locally persisted switch steps, AI forwarding audit summaries (SHA-256), quarantine alerts, session UUIDs, and one-click resume commands."
       }
     };
 
@@ -1329,13 +1343,13 @@
       zh: {
         nav_native: "原生安全", nav_workflow: "工作原理", nav_platforms: "支持平台", nav_install: "安装使用", nav_faq: "常见问题", nav_download: "下载 macOS 版",
         hero_title: "换壳不换身，切号不断对话。",
-        hero_sub: "专为 macOS 打造的零依赖 AI CLI 会话托管与原生切号工具。支持 Antigravity（agy）、Codex、Claude Code，切号或升级后全部终端原位无缝续跑。",
+        hero_sub: "专为 macOS 打造的零依赖 AI CLI 会话托管与原生切号工具。支持 Antigravity（agy）、Codex、Claude Code，内置 MCP AI 接入与全终端一键定位，切号或升级后全部终端原位无缝续跑。",
         cta_dmg: "下载 macOS DMG (v0.2.32)", cta_copy: "复制安装命令",
-        meta_dmg: "v0.2.32 · ~766 KB · Apple Silicon & Intel",
+        meta_dmg: "v0.2.32 · ~844 KB · Apple Silicon & Intel",
         meta_os: "macOS 13+ · Python 3.11+ 纯标准库",
-        meta_license: "MIT 开源 · Magpie 可选",
+        meta_license: "MIT 开源 · 内置 MCP AI 接入",
         gk_summary: "首次打开提示「无法验证开发者」？点此查看一行解锁命令 ▾",
-        tab_dash: "总览工作台", tab_accounts: "Web 控制台 · 混合池", tab_popover: "顶部菜单栏弹窗", tab_logs: "持久化日志恢复",
+        tab_dash: "总览工作台", tab_aimcp: "AI 接入 · MCP", tab_accounts: "Web 控制台 · 混合池", tab_popover: "顶部菜单栏弹窗", tab_logs: "持久化日志恢复",
         native_title: "走官方原生方式切号，最大限度降低风控风险",
         native_desc: "ShellKeep 只执行官方 CLI 本来就原生支持的操作：先让全部受管进程优雅暂停，再切换本地凭据，最后用官方参数原位恢复。绝不代理模型流量、绝不修改官方二进制。",
         tbl_dim: "对比维度", tbl_proxy: "常见代理 / 补丁方案", tbl_sk: "ShellKeep（原生方式）",
@@ -1371,6 +1385,8 @@
         a2: "切号重启 agy 时，官方 language server 会停止旧会话下的子智能体。ShellKeep 会在暂停前自动标记当时处于「生成中」的终端，切号成功后通过官方一次性 <code>-i</code> 参数自动发送续跑指令，让主智能体唤醒中断的子智能体继续任务；闲置终端则静默恢复，绝不浪费新号额度。",
         q3: "我的账号凭据和聊天记录安全吗？会上传到外部服务器吗？",
         a3: "完全本地运行，零云端上传。状态目录 <code>~/.local/state/agy-switch/</code>（目录 0700、文件 0600）仅保存会话 ID、恢复命令与界面偏好，绝不保存明文凭据或聊天正文；所有凭据与 API Key 仅加密存于本机 macOS Keychain。",
+        q5: "什么是 AI 接入（MCP）与全终端一键定位？会带来安全风险吗？",
+        a5: "ShellKeep 为所有 macOS 终端（iGhostVT、iTerm2、Terminal、tmux、Agux、Ghostty、Warp、Cursor、VS Code）分配持久 #K 编号并支持一键精准定位窗口与复制终端位置。开启右下角「AI 接入（MCP）」后，Antigravity / Claude Code / Codex 可通过 <code>shellkeep mcp</code> 查询当前项目的终端编号与闲置/忙碌状态，避免发错窗口；该功能默认关闭，提供「关闭 / 只读 / 同项目可发送」三档，绝不开放跨项目发送、斜杠命令、切号、登录或读取其他终端屏幕。",
         q4: "卸载 ShellKeep 会删除我原有的对话记录或 CLI 配置吗？",
         a4: "不会。运行 <code>python3 agy_keep.py uninstall</code> 只会移除 <code>~/.local/bin</code> 下的命令软链接，绝不会触碰你的官方 CLI 配置、账号或历史对话。",
         close_title: "让每一次切号都像没发生过一样。",
@@ -1379,13 +1395,13 @@
       en: {
         nav_native: "Native Safety", nav_workflow: "How It Works", nav_platforms: "Platforms", nav_install: "Install", nav_faq: "FAQ", nav_download: "Download for macOS",
         hero_title: "Switch accounts, never lose your terminal context.",
-        hero_sub: "A zero-dependency macOS session manager & native account switcher for Antigravity (agy), Codex, and Claude Code — restoring every terminal in-place.",
+        hero_sub: "A zero-dependency macOS session manager, native account switcher &amp; MCP terminal hub for Antigravity (agy), Codex, and Claude Code — with one-click window locate and in-place recovery.",
         cta_dmg: "Download macOS DMG (v0.2.32)", cta_copy: "Copy Install Command",
-        meta_dmg: "v0.2.32 · ~766 KB · Apple Silicon & Intel",
+        meta_dmg: "v0.2.32 · ~844 KB · Apple Silicon & Intel",
         meta_os: "macOS 13+ · Python 3.11+ Stdlib Only",
-        meta_license: "MIT Licensed · Magpie Optional",
+        meta_license: "MIT Licensed · Built-in MCP AI Access",
         gk_summary: "First-launch Gatekeeper warning? One-line unlock command ▾",
-        tab_dash: "Desktop Dashboard", tab_accounts: "Web Console · Hybrid Pool", tab_popover: "Menubar Popover", tab_logs: "Persistent Run Logs",
+        tab_dash: "Desktop Dashboard", tab_aimcp: "AI Access · MCP", tab_accounts: "Web Console · Hybrid Pool", tab_popover: "Menubar Popover", tab_logs: "Persistent Run Logs",
         native_title: "Native CLI switching, designed to minimize account risk",
         native_desc: "ShellKeep only performs operations official CLIs already support natively: gracefully pause processes, switch local credentials, and resume with official flags. No API proxying, no binary patching.",
         tbl_dim: "Dimension", tbl_proxy: "Typical Proxy / Patch Tools", tbl_sk: "ShellKeep (Native Approach)",
@@ -1421,6 +1437,8 @@
         a2: "Restarting agy stops child subagents in the old language server. ShellKeep detects terminals that were actively generating before pause and sends a one-shot official <code>-i</code> continuation prompt after switching so the parent agent revives stopped subagents while idle tabs remain quiet.",
         q3: "Are my credentials or conversations uploaded anywhere?",
         a3: "Never. Everything runs 100% locally. <code>~/.local/state/agy-switch/</code> (0700/0600) stores only session IDs, resume commands, and preferences; credentials and API keys stay strictly inside macOS Keychain.",
+        q5: "What are AI Access (MCP) and One-Click Terminal Locate? Is it safe?",
+        a5: "ShellKeep assigns persistent #K IDs and supports one-click window/tab/pane locate &amp; copy location across iGhostVT, iTerm2, Terminal, tmux, Agux, Ghostty, Warp, Cursor, and VS Code. When you opt into <code>shellkeep mcp</code> via the bottom-right AI Access pill, Antigravity, Claude Code &amp; Codex can query current-project terminals and idle/busy states to prevent misrouted commands. It is off by default with Off / Read-Only / Same-Project Send tiers, and never exposes cross-project sends, slash commands, account switching, login, or screen capture.",
         q4: "Does uninstalling ShellKeep delete my CLI conversations?",
         a4: "No. Running <code>python3 agy_keep.py uninstall</code> only removes command symlinks from <code>~/.local/bin</code> and never touches your CLI data.",
         close_title: "Make every account switch feel like it never happened.",

@@ -65,6 +65,11 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 
 ## 界面预览
 
+### AI 接入（MCP）与全终端一键定位
+内置零依赖 Stdio MCP 服务（`shellkeep mcp`），右下角常驻「AI 接入」状态按钮与独立配置弹窗。**Antigravity (`agy`)**、**Claude Code**、**Codex** 接入后可实时查询当前项目全部终端（双编号 `#K1` + `iGhostVT #80` / `iTerm2 W1:T2` / `tmux S:W.P`、任务备注、精准的 `闲置 / 思考中 / 执行工具` 状态），默认同项目隔离防串台；支持「关闭 / 只读 / 同项目可发送」三档开关、同项目首次确认、一键合并写入三家 MCP 配置，以及全终端**一键定位窗口**与**一键复制终端位置**：
+
+![ShellKeep AI 接入（MCP）弹窗](docs/screenshots/ai-mcp.png)
+
 ### Web 控制台 · 混合账号池与自动切号策略
 原生桌面窗口与浏览器 Web 端（`http://127.0.0.1:19527`）共享同一套玻璃态界面。支持将 Magpie 账号与本地 Keychain 独立槽位融合为统一混合池，提供官方一致的小数精度额度、持久化最近刷新时间、逐账号批量刷新进度、按账号独立「自动刷新」开关（`0%`/近零账号自动休眠待重置）、低额度自动切号（`≤5% / ≤10% / ≤20%`）与坏号凭据自动隔离：
 
@@ -98,6 +103,11 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
   - 不依赖 Magpie 即可在四大配额平台（**Antigravity / Codex / Claude Code / GitHub Copilot**）独立录入多个本地 Keychain 槽位、后台无损查额与直接切号，同时支持 Kimi / DeepSeek API Key 槽位。
   - 与 **Magpie** 共存时自动合并为统一混合池，来源徽章（`本地` / `Magpie`）清晰区分，切号自动路由。
   - 支持官方小数额度精度、持久化最近刷新时间、按账号独立「自动刷新」开关、`0%` 耗尽自动移出备选与待重置休眠（到点自动单次复核恢复）及 ETag/304 极低 CPU 轮询。
+- **AI 接入（`shellkeep mcp`）与全终端双编号 / 一键定位窗口**
+  - 内置零依赖 Stdio MCP 服务（`shellkeep mcp`）与 CLI（`shellkeep terminals --json`）：提供 `whoami`、`list_terminals`（默认只列当前项目，防 AI 发错窗口）、`resolve_target`（60 秒一次性凭证）与 `send_to_terminal`（仅限同项目、正面空闲白名单、拦截 `/` 与 `!` 前缀、首次发送确认、仅存摘要与 SHA-256 审计，绝不暴露切号/登录/截屏能力）。
+  - 软件右下角常驻「AI 接入 · 关闭/只读/可发送」状态按钮，点击打开独立 AI 接入弹窗，支持一键安全合并写入 **Antigravity / Claude Code / Codex** 的 MCP 配置（不覆盖已有服务）。
+  - 全面支持 **iGhostVT、Ghostty、iTerm2、macOS Terminal、tmux、Agux、Warp、Cursor、VS Code** 双编号展示（持久化 `#K1/#K2...` + 宿主原生编号如 `iGhostVT #80`、`iTerm2 W1:T2`、`tmux S:W.P`），后台零 AppleScript 防 TCC 弹窗，支持一键精准定位终端窗口/标签页/窗格与一键复制结构化终端位置。
+  - 升级多信号活动状态机（4KB 会话尾行语义解析 + 活跃工具子进程检测），精准展示 `闲置 / 思考中 / 生成中 / 执行工具 / 已暂停 / 暂停失败`。
 - **应用内一键自动更新**
   - 关于页直连 GitHub Releases 检查更新，发现新版本点击「下载并自动更新」即可自动下载 `.dmg`、静默替换 `/Applications/ShellKeep.app`、清理重复旧副本并自动重启。
 

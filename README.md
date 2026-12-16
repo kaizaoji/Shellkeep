@@ -65,6 +65,11 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 
 ## Visual Tour
 
+### AI Integration (MCP) & One-Click Terminal Locate
+Built-in zero-dependency Stdio MCP server (`shellkeep mcp`) with a dedicated bottom-right **AI Access** button & modal. Let **Antigravity (`agy`)**, **Claude Code**, and **Codex** query live project terminals (dual IDs `#K1` + `iGhostVT #80` / `iTerm2 W1:T2` / `tmux S:W.P`, task notes, and accurate `idle / thinking / running_tool` states) with default current-project isolation, optional same-project guarded forwarding (fail-closed idle check, first-send confirmation, zero access to switching/login/screens), and one-click **Locate Window** + **Copy Terminal Location** across all major macOS terminals.
+
+![ShellKeep AI Access (MCP)](docs/screenshots/ai-mcp.png)
+
 ### Web Console & Hybrid Account Pool
 Both the native macOS desktop window and browser Web console (`http://127.0.0.1:19527`) share the same glassmorphic UI. Manage Magpie accounts and local Keychain slots in one unified Hybrid Pool with official decimal quota precision, live per-account batch refresh progress, independent **Auto Refresh** switches (auto-pausing `0%` / near-zero accounts until reset), low-quota auto-switching (`≤5% / ≤10% / ≤20%`), and inline plan calibration.
 
@@ -98,6 +103,11 @@ Every switch, pause, resume, snapshot, and adoption event is persisted locally (
   - Works completely standalone without Magpie across all 4 quota platforms (**Antigravity**, **Codex**, **Claude Code**, **GitHub Copilot**) via isolated macOS Keychain slots, non-destructive background quota refresh for inactive slots, and API Key slots for Kimi / DeepSeek.
   - When **Magpie** is installed, ShellKeep merges Magpie accounts and local slots into one unified Hybrid Pool with clear source badges (`Magpie` / `Local`) and automatic routing.
   - Supports official decimal quota precision, persisted last-refresh timestamps, per-account **Auto Refresh** switches, automatic `0%` backup exclusion & reset hibernation (auto-rechecks once when reset arrives), and ultra-low-CPU ETag/304 status caching.
+- **AI Integration (`shellkeep mcp`) & All-Terminal Dual IDs / One-Click Locate**
+  - Built-in zero-dependency Stdio MCP server (`shellkeep mcp`) and CLI (`shellkeep terminals --json`): exposes `whoami`, `list_terminals` (defaulting to current project isolation), `resolve_target` (60s single-use ref), and `send_to_terminal` (same-project only, fail-closed idle whitelist, blocks `/` & `!` prefixes, first-send confirmation, summary+SHA-256 audit, never exposes switching/login/screens).
+  - Dedicated bottom-right **AI Access** status pill & modal with one-click MCP config merge for **Antigravity**, **Claude Code**, and **Codex** (never overwrites existing MCP servers).
+  - Universal dual terminal numbering (`#K1/#K2...` persistent IDs + native `iGhostVT #80` / `iTerm2 W1:T2` / `tmux S:W.P`) across **iGhostVT, Ghostty, iTerm2, Terminal, tmux, Agux, Warp, Cursor, and VS Code** with zero-TCC background detection, one-click **Locate Window/Tab/Pane**, and one-click **Copy Terminal Location** (with semantic address for AI).
+  - Multi-signal activity state machine (`idle / thinking / generating / running_tool / paused / stop_failed`) combining 4KB tail-seek session parsing and active tool subprocess detection.
 - **One-Click In-App Auto-Update**
   - Checks GitHub Releases from the About page, downloads the latest `.dmg`, silently replaces `/Applications/ShellKeep.app`, cleans up duplicate copies, and relaunches automatically.
 
