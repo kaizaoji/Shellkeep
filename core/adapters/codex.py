@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from . import AgentAdapter, UUID_RE
+from . import STALE_NONTERMINAL_SEC, make_activity, read_jsonl_tail
 
 HOME = Path.home()
 CODEX_HOME = HOME / ".codex"
@@ -287,3 +288,55 @@ class CodexAdapter(AgentAdapter):
             self._session_miss_until.clear()
         self._session_miss_until[conversation_id] = now_mono + 20.0
         return "idle"
+
+    _CODEX_SKIP_EVENTS = frozenset({"token_count", "item_completed", "item_started", "turn_context", "session_meta"})
+
+    def _resolve_session_path(self, conversation_id: str) -> Path | None:
+        cached = self._session_path_cache.get(conversation_id)
+        if cached is not None and cached.exists():
+            return cached
+        if time.monotonic() < self._session_miss_until.get(conversation_id, 0.0):
+            return None
+        sessions_root = CODEX_HOME / "sessions"
+        if not sessions_root.is_dir():
+            return None
+        for fp in self._recent_session_files(sessions_root, max_files=60):
+            if conversation_id in fp.name:
+                if len(self._session_path_cache) > 128:
+                    self._session_path_cache.clear()
+                self._session_path_cache[conversation_id] = fp
+                return fp
+        return None
+
+    def _tail_activity(self, conversation_id: str, now: float) -> dict[str, Any] | None:
+        fp = self._resolve_session_path(conversation_id)
+        if fp is None:
+            return None
+        try:
+            idle = now - fp.stat().st_mtime
+        except OSError:
+            return None
+        skip = self._CODEX_SKIP_EVENTS
+
+        def _is_relevant(ev: dict[str, Any]) -> bool:
+            payload_r = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            return str(ev.get("type") or "") in ("event_msg", "response_item") and str(payload_r.get("type") or "") not in skip
+
+        relevant: list[tuple[str, str, dict[str, Any]]] = []
+        for ev in read_jsonl_tail(fp, predicate=_is_relevant):
+            if not _is_relevant(ev):
+                continue
+            payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            relevant.append((str(ev.get("type") or ""), str(payload.get("type") or ""), payload))
+        if not relevant:
+            return None
+        kind, sub, payload = relevant[-1]
+        if sub in ("task_complete", "turn_aborted"):
+            return make_activity("idle", idle_seconds=idle, turn_finished=True, signal=f"codex_{sub}")
+        if idle > STALE_NONTERMINAL_SEC:
+            return make_activity("unknown", idle_seconds=idle, turn_finished=False, signal=f"codex_stale_{sub or kind}")
+        if sub in ("function_call", "custom_tool_call", "local_shell_call", "exec_command_begin", "mcp_tool_call_begin"):
+            return make_activity("running_tool", idle_seconds=idle, turn_finished=False, signal=f"codex_{sub}")
+        if sub in ("agent_message",) or (sub == "message" and str(payload.get("role") or "") == "assistant"):
+            return make_activity("generating", idle_seconds=idle, turn_finished=False, signal="codex_agent_message")
+        return make_activity("thinking", idle_seconds=idle, turn_finished=False, signal=f"codex_{sub or kind}")

@@ -34,6 +34,7 @@ python3 brand/build_brand.py               # 重新生成全套品牌图标（�
 
 ## 运行时路径
 - 状态目录：`~/.local/state/agy-switch/`（可用 `AGY_KEEP_STATE_DIR` 覆盖），目录 0700、文件 0600，只存会话 ID 与恢复命令，不存凭据和聊天内容。
+- 状态目录下的 `runtime_port`：控制台服务启动后记录实际监听端口和 PID（0600，单个文件，退出时只删自己写的那份），供 `shellkeep mcp` 自动发现临时 `--port`。
 - 命令安装位置：`~/.local/bin`（可用 `AGY_KEEP_BIN_DIR` 覆盖）。
 - 测试必须把 `engine.STATE_ROOT` 等指向临时目录，不得读写真实状态目录。
 

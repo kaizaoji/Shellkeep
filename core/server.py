@@ -32,7 +32,7 @@ import time
 from typing import Any
 import webbrowser
 
-from . import APP_NAME, REPO_URL, __version__, config as ui_config, engine
+from . import APP_NAME, REPO_URL, __version__, ai_gateway, config as ui_config, engine
 from .adapters import AGENT_ORDER, get_adapter, normalize_agent_id
 from .providers import get_provider
 from .providers import magpie as magpie_provider_mod
@@ -54,17 +54,53 @@ WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 EXPECTED_APPLE_TEAM_ID = "MS422UT229"
 
 
+def _lsof_endpoint(ip: str, port: int) -> str:
+    return f"[{ip}]:{int(port)}" if ":" in ip else f"{ip}:{int(port)}"
+
+
+def _peer_pid_for_loopback_port(client_ip: str, client_port: int, server_port: int) -> int:
+    """用 lsof 反查本机回环连接的对端进程（不信任请求里自报的 PID）。
+    同时兼容 127.0.0.1 与 ::1：要求该进程持有「本端=client_ip:client_port、远端=client_ip:server_port」的连接；
+    命中多个不同的非自身进程时无法唯一确认，返回 0。"""
+    try:
+        addr = ipaddress.ip_address(str(client_ip or ""))
+    except ValueError:
+        return 0
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    if not addr.is_loopback or not client_port or client_port <= 0 or not server_port or server_port <= 0:
+        return 0
+    ip_s = str(addr)
+    want_local = _lsof_endpoint(ip_s, client_port)
+    want_remote = _lsof_endpoint(ip_s, server_port)
+    flag = f"-iTCP@[{ip_s}]:{int(client_port)}" if addr.version == 6 else f"-iTCP@{ip_s}:{int(client_port)}"
+    try:
+        proc = subprocess.run(
+            ["lsof", "-nP", flag, "-sTCP:ESTABLISHED", "-Fpn"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    own = os.getpid()
+    found: set[int] = set()
+    cur = 0
+    for line in proc.stdout.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            cur = int(line[1:])
+        elif line.startswith("n") and cur and cur != own:
+            local, sep, remote = line[1:].partition("->")
+            if sep and local == want_local and remote == want_remote:
+                found.add(cur)
+    return found.pop() if len(found) == 1 else 0
+
+
 def _is_tcc_protected_user_path(path_str: str) -> bool:
-    """纯字符串判断路径是否位于 macOS TCC 受保护的用户隐私目录（~/Desktop, ~/Documents, ~/Downloads, iCloud），全程零 stat/realpath 系统调用。"""
-    if not path_str:
-        return False
-    norm = os.path.normpath(os.path.expanduser(path_str))
-    home_norm = os.path.normpath(str(Path.home()))
-    for sub in ("Desktop", "Documents", "Downloads", "Library/Mobile Documents"):
-        pref = os.path.join(home_norm, sub)
-        if norm == pref or norm.startswith(pref + os.sep):
-            return True
-    return False
+    """纯字符串判断路径是否位于 macOS TCC 受保护的用户隐私目录（大小写不敏感，统一实现见 engine）。"""
+    return engine.is_tcc_protected_user_path(path_str)
 
 
 def web_ui_version() -> str:
@@ -94,8 +130,52 @@ LOCAL_ONLY_PATHS = frozenset(
         "/api/accounts/standalone/save",
         "/api/accounts/standalone/cancel-login",
         "/api/accounts/standalone/delete",
+        "/api/ai/confirm",
+        "/api/ai/mcp-config",
     }
 )
+# AI 网关接口：只允许本机回环访问，并且只认独立的 X-ShellKeep-AI-Token（与管理端 Key 严格分离）
+AI_TOKEN_PATHS = frozenset({"/api/ai/whoami", "/api/ai/terminals", "/api/ai/resolve", "/api/ai/send"})
+# MCP 薄客户端可转发的调用方环境变量白名单（其余一律丢弃）
+AI_CALLER_ENV_KEYS = frozenset(
+    {"SHELLKEEP_WRAP_ID", "SHELLKEEP_KEEP_ID", "SHELLKEEP_AGENT", "SHELLKEEP_PROJECT", "SHELLKEEP_TTY", "SHELLKEEP_TERMINAL_APP"}
+)
+# 各 AI 接口的参数类型表：字符串字段必须是 str，布尔字段必须是 bool；必填字段缺失同样拒绝
+_AI_PARAM_SPECS: dict[str, tuple[dict[str, type], tuple[str, ...]]] = {
+    "/api/ai/whoami": ({}, ()),
+    "/api/ai/terminals": ({"scope": str, "project": str, "agent": str}, ()),
+    "/api/ai/resolve": ({"project": str, "agent": str, "note_contains": str}, ("project", "agent")),
+    "/api/ai/send": (
+        {"target_ref": str, "expected_project": str, "expected_agent": str, "text": str, "reason": str, "dry_run": bool},
+        ("target_ref", "expected_project", "expected_agent", "text"),
+    ),
+}
+
+
+def _validate_ai_body(path: str, body: Any) -> str:
+    """返回空串表示合法，否则返回人看得懂的错误说明。"""
+    if not isinstance(body, dict):
+        return "请求体必须是 JSON 对象。"
+    spec, required = _AI_PARAM_SPECS.get(path, ({}, ()))
+    for key in required:
+        if key not in body:
+            return f"缺少必填参数 {key}。"
+    for key, typ in spec.items():
+        if key in body and body[key] is not None and not (type(body[key]) is typ):
+            return f"参数 {key} 类型不对，应为{'布尔值' if typ is bool else '字符串'}。"
+    if "caller_env" in body and not isinstance(body["caller_env"], dict):
+        return "参数 caller_env 必须是对象。"
+    return ""
+
+
+def _safe_token_equal(provided: Any, expected: Any) -> bool:
+    """常量时间比较令牌：统一先编码成 UTF-8 字节，非 ASCII 等异常请求头也不会抛 TypeError。"""
+    if not isinstance(provided, str) or not isinstance(expected, str) or not provided or not expected:
+        return False
+    try:
+        return hmac.compare_digest(provided.encode("utf-8", errors="surrogateescape"), expected.encode("utf-8"))
+    except (TypeError, UnicodeError):
+        return False
 
 _LAN_IPS_CACHE: tuple[float, list[str]] = (0.0, [])
 
@@ -508,6 +588,82 @@ def _account_score(account: dict[str, Any], dimension: str) -> float:
     return (sum(matched) / len(matched)) if matched else 0.0
 
 
+_FOCUS_APP_NAMES: dict[str, list[str]] = {
+    "ighostvt": ["iGhostVT"],
+    "iGhostVT": ["iGhostVT"],
+    "Ghostty": ["Ghostty"],
+    "agux": ["Agux DEV", "Agux", "Agux Test"],
+    "Agux": ["Agux DEV", "Agux", "Agux Test"],
+    "Terminal": ["Terminal"],
+    "iTerm2": ["iTerm"],
+    "Warp": ["Warp"],
+    "Cursor": ["Cursor"],
+    "VSCode": ["Visual Studio Code"],
+}
+# 进程名关键字（小写），用于判断应用是否已在运行，避免 open -a 意外拉起没开的应用
+_FOCUS_APP_PROC_HINTS: dict[str, tuple[str, ...]] = {
+    "iGhostVT": ("ighostvt",),
+    "Ghostty": ("ghostty",),
+    "Agux DEV": ("agux dev",),
+    "Agux": ("agux",),
+    "Agux Test": ("agux test",),
+    "Terminal": ("terminal",),
+    "iTerm": ("iterm", "iterm2"),
+    "Warp": ("warp", "warpterminal", "stable"),
+    "Cursor": ("cursor",),
+    "Visual Studio Code": ("code", "electron"),
+}
+
+
+# 共享前缀的多个变体（Agux / Agux DEV / Agux Test）只按完整进程名或 .app 包名匹配，避免开着 A 却判成 B 在运行
+_FOCUS_APP_EXACT_ONLY = frozenset({"Agux DEV", "Agux", "Agux Test", "Warp"})
+
+
+def _is_automation_denied(result: Any) -> bool:
+    err = f"{getattr(result, 'stderr', '') or ''}".lower()
+    return getattr(result, "returncode", 0) != 0 and (
+        "-1743" in err or "not authorized" in err or "not authorised" in err or "不允许" in err or "未获授权" in err
+    )
+
+
+def _app_seems_running(app_name: str) -> bool | None:
+    graph = engine._snapshot_proc_graph()
+    if not graph:
+        return None
+    hints = _FOCUS_APP_PROC_HINTS.get(app_name, (app_name.lower(),))
+    exact_only = app_name in _FOCUS_APP_EXACT_ONLY
+    for entry in graph.values():
+        raw = str(entry[1] or "")
+        comm = os.path.basename(raw).lower()
+        # 带路径时也认 .app 包名（例如 /Applications/Agux DEV.app/Contents/MacOS/Agux DEV）
+        bundle = ""
+        m_app = re.search(r"/([^/]+)\.app/", raw)
+        if m_app:
+            bundle = m_app.group(1).lower()
+        for h in hints:
+            if h == comm or h == bundle:
+                return True
+            if not exact_only and len(h) > 4 and h in comm:
+                return True
+    return False
+
+
+def _fallback_open_app(candidates: list[str], app_label: str, *, only_running: bool = False, project: str = "") -> tuple[bool, str]:
+    """open -a 前置应用；用于 AppleScript 被拒（-1743）或宿主本身无标签页 API 的情况。"""
+    for name in candidates:
+        if only_running and _app_seems_running(name) is False:
+            continue
+        r_open = subprocess.run(["open", "-a", name], capture_output=True, text=True, timeout=4, check=False)
+        if r_open.returncode == 0:
+            if only_running:
+                return True, f"已前置 {name}（{project}）" if project else f"已前置 {name}"
+            return True, (
+                f"已前置 {app_label}，但没有自动化权限，无法切到具体标签页。"
+                f"如需精准定位，请到「系统设置 → 隐私与安全性 → 自动化」允许 ShellKeep 控制 {app_label}。"
+            )
+    return False, f"未找到运行中的 {app_label}"
+
+
 class AgyKeepStateService:
     """封装本地控制台的全部真实状态查询、配置持久化、互斥切号与结构化日志。"""
 
@@ -611,6 +767,9 @@ class AgyKeepStateService:
         self._bg_started: bool = False
         self._stopping: bool = False
         self._bg_stop_event = threading.Event()
+        # AI 统一网关（MCP / CLI / HTTP 共用唯一裁决入口）；peer_pid_resolver 可在测试中替换
+        self.ai_gateway = ai_gateway.AiGateway(service=self)
+        self.ai_peer_pid_resolver: Any = _peer_pid_for_loopback_port
 
     def _refresh_state_file(self) -> Path:
         return engine.STATE_ROOT / "refresh_state.json"
@@ -2012,33 +2171,23 @@ class AgyKeepStateService:
             enriched["effective_risk"] = preset["risk"]
             enriched["is_override"] = is_override
             enriched["resume_command"] = eff_cmd
-            enriched["activity"] = (
-                adapter.detect_activity(cid) if inst.get("state") == "running" else inst.get("state")
-            )
             enriched_instances.append(enriched)
 
-        # 为 iGhostVT 受管/未纳管终端补充实时标签编号（terminal_id = SID，如 #80），便于一键定位与复制给 AI 识别
-        has_ighostvt = any(
-            str(x.get("app") or "").lower() == "ighostvt"
-            for x in (*enriched_instances, *(unmanaged or []))
-        )
-        sid_map: dict[str, str] = {}
-        if has_ighostvt:
-            sid_map, _ = engine.resolve_ighostvt_sid_map(ttl_sec=10.0)
-        if sid_map:
-            for item in enriched_instances:
-                if str(item.get("app") or "").lower() == "ighostvt":
-                    s_tty = normalize_tty_path(str(item.get("tty") or ""))
-                    if s_tty and s_tty in sid_map:
-                        item["terminal_id"] = sid_map[s_tty]
-        enriched_unmanaged: list[dict[str, Any]] = []
-        for u_item in (unmanaged or []):
-            u_copy = dict(u_item)
-            if sid_map and str(u_copy.get("app") or "").lower() == "ighostvt":
-                s_tty = normalize_tty_path(str(u_copy.get("tty") or ""))
-                if s_tty and s_tty in sid_map:
-                    u_copy["terminal_id"] = sid_map[s_tty]
-            enriched_unmanaged.append(u_copy)
+        # 双编号与项目归属：#K 稳定短号 + 宿主原生编号（iGhostVT #SID / iTerm2 W1:T2 / tmux 窗格…），全程零 AppleScript
+        enriched_unmanaged: list[dict[str, Any]] = [dict(u_item) for u_item in (unmanaged or [])]
+        ai_gateway.enrich_terminal_identities(enriched_instances + enriched_unmanaged)
+        live_graph = engine._LAST_PROC_GRAPH or None
+        ai_cfg = ui_config.normalize_ai_access(cfg.get("ai_access"))
+        for item in enriched_instances:
+            ai_gateway.attach_activity(item, proc_graph=live_graph)
+            item["project"] = item.get("project_display") or item.get("project") or "workspace"
+            # 与 AI 网关同一口径：宿主支持受保护发送、正在运行、模式允许、且该工具有可识别的空闲提示符
+            item["can_send"] = bool(
+                (item.get("capabilities") or {}).get("send") == "guarded"
+                and item.get("state") == "running"
+                and ai_cfg["mode"] == "same_project_send"
+                and self.ai_gateway._agent_has_idle_prompts(item.get("agent") or "agy")
+            )
         unmanaged = enriched_unmanaged
 
         agents_summary: dict[str, Any] = {}
@@ -2145,6 +2294,9 @@ class AgyKeepStateService:
                 or (wa["mode"] == "local" and self.bound_host == "0.0.0.0"),
             },
             "logs": list(reversed(self._logs)),
+            "ai_access": ui_config.public_ai_access(cfg),
+            "pending_ai_confirms": self.ai_gateway.pending_confirms_public(),
+            "last_ai_send_flash": dict(self.ai_gateway.last_flash) if self.ai_gateway.last_flash else None,
         }
 
     def _get_disk_stamps_fast(self) -> tuple[Any, Any, str]:
@@ -2181,6 +2333,7 @@ class AgyKeepStateService:
             def_sig,
             cfg_stamp,
             sw_stamp,
+            getattr(getattr(self, "ai_gateway", None), "rev", 0),
         )
         if for_badge:
             return (*base, req_agent)
@@ -2441,6 +2594,20 @@ class AgyKeepStateService:
                             else:
                                 cur[field] = patch[field]
                     changes.append(f"更新账号备注/状态 {user} ({patch_ag})")
+
+            if isinstance(body.get("ai_access"), dict):
+                patch_ai = body["ai_access"]
+                cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
+                mode_labels = {"off": "关闭", "read_only": "只读观测", "same_project_send": "同项目受保护发送"}
+                if str(patch_ai.get("mode") or "") in ui_config.AI_ACCESS_MODES:
+                    cur_ai["mode"] = str(patch_ai["mode"])
+                    changes.append(f"AI 接入 → {mode_labels[cur_ai['mode']]}")
+                for flag_key, flag_label in (("require_first_send_confirm", "首次发送确认"), ("flash_on_send", "发送闪烁提示")):
+                    if flag_key in patch_ai:
+                        cur_ai[flag_key] = bool(patch_ai[flag_key])
+                        changes.append(f"{flag_label} → {'开' if cur_ai[flag_key] else '关'}")
+                # ai_token 只能由服务端生成，不接受页面传入
+                cfg["ai_access"] = cur_ai
 
             if isinstance(body.get("session_override_patch"), dict):
                 patch = body["session_override_patch"]
@@ -4294,12 +4461,81 @@ class AgyKeepStateService:
         webbrowser.open(raw_url)
         return 200, {"ok": True, "opened_browser": True, "message": "已在浏览器打开 GitHub Release 页面。"}
 
+    def handle_ai_request(
+        self,
+        path: str,
+        body: dict[str, Any],
+        client_port: int,
+        client_ip: str = "127.0.0.1",
+        server_port: int = 0,
+    ) -> tuple[int, dict[str, Any]]:
+        """AI 网关 HTTP 入口：调用方身份以 lsof 反查到的对端进程为准，请求体里自报的 PID 不作数。"""
+        gw = self.ai_gateway
+        bad = _validate_ai_body(path, body)
+        if bad:
+            return 400, {"ok": False, "code": "INVALID_PARAMS", "error": bad}
+        raw_env = body.get("caller_env")
+        caller_env = {
+            str(k): str(v)[:200]
+            for k, v in raw_env.items()
+            if isinstance(k, str) and k in AI_CALLER_ENV_KEYS and isinstance(v, (str, int))
+        } if isinstance(raw_env, dict) else {}
+        try:
+            peer_pid = int(self.ai_peer_pid_resolver(str(client_ip), int(client_port), int(server_port or self.bound_port or 0)) or 0)
+        except Exception:
+            peer_pid = 0
+        insts = gw.snapshot_terminals()
+        caller = gw.resolve_caller_identity(caller_pid=peer_pid or None, caller_env=caller_env, instances=insts)
+        if path == "/api/ai/whoami":
+            return 200, gw.whoami(caller)
+        if path == "/api/ai/terminals":
+            return 200, gw.list_terminals(
+                caller,
+                scope=str(body.get("scope") or "current_project"),
+                project=str(body.get("project") or ""),
+                agent=str(body.get("agent") or ""),
+                instances=insts,
+            )
+        if path == "/api/ai/resolve":
+            return 200, gw.resolve_target(
+                str(body.get("project") or ""),
+                str(body.get("agent") or ""),
+                str(body.get("note_contains") or ""),
+                caller=caller,
+                instances=insts,
+            )
+        if path == "/api/ai/send":
+            return 200, gw.send_to_terminal(
+                str(body.get("target_ref") or ""),
+                str(body.get("expected_project") or ""),
+                str(body.get("expected_agent") or ""),
+                str(body.get("text") or ""),
+                str(body.get("reason") or ""),
+                dry_run=body.get("dry_run") is True,
+                caller=caller,
+                instances=insts,
+            )
+        return 404, {"ok": False, "error": "接口不存在"}
+
+    def handle_mcp_config(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        client = str(body.get("client") or "")
+        action = str(body.get("action") or "preview")
+        try:
+            if action == "write":
+                res = ai_gateway.write_mcp_config(client)
+                self._add_log("config", "ok", "写入 AI 接入（MCP）配置", res.get("message") or "")
+                return 200, {"ok": True, **res}
+            plan = ai_gateway.mcp_config_plan(client)
+            return 200, {"ok": True, "written": False, **ai_gateway._plan_public(plan)}
+        except (ValueError, OSError) as exc:
+            return 400, {"ok": False, "error": str(exc)}
+
     def enable_shell_init(self) -> tuple[int, dict[str, Any]]:
-        """幂等地向 ~/.zshrc 写入 eval "$(agy-keep shell-init)"，让新终端直接输 agy/codex/claude 自动纳管。"""
+        """幂等地向 ~/.zshrc 写入 eval "$(shellkeep shell-init)"，让新终端直接输 agy/codex/claude 自动纳管。"""
         if _detect_shell_init_enabled():
             return 200, {"ok": True, "enabled": True, "message": "已启用原生命令自动纳管（~/.zshrc 已配置）。"}
         rc_path = Path.home() / ".zshrc"
-        snippet = '\n# ShellKeep 原生命令自动纳管（新终端直接输入 agy / codex / claude 即受管）\neval "$(agy-keep shell-init)"\n'
+        snippet = '\n# ShellKeep 原生命令自动纳管（新终端直接输入 agy / codex / claude 即受管）\neval "$(shellkeep shell-init)"\n'
         try:
             with rc_path.open("a", encoding="utf-8") as f:
                 f.write(snippet)
@@ -4342,6 +4578,8 @@ class AgyKeepStateService:
             # 找不到这个 tty 时不再把整个 Terminal 调到前面（会打断用户），只回「没找到」，只有返回 OK 才算真的定位到
             focused = r.returncode == 0 and r.stdout.strip() == "OK"
             detail = f"已切到 Terminal · {safe_tty}" if focused else f"Terminal 里没找到 {safe_tty}，可能已关闭"
+            if not focused and _is_automation_denied(r):
+                focused, detail = _fallback_open_app(["Terminal"], "Terminal")
         elif app == "iTerm2" and safe_tty:
             script = (
                 'tell application "iTerm"\n'
@@ -4363,6 +4601,31 @@ class AgyKeepStateService:
             r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=5, check=False)
             focused = r.returncode == 0 and r.stdout.strip() == "OK"
             detail = f"已切到 iTerm2 · {safe_tty}" if focused else f"iTerm2 里没找到 {safe_tty}，可能已关闭"
+            if not focused and _is_automation_denied(r):
+                focused, detail = _fallback_open_app(["iTerm"], "iTerm2")
+        elif app == "tmux":
+            # 先把外层终端调到前面，再让 tmux 切到对应窗口与窗格；pane_id 只接受 %数字，杜绝参数注入
+            pane_id = str(body.get("terminal_id") or body.get("native_terminal_id") or "").strip()
+            outer = str(body.get("outer_app") or "").strip()
+            outer_names = _FOCUS_APP_NAMES.get(outer, [])
+            tmux_bin = shutil.which("tmux")
+            pane_ok = bool(tmux_bin and re.fullmatch(r"%\d{1,8}", pane_id))
+            if pane_ok:
+                pane_info = engine.resolve_tmux_pane_map(ttl_sec=0.0).get(pane_id)
+                pane_tty = normalize_tty_path(str((pane_info or {}).get("tty") or ""))
+                # 窗格不存在，或窗格编号已被别的终端复用（TTY 对不上）时不定位，也不前置外层应用
+                pane_ok = pane_info is not None and (not safe_tty or pane_tty == safe_tty)
+                if not pane_ok:
+                    detail = f"tmux 里没找到窗格 {pane_id}（或已被其他终端占用），可能已关闭"
+            if pane_ok and outer_names:
+                _fallback_open_app(outer_names, outer)
+            if not pane_ok:
+                detail = detail or "缺少有效的 tmux 窗格编号，无法定位"
+            elif tmux_bin:
+                r_w = subprocess.run([tmux_bin, "select-window", "-t", pane_id], capture_output=True, text=True, timeout=3, check=False)
+                r_p = subprocess.run([tmux_bin, "select-pane", "-t", pane_id], capture_output=True, text=True, timeout=3, check=False)
+                focused = r_w.returncode == 0 and r_p.returncode == 0
+                detail = f"已切到 tmux 窗格 {pane_id}（{project or safe_tty}）" if focused else f"tmux 里没找到窗格 {pane_id}，可能已关闭"
         elif app in ("ighostvt", "iGhostVT"):
             cli_bin = engine.resolve_ighostvt_cli_bin()
             target_cwd = str(body.get("cwd") or "").strip()
@@ -4425,42 +4688,10 @@ class AgyKeepStateService:
                 focused = _activate_ighostvt()
                 detail = f"已前置 iGhostVT（{project or safe_tty}）" if focused else f"未找到运行中的 iGhostVT（{project or safe_tty}）"
         else:
-            # 仅允许白名单内的终端宿主应用，防止任意字符串注入 AppleScript
-            app_candidates = {
-                "ighostvt": ["iGhostVT", "Ghostty"],
-                "iGhostVT": ["iGhostVT"],
-                "Ghostty": ["Ghostty", "iGhostVT"],
-                "agux": ["Agux DEV", "Agux", "Agux Test"],
-                "Agux": ["Agux DEV", "Agux", "Agux Test"],
-                "Terminal": ["Terminal"],
-                "iTerm2": ["iTerm2", "iTerm"],
-                "Warp": ["Warp"],
-                "Cursor": ["Cursor"],
-                "VSCode": ["Visual Studio Code", "Code"],
-            }.get(app, [])
-            for candidate in app_candidates:
-                # 仅前置已在运行的匹配进程，避免误拉起未运行的同名/相近应用（如误拉 Ghostty 代替 iGhostVT）
-                script = (
-                    'tell application "System Events"\n'
-                    f'  if exists (first application process whose name is "{candidate}") then\n'
-                    f'    set frontmost of (first application process whose name is "{candidate}") to true\n'
-                    '    return "OK"\n'
-                    '  end if\n'
-                    'end tell\n'
-                    'return "NOT_RUNNING"'
-                )
-                r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=4, check=False)
-                if r.returncode == 0 and r.stdout.strip() == "OK":
-                    subprocess.run(
-                        ["osascript", "-e", f'tell application "{candidate}" to activate'],
-                        capture_output=True,
-                        text=True,
-                        timeout=3,
-                        check=False,
-                    )
-                    focused = True
-                    detail = f"已前置 {candidate}（{project or safe_tty}）"
-                    break
+            # Ghostty / Warp / Cursor / VS Code / Agux 等：仅白名单应用名，优先 open -a 前置已运行的应用（零 AppleScript）
+            app_candidates = _FOCUS_APP_NAMES.get(app, [])
+            if app_candidates:
+                focused, detail = _fallback_open_app(app_candidates, app, only_running=True, project=project or safe_tty)
 
         if focused:
             self._add_log("terminal", "info", "定位终端窗口", detail)
@@ -5697,7 +5928,7 @@ def create_http_server(
 
         def _check_auth(self) -> bool:
             provided = self.headers.get("X-AgyKeep-Token", "")
-            if not provided or not hmac.compare_digest(provided, service.current_token):
+            if not _safe_token_equal(provided, service.current_token):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "未授权访问（缺少或已失效的本地访问 Key）。"})
                 return False
             return True
@@ -5845,6 +6076,29 @@ def create_http_server(
             if not path.startswith("/api/"):
                 self._send_json(404, {"ok": False, "error": "接口不存在"})
                 return
+            if path in AI_TOKEN_PATHS:
+                if not is_loopback_client(str(self.client_address[0])):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "code": "LOCAL_ONLY", "error": "AI 接口只允许本机访问。"})
+                    return
+                ai_tok = ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access")).get("ai_token") or ""
+                provided_ai = self.headers.get("X-ShellKeep-AI-Token", "")
+                if not _safe_token_equal(provided_ai, ai_tok):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "code": "UNAUTHORIZED", "error": "缺少或错误的 AI 访问令牌。"})
+                    return
+                try:
+                    ai_body = self._read_json_body()
+                except ValueError:
+                    self._send_json(400, {"ok": False, "code": "INVALID_PARAMS", "error": "请求体不是合法 JSON。"})
+                    return
+                code_ai, res_ai = service.handle_ai_request(
+                    path,
+                    ai_body,
+                    int(self.client_address[1]),
+                    client_ip=str(self.client_address[0]),
+                    server_port=int(self.server.server_address[1]),
+                )
+                self._send_json(code_ai, res_ai)
+                return
             if not self._check_auth():
                 return
             if is_blocked_for_client(path, str(self.client_address[0])):
@@ -5857,6 +6111,10 @@ def create_http_server(
             body = self._read_json_body()
             service._bump_state_rev()
             if path == "/api/config":
+                # AI 接入权限只能在本机改：局域网来源（明文 HTTP，Key 可能被截获）一律拒绝
+                if "ai_access" in body and not is_loopback_client(str(self.client_address[0])):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "code": "LOCAL_ONLY", "error": "AI 接入设置只能在这台电脑上修改。"})
+                    return
                 code, res = service.update_config(body)
                 self._send_json(code, res)
                 return
@@ -5914,6 +6172,14 @@ def create_http_server(
             if path in ("/api/unmanaged/adopt", "/api/terminal/adopt"):
                 code, res = service.adopt_unmanaged(body)
                 service._bump_state_rev()
+                self._send_json(code, res)
+                return
+            if path == "/api/ai/confirm":
+                res = service.ai_gateway.confirm(str(body.get("confirm_id") or ""), str(body.get("decision") or ""))
+                self._send_json(200 if res.get("ok") else 404, res)
+                return
+            if path == "/api/ai/mcp-config":
+                code, res = service.handle_mcp_config(body)
                 self._send_json(code, res)
                 return
             if path == "/api/shell-init/enable":
@@ -5990,6 +6256,33 @@ def create_http_server(
     service.bound_port = server.server_address[1]
     service.bound_host = host
     return server, auth_token, service
+
+
+def _runtime_port_file() -> Path:
+    return engine.STATE_ROOT / "runtime_port"
+
+
+def _write_runtime_port(port: int) -> None:
+    """记录本次实际监听端口（0600），MCP 客户端据此自动发现临时 --port；只写端口和本进程 PID。"""
+    try:
+        engine.ensure_state_dirs()
+        engine.write_private_text(_runtime_port_file(), json.dumps({"port": int(port), "pid": os.getpid()}) + "\n")
+    except OSError:
+        pass
+
+
+def _clear_runtime_port() -> None:
+    """退出时清理：只删除本进程写的那份，避免误删新实例刚写入的端口。"""
+    path = _runtime_port_file()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(data, dict) and int(data.get("pid") or 0) == os.getpid():
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def _try_acquire_ui_server_singleton_lock() -> Any | None:
@@ -6092,6 +6385,7 @@ def serve_ui(
         service.start_background_tasks()
 
         actual_port = server.server_address[1]
+        _write_runtime_port(actual_port)
         url = f"http://127.0.0.1:{actual_port}/#token={auth_token}"
         print(f"agy-keep 本地控制台已启动（监听 {host}:{actual_port}）：\n  {url}")
         if allow_lan_now:
@@ -6102,6 +6396,7 @@ def serve_ui(
             def _handle_term_signal(_signum: int, _frame: Any) -> None:
                 if service is not None:
                     service.shutdown_background_tasks()
+                _clear_runtime_port()
                 raise SystemExit(0)
             try:
                 signal.signal(signal.SIGTERM, _handle_term_signal)
@@ -6114,6 +6409,7 @@ def serve_ui(
                         if os.getppid() != _ppid or not engine.is_pid_alive(_ppid):
                             if service is not None:
                                 service.shutdown_background_tasks()
+                            _clear_runtime_port()
                             os._exit(0)
                 threading.Thread(target=_watch_bound_parent, daemon=True).start()
             if open_browser:
@@ -6141,4 +6437,5 @@ def serve_ui(
         if service is not None:
             service.shutdown_background_tasks()
         break
+    _clear_runtime_port()
     return 0

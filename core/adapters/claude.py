@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from . import AgentAdapter, UUID_RE
+from . import STALE_NONTERMINAL_SEC, make_activity, read_jsonl_tail
 
 HOME = Path.home()
 CLAUDE_HOME = HOME / ".claude"
@@ -250,3 +251,57 @@ class ClaudeAdapter(AgentAdapter):
         except OSError:
             pass
         return "idle"
+
+    def _resolve_session_path(self, conversation_id: str) -> Path | None:
+        cached = self._session_path_cache.get(conversation_id)
+        if cached is not None and cached.exists():
+            return cached
+        projects_root = CLAUDE_HOME / "projects"
+        if not projects_root.is_dir():
+            return None
+        try:
+            for fp in projects_root.glob(f"*/{conversation_id}.jsonl"):
+                if len(self._session_path_cache) > 128:
+                    self._session_path_cache.clear()
+                self._session_path_cache[conversation_id] = fp
+                return fp
+        except OSError:
+            return None
+        return None
+
+    def _tail_activity(self, conversation_id: str, now: float) -> dict[str, Any] | None:
+        fp = self._resolve_session_path(conversation_id)
+        if fp is None:
+            return None
+        try:
+            idle = now - fp.stat().st_mtime
+        except OSError:
+            return None
+        # 只看对话事件；cost-state / system / progress / summary 等元数据行一律跳过
+        def _is_turn(e: dict[str, Any]) -> bool:
+            return str(e.get("type") or "") in ("user", "assistant")
+
+        events = [e for e in read_jsonl_tail(fp, predicate=_is_turn) if _is_turn(e)]
+        if not events:
+            return None
+        last = events[-1]
+        msg = last.get("message") if isinstance(last.get("message"), dict) else {}
+        content = msg.get("content")
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        last_block = str(blocks[-1].get("type") or "") if blocks else ""
+        if str(last.get("type")) == "assistant":
+            stop = msg.get("stop_reason")
+            if last_block == "tool_use" or stop == "tool_use":
+                if idle > STALE_NONTERMINAL_SEC:
+                    return make_activity("unknown", idle_seconds=idle, turn_finished=False, signal="claude_stale_tool_use")
+                return make_activity("running_tool", idle_seconds=idle, turn_finished=False, signal="claude_tool_use")
+            if stop in ("end_turn", "stop_sequence", "max_tokens", "refusal"):
+                return make_activity("idle", idle_seconds=idle, turn_finished=True, signal=f"claude_{stop}")
+            if idle > STALE_NONTERMINAL_SEC:
+                return make_activity("unknown", idle_seconds=idle, turn_finished=False, signal="claude_stale_stream")
+            return make_activity("generating", idle_seconds=idle, turn_finished=False, signal="claude_streaming")
+        if idle > STALE_NONTERMINAL_SEC:
+            return make_activity("unknown", idle_seconds=idle, turn_finished=False, signal="claude_stale_user")
+        if any(str(b.get("type")) == "tool_result" for b in blocks):
+            return make_activity("thinking", idle_seconds=idle, turn_finished=False, signal="claude_tool_result")
+        return make_activity("thinking", idle_seconds=idle, turn_finished=False, signal="claude_user_input")

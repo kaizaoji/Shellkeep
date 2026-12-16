@@ -310,13 +310,23 @@ def _prune_dead_pid_caches(live_pids: set[int]) -> None:
 
 
 def _classify_terminal_comm(comm_low: str) -> str | None:
+    """按进程名（小写）识别终端宿主。iGhostVT 与 Ghostty 必须分开：前者进程名含 ighost，后者是 ghostty。"""
     base = os.path.basename(comm_low)
     if "iterm" in base or "iterm" in comm_low:
         return "iTerm2"
-    if "ghostty" in base or "ighost" in base or "ghostty" in comm_low or "ighost" in comm_low:
+    if "ighost" in base or "ighost" in comm_low:
         return "ighostvt"
+    if "ghostty" in base or "ghostty" in comm_low:
+        return "Ghostty"
     if "agux" in base or "agux" in comm_low:
         return "agux"
+    # Warp 进程名为 Warp / WarpTerminal，必须先于 terminal 子串判断，否则会被误归为 Terminal
+    if base.startswith("warp") or "/warp.app/" in comm_low:
+        return "Warp"
+    if "cursor" in base or "/cursor.app/" in comm_low:
+        return "Cursor"
+    if base in ("code", "code helper", "code helper (plugin)", "code helper (renderer)", "electron") or "visual studio code" in comm_low:
+        return "VSCode"
     if "terminal" in base or "apple_terminal" in comm_low or "terminal.app" in comm_low:
         return "Terminal"
     if base == "tmux" or "tmux" in base:
@@ -324,28 +334,570 @@ def _classify_terminal_comm(comm_low: str) -> str | None:
     return None
 
 
-def _detect_current_terminal_from_env() -> str | None:
-    if os.environ.get("TMUX"):
+def _classify_terminal_from_env_map(env: dict[str, str], *, ignore_tmux: bool = False) -> str | None:
+    """仅凭环境变量（零 fork、零 AppleScript）识别终端宿主；ignore_tmux=True 时用于推断 tmux 的外层终端。"""
+    if not ignore_tmux and env.get("TMUX"):
         return "tmux"
-    tp = (os.environ.get("TERM_PROGRAM") or "").strip().lower()
-    if not tp:
-        return None
-    if "iterm" in tp:
+    if env.get("AGUX_TERMINAL_ID") or env.get("AGUX_SESSION_ID") or env.get("AGUX_TAB_ID"):
+        return "agux"
+    tp = (env.get("TERM_PROGRAM") or "").strip().lower()
+    bundle = (env.get("__CFBundleIdentifier") or "").strip().lower()
+    if ignore_tmux and tp == "tmux":
+        # tmux 会改写 TERM_PROGRAM，外层终端改看 LC_TERMINAL / 会话变量 / Bundle ID
+        tp = (env.get("LC_TERMINAL") or "").strip().lower()
+    if "iterm" in tp or (not tp and env.get("ITERM_SESSION_ID")):
         return "iTerm2"
     if "apple_terminal" in tp or tp == "terminal":
         return "Terminal"
-    if "ghostty" in tp or "ighost" in tp:
+    if "ighost" in tp or "ighostvt" in bundle:
         return "ighostvt"
+    if "ghostty" in tp:
+        return "Ghostty"
+    if "warp" in tp:
+        return "Warp"
+    if tp == "vscode" or "vscode" in bundle or "cursor" in bundle or "todesktop" in bundle:
+        # Cursor 与 VS Code 的 TERM_PROGRAM 都是 vscode，只能靠 Bundle ID 区分
+        if "cursor" in bundle or "todesktop" in bundle:
+            return "Cursor"
+        return "VSCode"
     if "agux" in tp:
         return "agux"
-    if "tmux" in tp:
+    if "tmux" in tp and not ignore_tmux:
         return "tmux"
+    if ignore_tmux:
+        if env.get("ITERM_SESSION_ID"):
+            return "iTerm2"
+        if env.get("TERM_SESSION_ID"):
+            return "Terminal"
     return None
+
+
+def _detect_current_terminal_from_env(env: dict[str, str] | None = None) -> str | None:
+    return _classify_terminal_from_env_map(dict(os.environ) if env is None else env)
+
+
+_ITERM_SESSION_RE = re.compile(r"^w(\d{1,4})t(\d{1,4})p(\d{1,4})(?::|$)", re.IGNORECASE)
+_TMUX_PANE_RE = re.compile(r"^%\d{1,8}$")
+_SAFE_NATIVE_ID_RE = re.compile(r"^[A-Za-z0-9:._%@/+-]{1,96}$")
+
+
+def parse_iterm_session_id(raw: str | None) -> str:
+    """iTerm2 的 ITERM_SESSION_ID 形如 w0t1p0:UUID（0 起），转成人看的 W1:T2:P1；格式不对返回空串。"""
+    m = _ITERM_SESSION_RE.match(str(raw or "").strip())
+    if not m:
+        return ""
+    return f"W{int(m.group(1)) + 1}:T{int(m.group(2)) + 1}:P{int(m.group(3)) + 1}"
+
+
+_NATIVE_ID_ENV_KEYS: dict[str, tuple[str, ...]] = {
+    "agux": ("AGUX_TERMINAL_ID", "AGUX_SESSION_ID", "AGUX_TAB_ID"),
+    "Terminal": ("TERM_SESSION_ID",),
+    "Ghostty": ("GHOSTTY_SURFACE_ID", "GHOSTTY_SESSION_ID"),
+    "Warp": ("WARP_SESSION_ID", "WARP_TERMINAL_SESSION_ID"),
+    "Cursor": ("VSCODE_TERMINAL_ID", "CURSOR_TERMINAL_ID", "VSCODE_PID"),
+    "VSCode": ("VSCODE_TERMINAL_ID", "VSCODE_PID"),
+}
+
+
+def detect_native_terminal_id(app: str, env: dict[str, str] | None = None) -> tuple[str, str]:
+    """零 TCC 采集宿主原生编号，返回 (native_terminal_id, outer_app)。
+    iGhostVT 的 #SID 由服务端用 resolve_ighostvt_sid_map 按 TTY 实时补齐，这里不跑任何命令。"""
+    src = dict(os.environ) if env is None else env
+    outer = ""
+    native = ""
+    if app == "iTerm2":
+        native = parse_iterm_session_id(src.get("ITERM_SESSION_ID"))
+    elif app == "tmux":
+        pane = str(src.get("TMUX_PANE") or "").strip()
+        native = pane if _TMUX_PANE_RE.match(pane) else ""
+        outer = _classify_terminal_from_env_map(src, ignore_tmux=True) or ""
+    else:
+        for key in _NATIVE_ID_ENV_KEYS.get(app, ()):
+            val = str(src.get(key) or "").strip()
+            if val and _SAFE_NATIVE_ID_RE.match(val):
+                native = val
+                break
+    return native, outer
+
+
+_TERMINAL_CAPABILITIES: dict[str, dict[str, str]] = {
+    "ighostvt": {"focus": "tab", "send": "guarded"},
+    "iTerm2": {"focus": "tab", "send": "unsupported"},
+    "Terminal": {"focus": "tab", "send": "unsupported"},
+    "tmux": {"focus": "pane", "send": "unsupported"},
+}
+
+
+def get_terminal_capabilities(app: str | None) -> dict[str, str]:
+    """终端宿主能力表：目前只有 iGhostVT 能做受保护发送（有 capture 探针可正面确认空闲）。"""
+    key = str(app or "")
+    if key.lower() == "ighostvt":
+        key = "ighostvt"
+    return dict(_TERMINAL_CAPABILITIES.get(key) or {"focus": "app", "send": "unsupported"})
+
+
+_TERMINAL_APP_DISPLAY = {
+    "ighostvt": "iGhostVT",
+    "iTerm2": "iTerm2",
+    "Terminal": "Terminal",
+    "tmux": "tmux",
+    "agux": "Agux",
+    "Ghostty": "Ghostty",
+    "Warp": "Warp",
+    "Cursor": "Cursor",
+    "VSCode": "VS Code",
+}
+
+
+def format_terminal_label(app: str | None, native_id: str | None = "", outer_app: str | None = "") -> str:
+    """拼人看得懂的原生位置：iGhostVT #80 / iTerm2 W1:T2 / tmux main:1.0（外层 iTerm2）；不展示 UUID 类长串。"""
+    app_s = str(app or "")
+    disp = _TERMINAL_APP_DISPLAY.get(app_s) or _TERMINAL_APP_DISPLAY.get(app_s.lower() if app_s.lower() == "ighostvt" else "", "") or app_s or "终端"
+    nid = str(native_id or "").strip()
+    label = disp
+    if app_s.lower() == "ighostvt" and nid.isdigit():
+        label = f"{disp} #{nid}"
+    elif app_s == "iTerm2" and nid:
+        # 只显示窗口与标签页（P 仅在分屏时有意义，P1 省略）
+        parts = nid.split(":")
+        label = f"{disp} {':'.join(p for p in parts if p != 'P1')}"
+    elif app_s == "tmux" and nid:
+        label = f"{disp} {nid}"
+    elif nid and len(nid) <= 12 and re.fullmatch(r"[A-Za-z0-9:._-]+", nid):
+        label = f"{disp} {nid}"
+    outer_s = str(outer_app or "")
+    if outer_s and app_s == "tmux":
+        label = f"{label}（外层 {_TERMINAL_APP_DISPLAY.get(outer_s, outer_s)}）"
+    return label
+
+
+_TMUX_MAP_LOCK = threading.Lock()
+_TMUX_MAP_CACHE: tuple[float, dict[str, dict[str, str]]] = (0.0, {})
+
+
+def resolve_tmux_pane_map(ttl_sec: float = 8.0) -> dict[str, dict[str, str]]:
+    """`tmux list-panes -a` 一次取全部窗格：{pane_id(%N): {"target": "S:W.P", "tty": "/dev/ttysNNN"}}；未装 tmux 或无服务返回空。"""
+    global _TMUX_MAP_CACHE
+    now = time.monotonic()
+    with _TMUX_MAP_LOCK:
+        at, val = _TMUX_MAP_CACHE
+        if ttl_sec > 0.0 and at > 0.0 and (now - at) < ttl_sec:
+            return {k: dict(v) for k, v in val.items()}
+    tmux_bin = shutil.which("tmux")
+    if not tmux_bin:
+        return {}
+    try:
+        proc = subprocess.run(
+            [tmux_bin, "list-panes", "-a", "-F", "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_tty}"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    result: dict[str, dict[str, str]] = {}
+    if proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3 and _TMUX_PANE_RE.match(parts[0].strip()):
+                result[parts[0].strip()] = {"target": parts[1].strip(), "tty": parts[2].strip()}
+    with _TMUX_MAP_LOCK:
+        _TMUX_MAP_CACHE = (time.monotonic(), result)
+    return {k: dict(v) for k, v in result.items()}
+
+
+# ---------- 稳定身份短号 keep_id（#K1、#K2…）----------
+_KEEP_ID_LOCK = threading.Lock()
+
+
+def _terminal_ids_file() -> Path:
+    return STATE_ROOT / "terminal_ids.json"
+
+
+def allocate_keep_id(wrap_pid: int, started_at_ms: int) -> str:
+    """按 (wrap_pid, started_at_ms) 分配单调递增短号并持久化；同一指纹重复调用返回同一号，号码永不回收复用。
+    用 fcntl 文件锁保证多个终端同时启动时不撞号。"""
+    import fcntl
+
+    fp_key = f"{int(wrap_pid)}:{int(started_at_ms)}"
+    ensure_state_dirs()
+    ids_file = _terminal_ids_file()
+    lock_path = ids_file.with_name(".terminal_ids.lock")
+    with _KEEP_ID_LOCK:
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            data = read_json(ids_file, {})
+            assigned = data.get("assigned") if isinstance(data.get("assigned"), dict) else {}
+            try:
+                next_no = max(1, int(data.get("next") or 1))
+            except (TypeError, ValueError):
+                next_no = 1
+            hit = assigned.get(fp_key)
+            if isinstance(hit, dict) and re.fullmatch(r"K\d{1,9}", str(hit.get("keep_id") or "")):
+                return str(hit["keep_id"])
+            # 防御：文件被改坏时，next 也不能小于已分配过的最大号
+            for item in assigned.values():
+                m_no = re.fullmatch(r"K(\d{1,9})", str((item or {}).get("keep_id") or "")) if isinstance(item, dict) else None
+                if m_no:
+                    next_no = max(next_no, int(m_no.group(1)) + 1)
+            keep_id = f"K{next_no}"
+            assigned[fp_key] = {"keep_id": keep_id, "at": time.time()}
+            # 只保留最近 256 条指纹，防止文件无限增长；号码由 next 单调递增，不会因清理而复用。
+            # 淘汰时保护当前指纹与仍在运行的 wrap 进程，避免活跃终端的 #K 号被挤掉后重新分配
+            kept = dict(assigned)
+            if len(kept) > 256:
+                ordered = sorted(
+                    kept.items(),
+                    key=lambda kv: float((kv[1] or {}).get("at") or 0.0) if isinstance(kv[1], dict) else 0.0,
+                )
+                for key_old, _ in ordered:
+                    if len(kept) <= 256:
+                        break
+                    if key_old == fp_key:
+                        continue
+                    pid_s = str(key_old).split(":", 1)[0]
+                    if pid_s.isdigit() and is_pid_alive(int(pid_s)):
+                        continue
+                    kept.pop(key_old, None)
+            write_private_json(ids_file, {"next": next_no + 1, "assigned": kept})
+            return keep_id
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+
+# ---------- 规范化项目归属 ----------
+_PROJECT_ID_CACHE: OrderedDict[tuple[str, bool], tuple[float, dict[str, Any]]] = OrderedDict()
+_PROJECT_ID_LOCK = threading.Lock()
+PROJECT_ID_TTL_SEC = 60.0
+
+
+def _project_key_for(root: str, display: str) -> str:
+    import hashlib
+
+    digest = hashlib.sha1(root.encode("utf-8", errors="replace")).hexdigest()[:8]
+    return f"{digest}:{display or 'workspace'}"
+
+
+def _unknown_project(cwd: str) -> dict[str, Any]:
+    return {
+        "project_key": "project_unknown",
+        "project_display": Path(cwd).name if cwd else "",
+        "project_root": "",
+        "realpath": "",
+        "worktree_branch": "",
+        "is_worktree": False,
+        "project_unknown": True,
+        "source": "unknown",
+    }
+
+
+def normalize_project_identity(cwd: str | None, *, allow_fs: bool = True, ttl_sec: float = PROJECT_ID_TTL_SEC) -> dict[str, Any]:
+    """把任意工作目录归一成稳定项目身份：
+    - realpath 统一 /tmp 与 /private/tmp；
+    - git 仓库按 --git-common-dir 归并：同仓库子目录、不同 worktree 得到同一 project_key，并给出 worktree_branch；
+    - 非 git 目录回退到最近含 AGENTS.md 的上级目录（不越过 HOME），否则用自身 realpath；
+    - 空目录或无法定位返回 project_unknown。
+    allow_fs=False 时只做纯字符串规范化（服务进程处理 TCC 受保护目录时使用，避免触发隐私弹窗）。"""
+    raw = str(cwd or "").strip()
+    if not raw or not os.path.isabs(os.path.expanduser(raw)):
+        return _unknown_project(raw)
+    expanded = os.path.normpath(os.path.expanduser(raw))
+    cache_key = (expanded, bool(allow_fs))
+    now = time.monotonic()
+    with _PROJECT_ID_LOCK:
+        hit = _PROJECT_ID_CACHE.get(cache_key)
+        if hit is not None and ttl_sec > 0 and (now - hit[0]) < ttl_sec:
+            return dict(hit[1])
+
+    if not allow_fs:
+        info = {
+            "project_key": _project_key_for(expanded, Path(expanded).name),
+            "project_display": Path(expanded).name or expanded,
+            "project_root": expanded,
+            "realpath": expanded,
+            "worktree_branch": "",
+            "is_worktree": False,
+            "project_unknown": False,
+            "source": "string",
+        }
+    else:
+        real = os.path.realpath(expanded)
+        if not os.path.isdir(real):
+            info = _unknown_project(raw)
+        else:
+            info = _git_project_identity(real) or _agents_md_project_identity(real)
+    with _PROJECT_ID_LOCK:
+        _lru_put(_PROJECT_ID_CACHE, cache_key, (now, dict(info)), max_entries=256)
+    return dict(info)
+
+
+def _git_project_identity(real: str) -> dict[str, Any] | None:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        proc = subprocess.run(
+            [git_bin, "-C", real, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--git-dir"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if proc.returncode != 0 or len(lines) < 3:
+        return None
+    toplevel, common_dir, git_dir = (os.path.realpath(x) for x in lines[:3])
+    main_root = os.path.dirname(common_dir) if os.path.basename(common_dir) == ".git" else common_dir
+    display = os.path.basename(main_root.rstrip(os.sep)) or os.path.basename(toplevel)
+    branch = ""
+    try:
+        br = subprocess.run(
+            [git_bin, "-C", real, "symbolic-ref", "--short", "-q", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+            env=env,
+        )
+        branch = br.stdout.strip() if br.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        branch = ""
+    return {
+        "project_key": _project_key_for(common_dir, display),
+        "project_display": display,
+        "project_root": toplevel,
+        "realpath": real,
+        "worktree_branch": branch,
+        "is_worktree": git_dir != common_dir,
+        "project_unknown": False,
+        "source": "git",
+    }
+
+
+def _agents_md_project_identity(real: str) -> dict[str, Any]:
+    home_real = os.path.realpath(str(HOME))
+    cur = real
+    root = real
+    for _ in range(32):
+        if cur in (home_real, os.sep) or not cur:
+            break
+        if os.path.isfile(os.path.join(cur, "AGENTS.md")):
+            root = cur
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    display = os.path.basename(root.rstrip(os.sep)) or root
+    return {
+        "project_key": _project_key_for(root, display),
+        "project_display": display,
+        "project_root": root,
+        "realpath": real,
+        "worktree_branch": "",
+        "is_worktree": False,
+        "project_unknown": False,
+        "source": "agents_md" if root != real or os.path.isfile(os.path.join(root, "AGENTS.md")) else "path",
+    }
+
+
+_TCC_PROTECTED_SUBDIRS = ("desktop", "documents", "downloads", "library/mobile documents")
+
+
+def is_tcc_protected_user_path(path_str: str | None) -> bool:
+    """纯字符串（零 stat / realpath）判断路径是否位于 macOS TCC 受保护目录：~/Desktop、~/Documents、~/Downloads、iCloud。
+    macOS 默认文件系统大小写不敏感，~/desktop 等变体同样拦截。"""
+    if not path_str:
+        return False
+    norm = os.path.normpath(os.path.expanduser(str(path_str))).lower()
+    home_norm = os.path.normpath(str(Path.home())).lower()
+    for sub in _TCC_PROTECTED_SUBDIRS:
+        pref = os.path.join(home_norm, sub)
+        if norm == pref or norm.startswith(pref + os.sep):
+            return True
+    return False
+
+
+_MACOS_FIRMLINK_PREFIXES = ("/tmp", "/var", "/etc")
+
+
+def _canon_path_str(path: str) -> str:
+    """纯字符串规范化：展开 ~、去掉多余分隔符，并把 macOS 固定软链 /tmp、/var、/etc 统一成 /private 形式（零系统调用）。"""
+    norm = os.path.normpath(os.path.expanduser(path)) if path else ""
+    for pref in _MACOS_FIRMLINK_PREFIXES:
+        if norm == pref or norm.startswith(pref + os.sep):
+            return "/private" + norm
+    return norm
+
+
+def match_project_by_known_roots(path: str | None, known: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """纯字符串：把路径归到已知受管实例的项目根（取最长前缀），服务进程据此避免对 TCC 目录做 realpath/git。"""
+    norm = _canon_path_str(str(path or "")) if path else ""
+    if not norm:
+        return None
+    best: dict[str, Any] | None = None
+    best_len = -1
+    for item in known:
+        for root_key in ("project_root", "realpath"):
+            root = str(item.get(root_key) or "")
+            if not root or not str(item.get("project_key") or "") or item.get("project_key") == "project_unknown":
+                continue
+            root_n = _canon_path_str(root)
+            if (norm == root_n or norm.startswith(root_n.rstrip(os.sep) + os.sep)) and len(root_n) > best_len:
+                best = item
+                best_len = len(root_n)
+    if best is None:
+        return None
+    return {
+        "project_key": str(best.get("project_key")),
+        "project_display": str(best.get("project_display") or ""),
+        "project_root": str(best.get("project_root") or ""),
+        "realpath": norm,
+        "worktree_branch": str(best.get("worktree_branch") or ""),
+        "is_worktree": bool(best.get("is_worktree")),
+        "project_unknown": False,
+        "source": "known_root",
+    }
+
+
+# ---------- 活跃工具子进程检测 ----------
+# 常驻辅助进程（MCP / LSP / 守护）只按「可执行文件名」或「明确的 helper 子命令 / 脚本名」识别；
+# 绝不因任意路径或测试文件名里含 mcp / lsp 就忽略（例如 `zsh -c pytest tests/test_mcp.py` 仍算在跑工具）。
+_RESIDENT_HELPER_EXES = frozenset({
+    "gopls", "rust-analyzer", "pyright", "pyright-langserver", "tsserver", "typescript-language-server",
+    "sourcekit-lsp", "clangd", "caffeinate", "lua-language-server", "bash-language-server", "jdtls",
+})
+_RESIDENT_HELPER_NAME_RE = re.compile(r"(?:^|[-_.@/])(?:mcp|lsp)(?:$|[-_.])|language[-_]?server|langserver|modelcontextprotocol")
+_RESIDENT_HELPER_SUBCMDS = frozenset({"mcp", "mcp-server", "app-server", "inbox-wait", "lsp", "--stdio", "--lsp"})
+_SHELL_EXES = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "-zsh", "-bash", "-sh"})
+_INTERPRETER_EXES_RE = re.compile(r"^(?:node|nodejs|bun|deno|npx|bunx|pnpx|uvx|uv|ruby|python(?:\d+(?:\.\d+)?)?)$")
+# 兼容旧引用：保留常量名（只读，不再用于子串匹配）
+_RESIDENT_HELPER_MARKERS = tuple(sorted(_RESIDENT_HELPER_EXES))
+
+
+def _is_helper_name(name: str) -> bool:
+    base = os.path.basename(str(name or "").rstrip("/")).lower()
+    if not base:
+        return False
+    stem = base.rsplit(".", 1)[0] if base.endswith((".js", ".mjs", ".cjs", ".py", ".ts")) else base
+    return stem in _RESIDENT_HELPER_EXES or bool(_RESIDENT_HELPER_NAME_RE.search(stem))
+
+
+def is_resident_helper_process(comm: str, cmdline: str) -> bool:
+    """判断一个后代进程是否是常驻辅助进程（不算「正在跑工具」）。Shell 进程一律不算辅助进程。"""
+    comm_base = os.path.basename(str(comm or "")).lower()
+    tokens = str(cmdline or "").split()
+    exe = os.path.basename(tokens[0]).lower() if tokens else comm_base
+    args = tokens[1:]
+    # sysctl 读到的是「可执行路径 + argv」，argv[0] 会重复一次
+    if args and os.path.basename(args[0]).lower() == exe:
+        args = args[1:]
+    if comm_base in _SHELL_EXES or exe in _SHELL_EXES:
+        return False
+    if _is_helper_name(comm_base) or _is_helper_name(exe):
+        return True
+    if args and args[0].lower() in _RESIDENT_HELPER_SUBCMDS:
+        return True
+    if _INTERPRETER_EXES_RE.match(exe or comm_base):
+        # 解释器：看它运行的脚本 / 模块 / 包名本身（及脚本所在目录名），不看其余参数
+        idx = 0
+        while idx < len(args) and args[idx].startswith("-") and args[idx] not in ("-m",):
+            idx += 1
+        if idx < len(args) and args[idx] == "-m":
+            idx += 1
+        if idx < len(args):
+            target = args[idx]
+            parent = os.path.basename(os.path.dirname(target))
+            pkg_hit = target.startswith("@") and bool(_RESIDENT_HELPER_NAME_RE.search(target.lower()))
+            if pkg_hit or _is_helper_name(target) or (os.path.basename(target).lower() in ("server.js", "index.js", "main.py", "server.py", "dist") and _is_helper_name(parent)):
+                return True
+            if idx + 1 < len(args) and args[idx + 1].lower() in _RESIDENT_HELPER_SUBCMDS:
+                return True
+    return False
+
+
+def _proc_cmdline_for(pid: int) -> str:
+    try:
+        from . import _darwin_proc
+
+        if _darwin_proc.DARWIN_FAST_PROC_AVAILABLE and subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+            res = _darwin_proc.read_pid_cmdline_fast(pid)
+            if res is not None:
+                return f"{res[0]} {res[1]}"
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, timeout=1.5, check=False)
+        return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _snapshot_proc_graph() -> dict[int, tuple[int, str, int]]:
+    try:
+        from . import _darwin_proc
+
+        if _darwin_proc.DARWIN_FAST_PROC_AVAILABLE and subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+            snap = _darwin_proc.snapshot_user_processes_fast()
+            if snap is not None:
+                return snap[0]
+    except Exception:
+        pass
+    graph: dict[int, tuple[int, str, int]] = {}
+    try:
+        proc = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=3, check=False, env=_clean_ps_env())
+        for line in proc.stdout.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+                graph[int(parts[0])] = (int(parts[1]), parts[2].strip(), 0)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return graph
+
+
+def has_active_tool_children(
+    child_pid: int | None,
+    proc_graph: dict[int, tuple[int, str, int]] | None = None,
+    cmdline_reader: Any = None,
+) -> bool:
+    """child_pid（受管 AI CLI）之下是否有正在跑的工具子进程；MCP / LSP 等常驻辅助进程不算。"""
+    if not child_pid or int(child_pid) <= 1:
+        return False
+    graph = proc_graph if proc_graph is not None else _snapshot_proc_graph()
+    if not graph:
+        return False
+    reader = cmdline_reader or _proc_cmdline_for
+    children: dict[int, list[int]] = {}
+    for pid_k, entry in graph.items():
+        children.setdefault(int(entry[0]), []).append(int(pid_k))
+    # 遍历全部后代；命中常驻辅助进程时整棵子树一起跳过（MCP 服务自己再拉起的子进程也不算工具调用）
+    stack = list(children.get(int(child_pid), []))
+    seen: set[int] = set()
+    while stack and len(seen) < 512:
+        pid_d = stack.pop()
+        if pid_d in seen or pid_d == int(child_pid):
+            continue
+        seen.add(pid_d)
+        comm = str(graph.get(pid_d, (0, "", 0))[1] or "")
+        if is_resident_helper_process(comm, str(reader(pid_d) or "")):
+            continue
+        return True
+    return False
 
 
 _IGHOSTVT_SID_LOCK = threading.Lock()
 _IGHOSTVT_SID_CACHE_AT: float = 0.0
-_IGHOSTVT_SID_CACHE_VAL: tuple[dict[str, str], list[tuple[str, str, str]]] = ({}, [])
+_IGHOSTVT_SID_CACHE_VAL: dict[str, Any] = {"rows": [], "details": {}}
 
 
 def resolve_ighostvt_cli_bin() -> str | None:
@@ -370,42 +922,58 @@ def _parse_ps_etime_sec(et: str) -> int:
     return days * 86400 + (nums[0] if nums else 0)
 
 
-def resolve_ighostvt_sid_map(ttl_sec: float = 8.0) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
-    """解析本机 iGhostVT 的 `/dev/ttysXXX -> SID` 精准映射（带短 TTL 缓存）：
-    1) 当 `ighostvtd-io` 直接子 Shell 数与 `ighostvt-cli list` 行数一致时，按创建时间从早到晚与 SID 升序做 1:1 映射；
-    2) 若存在分离/退出中的会话导致总数不等，则批量 `lsof -d cwd` 按项目目录分组后在各目录内做 1:1 时间序映射，避免同目录多标签切错窗口。
-    返回 `(tty_to_sid, rows)`，其中 `rows` 为 `(sid_str, proc_name, raw_cwd)` 列表。
-    """
-    global _IGHOSTVT_SID_CACHE_AT, _IGHOSTVT_SID_CACHE_VAL
-    now = time.monotonic()
-    if ttl_sec > 0.0:
-        with _IGHOSTVT_SID_LOCK:
-            if _IGHOSTVT_SID_CACHE_AT > 0.0 and (now - _IGHOSTVT_SID_CACHE_AT) < ttl_sec:
-                m_c, r_c = _IGHOSTVT_SID_CACHE_VAL
-                return dict(m_c), list(r_c)
+_IGHOSTVT_ATTACHED_WORDS = {"yes": "attached", "attached": "attached", "no": "detached", "detached": "detached"}
 
+
+def _parse_ighostvt_list(stdout: str) -> list[tuple[str, str, str, str]]:
+    """解析 `ighostvt-cli list`，返回 (sid, 进程名, 原始 cwd, state 小写：attached / detached / 其他)。
+    按表头定位列，兼容两代格式：新版 `SID PROCESS SIZE ATTACHED LOCK CWD`（ATTACHED 为 yes/no）、
+    旧版 `ID PROCESS COLS ROWS STATE CWD`。固定下标会把新版的 LOCK 列（`-`）误当状态，导致全部会话不算 attached。
+    表头认不出（CWD 不在末列、没有状态列）时返回空列表：宁可不映射，也不猜列。"""
+    lines = stdout.splitlines()
+    if not lines:
+        return []
+    header = [h.upper() for h in lines[0].split()]
+    if len(header) < 3 or header[-1] != "CWD" or header[0] not in ("ID", "SID"):
+        return []
+    col = {name: i for i, name in enumerate(header)}
+    state_idx = col.get("ATTACHED", col.get("STATE"))
+    if state_idx is None:
+        return []
+    proc_idx = col.get("PROCESS", 1)
+    ncols = len(header)
+    rows: list[tuple[str, str, str, str]] = []
+    for line in lines[1:]:
+        # CWD 在末列，可能含空格：只切 ncols-1 次
+        parts = line.split(None, ncols - 1)
+        if len(parts) < ncols or not parts[0].isdigit():
+            continue
+        raw_state = parts[state_idx].strip().lower()
+        rows.append((parts[0], parts[proc_idx], parts[-1].strip(), _IGHOSTVT_ATTACHED_WORDS.get(raw_state, raw_state)))
+    return rows
+
+
+def _ighostvt_row_cwd(raw: str) -> str:
+    return _canon_path_str(os.path.normpath(str(Path(raw).expanduser()))) if raw else ""
+
+
+def _scan_ighostvt_sids() -> dict[str, Any]:
+    """一次实时扫描 iGhostVT：列表 + ighostvtd-io 直接子 Shell + 批量 lsof cwd，给出每个 TTY 的映射与可信度。
+    返回 {"rows": [(sid, name, cwd, state)], "details": {tty: {sid, state, exact, reason, pid}}}。
+    exact=True 仅在：会话 attached，且（总数一致 1:1 时该 Shell 实测 cwd 与该行 cwd 一致）或（同目录只有唯一一个 Shell 与唯一一个 attached 会话）。"""
+    empty: dict[str, Any] = {"rows": [], "details": {}}
     cli_bin = resolve_ighostvt_cli_bin()
     if not cli_bin:
-        return {}, []
+        return empty
     try:
         r_list = subprocess.run([cli_bin, "list"], capture_output=True, text=True, timeout=3, check=False)
     except Exception:
-        return {}, []
+        return empty
     if r_list.returncode != 0:
-        return {}, []
-
-    rows: list[tuple[str, str, str]] = []
-    for line in r_list.stdout.splitlines()[1:]:
-        parts = line.split(None, 5)
-        if len(parts) >= 6 and parts[0].isdigit():
-            rows.append((parts[0], parts[1], parts[5].strip()))
+        return empty
+    rows = _parse_ighostvt_list(r_list.stdout)
     if not rows:
-        with _IGHOSTVT_SID_LOCK:
-            _IGHOSTVT_SID_CACHE_AT = time.monotonic()
-            _IGHOSTVT_SID_CACHE_VAL = ({}, [])
-        return {}, []
-
-    tty_to_sid: dict[str, str] = {}
+        return empty
     try:
         ps_out = subprocess.run(
             ["ps", "-eo", "pid=,ppid=,tty=,etime=,comm="],
@@ -416,70 +984,106 @@ def resolve_ighostvt_sid_map(ttl_sec: float = 8.0) -> tuple[dict[str, str], list
         )
     except Exception:
         ps_out = None
+    details: dict[str, dict[str, Any]] = {}
+    if ps_out is None or ps_out.returncode != 0:
+        return {"rows": rows, "details": details}
+    parsed_ps: list[tuple[int, int, str, int, str]] = []
+    io_pids: set[int] = set()
+    for pline in ps_out.stdout.splitlines():
+        p = pline.split(None, 4)
+        if len(p) < 5 or not p[0].isdigit() or not p[1].isdigit():
+            continue
+        pid_i, ppid_i, tty_s, et_s, comm_s = int(p[0]), int(p[1]), p[2], p[3], p[4].strip()
+        parsed_ps.append((pid_i, ppid_i, tty_s, _parse_ps_etime_sec(et_s), comm_s))
+        if Path(comm_s).name == "ighostvtd-io":
+            io_pids.add(pid_i)
+    children = [
+        (et_sec, pid_i, f"/dev/{tty_s}")
+        for pid_i, ppid_i, tty_s, et_sec, _ in parsed_ps
+        if ppid_i in io_pids and tty_s not in ("??", "?")
+    ]
+    if not children:
+        return {"rows": rows, "details": details}
+    children.sort(key=lambda x: (-x[0], x[1]))
+    # 批量实测每个子 Shell 的 cwd（一次 lsof），作为「精确关联」的旁证；失败则全部不算精确
+    cwd_by_pid: dict[int, str] = {}
+    try:
+        lo = subprocess.run(
+            ["lsof", "-a", "-d", "cwd", "-Fn", "-p", ",".join(str(c[1]) for c in children)],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        cur_p = 0
+        if lo.returncode == 0:
+            for ln in lo.stdout.splitlines():
+                if ln.startswith("p") and ln[1:].isdigit():
+                    cur_p = int(ln[1:])
+                elif ln.startswith("n") and cur_p:
+                    cwd_by_pid[cur_p] = _canon_path_str(os.path.normpath(ln[1:]))
+    except Exception:
+        cwd_by_pid = {}
 
-    if ps_out is not None and ps_out.returncode == 0:
-        parsed_ps: list[tuple[int, int, str, int, str]] = []
-        io_pids: set[int] = set()
-        for pline in ps_out.stdout.splitlines():
-            p = pline.split(None, 4)
-            if len(p) < 5 or not p[0].isdigit() or not p[1].isdigit():
-                continue
-            pid_i, ppid_i, tty_s, et_s, comm_s = int(p[0]), int(p[1]), p[2], p[3], p[4].strip()
-            parsed_ps.append((pid_i, ppid_i, tty_s, _parse_ps_etime_sec(et_s), comm_s))
-            if Path(comm_s).name == "ighostvtd-io":
-                io_pids.add(pid_i)
-        children = [
-            (et_sec, pid_i, f"/dev/{tty_s}")
-            for pid_i, ppid_i, tty_s, et_sec, _ in parsed_ps
-            if ppid_i in io_pids and tty_s not in ("??", "?")
-        ]
-        children.sort(key=lambda x: (-x[0], x[1]))
-        rows_sorted = sorted(rows, key=lambda r: int(r[0]))
-        if len(children) == len(rows_sorted):
-            for idx, (_et, _pid, c_tty) in enumerate(children):
-                tty_to_sid[c_tty] = rows_sorted[idx][0]
-        elif children:
-            # 容错：按目录分组后在同目录内按创建时间序与 SID 升序 1:1 对齐
-            try:
-                pids_csv = ",".join(str(c[1]) for c in children)
-                lo = subprocess.run(
-                    ["lsof", "-a", "-d", "cwd", "-Fn", "-p", pids_csv],
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                    check=False,
-                )
-                cwd_by_pid: dict[int, str] = {}
-                cur_p = 0
-                if lo.returncode == 0:
-                    for ln in lo.stdout.splitlines():
-                        if ln.startswith("p") and ln[1:].isdigit():
-                            cur_p = int(ln[1:])
-                        elif ln.startswith("n") and cur_p:
-                            cwd_by_pid[cur_p] = os.path.normpath(ln[1:])
-                ch_by_cwd: dict[str, list[tuple[int, int, str]]] = {}
-                for ch in children:
-                    c_cwd = cwd_by_pid.get(ch[1])
-                    if c_cwd:
-                        ch_by_cwd.setdefault(c_cwd, []).append(ch)
-                rows_by_cwd: dict[str, list[tuple[str, str, str]]] = {}
-                for r in rows_sorted:
-                    r_cwd = os.path.normpath(str(Path(r[2]).expanduser()))
-                    rows_by_cwd.setdefault(r_cwd, []).append(r)
-                for d_cwd, c_grp in ch_by_cwd.items():
-                    r_grp = rows_by_cwd.get(d_cwd) or []
-                    if len(c_grp) == len(r_grp):
-                        for i_g, ch_item in enumerate(c_grp):
-                            tty_to_sid[ch_item[2]] = r_grp[i_g][0]
-                    elif len(c_grp) == 1 and len(r_grp) >= 1:
-                        tty_to_sid[c_grp[0][2]] = r_grp[-1][0]
-            except Exception:
-                pass
+    def _put(child: tuple[int, int, str], row: tuple[str, str, str, str], exact: bool, reason: str) -> None:
+        details[child[2]] = {"sid": row[0], "state": row[3], "exact": bool(exact and row[3] == "attached"), "reason": reason, "pid": child[1]}
 
+    rows_sorted = sorted(rows, key=lambda r: int(r[0]))
+    attached_sorted = [r for r in rows_sorted if r[3] == "attached"]
+    one_to_one = rows_sorted if len(children) == len(rows_sorted) else (attached_sorted if len(children) == len(attached_sorted) else None)
+    if one_to_one is not None:
+        for idx, ch in enumerate(children):
+            row = one_to_one[idx]
+            measured = cwd_by_pid.get(ch[1], "")
+            _put(ch, row, bool(measured) and measured == _ighostvt_row_cwd(row[2]), "one_to_one")
+        return {"rows": rows, "details": details}
+    # 数量对不上：按目录分组，只在同目录内做对齐
+    ch_by_cwd: dict[str, list[tuple[int, int, str]]] = {}
+    for ch in children:
+        c_cwd = cwd_by_pid.get(ch[1])
+        if c_cwd:
+            ch_by_cwd.setdefault(c_cwd, []).append(ch)
+    rows_by_cwd: dict[str, list[tuple[str, str, str, str]]] = {}
+    for r in rows_sorted:
+        rows_by_cwd.setdefault(_ighostvt_row_cwd(r[2]), []).append(r)
+    for d_cwd, c_grp in ch_by_cwd.items():
+        r_grp = rows_by_cwd.get(d_cwd) or []
+        r_att = [r for r in r_grp if r[3] == "attached"]
+        if len(c_grp) == 1 and len(r_att) == 1:
+            _put(c_grp[0], r_att[0], True, "unique_cwd")
+        elif len(c_grp) == len(r_grp) and r_grp:
+            for i_g, ch_item in enumerate(c_grp):
+                _put(ch_item, r_grp[i_g], False, "same_cwd_order")
+        elif len(c_grp) == 1 and r_grp:
+            _put(c_grp[0], r_grp[-1], False, "same_cwd_guess")
+    return {"rows": rows, "details": details}
+
+
+def resolve_ighostvt_sid_details(ttl_sec: float = 0.0) -> dict[str, Any]:
+    """带可信度的 TTY->SID 映射（受保护发送专用，默认不走缓存）。
+    返回 {"rows": [(sid, name, cwd, state)], "details": {tty: {"sid", "state", "exact", "reason", "pid"}}}。"""
+    global _IGHOSTVT_SID_CACHE_AT, _IGHOSTVT_SID_CACHE_VAL
+    now = time.monotonic()
+    if ttl_sec > 0.0:
+        with _IGHOSTVT_SID_LOCK:
+            if _IGHOSTVT_SID_CACHE_AT > 0.0 and (now - _IGHOSTVT_SID_CACHE_AT) < ttl_sec:
+                cached = _IGHOSTVT_SID_CACHE_VAL
+                return {"rows": list(cached["rows"]), "details": {k: dict(v) for k, v in cached["details"].items()}}
+    scan = _scan_ighostvt_sids()
     with _IGHOSTVT_SID_LOCK:
         _IGHOSTVT_SID_CACHE_AT = time.monotonic()
-        _IGHOSTVT_SID_CACHE_VAL = (dict(tty_to_sid), list(rows))
-    return tty_to_sid, rows
+        _IGHOSTVT_SID_CACHE_VAL = {"rows": list(scan["rows"]), "details": {k: dict(v) for k, v in scan["details"].items()}}
+    return scan
+
+
+def resolve_ighostvt_sid_map(ttl_sec: float = 8.0) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
+    """兼容接口：返回 `(tty_to_sid, rows)`，`rows` 为 `(sid_str, proc_name, raw_cwd)`。
+    detached 会话默认不参与活跃匹配（既不进映射，也不进 rows）；映射含推测项，只可用于展示与定位，
+    受保护发送必须改用 resolve_ighostvt_sid_details 并只接受 exact=True 的条目。"""
+    scan = resolve_ighostvt_sid_details(ttl_sec=ttl_sec)
+    tty_to_sid = {tty: str(d["sid"]) for tty, d in scan["details"].items() if d.get("state") != "detached"}
+    rows3 = [(r[0], r[1], r[2]) for r in scan["rows"] if r[3] != "detached"]
+    return tty_to_sid, rows3
 
 
 def detect_terminal_app(
@@ -1464,7 +2068,53 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
     project_name = Path(cwd).name or cwd
     tty_name = os.ttyname(sys.stdin.fileno()) if sys.stdin.isatty() else "none"
     terminal_app = detect_terminal_app(wrap_pid)
+    # 稳定身份：热重载（os.execv）后 PID 不变、环境变量保留，沿用同一 started_at_ms 与 #K 短号
+    prev_wrap_id = str(os.environ.get("SHELLKEEP_WRAP_ID") or "")
+    started_at_ms = 0
+    if prev_wrap_id.startswith(f"{wrap_pid}:"):
+        tail_ms = prev_wrap_id.split(":", 1)[1]
+        started_at_ms = int(tail_ms) if tail_ms.isdigit() else 0
+    if started_at_ms <= 0:
+        started_at_ms = int(time.time() * 1000)
+    try:
+        keep_id = allocate_keep_id(wrap_pid, started_at_ms)
+    except (OSError, ValueError):
+        keep_id = ""
+    native_terminal_id, outer_app = detect_native_terminal_id(terminal_app)
+    try:
+        project_info = normalize_project_identity(cwd)
+    except Exception:
+        project_info = _unknown_project(cwd)
+    wrap_id_str = f"{wrap_pid}:{started_at_ms}"
+    os.environ["SHELLKEEP_WRAP_ID"] = wrap_id_str
+    base_child_env.update(
+        {
+            "SHELLKEEP_WRAP_ID": wrap_id_str,
+            "SHELLKEEP_KEEP_ID": keep_id,
+            "SHELLKEEP_AGENT": adapter.agent_id,
+            "SHELLKEEP_PROJECT": str(project_info.get("project_display") or project_name),
+            "SHELLKEEP_CWD": cwd,
+            "SHELLKEEP_TTY": tty_name,
+            "SHELLKEEP_TERMINAL_APP": terminal_app,
+        }
+    )
     saved_tty_attrs = save_terminal_attrs()
+
+    def _title(suffix: str = "") -> str:
+        """标签页标题：<项目> · <工具> · <#K 短号>[ · 备注]，便于人眼和 AI 对号。"""
+        parts = [str(project_info.get("project_display") or project_name), adapter.short_label]
+        if keep_id:
+            parts.append(f"#{keep_id}")
+        try:
+            from . import config as _cfg_title
+
+            ov = _cfg_title.get_override_for_session(_cfg_title.load_ui_config(readonly=True), last_conversation_id, cwd)
+            note = str(ov.get("note") or "").strip()
+            if note:
+                parts.append(note[:24])
+        except Exception:
+            pass
+        return " · ".join(parts) + suffix
 
     pause_requested = False
     resume_signaled = False
@@ -1515,6 +2165,15 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                 "cwd": cwd,
                 "tty": tty_name,
                 "app": terminal_app,
+                "started_at_ms": started_at_ms,
+                "keep_id": keep_id,
+                "native_terminal_id": native_terminal_id,
+                "outer_app": outer_app,
+                "project_key": project_info.get("project_key"),
+                "project_display": project_info.get("project_display"),
+                "project_root": project_info.get("project_root"),
+                "worktree_branch": project_info.get("worktree_branch"),
+                "is_worktree": bool(project_info.get("is_worktree")),
                 "argv": current_argv,
                 "state": state,
                 "last_conversation_id": conv_id,
@@ -1530,7 +2189,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
             pause_requested = False
             resume_signaled = False
             launch_ts = time.time()
-            set_terminal_title(f"{project_name} · {adapter.bin_name}")
+            set_terminal_title(_title())
             iter_env = dict(base_child_env)
             launch_argv = list(current_argv)
             if adapter.agent_id == "copilot":
@@ -1659,7 +2318,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                 update_instance("paused", None, last_conversation_id)
 
             cid_label = last_conversation_id or "新会话"
-            set_terminal_title(f"{project_name} · {adapter.bin_name} (等待切号)")
+            set_terminal_title(_title("（等待切号）"))
             sys.stderr.write(
                 f"\n[{project_name} · {adapter.short_label}] 已暂停等待切号（会话：{cid_label}，目录：{cwd}）。"
                 f"终端保持打开，切号完成后将自动恢复...\n"
@@ -1755,7 +2414,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     else adapter.rebuild_resume_argv(current_argv, last_conversation_id)
                 )
             update_instance("resuming", None, last_conversation_id)
-            set_terminal_title(f"{project_name} · {adapter.bin_name}")
+            set_terminal_title(_title())
             sys.stderr.write(
                 f"[{project_name} · {adapter.short_label}] 切号完成，正在恢复（{preset_name}）："
                 f"{adapter.format_resume_command(current_argv)}\n"

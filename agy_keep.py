@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import sys
@@ -173,19 +174,64 @@ def uninstall_commands() -> int:
 
 def print_help() -> None:
     print(
-        f"agy-keep v{__version__} — Antigravity CLI 跨终端会话托管与无缝切号工具\n\n"
+        f"ShellKeep v{__version__}（命令 shellkeep，兼容 agy-keep / agy-switch）— 多终端 AI CLI 会话托管与无缝切号\n\n"
         "常用命令：\n"
-        "  agy-wrap [原 agy 参数]     在任意终端前台托管 agy，支持切号自动暂停与原位恢复\n"
-        "  agy-keep                  默认模式：暂停全部终端 -> 等 Magpie 界面切号 -> 自动恢复\n"
-        "  agy-keep ui [--port 19527] [--lan]  启动本地 Web 控制台（默认 127.0.0.1:19527，带访问令牌）\n"
-        "  agy-keep --pick           在终端列出各账号剩余额度并按编号选择切号\n"
-        "  agy-keep <账号邮箱/别名>   命令行免交互直切到指定账号并恢复全部终端\n"
-        "  agy-keep list             查看当前受管终端与未受管的野生 agy 进程\n"
-        "  agy-keep snapshot         刷新并打印恢复命令快照（不暂停、不切号）\n"
-        "  agy-keep resume           手动唤醒所有处于暂停状态的 agy-wrap 终端\n"
-        "  agy-keep install          安装 agy-wrap / agy-keep / agy-switch 到 ~/.local/bin\n"
-        "  agy-keep uninstall        卸载 ~/.local/bin 下的软链接"
+        "  agy-wrap / codex-wrap / claude-wrap [原参数]  前台托管对应 CLI，支持切号自动暂停与原位恢复\n"
+        "  shellkeep                 默认模式：暂停全部终端 -> 等 Magpie 界面切号 -> 自动恢复\n"
+        "  shellkeep ui [--port 19527] [--lan]  启动本地 Web 控制台（默认 127.0.0.1:19527，带访问令牌）\n"
+        "  shellkeep --pick          在终端列出各账号剩余额度并按编号选择切号\n"
+        "  shellkeep <账号邮箱/别名>  命令行免交互直切到指定账号并恢复全部终端\n"
+        "  shellkeep list            查看当前受管终端与未受管的野生进程\n"
+        "  shellkeep terminals [--json] [--project 名称] [--agent agy|claude|codex] [--all]\n"
+        "                            经 AI 网关列出终端（默认只列当前项目，需在设置里开启 AI 接入）\n"
+        "  shellkeep mcp             启动 Stdio MCP 服务（供 Antigravity / Claude Code / Codex 接入）\n"
+        "  shellkeep shell-init      输出自动纳管片段：eval \"$(shellkeep shell-init)\"\n"
+        "  shellkeep snapshot        刷新并打印恢复命令快照（不暂停、不切号）\n"
+        "  shellkeep resume          手动唤醒所有处于暂停状态的受管终端\n"
+        "  shellkeep install         安装 shellkeep / agy-wrap / agy-keep 等命令到 ~/.local/bin\n"
+        "  shellkeep uninstall       卸载 ~/.local/bin 下的软链接"
     )
+
+
+def print_ai_terminals(argv: list[str]) -> int:
+    """shellkeep terminals：与 MCP 的 list_terminals 走同一个网关裁决。"""
+    from core import mcp_server
+
+    as_json = "--json" in argv
+    args: dict[str, Any] = {"scope": "all" if "--all" in argv else "current_project"}
+    for flag in ("--project", "--agent"):
+        if flag in argv:
+            idx = argv.index(flag)
+            if idx + 1 < len(argv):
+                args[flag.lstrip("-")] = argv[idx + 1]
+    res = mcp_server.run_tool("list_terminals", args)
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    if not res.get("ok"):
+        print(f"无法列出终端：{res.get('error') or res.get('code')}")
+        return 1
+    caller = res.get("caller") or {}
+    if caller.get("known"):
+        print(f"你在：#{caller.get('keep_id')} · {caller.get('agent')} · 项目 {caller.get('project')}")
+    if res.get("stale"):
+        print("（ShellKeep 后台服务未运行，以下是本地快照，可能不是最新）")
+    tag_label = {"self": "[自己]", "same_project": "[同项目]", "other_project": "[其他项目]"}
+    act_label = {"idle": "闲置", "generating": "生成中", "thinking": "思考中", "running_tool": "执行工具", "paused": "已暂停", "unknown": "状态未知"}
+    rows = res.get("terminals") or []
+    if not rows:
+        print("没有可显示的终端。")
+    for t in rows:
+        note = f" · 备注 {t['note']}" if t.get("note") else ""
+        branch = f" ⎇ {t['worktree_branch']}" if t.get("worktree_branch") else ""
+        print(
+            f"  #{t.get('keep_id') or '?'} {tag_label.get(t.get('tag'), '')} {t.get('agent')} · {t.get('project')}{branch}"
+            f" · {t.get('terminal')} · {act_label.get(t.get('activity'), '状态未知')}{note}"
+        )
+    other = int(res.get("other_projects_count") or 0)
+    if other and res.get("scope") != "all":
+        print(f"另有 {other} 个其他项目的终端未显示（加 --all 查看）。")
+    return 0
 
 
 def run_keep(argv: list[str]) -> int:
@@ -208,6 +254,12 @@ def run_keep(argv: list[str]) -> int:
         return 0
     if cmd in ("list", "--list", "-l"):
         return print_status_list()
+    if cmd == "mcp":
+        from core.mcp_server import run_stdio_server
+
+        return run_stdio_server()
+    if cmd == "terminals":
+        return print_ai_terminals(argv[1:])
     if cmd in ("snapshot", "--snapshot"):
         instances = engine.load_live_instances(cleanup_stale=True, refresh_cid=True)
         path = engine.write_snapshot(instances)
@@ -323,8 +375,8 @@ def run_keep(argv: list[str]) -> int:
 
 
 def render_shell_init() -> str:
-    """输出可写入 ~/.zshrc 或 ~/.bashrc 的交互式自动纳管函数（零外部依赖，兼容未安装部分工具的环境）。"""
-    return r'''# >>> agy-keep auto-wrap (eval "$(agy-keep shell-init)") >>>
+    """输出可写入 ~/.zshrc 或 ~/.bashrc 的交互式自动纳管函数（推荐 eval "$(shellkeep shell-init)"，agy-keep 同样可用）。"""
+    return r'''# >>> shellkeep auto-wrap (eval "$(shellkeep shell-init)"; 旧写法 agy-keep shell-init 仍兼容) >>>
 _agy_keep_should_wrap() {
   [ -t 0 ] && [ -t 1 ] || return 1
   [ -z "${AGY_KEEP_WRAPPED:-}" ] && [ -z "${AGY_KEEP_NO_WRAP:-}" ] || return 1
@@ -395,7 +447,7 @@ if command -v claude-wrap >/dev/null 2>&1 && command -v claude >/dev/null 2>&1; 
     fi
   }
 fi
-# <<< agy-keep auto-wrap <<<'''
+# <<< shellkeep auto-wrap <<<'''
 
 
 def main(argv: list[str] | None = None) -> int:

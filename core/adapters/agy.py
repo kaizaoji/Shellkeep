@@ -8,7 +8,7 @@ import shutil
 import time
 from typing import Any
 
-from . import AgentAdapter, UUID_RE
+from . import STALE_NONTERMINAL_SEC, AgentAdapter, UUID_RE, _latest_mtime, make_activity, read_jsonl_tail
 
 HOME = Path.home()
 AGY_CLI_HOME = HOME / ".gemini" / "antigravity-cli"
@@ -179,3 +179,41 @@ class AgyAdapter(AgentAdapter):
             except OSError:
                 continue
         return "idle"
+
+    def _tail_activity(self, conversation_id: str, now: float) -> dict[str, Any] | None:
+        transcript = AGY_CLI_HOME / "brain" / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+        wal = AGY_CLI_HOME / "conversations" / f"{conversation_id}.db-wal"
+        if not transcript.exists():
+            return None
+        last_write = _latest_mtime([transcript, wal])
+        idle = (now - last_write) if last_write is not None else None
+        wal_mt = _latest_mtime([wal])
+        wal_recent = wal_mt is not None and 0 <= (now - wal_mt) <= 5.0
+        def _is_business(e: dict[str, Any]) -> bool:
+            return str(e.get("type") or "") not in ("SYSTEM_MESSAGE", "CHECKPOINT")
+
+        events = [e for e in read_jsonl_tail(transcript, predicate=_is_business) if _is_business(e)]
+        if not events:
+            return None
+        last = events[-1]
+        ev_type = str(last.get("type") or "")
+        status = str(last.get("status") or "").upper()
+        has_tools = bool(last.get("tool_calls"))
+        finished = (
+            (ev_type == "PLANNER_RESPONSE" and status == "DONE" and not has_tools)
+            or (status == "CANCELED")
+        )
+        if finished:
+            if wal_recent:
+                # 本轮已收尾但数据库仍在写：多半是新一轮刚开始，保守判为生成中
+                return make_activity("generating", idle_seconds=idle, turn_finished=False, signal="agy_wal_after_done")
+            return make_activity("idle", idle_seconds=idle, turn_finished=True, signal="agy_planner_done")
+        if idle is not None and idle > STALE_NONTERMINAL_SEC and not wal_recent:
+            return make_activity("unknown", idle_seconds=idle, turn_finished=False, signal="agy_stale_nonterminal")
+        if ev_type == "GENERIC" and status == "RUNNING":
+            return make_activity("running_tool", idle_seconds=idle, turn_finished=False, signal="agy_tool_running")
+        if ev_type == "PLANNER_RESPONSE" and has_tools:
+            return make_activity("running_tool", idle_seconds=idle, turn_finished=False, signal="agy_tool_call_pending")
+        if ev_type == "PLANNER_RESPONSE":
+            return make_activity("generating", idle_seconds=idle, turn_finished=False, signal="agy_planner_streaming")
+        return make_activity("thinking", idle_seconds=idle, turn_finished=False, signal=f"agy_last_{ev_type.lower() or 'event'}")

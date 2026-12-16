@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
 import re
 import shlex
-from typing import Any
+import time
+from typing import Any, Callable
 
 
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -29,6 +33,113 @@ def normalize_agent_id(raw: str | None) -> str:
     if val in ("deepseek", "deepseek-cli"):
         return "deepseek"
     return "agy"
+
+
+# 外部输入（MCP / HTTP 的 agent 参数）可接受的全部写法；不在表里的一律视为非法，绝不静默回退 agy
+_STRICT_AGENT_ALIASES: dict[str, str] = {
+    "agy": "agy", "agy-cli": "agy", "antigravity": "agy", "agy-native": "agy",
+    "codex": "codex", "codex-cli": "codex", "openai-codex": "codex",
+    "claude": "claude", "claude-code": "claude", "anthropic": "claude",
+    "copilot": "copilot", "github": "copilot", "github-copilot": "copilot", "gh-copilot": "copilot",
+    "kimi": "kimi", "moonshot": "kimi", "kimi-cli": "kimi",
+    "deepseek": "deepseek", "deepseek-cli": "deepseek",
+}
+
+
+def parse_strict_agent_id(raw: Any) -> str | None:
+    """严格解析外部传入的工具名：只认已知工具名与显式别名；空值、非字符串或未知串返回 None。"""
+    if not isinstance(raw, str):
+        return None
+    return _STRICT_AGENT_ALIASES.get(raw.strip().lower())
+
+
+ACTIVITY_VALUES = ("idle", "generating", "thinking", "running_tool", "paused", "unknown")
+# 未收尾事件超过这么久仍无任何写入，可能卡在等待确认或进程已异常，不再冒充「运行中」
+STALE_NONTERMINAL_SEC = 900.0
+_TAIL_STEPS = (4096, 65536, 262144)
+
+
+def read_jsonl_tail(
+    path: Path | str,
+    max_bytes: int = 4096,
+    predicate: Callable[[dict[str, Any]], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """只 seek 到文件尾部读取最近若干条 JSONL 事件（绝不全量解析）。
+    先读 4KB，再逐级放宽到 64KB / 256KB；停止条件：
+    - 给了 predicate：窗口里出现至少一条满足 predicate 的有效业务事件，或已读到文件头 / 256KB 上限；
+      （避免尾部一串 progress / token_count / CHECKPOINT 把前面一条很长的有效事件挤出窗口）
+    - 没给 predicate：窗口里出现任意一条完整 JSON 对象，或已读到文件头。
+    尾部切口处的半行、坏 UTF-8 一律丢弃。返回按文件顺序排列的 dict 列表。"""
+    steps = [b for b in _TAIL_STEPS if b >= max_bytes] or [max_bytes]
+    if steps[0] != max_bytes:
+        steps.insert(0, max_bytes)
+    events: list[dict[str, Any]] = []
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            for limit in steps:
+                start = max(0, size - limit)
+                handle.seek(start)
+                chunk = handle.read(size - start)
+                lines = chunk.split(b"\n")
+                if start > 0 and lines:
+                    lines = lines[1:]
+                events = []
+                for raw in lines:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        item = json.loads(raw.decode("utf-8", errors="ignore"))
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    if isinstance(item, dict):
+                        events.append(item)
+                if start == 0:
+                    return events
+                if predicate is None:
+                    if events:
+                        return events
+                elif any(_safe_pred(predicate, ev) for ev in events):
+                    return events
+    except OSError:
+        return []
+    return events
+
+
+def _safe_pred(predicate: Callable[[dict[str, Any]], bool], ev: dict[str, Any]) -> bool:
+    try:
+        return bool(predicate(ev))
+    except Exception:
+        return False
+
+
+def make_activity(
+    activity: str,
+    *,
+    idle_seconds: float | None = None,
+    turn_finished: bool | None = None,
+    signal: str = "",
+) -> dict[str, Any]:
+    act = activity if activity in ACTIVITY_VALUES else "unknown"
+    return {
+        "activity": act,
+        "idle_seconds": round(float(idle_seconds), 1) if isinstance(idle_seconds, (int, float)) and idle_seconds >= 0 else None,
+        "turn_finished": turn_finished,
+        "signal": signal,
+    }
+
+
+def _latest_mtime(paths: list[Path]) -> float | None:
+    best: float | None = None
+    for path_item in paths:
+        try:
+            mt = path_item.stat().st_mtime
+        except OSError:
+            continue
+        best = mt if best is None else max(best, mt)
+    return best
 
 
 @dataclass(frozen=True)
@@ -75,6 +186,46 @@ class AgentAdapter:
 
     def detect_activity(self, conversation_id: str | None, active_window_sec: float = 5.0) -> str:
         return "idle"
+
+    def _tail_activity(self, conversation_id: str, now: float) -> dict[str, Any] | None:
+        """子类按各自会话日志尾部语义判定；返回 None 表示没有可用日志，回退到文件修改时间。"""
+        return None
+
+    def detect_activity_detail(
+        self,
+        conversation_id: str | None,
+        child_pid: int | None = None,
+        state: str = "running",
+        proc_graph: dict[int, tuple[int, str, int]] | None = None,
+    ) -> dict[str, Any]:
+        """多信号状态机：受管状态 → 活跃工具子进程 → 会话日志尾部语义 → 文件修改时间兜底。"""
+        st = str(state or "running")
+        if st != "running":
+            if st in ("paused", "pausing"):
+                return make_activity("paused", signal=f"state:{st}")
+            # 暂停失败是独立的失败态，不冒充「已暂停」；界面按 state=stop_failed 显示「暂停失败」
+            if st == "stop_failed":
+                return make_activity("unknown", turn_finished=None, signal="state:stop_failed")
+            return make_activity("unknown", signal=f"state:{st}")
+        if child_pid:
+            try:
+                from .. import engine as _engine
+
+                if _engine.has_active_tool_children(int(child_pid), proc_graph=proc_graph):
+                    return make_activity("running_tool", turn_finished=False, signal="tool_child")
+            except Exception:
+                pass
+        if not conversation_id:
+            return make_activity("unknown", signal="no_conversation")
+        now = time.time()
+        try:
+            detail = self._tail_activity(conversation_id, now)
+        except Exception:
+            detail = None
+        if detail is not None:
+            return detail
+        legacy = self.detect_activity(conversation_id)
+        return make_activity("generating" if legacy == "generating" else "idle", signal="mtime")
 
     def to_meta_dict(self) -> dict[str, Any]:
         return {

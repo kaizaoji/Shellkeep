@@ -5262,5 +5262,1623 @@ echo $! > {shlex.quote(str(upg_gc_file))}
                 restore()
 
 
+
+class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
+    """Phase 1 + 2：全终端分类与双编号、项目归属、精准活动状态、AI 网关门禁、MCP 协议与 HTTP 接口。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old = (engine.STATE_ROOT, engine.INSTANCES_DIR, engine.SWITCH_STATE_FILE, engine.SNAPSHOT_FILE)
+        engine.STATE_ROOT = Path(self._tmp.name) / "state"
+        engine.INSTANCES_DIR = engine.STATE_ROOT / "instances"
+        engine.SWITCH_STATE_FILE = engine.STATE_ROOT / "switch.state.json"
+        engine.SNAPSHOT_FILE = engine.STATE_ROOT / "last_snapshot.txt"
+        engine.ensure_state_dirs()
+
+    def tearDown(self) -> None:
+        engine.STATE_ROOT, engine.INSTANCES_DIR, engine.SWITCH_STATE_FILE, engine.SNAPSHOT_FILE = self._old
+        self._tmp.cleanup()
+
+    # ---------- 1. 终端分类 / 原生编号 / keep_id ----------
+    def test_terminal_classification_native_ids_and_keep_id(self) -> None:
+        from unittest import mock
+
+        cls = engine._classify_terminal_comm
+        self.assertEqual(cls("/applications/ighostvt.app/contents/macos/ighostvtd-io"), "ighostvt")
+        self.assertEqual(cls("ighostvt"), "ighostvt")
+        self.assertEqual(cls("ghostty"), "Ghostty")
+        self.assertEqual(cls("/applications/ghostty.app/contents/macos/ghostty"), "Ghostty")
+        self.assertEqual(cls("warpterminal"), "Warp")
+        self.assertEqual(cls("cursor"), "Cursor")
+        self.assertEqual(cls("code"), "VSCode")
+        self.assertEqual(cls("iterm2"), "iTerm2")
+        self.assertEqual(cls("terminal"), "Terminal")
+        self.assertEqual(cls("tmux"), "tmux")
+        self.assertEqual(cls("agux dev"), "agux")
+        self.assertIsNone(cls("zsh"))
+
+        env_cls = engine._detect_current_terminal_from_env
+        self.assertEqual(env_cls({"TERM_PROGRAM": "iGhostVT"}), "ighostvt")
+        self.assertEqual(env_cls({"TERM_PROGRAM": "ghostty"}), "Ghostty")
+        self.assertEqual(env_cls({"TERM_PROGRAM": "WarpTerminal"}), "Warp")
+        self.assertEqual(env_cls({"TERM_PROGRAM": "vscode", "__CFBundleIdentifier": "com.todesktop.230313mzl4w4u92"}), "Cursor")
+        self.assertEqual(env_cls({"TERM_PROGRAM": "vscode", "__CFBundleIdentifier": "com.microsoft.VSCode"}), "VSCode")
+        self.assertEqual(env_cls({"TERM_PROGRAM": "iTerm.app"}), "iTerm2")
+        self.assertEqual(env_cls({"TERM_PROGRAM": "Apple_Terminal"}), "Terminal")
+        self.assertEqual(env_cls({"TMUX": "/tmp/tmux-501/default,1,0", "TERM_PROGRAM": "tmux"}), "tmux")
+        self.assertEqual(env_cls({"AGUX_TERMINAL_ID": "t-9"}), "agux")
+        self.assertIsNone(env_cls({}))
+
+        self.assertEqual(engine.parse_iterm_session_id("w0t1p0:ABCDEF-1234"), "W1:T2:P1")
+        self.assertEqual(engine.parse_iterm_session_id("garbage"), "")
+        self.assertEqual(
+            engine.detect_native_terminal_id("iTerm2", {"ITERM_SESSION_ID": "w2t0p1:XYZ"}), ("W3:T1:P2", "")
+        )
+        self.assertEqual(
+            engine.detect_native_terminal_id(
+                "tmux", {"TMUX": "x", "TMUX_PANE": "%3", "TERM_PROGRAM": "tmux", "LC_TERMINAL": "iTerm2"}
+            ),
+            ("%3", "iTerm2"),
+        )
+        self.assertEqual(engine.detect_native_terminal_id("tmux", {"TMUX": "x", "TMUX_PANE": "%3;rm -rf /"})[0], "")
+        self.assertEqual(engine.detect_native_terminal_id("agux", {"AGUX_TERMINAL_ID": "t-12", "AGUX_TAB_ID": "x"})[0], "t-12")
+        self.assertEqual(engine.detect_native_terminal_id("Terminal", {"TERM_SESSION_ID": "w0t0p0:ABC"})[0], "w0t0p0:ABC")
+
+        caps = engine.get_terminal_capabilities
+        self.assertEqual(caps("ighostvt"), {"focus": "tab", "send": "guarded"})
+        self.assertEqual(caps("iTerm2"), {"focus": "tab", "send": "unsupported"})
+        self.assertEqual(caps("Terminal"), {"focus": "tab", "send": "unsupported"})
+        self.assertEqual(caps("tmux"), {"focus": "pane", "send": "unsupported"})
+        for app_name in ("agux", "Ghostty", "Warp", "Cursor", "VSCode"):
+            self.assertEqual(caps(app_name), {"focus": "app", "send": "unsupported"})
+
+        self.assertEqual(engine.format_terminal_label("ighostvt", "80"), "iGhostVT #80")
+        self.assertEqual(engine.format_terminal_label("iTerm2", "W1:T2:P1"), "iTerm2 W1:T2")
+        self.assertEqual(engine.format_terminal_label("tmux", "main:1.0", "iTerm2"), "tmux main:1.0（外层 iTerm2）")
+        # Terminal 的 TERM_SESSION_ID 是长串 UUID，界面不展示
+        self.assertEqual(engine.format_terminal_label("Terminal", "w0t0p0:8B2C1F3A-0000-4000-8000-000000000000"), "Terminal")
+
+        tmux_out = "%1\tmain:0.0\t/dev/ttys010\n%3\twork:1.2\t/dev/ttys011\nbad line\n"
+        with mock.patch.object(engine.shutil, "which", return_value="/opt/homebrew/bin/tmux"), \
+             mock.patch.object(engine.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=tmux_out, stderr="")):
+            pane_map = engine.resolve_tmux_pane_map(ttl_sec=0.0)
+        self.assertEqual(pane_map["%3"], {"target": "work:1.2", "tty": "/dev/ttys011"})
+        self.assertEqual(len(pane_map), 2)
+
+        k1 = engine.allocate_keep_id(91001, 1700000000000)
+        k2 = engine.allocate_keep_id(91002, 1700000000500)
+        self.assertEqual((k1, k2), ("K1", "K2"))
+        self.assertEqual(engine.allocate_keep_id(91001, 1700000000000), "K1", "同一指纹必须返回同一短号")
+        # 同 PID 不同启动时间（PID 复用）必须拿新号，绝不撞车
+        self.assertEqual(engine.allocate_keep_id(91001, 1700000099999), "K3")
+        ids_file = engine.STATE_ROOT / "terminal_ids.json"
+        self.assertEqual(ids_file.stat().st_mode & 0o777, 0o600)
+        # 文件被改坏（next 回退）时也保持单调
+        data = json.loads(ids_file.read_text(encoding="utf-8"))
+        data["next"] = 1
+        ids_file.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(engine.allocate_keep_id(91009, 1700000100000), "K4")
+
+    # ---------- 2. 项目归属 ----------
+    def test_normalize_project_identity_realpath_worktree_and_agents_md(self) -> None:
+        if not shutil.which("git"):
+            self.skipTest("本机没有 git")
+        base = Path(tempfile.mkdtemp(dir="/tmp", prefix="sk-proj-"))
+        try:
+            repo = base / "repo"
+            (repo / "src" / "deep").mkdir(parents=True)
+            git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                       "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+
+            def git(*args: str, cwd: Path = repo) -> None:
+                subprocess.run(["git", *args], cwd=cwd, env=git_env, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+
+            git("init", "-q", "-b", "main")
+            (repo / "README.md").write_text("x", encoding="utf-8")
+            git("add", "README.md")
+            git("commit", "-q", "-m", "init")
+            git("worktree", "add", "-q", "-b", "feat-x", str(base / "repo-wt"))
+
+            main_id = engine.normalize_project_identity(str(repo), ttl_sec=0)
+            sub_id = engine.normalize_project_identity(str(repo / "src" / "deep"), ttl_sec=0)
+            wt_id = engine.normalize_project_identity(str(base / "repo-wt"), ttl_sec=0)
+            self.assertEqual(main_id["source"], "git")
+            self.assertEqual(main_id["project_key"], sub_id["project_key"])
+            self.assertEqual(main_id["project_key"], wt_id["project_key"], "不同 worktree 必须归属同一项目")
+            self.assertTrue(main_id["project_key"].endswith(":repo"))
+            self.assertRegex(main_id["project_key"], r"^[0-9a-f]{8}:repo$")
+            self.assertFalse(main_id["is_worktree"])
+            self.assertTrue(wt_id["is_worktree"])
+            self.assertEqual(wt_id["worktree_branch"], "feat-x")
+            self.assertEqual(main_id["worktree_branch"], "main")
+
+            # /tmp 与 /private/tmp 归一
+            priv = "/private" + str(repo) if str(repo).startswith("/tmp/") else str(repo)
+            self.assertEqual(engine.normalize_project_identity(priv, ttl_sec=0)["project_key"], main_id["project_key"])
+
+            # 非 git：回退到最近含 AGENTS.md 的上级目录
+            plain = base / "plain"
+            (plain / "a" / "b").mkdir(parents=True)
+            (plain / "AGENTS.md").write_text("# x", encoding="utf-8")
+            p_root = engine.normalize_project_identity(str(plain), ttl_sec=0)
+            p_sub = engine.normalize_project_identity(str(plain / "a" / "b"), ttl_sec=0)
+            self.assertEqual(p_root["project_key"], p_sub["project_key"])
+            self.assertEqual(p_sub["source"], "agents_md")
+            self.assertEqual(p_sub["project_display"], "plain")
+
+            # 没有 AGENTS.md：用自身 realpath
+            lone = base / "lone"
+            lone.mkdir()
+            self.assertTrue(engine.normalize_project_identity(str(lone), ttl_sec=0)["project_key"].endswith(":lone"))
+
+            # 无法定位
+            self.assertEqual(engine.normalize_project_identity("", ttl_sec=0)["project_key"], "project_unknown")
+            self.assertEqual(engine.normalize_project_identity("relative/dir", ttl_sec=0)["project_key"], "project_unknown")
+            self.assertEqual(engine.normalize_project_identity(str(base / "nope"), ttl_sec=0)["project_key"], "project_unknown")
+
+            # 纯字符串匹配已知项目根（服务进程处理 TCC 目录时用）
+            known = [dict(main_id), dict(wt_id)]
+            hit = engine.match_project_by_known_roots(str(base / "repo-wt" / "x" / "y"), known)
+            self.assertEqual(hit["project_key"], main_id["project_key"])
+            self.assertIsNone(engine.match_project_by_known_roots(str(base / "lone"), known))
+        finally:
+            subprocess.run(["git", "worktree", "prune"], cwd=base / "repo", capture_output=True, check=False)
+            shutil.rmtree(base, ignore_errors=True)
+
+    # ---------- 3. 三端 4KB 尾行语义 + 工具子进程 ----------
+    def test_activity_tail_semantics_and_tool_children(self) -> None:
+        from unittest import mock
+        from core.adapters import agy as agy_mod, claude as claude_mod, codex as codex_mod, get_adapter, read_jsonl_tail
+
+        root = Path(self._tmp.name)
+        cid = "11111111-2222-3333-4444-555555555555"
+
+        def write_lines(path: Path, events: list, junk_kb: int = 0) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("w", encoding="utf-8") as fh:
+                for i in range(junk_kb):
+                    fh.write(json.dumps({"type": "GENERIC", "status": "DONE", "content": "中" * 300 + str(i)}) + "\n")
+                for ev in events:
+                    fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+
+        # 尾部读取：大量历史 + 超过 4KB 的最后一条也能拿到，且不全量读
+        big = root / "big.jsonl"
+        write_lines(big, [{"type": "PLANNER_RESPONSE", "status": "DONE", "thinking": "长" * 3000}], junk_kb=200)
+        tail = read_jsonl_tail(big)
+        self.assertEqual(tail[-1]["type"], "PLANNER_RESPONSE")
+        self.assertLess(len(tail), 200)
+
+        # AGY
+        agy_home = root / "agy-home"
+        transcript = agy_home / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        agy_ad = get_adapter("agy")
+        with mock.patch.object(agy_mod, "AGY_CLI_HOME", agy_home):
+            write_lines(transcript, [
+                {"type": "USER_INPUT", "status": "DONE"},
+                {"type": "PLANNER_RESPONSE", "status": "DONE"},
+                {"type": "SYSTEM_MESSAGE", "status": "DONE"},
+            ], junk_kb=40)
+            d = agy_ad.detect_activity_detail(cid)
+            self.assertEqual((d["activity"], d["turn_finished"]), ("idle", True))
+            self.assertIsNotNone(d["idle_seconds"])
+            write_lines(transcript, [{"type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command"}]}])
+            self.assertEqual(agy_ad.detect_activity_detail(cid)["activity"], "running_tool")
+            write_lines(transcript, [{"type": "GENERIC", "status": "RUNNING"}])
+            self.assertEqual(agy_ad.detect_activity_detail(cid)["activity"], "running_tool")
+            write_lines(transcript, [{"type": "USER_INPUT", "status": "DONE"}])
+            self.assertEqual(agy_ad.detect_activity_detail(cid)["activity"], "thinking")
+            write_lines(transcript, [{"type": "PLANNER_RESPONSE", "status": "CANCELED"}])
+            self.assertTrue(agy_ad.detect_activity_detail(cid)["turn_finished"])
+            # 未收尾但很久没写入 → 不冒充运行中
+            write_lines(transcript, [{"type": "USER_INPUT", "status": "DONE"}])
+            old_t = time.time() - 3600
+            os.utime(transcript, (old_t, old_t))
+            self.assertEqual(agy_ad.detect_activity_detail(cid)["activity"], "unknown")
+            self.assertEqual(agy_ad.detect_activity_detail(cid, state="paused")["activity"], "paused")
+            # 旧接口签名保持兼容
+            self.assertIn(agy_ad.detect_activity(cid, active_window_sec=5.0), ("idle", "generating"))
+
+        # Claude Code：末尾元数据行要跳过
+        claude_home = root / "claude-home"
+        sess = claude_home / "projects" / "-tmp-x" / f"{cid}.jsonl"
+        cl_ad = get_adapter("claude")
+        cl_ad._session_path_cache.clear()
+        with mock.patch.object(claude_mod, "CLAUDE_HOME", claude_home):
+            write_lines(sess, [
+                {"type": "user", "message": {"role": "user", "content": "hi"}},
+                {"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}},
+                {"type": "cost-state"}, {"type": "last-prompt"}, {"type": "system"},
+            ])
+            d = cl_ad.detect_activity_detail(cid)
+            self.assertEqual((d["activity"], d["turn_finished"]), ("idle", True))
+            write_lines(sess, [{"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "text"}, {"type": "tool_use"}]}}])
+            self.assertEqual(cl_ad.detect_activity_detail(cid)["activity"], "running_tool")
+            write_lines(sess, [{"type": "user", "message": {"content": [{"type": "tool_result"}]}}])
+            self.assertEqual(cl_ad.detect_activity_detail(cid)["activity"], "thinking")
+            write_lines(sess, [{"type": "assistant", "message": {"stop_reason": None, "content": [{"type": "text"}]}}])
+            self.assertEqual(cl_ad.detect_activity_detail(cid)["activity"], "generating")
+        cl_ad._session_path_cache.clear()
+
+        # Codex
+        codex_home = root / "codex-home"
+        rollout = codex_home / "sessions" / "2026" / "12" / "16" / f"rollout-2026-12-16T10-00-00-{cid}.jsonl"
+        cx_ad = get_adapter("codex")
+        cx_ad._session_path_cache.clear()
+        cx_ad._session_miss_until.clear()
+        with mock.patch.object(codex_mod, "CODEX_HOME", codex_home):
+            write_lines(rollout, [
+                {"type": "response_item", "payload": {"type": "message", "role": "assistant"}},
+                {"type": "event_msg", "payload": {"type": "task_complete"}},
+                {"type": "event_msg", "payload": {"type": "token_count"}},
+            ])
+            d = cx_ad.detect_activity_detail(cid)
+            self.assertEqual((d["activity"], d["turn_finished"]), ("idle", True))
+            write_lines(rollout, [{"type": "response_item", "payload": {"type": "function_call"}}, {"type": "event_msg", "payload": {"type": "item_completed"}}])
+            self.assertEqual(cx_ad.detect_activity_detail(cid)["activity"], "running_tool")
+            write_lines(rollout, [{"type": "response_item", "payload": {"type": "reasoning"}}])
+            self.assertEqual(cx_ad.detect_activity_detail(cid)["activity"], "thinking")
+            write_lines(rollout, [{"type": "event_msg", "payload": {"type": "user_message"}}])
+            self.assertEqual(cx_ad.detect_activity_detail(cid)["activity"], "thinking")
+        cx_ad._session_path_cache.clear()
+
+        # 活跃工具子进程：MCP / LSP 常驻进程（含其子进程）不算
+        graph = {
+            100: (1, "agy", 0),
+            101: (100, "node", 0),
+            102: (101, "node", 0),
+            103: (100, "gopls", 0),
+        }
+        cmds = {101: "node /x/markstack-mcp/server.js", 102: "node worker.js", 103: "gopls serve"}
+        self.assertFalse(engine.has_active_tool_children(100, proc_graph=graph, cmdline_reader=cmds.get))
+        graph[104] = (100, "zsh", 0)
+        cmds[104] = "/bin/zsh -c npm test"
+        self.assertTrue(engine.has_active_tool_children(100, proc_graph=graph, cmdline_reader=cmds.get))
+        with mock.patch.object(engine, "_proc_cmdline_for", side_effect=lambda pid: cmds.get(pid, "")):
+            d_tool = agy_ad.detect_activity_detail(cid, child_pid=100, proc_graph=graph)
+        self.assertEqual(d_tool["activity"], "running_tool")
+        self.assertEqual(d_tool["signal"], "tool_child")
+
+    # ---------- 4. AI 网关门禁 ----------
+    def _make_gateway(self, mode: str = "same_project_send", require_confirm: bool = False):
+        from core import ai_gateway
+
+        gw = ai_gateway.AiGateway(service=None)
+        state = {
+            "now": 1_000_000.0,
+            "access": {"mode": mode, "ai_token": "t" * 40, "require_first_send_confirm": require_confirm, "flash_on_send": True},
+            "screens": ["> \n"],
+            "sid_map": {"/dev/ttys001": "79", "/dev/ttys002": "80", "/dev/ttys003": "81"},
+            "tool_busy": False,
+            "sent": [],
+        }
+        base = {"state": "running", "app": "ighostvt", "started_at_ms": 1700000000000}
+        insts = [
+            {**base, "wrap_pid": 1001, "child_pid": 2001, "agent": "claude", "tty": "/dev/ttys001", "keep_id": "K1",
+             "cwd": "/w/proj-p", "project_key": "aaaa1111:proj-p", "project_display": "proj-p", "project_root": "/w/proj-p",
+             "last_conversation_id": "c-1"},
+            {**base, "wrap_pid": 1002, "child_pid": 2002, "agent": "agy", "tty": "/dev/ttys002", "keep_id": "K2",
+             "cwd": "/w/proj-p", "project_key": "aaaa1111:proj-p", "project_display": "proj-p", "project_root": "/w/proj-p",
+             "last_conversation_id": "c-2"},
+            {**base, "wrap_pid": 1003, "child_pid": 2003, "agent": "agy", "tty": "/dev/ttys003", "keep_id": "K3",
+             "cwd": "/w/proj-q", "project_key": "bbbb2222:proj-q", "project_display": "proj-q", "project_root": "/w/proj-q",
+             "last_conversation_id": "c-3"},
+        ]
+        state["insts"] = insts
+        state["activity"] = {"activity": "idle", "turn_finished": True, "signal": "test"}
+        state["sid_state"] = {}
+        state["dead_pids"] = set()
+        state["overrides"] = {}
+        gw.clock = lambda: state["now"]
+        gw.mono = lambda: state["now"]
+        gw.sleep = lambda _sec: None
+        gw.instances_loader = lambda: [dict(i) for i in state["insts"]]
+        gw.config_loader = lambda: {"ai_access": dict(state["access"]), "conversation_overrides": dict(state["overrides"])}
+        gw.proc_graph_loader = lambda: {5001: (1001, "python3", 0), 7777: (1, "python3", 0)}
+        gw.cwd_reader = lambda pid: "/w/proj-p/sub"
+        gw.proc_start_reader = lambda pid: 0
+        gw.pid_alive = lambda pid: pid not in state["dead_pids"]
+        gw.activity_reader = lambda inst, cid: dict(state["activity"])
+        gw.sid_details_loader = lambda: {
+            tty: {"sid": sid, "state": "attached", "exact": True, **state["sid_state"].get(tty, {})}
+            for tty, sid in state["sid_map"].items()
+        }
+
+        def capture(sid: str):
+            screens = state["screens"]
+            return screens.pop(0) if len(screens) > 1 else screens[0]
+
+        gw.capture_fn = capture
+        gw.send_fn = lambda sid, payload: state["sent"].append((sid, payload)) or True
+        gw.tool_children_fn = lambda pid: state["tool_busy"]
+        gw.cid_reader = lambda inst: str(inst.get("last_conversation_id") or "")
+        return gw, state
+
+    def _caller(self, gw, pid: int = 5001, env: dict | None = None):
+        from unittest import mock
+
+        with mock.patch.object(engine, "_LAST_PROC_GRAPH", {}), \
+             mock.patch.object(engine, "resolve_ighostvt_sid_map", return_value=({"/dev/ttys002": "80"}, [])):
+            insts = gw.snapshot_terminals()
+            return gw.resolve_caller_identity(caller_pid=pid, caller_env=env or {}, instances=insts), insts
+
+    def test_ai_gateway_modes_identity_and_scope(self) -> None:
+        gw, state = self._make_gateway(mode="off")
+        caller, insts = self._caller(gw)
+        self.assertEqual(gw.whoami(caller)["code"], "AI_ACCESS_DISABLED")
+        self.assertEqual(gw.list_terminals(caller, instances=insts)["code"], "AI_ACCESS_DISABLED")
+        self.assertEqual(gw.send_to_terminal("x", "proj-p", "agy", "hi", caller=caller, instances=insts)["code"], "AI_ACCESS_DISABLED")
+
+        state["access"]["mode"] = "read_only"
+        self.assertTrue(caller["known"] and caller["verified"])
+        self.assertEqual((caller["keep_id"], caller["agent"], caller["project_key"]), ("K1", "claude", "aaaa1111:proj-p"))
+        lst = gw.list_terminals(caller, instances=insts)
+        self.assertEqual([t["keep_id"] for t in lst["terminals"]], ["K1", "K2"])
+        self.assertEqual([t["tag"] for t in lst["terminals"]], ["self", "same_project"])
+        self.assertEqual(lst["other_projects_count"], 1)
+        all_lst = gw.list_terminals(caller, scope="all", instances=insts)
+        self.assertEqual(len(all_lst["terminals"]), 3)
+        self.assertEqual(all_lst["terminals"][2]["tag"], "other_project")
+        # 不返回会话 ID / 屏幕内容
+        self.assertNotIn("last_conversation_id", json.dumps(all_lst))
+        self.assertNotIn("c-2", json.dumps(all_lst))
+        ref = gw.resolve_target("proj-p", "agy", caller=caller, instances=insts)
+        self.assertTrue(ref["ok"])
+        self.assertEqual(gw.send_to_terminal(ref["target_ref"], "proj-p", "agy", "hi", caller=caller, instances=insts)["code"], "SEND_DISABLED")
+
+        # 子智能体继承了别的终端的环境变量：以进程链为准，并标出不一致
+        spoof, _ = self._caller(gw, env={"SHELLKEEP_WRAP_ID": "1002:1700000000000"})
+        self.assertEqual(spoof["wrap_pid"], 1001)
+        self.assertTrue(spoof["env_mismatch"])
+        # 只有环境变量、进程链不在任何受管终端下：可识别但不算 verified
+        env_only, _ = self._caller(gw, pid=7777, env={"SHELLKEEP_WRAP_ID": "1002:1700000000000"})
+        self.assertTrue(env_only["known"])
+        self.assertFalse(env_only["verified"])
+        unknown, _ = self._caller(gw, pid=7777)
+        self.assertFalse(unknown["known"])
+        self.assertEqual(gw.list_terminals(unknown, instances=insts)["terminals"], [])
+
+    def test_ai_gateway_send_gates_end_to_end(self) -> None:
+        state_access_mode = "same_project_send"
+        gw, state = self._make_gateway(mode=state_access_mode, require_confirm=True)
+        caller, insts = self._caller(gw)
+
+        def resolve(project="proj-p", agent="agy", note=""):
+            res = gw.resolve_target(project, agent, note, caller=caller, instances=insts)
+            self.assertTrue(res["ok"], res)
+            return res["target_ref"]
+
+        def send(ref, text="请帮我看一下测试结果", project="proj-p", agent="agy", dry_run=False, who=None):
+            return gw.send_to_terminal(ref, project, agent, text, "测试", dry_run=dry_run, caller=who or caller, instances=insts)
+
+        # 目标描述校验
+        self.assertEqual(gw.resolve_target("#80", "agy", caller=caller, instances=insts)["code"], "INVALID_TARGET_SPEC")
+        self.assertEqual(gw.resolve_target("/dev/ttys002", "agy", caller=caller, instances=insts)["code"], "INVALID_TARGET_SPEC")
+        nf = gw.resolve_target("proj-p", "claude", caller=caller, instances=insts)
+        self.assertEqual(nf["code"], "NOT_FOUND", "自己不能被解析为目标")
+        state["insts"].append({**state["insts"][1], "wrap_pid": 1004, "tty": "/dev/ttys004", "keep_id": "K4", "note": "前端"})
+        _, insts_amb = self._caller(gw)
+        amb = gw.resolve_target("proj-p", "agy", caller=caller, instances=insts_amb)
+        self.assertEqual(amb["code"], "AMBIGUOUS")
+        self.assertEqual(len(amb["candidates"]), 2)
+        by_note = gw.resolve_target("proj-p", "agy", "前端", caller=caller, instances=insts_amb)
+        self.assertEqual(by_note["target"]["keep_id"], "K4")
+        state["insts"].pop()
+
+        # 身份
+        ref = resolve()
+        self.assertEqual(send(ref, who={"known": False})["code"], "UNKNOWN_CALLER")
+        env_only, _ = self._caller(gw, pid=7777, env={"SHELLKEEP_WRAP_ID": "1001:1700000000000"})
+        self.assertEqual(send(ref, who=env_only)["code"], "UNKNOWN_CALLER")
+
+        # MISMATCH：调用方独立传入的期望值不符，且 target_ref 随即作废
+        self.assertEqual(send(ref, agent="codex")["code"], "MISMATCH")
+        self.assertEqual(send(ref)["code"], "STALE_TARGET")
+
+        # SELF_TARGET
+        with gw._lock:
+            gw._target_refs["tr_self"] = {
+                "wrap_pid": 1001, "started_at_ms": 1700000000000, "tty": "/dev/ttys001", "conversation_id": "c-1",
+                "project_key": "aaaa1111:proj-p", "project_display": "proj-p", "agent": "claude", "keep_id": "K1",
+                "terminal_id": "79", "issued_to": caller["wrap_id"], "expires_at": state["now"] + 60,
+            }
+        self.assertEqual(send("tr_self", agent="claude")["code"], "SELF_TARGET")
+
+        # 跨项目：可以解析但发送一律拒绝，并推荐同项目候选
+        ref_q = gw.resolve_target("proj-q", "agy", caller=caller, instances=insts)
+        self.assertTrue(ref_q["cross_project"])
+        cross = send(ref_q["target_ref"], project="proj-q")
+        self.assertEqual(cross["code"], "CROSS_PROJECT_DENIED")
+        self.assertEqual([c["keep_id"] for c in cross["candidates"]], ["K2"])
+
+        # 过期
+        ref_old = resolve()
+        state["now"] += 61
+        self.assertEqual(send(ref_old)["code"], "STALE_TARGET")
+
+        # 目标对话变了 → STALE
+        ref_cid = resolve()
+        state["insts"][1]["last_conversation_id"] = "c-2-new"
+        _, insts_cid = self._caller(gw)
+        self.assertEqual(gw.send_to_terminal(ref_cid, "proj-p", "agy", "hi", caller=caller, instances=insts_cid)["code"], "STALE_TARGET")
+        state["insts"][1]["last_conversation_id"] = "c-2"
+
+        # 内容门禁
+        ref = resolve()
+        self.assertEqual(send(ref, text="/help")["code"], "COMMAND_PREFIX_BLOCKED")
+        self.assertEqual(send(ref, text="  !rm -rf /")["code"], "COMMAND_PREFIX_BLOCKED")
+        self.assertEqual(send(ref, text="\x1b/clear")["code"], "COMMAND_PREFIX_BLOCKED", "剥离控制字符后再判前缀")
+        self.assertEqual(send(ref, text="中" * 1400)["code"], "TEXT_TOO_LONG")
+        self.assertEqual(send(ref, text=" \n\x07 ")["code"], "EMPTY_TEXT")
+
+        # 首次确认：dry_run 不建待确认、不消耗 ref、不写终端
+        dry = send(ref, dry_run=True)
+        self.assertTrue(dry["ok"] and dry["dry_run"] and dry["confirm_required"])
+        self.assertEqual(state["sent"], [])
+        self.assertEqual(gw.pending_confirms_public(), [])
+        need = send(ref)
+        self.assertEqual(need["code"], "CONFIRM_REQUIRED")
+        pend = gw.pending_confirms_public()
+        self.assertEqual(len(pend), 1)
+        self.assertEqual(pend[0]["confirm_id"], need["confirm_id"])
+        self.assertEqual(pend[0]["target"]["keep_id"], "K2")
+        self.assertEqual(send(ref)["confirm_id"], need["confirm_id"], "重复请求复用同一条待确认")
+        self.assertEqual(gw.confirm("cf_nope", "allow")["code"], "CONFIRM_NOT_FOUND")
+        self.assertTrue(gw.confirm(need["confirm_id"], "allow")["allowed"])
+        self.assertEqual(gw.pending_confirms_public(), [])
+
+        # 正面空闲白名单门禁
+        state["screens"] = ["working...\n", "working... more\n"]
+        self.assertEqual(send(ref)["code"], "BUSY")
+        state["screens"] = ["╭────╮\n│ > hello wor │\n╰────╯\n"]
+        self.assertEqual(send(ref)["code"], "USER_TYPING")
+        state["screens"] = ["Run command `rm x`?\nDo you want to proceed? (y/n)\n"]
+        self.assertEqual(send(ref)["code"], "AWAITING_APPROVAL")
+        state["screens"] = ["some random output without prompt\n"]
+        self.assertEqual(send(ref)["code"], "UNKNOWN_STATE")
+        state["screens"] = ["> \n"]
+        state["tool_busy"] = True
+        self.assertEqual(send(ref)["code"], "BUSY")
+        state["tool_busy"] = False
+        state["sid_map"]["/dev/ttys002"] = "85"
+        self.assertEqual(send(ref)["code"], "STALE_TARGET", "TTY->SID 漂移必须拒绝")
+        state["sid_map"]["/dev/ttys002"] = "80"
+        self.assertEqual(state["sent"], [], "任何门禁失败都不能写终端")
+
+        # 成功发送
+        ref = resolve()
+        long_text = "请检查 tests 目录下的失败用例\x1b[31m并修复\x07\n第二行说明" + "。" * 80 + "尾部全文标记"
+        ok = send(ref, text=long_text)
+        self.assertTrue(ok["ok"] and ok["sent"], ok)
+        sid, payload = state["sent"][-1]
+        self.assertEqual(sid, "80")
+        self.assertTrue(payload.startswith(f"[ShellKeep 转发｜来自 proj-p/claude → 目标 proj-p/agy｜#{ok['audit_id']}] "))
+        self.assertNotIn("\n", payload)
+        self.assertNotIn("\x1b", payload)
+        self.assertNotIn("\x07", payload)
+        self.assertIn(" ⏎ 第二行说明", payload)
+        # 一次性
+        self.assertEqual(send(ref)["code"], "STALE_TARGET")
+        # 审计：只存摘要 + 哈希
+        rec = gw.audit_records()[-1]
+        self.assertLessEqual(len(rec["summary"]), 60)
+        self.assertEqual(len(rec["sha256"]), 64)
+        audit_text = (engine.STATE_ROOT / "ai_audit.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("尾部全文标记", audit_text, "审计不能存全文")
+        self.assertEqual((engine.STATE_ROOT / "ai_audit.jsonl").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(gw.last_flash["wrap_pid"], 1002)
+        self.assertEqual(gw.last_flash["audit_id"], ok["audit_id"])
+
+        # 限频：同一目标 2 秒冷却；同一来源每分钟最多 3 条
+        self.assertEqual(send(resolve())["code"], "RATE_LIMITED")
+        state["now"] += 2.5
+        self.assertTrue(send(resolve())["ok"])
+        state["now"] += 2.5
+        self.assertTrue(send(resolve())["ok"])
+        state["now"] += 2.5
+        self.assertEqual(send(resolve())["code"], "RATE_LIMITED")
+        state["now"] += 61
+        self.assertTrue(send(resolve())["ok"])
+
+        # 首次确认开关关闭时无需确认；拒绝的确认不放行
+        gw2, state2 = self._make_gateway(require_confirm=True)
+        caller2, insts2 = self._caller(gw2)
+        r2 = gw2.resolve_target("proj-p", "agy", caller=caller2, instances=insts2)["target_ref"]
+        need2 = gw2.send_to_terminal(r2, "proj-p", "agy", "hi", caller=caller2, instances=insts2)
+        self.assertFalse(gw2.confirm(need2["confirm_id"], "deny")["allowed"])
+        self.assertEqual(gw2.send_to_terminal(r2, "proj-p", "agy", "hi", caller=caller2, instances=insts2)["code"], "CONFIRM_REQUIRED")
+        state2["access"]["require_first_send_confirm"] = False
+        self.assertTrue(gw2.send_to_terminal(r2, "proj-p", "agy", "hi", caller=caller2, instances=insts2)["ok"])
+
+        # 不支持受保护发送的宿主
+        state2["insts"][1]["app"] = "iTerm2"
+        caller3, insts3 = self._caller(gw2)
+        state2["now"] += 5
+        r3 = gw2.resolve_target("proj-p", "agy", caller=caller3, instances=insts3)["target_ref"]
+        self.assertEqual(gw2.send_to_terminal(r3, "proj-p", "agy", "hi", caller=caller3, instances=insts3)["code"], "SEND_UNSUPPORTED")
+
+    def test_prompt_classifier_whitelist_and_override(self) -> None:
+        from unittest import mock
+        from core import ai_gateway
+
+        cl = ai_gateway.classify_prompt_screen
+        self.assertEqual(cl("output\n╭──────╮\n│ >    │\n╰──────╯\n  ? for shortcuts\n", "claude"), "IDLE")
+        self.assertEqual(cl('│ > Try "refactor foo.py" │\n', "claude"), "IDLE")
+        self.assertEqual(cl("\x1b[2m›\x1b[0m Ask Codex to do anything\n", "codex"), "IDLE")
+        self.assertEqual(cl("› fix the bug please\n", "codex"), "USER_TYPING")
+        self.assertEqual(cl("> \n", "agy"), "IDLE")
+        self.assertEqual(cl("$ \n", "agy"), "UNKNOWN_STATE")
+        self.assertEqual(cl("", "agy"), "UNKNOWN_STATE")
+        with mock.patch.dict(os.environ, {"SHELLKEEP_AI_IDLE_PROMPTS": json.dumps({"agy": [r"^\$\s*$"]})}):
+            self.assertEqual(cl("$ \n", "agy"), "IDLE")
+        self.assertEqual(ai_gateway.sanitize_send_text("a\x00b\x1b[0mc\r\nd\x9be"), "ab[0mc\nde")
+
+    # ---------- 5. MCP 协议 + HTTP 接口 ----------
+    def test_mcp_stdio_protocol_and_daemon_unavailable(self) -> None:
+        import io
+        from core import mcp_server
+
+        calls: list = []
+
+        def fake_daemon(path, payload):
+            calls.append((path, payload))
+            if path == "/api/ai/terminals":
+                return {"ok": True, "scope": payload.get("scope"), "terminals": [{"keep_id": "K2"}], "other_projects_count": 0}
+            return {"ok": True, "path": path}
+
+        msgs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "resources/list"},
+            {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": mcp_server.RESOURCE_URI}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "whoami", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "list_terminals", "arguments": {"scope": "all"}}},
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "resolve_target", "arguments": {"project": "p", "agent": "agy"}}},
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "send_to_terminal", "arguments": {"target_ref": "r", "expected_project": "p", "expected_agent": "agy", "text": "hi"}}},
+            {"jsonrpc": "2.0", "id": 9, "method": "no/such"},
+        ]
+
+        def run(framing: str) -> dict:
+            if framing == "lsp":
+                raw = b"".join(
+                    f"Content-Length: {len(json.dumps(m).encode())}\r\n\r\n".encode() + json.dumps(m).encode() for m in msgs
+                )
+            else:
+                raw = b"".join(json.dumps(m).encode() + b"\n" for m in msgs)
+            out = io.BytesIO()
+            self.assertEqual(mcp_server.serve(io.BytesIO(raw), out, daemon=fake_daemon), 0)
+            data = out.getvalue()
+            replies = []
+            if framing == "lsp":
+                while data:
+                    head, _, rest = data.partition(b"\r\n\r\n")
+                    length = int(head.split(b":")[1])
+                    replies.append(json.loads(rest[:length]))
+                    data = rest[length:]
+            else:
+                replies = [json.loads(x) for x in data.splitlines() if x.strip()]
+            return {r["id"]: r for r in replies}
+
+        for framing in ("lsp", "line"):
+            calls.clear()
+            res = run(framing)
+            self.assertNotIn(None, res, "通知不应有回复")
+            init = res[1]["result"]
+            self.assertEqual(init["protocolVersion"], "2025-03-26")
+            self.assertEqual(init["serverInfo"]["name"], "shellkeep")
+            self.assertIn("list_terminals", init["instructions"])
+            self.assertIn("跨项目", init["instructions"])
+            self.assertEqual({t["name"] for t in res[2]["result"]["tools"]}, {"whoami", "list_terminals", "resolve_target", "send_to_terminal"})
+            self.assertEqual(res[3]["result"]["resources"][0]["uri"], "shellkeep://project/current/terminals")
+            self.assertIn("K2", res[4]["result"]["contents"][0]["text"])
+            self.assertFalse(res[5]["result"]["isError"])
+            self.assertEqual(res[6]["result"]["structuredContent"]["scope"], "all")
+            self.assertEqual([c[0] for c in calls], ["/api/ai/terminals", "/api/ai/whoami", "/api/ai/terminals", "/api/ai/resolve", "/api/ai/send"])
+            self.assertEqual(res[9]["error"]["code"], -32601)
+
+        # 守护进程离线：只读降级（stale），解析/发送严格拒绝
+        def offline(path, payload):
+            raise mcp_server.DaemonUnavailable("refused")
+
+        from unittest import mock
+
+        with mock.patch.object(engine, "resolve_ighostvt_cli_bin", side_effect=AssertionError("离线时绝不能直调 ighostvt-cli")):
+            self.assertEqual(mcp_server.run_tool("resolve_target", {"project": "p", "agent": "agy"}, offline)["code"], "DAEMON_UNAVAILABLE")
+            self.assertEqual(mcp_server.run_tool("send_to_terminal", {"target_ref": "r"}, offline)["code"], "DAEMON_UNAVAILABLE")
+        ui_config.update_ui_config_atomic(lambda c: c["ai_access"].__setitem__("mode", "read_only"))
+        listed = mcp_server.run_tool("list_terminals", {}, offline)
+        self.assertTrue(listed["ok"])
+        self.assertTrue(listed["stale"])
+        ui_config.update_ui_config_atomic(lambda c: c["ai_access"].__setitem__("mode", "off"))
+        self.assertEqual(mcp_server.run_tool("whoami", {}, offline)["code"], "AI_ACCESS_DISABLED")
+
+    def test_ai_http_api_auth_status_and_mcp_config(self) -> None:
+        from unittest import mock
+        from core import ai_gateway, mcp_server
+
+        httpd, token, svc = create_http_server(host="127.0.0.1", port=0, preferred_provider="native")
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            gw_tmp, state = self._make_gateway(require_confirm=True)
+            gw = svc.ai_gateway
+            for attr in ("clock", "mono", "sleep", "instances_loader", "proc_graph_loader", "cwd_reader", "sid_details_loader",
+                         "capture_fn", "send_fn", "tool_children_fn", "cid_reader", "proc_start_reader", "pid_alive",
+                         "activity_reader"):
+                setattr(gw, attr, getattr(gw_tmp, attr))
+            svc.ai_peer_pid_resolver = lambda client_ip, client_port, server_port: 5001
+
+            def call(path, body=None, headers=None):
+                req = Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(body or {}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", **(headers or {})},
+                    method="POST",
+                )
+                try:
+                    with urlopen(req, timeout=12) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except HTTPError as exc:
+                    return exc.code, json.loads(exc.read().decode("utf-8"))
+
+            cfg = ui_config.load_ui_config()
+            ai_tok = cfg["ai_access"]["ai_token"]
+            self.assertTrue(ai_tok)
+            self.assertNotEqual(ai_tok, cfg["web_access"]["token"], "AI 令牌必须与管理 Key 分离")
+            self.assertNotIn(ai_tok, json.dumps(ui_config.export_light_config()), "导出配置绝不含 AI 令牌")
+            self.assertNotIn("ai_token", json.dumps(ui_config.sanitize_config_for_response(cfg)))
+
+            # 鉴权：管理 Key 不能调 AI 接口，AI 令牌不能调管理接口
+            self.assertEqual(call("/api/ai/terminals")[0], 401)
+            self.assertEqual(call("/api/ai/terminals", headers={"X-AgyKeep-Token": token})[0], 401)
+            self.assertEqual(call("/api/ai/confirm", {"confirm_id": "x"}, headers={"X-ShellKeep-AI-Token": ai_tok})[0], 401)
+            self.assertEqual(call("/api/config", {}, headers={"X-ShellKeep-AI-Token": ai_tok})[0], 401)
+            ai_h = {"X-ShellKeep-AI-Token": ai_tok}
+            with mock.patch.object(engine, "_LAST_PROC_GRAPH", {}), \
+                 mock.patch.object(engine, "resolve_ighostvt_sid_map", return_value=({"/dev/ttys002": "80"}, [])):
+                self.assertEqual(call("/api/ai/whoami", headers=ai_h)[1]["code"], "AI_ACCESS_DISABLED")
+                code_cfg, res_cfg = call("/api/config", {"ai_access": {"mode": "same_project_send", "ai_token": "hack"}}, headers={"X-AgyKeep-Token": token})
+                self.assertEqual(code_cfg, 200)
+                self.assertEqual(res_cfg["config"]["ai_access"]["mode"], "same_project_send")
+                self.assertEqual(ui_config.load_ui_config()["ai_access"]["ai_token"], ai_tok, "页面不能改写 AI 令牌")
+                who = call("/api/ai/whoami", headers=ai_h)[1]
+                self.assertEqual(who["caller"]["keep_id"], "K1")
+                lst = call("/api/ai/terminals", {"scope": "current_project"}, headers=ai_h)[1]
+                self.assertEqual([t["keep_id"] for t in lst["terminals"]], ["K1", "K2"])
+                ref = call("/api/ai/resolve", {"project": "proj-p", "agent": "agy"}, headers=ai_h)[1]["target_ref"]
+                need = call("/api/ai/send", {"target_ref": ref, "expected_project": "proj-p", "expected_agent": "agy", "text": "你好"}, headers=ai_h)[1]
+                self.assertEqual(need["code"], "CONFIRM_REQUIRED")
+                with mock.patch.object(svc, "_resolve_provider", return_value=DummyProvider()), \
+                     mock.patch.object(svc, "_refresh_procs_sync", return_value=([dict(state["insts"][1])], [])):
+                    st = svc.get_status(force_procs=True)
+                self.assertEqual(st["pending_ai_confirms"][0]["confirm_id"], need["confirm_id"])
+                self.assertNotIn("ai_token", json.dumps(st["ai_access"]))
+                self.assertNotIn(ai_tok, json.dumps(st))
+                inst0 = st["instances"][0]
+                for key in ("keep_id", "terminal_id", "terminal_label", "project_key", "worktree_branch", "activity", "idle_seconds", "capabilities", "can_send"):
+                    self.assertIn(key, inst0)
+                self.assertEqual(inst0["terminal_label"], "iGhostVT #80")
+                self.assertTrue(inst0["can_send"])
+                self.assertEqual(call("/api/ai/confirm", {"confirm_id": need["confirm_id"], "decision": "allow"}, headers={"X-AgyKeep-Token": token})[0], 200)
+                sent = call("/api/ai/send", {"target_ref": ref, "expected_project": "proj-p", "expected_agent": "agy", "text": "你好"}, headers=ai_h)[1]
+                self.assertTrue(sent["ok"], sent)
+                with mock.patch.object(svc, "_resolve_provider", return_value=DummyProvider()), \
+                     mock.patch.object(svc, "_refresh_procs_sync", return_value=([dict(state["insts"][1])], [])):
+                    st2 = svc.get_status(force_procs=True)
+                self.assertEqual(st2["last_ai_send_flash"]["keep_id"], "K2")
+                self.assertEqual(st2["pending_ai_confirms"], [])
+
+                # MCP 薄客户端走真实 HTTP
+                with mock.patch.dict(os.environ, {"SHELLKEEP_UI_PORT": str(port)}):
+                    via_mcp = mcp_server.run_tool("list_terminals", {"scope": "all"})
+                self.assertEqual(len(via_mcp["terminals"]), 3)
+
+            # 局域网来源一律拒绝 AI 接口与确认接口
+            self.assertTrue(is_blocked_for_client("/api/ai/confirm", "192.168.1.9"))
+            self.assertTrue(is_blocked_for_client("/api/ai/mcp-config", "192.168.1.9"))
+
+            # MCP 配置：预览 + 合并写入，不覆盖已有服务器
+            prev = call("/api/ai/mcp-config", {"client": "codex", "action": "preview"}, headers={"X-AgyKeep-Token": token})[1]
+            self.assertIn("[mcp_servers.shellkeep]", prev["snippet"])
+            self.assertFalse(prev["written"])
+            fake_home = Path(self._tmp.name) / "home"
+            (fake_home / ".codex").mkdir(parents=True)
+            (fake_home / ".codex" / "config.toml").write_text('model = "x"\n\n[mcp_servers.other]\ncommand = "o"\n', encoding="utf-8")
+            r1 = ai_gateway.write_mcp_config("codex", home=fake_home)
+            r2 = ai_gateway.write_mcp_config("codex", home=fake_home)
+            toml_txt = (fake_home / ".codex" / "config.toml").read_text(encoding="utf-8")
+            self.assertTrue(r1["written"])
+            self.assertTrue(r2["already"])
+            self.assertIn("[mcp_servers.other]", toml_txt)
+            self.assertEqual(toml_txt.count("[mcp_servers.shellkeep]"), 1)
+            (fake_home / ".gemini" / "config").mkdir(parents=True)
+            (fake_home / ".gemini" / "config" / "mcp_config.json").write_text(json.dumps({"mcpServers": {"markstack": {"serverUrl": "u"}}}), encoding="utf-8")
+            self.assertTrue(ai_gateway.write_mcp_config("antigravity", home=fake_home)["written"])
+            merged = json.loads((fake_home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(merged["mcpServers"]), {"markstack", "shellkeep"})
+            self.assertEqual(merged["mcpServers"]["shellkeep"]["args"][-1], "mcp")
+            (fake_home / ".gemini" / "config" / "mcp_config.json").write_text("{bad", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                ai_gateway.write_mcp_config("antigravity", home=fake_home)
+            fake_runs: list = []
+            with mock.patch.object(ai_gateway.shutil, "which", return_value="/usr/local/bin/claude"):
+                res_cl = ai_gateway.write_mcp_config(
+                    "claude", home=fake_home,
+                    runner=lambda cmd, **kw: fake_runs.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""),
+                )
+            self.assertTrue(res_cl["written"])
+            self.assertEqual(fake_runs[0][1:6], ["mcp", "add", "--scope", "user", "shellkeep"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_focus_fallbacks_wrap_env_injection_and_frontend_markers(self) -> None:
+        from unittest import mock
+
+        svc = server.AgyKeepStateService(preferred_provider="native")
+        ran: list = []
+
+        def fake_run(cmd, **kwargs):
+            ran.append(list(cmd))
+            if cmd[:1] == ["osascript"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="execution error: Not authorized to send Apple events to Terminal. (-1743)")
+            if "list-panes" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="%7\tmain:1.0\t/dev/ttys012\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(server.subprocess, "run", side_effect=fake_run):
+            code, res = svc.focus_terminal({"app": "Terminal", "tty": "/dev/ttys005"})
+        self.assertEqual(code, 200)
+        self.assertTrue(res["focused"])
+        self.assertIn("自动化", res["message"])
+        self.assertIn(["open", "-a", "Terminal"], ran)
+
+        ran.clear()
+        with mock.patch.object(server.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(server.shutil, "which", return_value="/opt/homebrew/bin/tmux"):
+            _, res_t = svc.focus_terminal({"app": "tmux", "terminal_id": "%7", "outer_app": "iTerm2"})
+            _, res_bad = svc.focus_terminal({"app": "tmux", "terminal_id": "%7; rm -rf /"})
+        self.assertTrue(res_t["focused"])
+        self.assertIn(["open", "-a", "iTerm"], ran)
+        self.assertIn(["/opt/homebrew/bin/tmux", "select-pane", "-t", "%7"], ran)
+        self.assertFalse(res_bad["focused"])
+        self.assertFalse(any("rm -rf" in " ".join(c) for c in ran))
+        # P2-09：窗格不存在或窗格 TTY 与实例对不上时，不定位、也不前置外层应用
+        ran.clear()
+        with mock.patch.object(server.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(server.shutil, "which", return_value="/opt/homebrew/bin/tmux"):
+            _, res_gone = svc.focus_terminal({"app": "tmux", "terminal_id": "%9", "outer_app": "iTerm2"})
+            _, res_tty = svc.focus_terminal({"app": "tmux", "terminal_id": "%7", "tty": "/dev/ttys099", "outer_app": "iTerm2"})
+        self.assertFalse(res_gone["focused"])
+        self.assertFalse(res_tty["focused"])
+        self.assertNotIn(["open", "-a", "iTerm"], ran)
+        self.assertFalse(any("select-pane" in c for c in ran))
+
+        ran.clear()
+        with mock.patch.object(server.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(server, "_app_seems_running", return_value=True):
+            _, res_g = svc.focus_terminal({"app": "Ghostty", "tty": "/dev/ttys009"})
+        self.assertTrue(res_g["focused"])
+        self.assertEqual(ran, [["open", "-a", "Ghostty"]], "Ghostty 不应跑 AppleScript，也不应被当成 iGhostVT")
+
+        # wrap 端到端：实例文件写入双编号字段，子进程拿到 SHELLKEEP_* 环境变量
+        work = Path(self._tmp.name) / "wrapproj"
+        work.mkdir()
+        (work / "AGENTS.md").write_text("# p", encoding="utf-8")
+        env_dump = Path(self._tmp.name) / "child_env.json"
+        fake_cli = Path(self._tmp.name) / "fake_cli.py"
+        fake_cli.write_text(
+            "import json, os, sys\n"
+            f"open({str(env_dump)!r}, 'w').write(json.dumps({{k: v for k, v in os.environ.items() if k.startswith('SHELLKEEP_')}}))\n",
+            encoding="utf-8",
+        )
+        fake_cli.chmod(0o755)
+        wrapper = Path(self._tmp.name) / "fake_agy"
+        wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {fake_cli} \"$@\"\n", encoding="utf-8")
+        wrapper.chmod(0o755)
+        env = {
+            **os.environ,
+            "AGY_KEEP_STATE_DIR": str(engine.STATE_ROOT),
+            "AGY_REAL_BIN": str(wrapper),
+            "TERM_PROGRAM": "iTerm.app",
+            "ITERM_SESSION_ID": "w1t2p0:ABC",
+        }
+        env.pop("TMUX", None)
+        env.pop("SHELLKEEP_WRAP_ID", None)
+        proc = subprocess.run(
+            [sys.executable, "-c", "import sys; sys.path.insert(0, %r); from core import engine; sys.exit(engine.run_wrap_loop([], agent='agy'))" % str(PROJECT_ROOT)],
+            cwd=work, env=env, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        child_env = json.loads(env_dump.read_text(encoding="utf-8"))
+        self.assertRegex(child_env["SHELLKEEP_WRAP_ID"], r"^\d+:\d{13}$")
+        self.assertRegex(child_env["SHELLKEEP_KEEP_ID"], r"^K\d+$")
+        self.assertEqual(child_env["SHELLKEEP_AGENT"], "agy")
+        self.assertEqual(child_env["SHELLKEEP_PROJECT"], "wrapproj")
+        self.assertEqual(child_env["SHELLKEEP_TERMINAL_APP"], "iTerm2")
+        self.assertEqual(os.path.realpath(child_env["SHELLKEEP_CWD"]), os.path.realpath(str(work)))
+        self.assertIn("SHELLKEEP_TTY", child_env)
+        ids = json.loads((engine.STATE_ROOT / "terminal_ids.json").read_text(encoding="utf-8"))
+        self.assertIn(child_env["SHELLKEEP_WRAP_ID"], ids["assigned"])
+
+        # 前端标识
+        idx_html = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        pop_html = (PROJECT_ROOT / "web" / "popover.html").read_text(encoding="utf-8")
+        for marker in ("aiAccessSection", "data-ai-confirm", "data-ai-mcp-client", "formatKeepId", "activityBadgeLabel",
+                       "ai-flash", "/api/ai/confirm", "/api/ai/mcp-config", "shellkeep:project=", "prefers-reduced-motion"):
+            self.assertIn(marker, idx_html)
+        for marker in ("data-ai-confirm", "formatKeepId", "ai-flash", "shellkeep:project="):
+            self.assertIn(marker, pop_html)
+        self.assertIn('eval "$(shellkeep shell-init)"', idx_html)
+
+    # ======================================================================
+    # 2026-12-16 联合审计回归（P0 / P1 / P2 + Codex 8 类测试盲区）
+    # ======================================================================
+    def _make_rich_gateway(self, require_confirm: bool = False):
+        """在基础网关上补齐同项目多个目标（K4/K5/K6），便于并发与限频测试。"""
+        gw, state = self._make_gateway(require_confirm=require_confirm)
+        base = dict(state["insts"][1])
+        for idx, tty_no in ((4, "004"), (5, "005"), (6, "006")):
+            state["insts"].append({**base, "wrap_pid": 1000 + idx, "child_pid": 2000 + idx, "tty": f"/dev/ttys{tty_no}",
+                                   "keep_id": f"K{idx}", "last_conversation_id": f"c-{idx}", "note": f"助手{idx}"})
+            state["sid_map"][f"/dev/ttys{tty_no}"] = str(80 + idx)
+        return gw, state
+
+    def test_audit_tail_predicate_three_adapters(self) -> None:
+        """盲区 1：长有效事件后紧跟大量 progress / token_count / CHECKPOINT，尾行解析不能被遮蔽。"""
+        from unittest import mock
+        from core.adapters import agy as agy_mod, claude as claude_mod, codex as codex_mod, get_adapter, read_jsonl_tail
+
+        root = Path(self._tmp.name)
+        cid = "22222222-3333-4444-5555-666666666666"
+
+        def write(path: Path, events: list) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events), encoding="utf-8")
+
+        long_text = "长" * 3500  # ≈10KB，超过 4KB 首读窗口
+        # AGY：长 PLANNER_RESPONSE DONE + 40 条 CHECKPOINT / SYSTEM_MESSAGE
+        agy_home = root / "agy-home"
+        transcript = agy_home / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        noise = [{"type": "CHECKPOINT" if i % 2 else "SYSTEM_MESSAGE", "status": "DONE", "pad": "x" * 250} for i in range(40)]
+        write(transcript, [{"type": "USER_INPUT", "status": "DONE"},
+                           {"type": "PLANNER_RESPONSE", "status": "DONE", "thinking": long_text}, *noise])
+        with mock.patch.object(agy_mod, "AGY_CLI_HOME", agy_home):
+            d = get_adapter("agy").detect_activity_detail(cid)
+        self.assertEqual((d["activity"], d["turn_finished"]), ("idle", True), d)
+        # 无谓词时 4KB 窗口只能看到噪声（证明场景确实会遮蔽），带谓词时扩窗找到有效事件
+        self.assertTrue(all(e["type"] in ("CHECKPOINT", "SYSTEM_MESSAGE") for e in read_jsonl_tail(transcript)))
+        with_pred = read_jsonl_tail(transcript, predicate=lambda e: e.get("type") == "PLANNER_RESPONSE")
+        self.assertTrue(any(e.get("type") == "PLANNER_RESPONSE" for e in with_pred))
+
+        # Claude：长 assistant end_turn + 40 条 progress
+        claude_home = root / "claude-home"
+        sess = claude_home / "projects" / "-tmp-y" / f"{cid}.jsonl"
+        cl_ad = get_adapter("claude")
+        cl_ad._session_path_cache.clear()
+        write(sess, [{"type": "user", "message": {"content": "hi"}},
+                     {"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": long_text}]}},
+                     *[{"type": "progress", "data": "y" * 250} for _ in range(40)]])
+        with mock.patch.object(claude_mod, "CLAUDE_HOME", claude_home):
+            d = cl_ad.detect_activity_detail(cid)
+        cl_ad._session_path_cache.clear()
+        self.assertEqual((d["activity"], d["turn_finished"]), ("idle", True), d)
+
+        # Codex：长 function_call + 40 条 token_count → 仍判执行工具
+        codex_home = root / "codex-home"
+        rollout = codex_home / "sessions" / "2026" / "12" / "16" / f"rollout-2026-12-16T11-00-00-{cid}.jsonl"
+        cx_ad = get_adapter("codex")
+        cx_ad._session_path_cache.clear()
+        cx_ad._session_miss_until.clear()
+        write(rollout, [{"type": "response_item", "payload": {"type": "function_call", "arguments": long_text}},
+                        *[{"type": "event_msg", "payload": {"type": "token_count", "pad": "z" * 250}} for _ in range(40)]])
+        with mock.patch.object(codex_mod, "CODEX_HOME", codex_home):
+            d = cx_ad.detect_activity_detail(cid)
+        cx_ad._session_path_cache.clear()
+        self.assertEqual(d["activity"], "running_tool", d)
+
+        # 暂停失败保持独立失败态，不冒充「已暂停」
+        self.assertEqual(get_adapter("agy").detect_activity_detail(cid, state="stop_failed")["signal"], "state:stop_failed")
+        self.assertNotEqual(get_adapter("agy").detect_activity_detail(cid, state="stop_failed")["activity"], "paused")
+
+    def test_audit_concurrent_target_ref_and_rate_limits(self) -> None:
+        """盲区 2：4 线程复用同一 target_ref 恰好成功 1 次；并发限频不超额；失败归还额度。"""
+        gw, state = self._make_rich_gateway()
+        caller, insts = self._caller(gw)
+        gw.sleep = lambda _sec: time.sleep(0.03)
+        lock = threading.Lock()
+        sent: list = []
+
+        def slow_send(sid, payload):
+            time.sleep(0.02)
+            with lock:
+                sent.append(sid)
+            return True
+
+        gw.send_fn = slow_send
+        ref = gw.resolve_target("proj-p", "agy", "助手4", caller=caller, instances=insts)["target_ref"]
+        results: list = []
+
+        def worker(r):
+            res = gw.send_to_terminal(r, "proj-p", "agy", "并发测试", caller=caller, instances=insts)
+            with lock:
+                results.append(res)
+
+        threads = [threading.Thread(target=worker, args=(ref,)) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(sum(1 for r in results if r.get("ok")), 1, results)
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(all(r.get("code") == "STALE_TARGET" for r in results if not r.get("ok")))
+
+        # 同一目标冷却：刚发完再发同一目标被拒
+        ref_again = gw.resolve_target("proj-p", "agy", "助手4", caller=caller, instances=insts)["target_ref"]
+        self.assertEqual(gw.send_to_terminal(ref_again, "proj-p", "agy", "hi", caller=caller, instances=insts)["code"], "RATE_LIMITED")
+
+        # 并发向 4 个不同目标发送：来源每分钟最多 3 条（已用 1 条），只能再成功 2 条
+        state["now"] += 3
+        refs = [gw.resolve_target("proj-p", "agy", note, caller=caller, instances=insts)["target_ref"] for note in ("助手5", "助手6")]
+        refs.append(gw.resolve_target("proj-p", "agy", "助手4", caller=caller, instances=insts)["target_ref"])
+        results.clear()
+        sent.clear()
+        threads = [threading.Thread(target=worker, args=(r,)) for r in refs]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(sum(1 for r in results if r.get("ok")), 2, results)
+        self.assertEqual([r["code"] for r in results if not r.get("ok")], ["RATE_LIMITED"])
+
+        # 写入失败时归还来源额度预留
+        gw2, state2 = self._make_rich_gateway()
+        caller2, insts2 = self._caller(gw2)
+        gw2.send_fn = lambda sid, payload: False
+        for note in ("助手4", "助手5", "助手6"):
+            r = gw2.resolve_target("proj-p", "agy", note, caller=caller2, instances=insts2)["target_ref"]
+            self.assertEqual(gw2.send_to_terminal(r, "proj-p", "agy", "hi", caller=caller2, instances=insts2)["code"], "SEND_FAILED")
+        self.assertEqual(len(gw2._src_rate.get(caller2["wrap_id"], [])), 0, "失败必须归还额度")
+        self.assertEqual(gw2._target_inflight, set())
+        gw2.send_fn = lambda sid, payload: True
+        state2["now"] += 3
+        r_ok = gw2.resolve_target("proj-p", "agy", "助手4", caller=caller2, instances=insts2)["target_ref"]
+        self.assertTrue(gw2.send_to_terminal(r_ok, "proj-p", "agy", "hi", caller=caller2, instances=insts2)["ok"])
+
+    def test_audit_p0_project_identity_isolation(self) -> None:
+        """盲区 3：P0-01 跨项目实时 cwd、嵌套项目、project_unknown、PID 复用一律拒发。"""
+        gw, state = self._make_gateway()
+        caller, insts = self._caller(gw)
+        self.assertTrue(caller["verified"])
+        ref = gw.resolve_target("proj-p", "agy", caller=caller, instances=insts)["target_ref"]
+
+        # 实时 cwd 落在另一个独立项目
+        gw.cwd_reader = lambda pid: "/w/proj-q/src"
+        moved, insts_m = self._caller(gw)
+        self.assertFalse(moved["verified"])
+        self.assertTrue(moved["project_mismatch"])
+        self.assertEqual(gw.resolve_target("proj-p", "agy", caller=moved, instances=insts_m)["code"], "PROJECT_MISMATCH")
+        self.assertEqual(gw.send_to_terminal(ref, "proj-p", "agy", "hi", caller=moved, instances=insts_m)["code"], "PROJECT_MISMATCH")
+
+        # 嵌套独立项目：/w/proj-p/nested 是另一个受管项目的根，全局最长根匹配必须选中它
+        state["insts"].append({**state["insts"][2], "wrap_pid": 1009, "child_pid": 2009, "tty": "/dev/ttys009", "keep_id": "K9",
+                               "cwd": "/w/proj-p/nested", "project_key": "cccc3333:nested", "project_display": "nested",
+                               "project_root": "/w/proj-p/nested"})
+        gw.cwd_reader = lambda pid: "/w/proj-p/nested/lib"
+        nested, _ = self._caller(gw)
+        self.assertTrue(nested["project_mismatch"])
+        self.assertFalse(nested["verified"])
+        state["insts"].pop()
+
+        # 同项目 worktree / 子目录仍然通过
+        state["insts"].append({**state["insts"][1], "wrap_pid": 1010, "child_pid": 2010, "tty": "/dev/ttys010", "keep_id": "K10",
+                               "cwd": "/w/proj-p-wt", "project_root": "/w/proj-p-wt", "worktree_branch": "feat-x"})
+        gw.cwd_reader = lambda pid: "/w/proj-p-wt/src"
+        wt, _ = self._caller(gw)
+        self.assertTrue(wt["verified"])
+        self.assertEqual(wt["worktree_branch"], "feat-x")
+        state["insts"].pop()
+
+        # 读不到调用方实时 cwd：项目未知，拒发
+        gw.cwd_reader = lambda pid: ""
+        blind, insts_b = self._caller(gw)
+        self.assertEqual(blind["project_key"], "project_unknown")
+        ref_b = gw.resolve_target("proj-p", "agy", caller=caller, instances=insts)["target_ref"]
+        self.assertEqual(gw.send_to_terminal(ref_b, "proj-p", "agy", "hi", caller=blind, instances=insts_b)["code"], "PROJECT_UNKNOWN")
+        gw.cwd_reader = lambda pid: "/w/proj-p/sub"
+
+        # 目标侧 project_unknown
+        state["insts"][1]["project_key"] = "project_unknown"
+        caller_u, insts_u = self._caller(gw)
+        ref_u = gw.resolve_target("proj-p", "agy", caller=caller_u, instances=insts_u)["target_ref"]
+        self.assertEqual(gw.send_to_terminal(ref_u, "proj-p", "agy", "hi", caller=caller_u, instances=insts_u)["code"], "PROJECT_UNKNOWN")
+        state["insts"][1]["project_key"] = "aaaa1111:proj-p"
+
+        # 来源侧 wrap 自身项目未知
+        state["insts"][0]["project_key"] = "project_unknown"
+        src_u, insts_su = self._caller(gw)
+        self.assertEqual(src_u["project_key"], "project_unknown")
+        state["insts"][0]["project_key"] = "aaaa1111:proj-p"
+
+        # P1-10：进程链命中的 wrap PID 被复用（系统启动时间与登记不符）→ 不算已验证
+        gw.proc_start_reader = lambda pid: 1700000000000 + 60_000 if pid == 1001 else 0
+        reused, _ = self._caller(gw)
+        self.assertFalse(reused.get("verified"))
+        gw.proc_start_reader = lambda pid: 1700000000000 + 1_200 if pid == 1001 else 0
+        ok_tol, _ = self._caller(gw)
+        self.assertTrue(ok_tol["verified"], "误差在 5 秒内仍认")
+
+    def test_live_e2e_ighostvt_list_new_column_format(self) -> None:
+        """真机实测回归：新版 ighostvt-cli list 为 `SID PROCESS SIZE ATTACHED LOCK CWD`（ATTACHED=yes/no），
+        旧解析按固定下标把 LOCK 列 `-` 当状态，导致全部会话不算 attached、受保护发送全被拒。"""
+        from unittest import mock
+
+        new_fmt = (
+            "SID  PROCESS  SIZE    ATTACHED  LOCK  CWD\n"
+            "65   Python   124x55  no        -     ~\n"
+            "98   Python   115x55  yes       -     /private/tmp/e2e/proj alpha\n"
+            "99   zsh      98x48   yes       keyboard  ~/w/hub\n"
+        )
+        rows = engine._parse_ighostvt_list(new_fmt)
+        self.assertEqual(
+            rows,
+            [
+                ("65", "Python", "~", "detached"),
+                ("98", "Python", "/private/tmp/e2e/proj alpha", "attached"),
+                ("99", "zsh", "~/w/hub", "attached"),
+            ],
+        )
+        # 旧格式保持兼容
+        old_fmt = "ID   PROCESS  COLS ROWS STATE     CWD\n80 zsh 120 40 attached ~/w/hub\n85 zsh 120 40 detached ~/w/hub\n"
+        self.assertEqual([r[3] for r in engine._parse_ighostvt_list(old_fmt)], ["attached", "detached"])
+        # 表头认不出：宁可不映射，也不猜列
+        self.assertEqual(engine._parse_ighostvt_list("FOO BAR\n80 zsh\n"), [])
+        self.assertEqual(engine._parse_ighostvt_list(""), [])
+
+        # 端到端：新格式下 1:1 映射得到 exact + attached，detached 行不进展示映射
+        cli_path = "/fake/ighostvt-cli"
+        home = str(Path.home())
+        list_out = "SID  PROCESS  SIZE    ATTACHED  LOCK  CWD\n80   zsh      98x48   yes       -     ~/w/hub\n85   zsh      98x48   no        -     ~/w/other\n"
+        ps_out = (
+            "747 1 ?? 05:00:00 /Applications/iGhostVT.app/Contents/MacOS/ighostvtd-io\n"
+            "2001 747 ttys023 02:00:00 /bin/zsh\n"
+            "2002 747 ttys031 01:00:00 /bin/zsh\n"
+        )
+        lsof_out = f"p2001\nn{home}/w/hub\np2002\nn{home}/w/other\n"
+
+        def run(cmd, **kwargs):
+            if cmd[:2] == [cli_path, "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=list_out, stderr="")
+            if cmd[:2] == ["ps", "-eo"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=ps_out, stderr="")
+            if cmd[:1] == ["lsof"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=lsof_out, stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+        with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value=cli_path), \
+             mock.patch.object(engine.subprocess, "run", side_effect=run):
+            det = engine.resolve_ighostvt_sid_details(ttl_sec=0.0)["details"]
+            smap, _ = engine.resolve_ighostvt_sid_map(ttl_sec=0.0)
+        self.assertEqual(det["/dev/ttys023"], {"sid": "80", "state": "attached", "exact": True, "reason": "one_to_one", "pid": 2001})
+        self.assertEqual(det["/dev/ttys031"]["state"], "detached")
+        self.assertFalse(det["/dev/ttys031"]["exact"])
+        self.assertEqual(smap, {"/dev/ttys023": "80"})
+
+    def test_audit_p0_ighostvt_sid_attached_detached_and_ambiguity(self) -> None:
+        """盲区 4：P0-02 attached / detached 同目录过滤、推测映射与歧义拒发。"""
+        from unittest import mock
+
+        cli_path = "/fake/ighostvt-cli"
+        home = str(Path.home())
+
+        def fake_runner(list_out: str, ps_out: str, lsof_out: str):
+            def run(cmd, **kwargs):
+                if cmd[:2] == [cli_path, "list"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=list_out, stderr="")
+                if cmd[:2] == ["ps", "-eo"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=ps_out, stderr="")
+                if cmd[:1] == ["lsof"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=lsof_out, stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            return run
+
+        hdr = "ID   PROCESS  COLS ROWS STATE     CWD\n"
+        io = "747 1 ?? 05:00:00 /Applications/iGhostVT.app/Contents/MacOS/ighostvtd-io\n"
+
+        def scan(list_out, ps_out, lsof_out):
+            with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value=cli_path), \
+                 mock.patch.object(engine.subprocess, "run", side_effect=fake_runner(list_out, ps_out, lsof_out)):
+                return engine.resolve_ighostvt_sid_details(ttl_sec=0.0), engine.resolve_ighostvt_sid_map(ttl_sec=0.0)
+
+        # a) 同目录一个 attached + 一个 detached，只有一个 Shell：精确关联到 attached，detached 不进映射
+        det, (smap, rows) = scan(
+            hdr + "80 zsh 120 40 attached ~/w/hub\n85 zsh 120 40 detached ~/w/hub\n",
+            io + "2001 747 ttys023 01:00:00 /bin/zsh\n",
+            f"p2001\nn{home}/w/hub\n",
+        )
+        self.assertEqual(det["details"]["/dev/ttys023"]["sid"], "80")
+        self.assertTrue(det["details"]["/dev/ttys023"]["exact"])
+        self.assertEqual(smap, {"/dev/ttys023": "80"})
+        self.assertNotIn("85", [r[0] for r in rows])
+        self.assertEqual(det["rows"][1][3], "detached", "保留第 5 列 STATE")
+
+        # b) 数量对不上、同目录两个 Shell 两个会话：只能按时间序推测 → exact=False
+        det_b, _ = scan(
+            hdr + "80 zsh 120 40 attached ~/w/hub\n85 zsh 120 40 attached ~/w/hub\n90 zsh 120 40 attached ~/w/other\n",
+            io + "2001 747 ttys023 01:00:00 /bin/zsh\n2002 747 ttys031 00:10:00 /bin/zsh\n",
+            f"p2001\nn{home}/w/hub\np2002\nn{home}/w/hub\n",
+        )
+        self.assertFalse(det_b["details"]["/dev/ttys023"]["exact"])
+        self.assertFalse(det_b["details"]["/dev/ttys031"]["exact"])
+
+        # c) 数量一致 1:1，但实测 cwd 与该行 cwd 不符 → exact=False
+        det_c, _ = scan(
+            hdr + "80 zsh 120 40 attached ~/w/hub\n",
+            io + "2001 747 ttys023 01:00:00 /bin/zsh\n",
+            f"p2001\nn{home}/w/elsewhere\n",
+        )
+        self.assertFalse(det_c["details"]["/dev/ttys023"]["exact"])
+
+        # 网关：推测映射 / detached / 缺失一律拒发，且绝不写终端
+        gw, state = self._make_gateway()
+        caller, insts = self._caller(gw)
+
+        def try_send():
+            r = gw.resolve_target("proj-p", "agy", caller=caller, instances=insts)["target_ref"]
+            return gw.send_to_terminal(r, "proj-p", "agy", "hi", caller=caller, instances=insts)["code"]
+
+        state["sid_state"]["/dev/ttys002"] = {"exact": False}
+        self.assertEqual(try_send(), "AMBIGUOUS_SID")
+        state["sid_state"]["/dev/ttys002"] = {"state": "detached", "exact": False}
+        self.assertEqual(try_send(), "UNKNOWN_STATE")
+        state["sid_state"] = {}
+        state["sid_map"].pop("/dev/ttys002")
+        self.assertEqual(try_send(), "UNKNOWN_STATE")
+        self.assertEqual(state["sent"], [])
+
+    def test_audit_snapshot_note_agent_unicode_screen_and_issued_to(self) -> None:
+        """盲区 5：真实 note、非法 agent、零宽字符 /login、历史 > 下方有正文、空 issued_to、活动状态机。"""
+        from core import ai_gateway
+        from core.adapters import parse_strict_agent_id
+
+        gw, state = self._make_gateway()
+        state["overrides"] = {"c-2": {"note": "前端​助手"}}
+        caller, insts = self._caller(gw)
+        k2 = next(i for i in gw.list_terminals(caller, instances=insts)["terminals"] if i["keep_id"] == "K2")
+        self.assertEqual(k2["note"], "前端助手")
+        self.assertEqual(gw.resolve_target("proj-p", "agy", "前端助手", caller=caller, instances=insts)["target"]["keep_id"], "K2")
+        # 实例缺少会话 ID 时实时补读一次再取备注
+        state["insts"][1]["last_conversation_id"] = ""
+        gw.cid_reader = lambda inst: "c-live" if int(inst.get("wrap_pid") or 0) == 1002 else str(inst.get("last_conversation_id") or "")
+        state["overrides"] = {"c-live": {"note": "实时备注"}}
+        _, insts_live = self._caller(gw)
+        self.assertEqual(next(i for i in insts_live if i["wrap_pid"] == 1002)["note"], "实时备注")
+        state["insts"][1]["last_conversation_id"] = "c-2"
+        gw.cid_reader = lambda inst: str(inst.get("last_conversation_id") or "")
+
+        # 非法 agent：绝不静默回退 agy
+        self.assertIsNone(parse_strict_agent_id("cdoex"))
+        self.assertIsNone(parse_strict_agent_id(None))
+        self.assertEqual(parse_strict_agent_id(" Claude-Code "), "claude")
+        self.assertEqual(gw.list_terminals(caller, agent="cdoex", instances=insts)["code"], "INVALID_AGENT")
+        self.assertEqual(gw.resolve_target("proj-p", "cdoex", caller=caller, instances=insts)["code"], "INVALID_AGENT")
+        ref = gw.resolve_target("proj-p", "agy", caller=caller, instances=insts)["target_ref"]
+        self.assertEqual(gw.send_to_terminal(ref, "proj-p", "cdoex", "hi", caller=caller, instances=insts)["code"], "INVALID_AGENT")
+
+        def send(text):
+            return gw.send_to_terminal(ref, "proj-p", "agy", text, caller=caller, instances=insts)
+
+        # 不可见 Unicode 剥离后再判前缀 / 判空
+        self.assertEqual(send("​/login")["code"], "COMMAND_PREFIX_BLOCKED")
+        self.assertEqual(send("﻿⁦!rm -rf /")["code"], "COMMAND_PREFIX_BLOCKED")
+        self.assertEqual(send("‮‍⁠")["code"], "EMPTY_TEXT")
+        self.assertEqual(ai_gateway.sanitize_send_text("a​b‮c d"), "abc\nd")
+        self.assertEqual(ai_gateway.clean_display_text("proj\x1b[31m​-x\n"), "proj [31m-x")
+        # 最终 payload（含防伪头与换行展开）同样受字节上限约束
+        self.assertEqual(send("a" * 4050)["code"], "TEXT_TOO_LONG")
+        self.assertEqual(send("a\n" * 1300)["code"], "TEXT_TOO_LONG")
+
+        # 严格屏幕判定：历史 > 下方还有正文一律 UNKNOWN_STATE
+        cl = ai_gateway.classify_prompt_screen
+        self.assertEqual(cl("> \n模型正在思考…\n", "agy"), "UNKNOWN_STATE")
+        self.assertEqual(cl("│ >    │\n✻ Pondering… (esc to interrupt)\n", "claude"), "UNKNOWN_STATE")
+        self.assertEqual(cl("› \n  草稿第二行\n", "codex"), "UNKNOWN_STATE")
+        self.assertEqual(cl("> \n$ ls\nREADME.md\n", "agy"), "UNKNOWN_STATE")
+        self.assertEqual(cl("╭──╮\n│ > │\n╰──╯\n  ? for shortcuts\n", "claude"), "IDLE")
+        self.assertEqual(cl("› Ask Codex to do anything\n\n  ⏎ send   ⌃J newline   ⌃T transcript   ⌃C quit\n", "codex"), "IDLE")
+        self.assertEqual(cl("› \n  100% context left\n", "codex"), "IDLE")
+        state["screens"] = ["> \n模型正在思考…\n"]
+        self.assertEqual(send("hi")["code"], "UNKNOWN_STATE")
+        state["screens"] = ["> \n"]
+
+        # 空 issued_to：resolve 不给未验证调用方签发；伪造空 issued_to 的引用也拒用
+        env_only, _ = self._caller(gw, pid=7777, env={"SHELLKEEP_WRAP_ID": "1001:1700000000000"})
+        unv = gw.resolve_target("proj-p", "agy", caller=env_only, instances=insts)
+        self.assertEqual(unv["code"], "UNKNOWN_CALLER")
+        self.assertNotIn("target_ref", unv)
+        self.assertTrue(unv["candidates"])
+        self.assertTrue(all(c["can_send"] is False for c in unv["candidates"]))
+        with gw._lock:
+            gw._target_refs["tr_blank"] = {**gw._target_refs[ref], "issued_to": "", "in_flight": False}
+        self.assertEqual(gw.send_to_terminal("tr_blank", "proj-p", "agy", "hi", caller=caller, instances=insts)["code"], "MISMATCH")
+
+        # can_send 按调用方 + 目标共同计算
+        all_lst = gw.list_terminals(caller, scope="all", instances=insts)["terminals"]
+        by_k = {t["keep_id"]: t for t in all_lst}
+        self.assertFalse(by_k["K1"]["can_send"], "自己不能发")
+        self.assertTrue(by_k["K2"]["can_send"])
+        self.assertFalse(by_k["K3"]["can_send"], "其他项目不能发")
+
+        # 活动状态机：未收尾 / 忙碌一律拒发；有会话但证据缺失判未知；无会话日志靠屏幕探针放行
+        for act in ({"activity": "thinking", "turn_finished": False}, {"activity": "idle", "turn_finished": False},
+                    {"activity": "running_tool"}, {"activity": "paused"}, {"activity": "generating"}):
+            state["activity"] = act
+            self.assertEqual(send("hi")["code"], "BUSY", act)
+        state["activity"] = {"activity": "unknown", "turn_finished": None, "signal": "agy_stale_nonterminal"}
+        self.assertEqual(send("hi")["code"], "UNKNOWN_STATE")
+        state["activity"] = {"activity": "idle", "turn_finished": True}
+        state["dead_pids"].add(2002)
+        self.assertEqual(send("hi")["code"], "UNKNOWN_STATE", "子进程不在必须拒发")
+        state["dead_pids"].clear()
+
+        # 子进程更替 / 会话消失 → STALE；确认记录随会话更替失效
+        gw2, state2 = self._make_gateway(require_confirm=True)
+        caller2, insts2 = self._caller(gw2)
+        r1 = gw2.resolve_target("proj-p", "agy", caller=caller2, instances=insts2)["target_ref"]
+        need = gw2.send_to_terminal(r1, "proj-p", "agy", "hi", caller=caller2, instances=insts2)
+        gw2.confirm(need["confirm_id"], "allow")
+        state2["insts"][1]["last_conversation_id"] = "c-2-new"
+        _, insts2b = self._caller(gw2)
+        r2 = gw2.resolve_target("proj-p", "agy", caller=caller2, instances=insts2b)["target_ref"]
+        self.assertEqual(gw2.send_to_terminal(r2, "proj-p", "agy", "hi", caller=caller2, instances=insts2b)["code"], "CONFIRM_REQUIRED")
+        r3 = gw2.resolve_target("proj-p", "agy", caller=caller2, instances=insts2b)["target_ref"]
+        gw2.cid_reader = lambda inst: "" if int(inst.get("wrap_pid") or 0) == 1002 else str(inst.get("last_conversation_id") or "")
+        self.assertEqual(gw2.send_to_terminal(r3, "proj-p", "agy", "hi", caller=caller2, instances=insts2b)["code"], "STALE_TARGET")
+        gw2.cid_reader = lambda inst: str(inst.get("last_conversation_id") or "")
+        starts = {2002: 111}
+        gw2.proc_start_reader = lambda pid: starts.get(pid, 0)
+        state2["access"]["require_first_send_confirm"] = False
+        r4 = gw2.resolve_target("proj-p", "agy", caller=caller2, instances=insts2b)["target_ref"]
+        starts[2002] = 222
+        self.assertEqual(gw2.send_to_terminal(r4, "proj-p", "agy", "hi", caller=caller2, instances=insts2b)["code"], "STALE_TARGET")
+
+        # 发送前最后复核：模式被改回只读 → 取消
+        gw3, state3 = self._make_gateway()
+        caller3, insts3 = self._caller(gw3)
+        r5 = gw3.resolve_target("proj-p", "agy", caller=caller3, instances=insts3)["target_ref"]
+        real_capture = gw3.capture_fn
+        calls = {"n": 0}
+
+        def capture_then_flip(sid):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                state3["access"]["mode"] = "read_only"
+            return real_capture(sid)
+
+        gw3.capture_fn = capture_then_flip
+        self.assertEqual(gw3.send_to_terminal(r5, "proj-p", "agy", "hi", caller=caller3, instances=insts3)["code"], "SEND_DISABLED")
+        self.assertEqual(state3["sent"], [])
+
+    def test_audit_mcp_frames_envelope_proxy_and_timeouts(self) -> None:
+        """盲区 6：负长度 / 超长帧 / 截断半包 / 无 id tools/call / 参数类型 / 禁用代理 / 超时分类。"""
+        import http.server
+        import io
+        from unittest import mock
+        from core import mcp_server
+
+        calls: list = []
+
+        def daemon(path, payload):
+            calls.append(path)
+            return {"ok": True}
+
+        def serve_raw(raw: bytes):
+            out = io.BytesIO()
+            code = mcp_server.serve(io.BytesIO(raw), out, daemon=daemon)
+            return code, out.getvalue()
+
+        for bad in (b"Content-Length: -5\r\n\r\n{}", b"Content-Length: 99999999999999999999\r\n\r\n{}",
+                    b"Content-Length: 3000000\r\n\r\n{}", b'Content-Length: 50\r\n\r\n{"jsonrpc":"2.0"',
+                    b"x" * (70 * 1024) + b"\n",
+                    b"Content-Length: 2\r\n" + b"".join(b"X-Pad: " + b"a" * 1000 + b"\r\n" for _ in range(20)) + b"\r\n{}"):
+            code, out = serve_raw(bad)
+            self.assertEqual(code, 1, bad[:40])
+            self.assertEqual(out, b"")
+        self.assertEqual(calls, [])
+
+        msgs = [
+            {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "send_to_terminal", "arguments": {}}},
+            {"id": 1, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "send_to_terminal", "arguments": {
+                "target_ref": "r", "expected_project": "p", "expected_agent": "agy", "text": "hi", "dry_run": "yes"}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "resolve_target", "arguments": {"project": 1, "agent": "agy"}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_terminals", "arguments": {"evil": True}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "list_terminals", "arguments": {"scope": "galaxy"}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": "oops"},
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "whoami", "arguments": {}}},
+        ]
+        code, out = serve_raw(b"".join(json.dumps(m).encode() + b"\n" for m in msgs))
+        self.assertEqual(code, 0)
+        replies = {r["id"]: r for r in (json.loads(x) for x in out.splitlines() if x.strip())}
+        self.assertEqual(calls, ["/api/ai/whoami"], "无 id 的 tools/call 绝不执行，非法参数不转发")
+        self.assertEqual(replies[1]["error"]["code"], -32600)
+        for rid in (2, 3, 4, 5, 6):
+            self.assertEqual(replies[rid]["error"]["code"], -32602, replies[rid])
+        self.assertIn("result", replies[7])
+
+        # 超时分类：发送超时 → 结果未知，提示切勿重试；连接失败 → 只读降级
+        def timeout_daemon(path, payload):
+            raise mcp_server.DaemonTimeout("timed out")
+
+        self.assertEqual(mcp_server.run_tool("send_to_terminal", {"target_ref": "r"}, timeout_daemon)["code"], "SEND_RESULT_UNKNOWN")
+        self.assertIn("切勿自动重试", mcp_server.run_tool("send_to_terminal", {}, timeout_daemon)["error"])
+        self.assertEqual(mcp_server.run_tool("whoami", {}, timeout_daemon)["code"], "DAEMON_TIMEOUT")
+
+        # 真实 HTTP：系统代理被绕过、环境变量白名单、不跟随重定向、超时 / 拒绝连接区分
+        seen: dict = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):  # noqa: D401
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                if self.path == "/slow":
+                    time.sleep(0.6)
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "http://example.invalid/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                seen["env"] = body.get("caller_env")
+                raw = json.dumps({"ok": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            env = {"SHELLKEEP_UI_PORT": str(httpd.server_address[1]), "http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9",
+                   "no_proxy": "", "NO_PROXY": "", "SHELLKEEP_WRAP_ID": "1:2", "SHELLKEEP_SECRET_TOKEN": "leak", "SHELLKEEP_CWD": "/x"}
+            with mock.patch.dict(os.environ, env):
+                self.assertTrue(mcp_server.call_daemon("/api/ai/whoami", {})["ok"], "必须绕过系统代理直连回环")
+                self.assertEqual(seen["env"], {"SHELLKEEP_WRAP_ID": "1:2"})
+                self.assertEqual(mcp_server.call_daemon("/redir", {})["code"], "HTTP_ERROR", "不跟随重定向")
+                with self.assertRaises(mcp_server.DaemonTimeout):
+                    mcp_server.call_daemon("/slow", {}, timeout=0.2)
+            with mock.patch.dict(os.environ, {"SHELLKEEP_UI_PORT": "9"}):
+                with self.assertRaises(mcp_server.DaemonUnavailable):
+                    mcp_server.call_daemon("/api/ai/whoami", {}, timeout=1.0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_audit_toml_atomic_write_tokens_and_misc_p2(self) -> None:
+        """盲区 7：TOML 注释 / 引号表头 + tomllib 回检、并发原子写、非 ASCII 令牌及其他 P2 项。"""
+        import tomllib
+        from unittest import mock
+        from core import ai_gateway, mcp_server
+
+        home = Path(self._tmp.name) / "home-toml"
+        cfg_path = home / ".codex" / "config.toml"
+        cfg_path.parent.mkdir(parents=True)
+        for already in ('[mcp_servers.shellkeep] # 我自己加的\ncommand = "x"\n', '[mcp_servers."shellkeep"]\ncommand = "x"\n',
+                        '[mcp_servers]\nshellkeep = { command = "x" }\n'):
+            cfg_path.write_text(already, encoding="utf-8")
+            self.assertTrue(ai_gateway.write_mcp_config("codex", home=home)["already"], already)
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), already)
+        for broken in ('mcp_servers = { other = { command = "o" } }\n', "model = \n"):
+            cfg_path.write_text(broken, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                ai_gateway.write_mcp_config("codex", home=home)
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), broken, "失败时原文件必须原样保留")
+        cfg_path.write_text('model = "x" # 注释\n\n[mcp_servers."other"]\ncommand = "o"\n', encoding="utf-8")
+        self.assertTrue(ai_gateway.write_mcp_config("codex", home=home)["written"])
+        parsed = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(parsed["mcp_servers"]), {"other", "shellkeep"})
+        self.assertEqual(parsed["mcp_servers"]["shellkeep"]["args"][-1], "mcp")
+
+        # 并发原子写：不丢内容、不留临时文件；符号链接写到目标、链接保留
+        target = Path(self._tmp.name) / "atomic" / "c.json"
+        contents = [f"writer-{i}\n" * 200 for i in range(8)]
+
+        def writer(text):
+            for _ in range(15):
+                ai_gateway._atomic_write(target, text)
+
+        threads = [threading.Thread(target=writer, args=(c,)) for c in contents]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+        self.assertIn(target.read_text(encoding="utf-8"), contents)
+        self.assertEqual([p.name for p in target.parent.iterdir()], ["c.json"], "不能残留临时文件")
+        real = Path(self._tmp.name) / "atomic" / "real.toml"
+        real.write_text("old", encoding="utf-8")
+        link = Path(self._tmp.name) / "atomic" / "link.toml"
+        link.symlink_to(real)
+        ai_gateway._atomic_write(link, "new")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(real.read_text(encoding="utf-8"), "new")
+
+        # Claude 预览命令按 shell 规则转义；claude mcp add 超时给出中文提示
+        with mock.patch.object(ai_gateway, "shellkeep_mcp_command", return_value=["/Apps/My Tools/shellkeep", "mcp"]):
+            self.assertIn("'/Apps/My Tools/shellkeep'", ai_gateway.mcp_config_plan("claude", home=home)["snippet"])
+
+        def slow_runner(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, 20)
+
+        with mock.patch.object(ai_gateway.shutil, "which", return_value="/usr/local/bin/claude"):
+            with self.assertRaises(ValueError) as ctx:
+                ai_gateway.write_mcp_config("claude", home=home, runner=slow_runner)
+        self.assertIn("20 秒", str(ctx.exception))
+
+        # AI 令牌：只认 ASCII URL-safe，且必须与管理 Key 不同；比较时异常头不抛异常
+        self.assertEqual(ui_config.normalize_ai_access({"ai_token": "é" * 30})["ai_token"], "")
+        self.assertEqual(ui_config.normalize_ai_access({"ai_token": "ａ" * 30})["ai_token"], "", "全角字母也不认")
+        self.assertEqual(ui_config.normalize_ai_access({"ai_token": "a" * 129})["ai_token"], "")
+        ui_config.load_ui_config()
+        raw = json.loads(ui_config.get_config_file().read_text(encoding="utf-8"))
+        raw["ai_access"]["ai_token"] = raw["web_access"]["token"] = "S" * 40
+        ui_config.get_config_file().write_text(json.dumps(raw), encoding="utf-8")
+        cfg2 = ui_config.load_ui_config()
+        self.assertNotEqual(cfg2["ai_access"]["ai_token"], cfg2["web_access"]["token"])
+        self.assertFalse(server._safe_token_equal("é", "abc"))
+        self.assertFalse(server._safe_token_equal(None, "abc"))
+        self.assertTrue(server._safe_token_equal("abc", "abc"))
+
+        # P2-07 TCC 大小写不敏感；P2-10 不因路径 / 测试名含 mcp 误判；P2-08 Agux 变体精确匹配
+        self.assertTrue(engine.is_tcc_protected_user_path(str(Path.home()) + "/desktop/x"))
+        self.assertTrue(engine.is_tcc_protected_user_path(str(Path.home()) + "/DOCUMENTS"))
+        self.assertTrue(server._is_tcc_protected_user_path(str(Path.home()) + "/Downloads/a"))
+        self.assertFalse(engine.is_tcc_protected_user_path("/tmp/desktop"))
+        graph = {100: (1, "agy", 0), 101: (100, "zsh", 0)}
+        self.assertTrue(engine.has_active_tool_children(100, proc_graph=graph, cmdline_reader=lambda p: "/bin/zsh -c pytest tests/test_mcp.py"))
+        graph2 = {100: (1, "agy", 0), 101: (100, "node", 0)}
+        self.assertTrue(engine.has_active_tool_children(100, proc_graph=graph2, cmdline_reader=lambda p: "node /work/mcp-demo/build.js"))
+        self.assertFalse(engine.has_active_tool_children(100, proc_graph=graph2, cmdline_reader=lambda p: "npx -y @modelcontextprotocol/server-filesystem /tmp"))
+        with mock.patch.object(engine, "_snapshot_proc_graph", return_value={1: (0, "/Applications/Agux.app/Contents/MacOS/Agux", 0)}):
+            self.assertTrue(server._app_seems_running("Agux"))
+            self.assertFalse(server._app_seems_running("Agux DEV"))
+            self.assertFalse(server._app_seems_running("Agux Test"))
+        with mock.patch.object(engine, "_snapshot_proc_graph", return_value={1: (0, "WarpTerminal", 0)}):
+            self.assertTrue(server._app_seems_running("Warp"))
+
+        # P2-06：256 上限淘汰时保护仍在运行的 wrap 指纹
+        ids_file = engine.STATE_ROOT / "terminal_ids.json"
+        alive_key = f"{os.getpid()}:1"
+        assigned = {f"{900000 + i}:{i}": {"keep_id": f"K{i + 2}", "at": 1000.0 + i} for i in range(256)}
+        assigned[alive_key] = {"keep_id": "K1", "at": 1.0}
+        engine.write_private_json(ids_file, {"next": 300, "assigned": assigned})
+        engine.allocate_keep_id(999999, 5)
+        kept = json.loads(ids_file.read_text(encoding="utf-8"))["assigned"]
+        self.assertIn(alive_key, kept, "活跃 wrap 的 #K 号不能被淘汰")
+        self.assertIn("999999:5", kept)
+        self.assertLessEqual(len(kept), 256)
+
+        # P2-02：运行端口登记 0600、MCP 自动发现、退出清理
+        server._write_runtime_port(23456)
+        port_file = engine.STATE_ROOT / "runtime_port"
+        self.assertEqual(port_file.stat().st_mode & 0o777, 0o600)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SHELLKEEP_UI_PORT", None)
+            self.assertEqual(mcp_server._daemon_port(), 23456)
+        server._clear_runtime_port()
+        self.assertFalse(port_file.exists())
+
+        # P1-10：lsof 反查要求两端地址与端口完全吻合，多个非自身进程判无法确认
+        lsof_ok = "p501\nn127.0.0.1:50001->127.0.0.1:19527\n" f"p{os.getpid()}\nn127.0.0.1:19527->127.0.0.1:50001\n"
+        lsof_amb = lsof_ok + "p777\nn127.0.0.1:50001->127.0.0.1:19527\n"
+        lsof_v6 = "p601\nn[::1]:50002->[::1]:19527\n"
+        for out, ip, cport, want in ((lsof_ok, "127.0.0.1", 50001, 501), (lsof_amb, "127.0.0.1", 50001, 0),
+                                     (lsof_v6, "::1", 50002, 601), (lsof_ok, "192.168.1.5", 50001, 0),
+                                     ("p502\nn127.0.0.1:50001->127.0.0.1:8080\n", "127.0.0.1", 50001, 0)):
+            with mock.patch.object(server.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=out, stderr="")):
+                self.assertEqual(server._peer_pid_for_loopback_port(ip, cport, 19527), want, (ip, out))
+
+        # P2-01：审计并发落盘不丢行
+        gw, _ = self._make_gateway()
+        threads = [threading.Thread(target=gw._record_audit, args=({"audit_id": f"a{i}", "summary": "s"},)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(len((engine.STATE_ROOT / "ai_audit.jsonl").read_text(encoding="utf-8").splitlines()), 12)
+
+    def test_audit_offline_zero_write_and_lan_ai_config(self) -> None:
+        """P2-04 离线只读零写入 + P1-11 局域网禁止改 AI 接入 + 非 ASCII 令牌请求头不崩。"""
+        import http.client
+        from unittest import mock
+        from core import mcp_server
+
+        cfg_file = ui_config.get_config_file()
+        cfg_file.write_text(json.dumps({"ai_access": {"mode": "read_only"}}), encoding="utf-8")
+        before = cfg_file.read_bytes()
+        engine.write_private_json(engine.INSTANCES_DIR / "self.json", {
+            "wrap_pid": os.getpid(), "child_pid": 0, "agent": "agy", "state": "running", "cwd": "/tmp", "tty": "/dev/ttys077",
+            "app": "ighostvt", "started_at_ms": 1700000000000,
+        })
+        ids_file = engine.STATE_ROOT / "terminal_ids.json"
+        self.assertFalse(ids_file.exists())
+
+        def offline(path, payload):
+            raise mcp_server.DaemonUnavailable("refused")
+
+        with mock.patch.object(engine, "resolve_ighostvt_sid_map", return_value=({"/dev/ttys077": "77"}, [])):
+            res = mcp_server.run_tool("list_terminals", {"scope": "all"}, offline)
+        self.assertTrue(res["ok"] and res["stale"], res)
+        self.assertTrue(res["terminals"])
+        self.assertTrue(all(t["can_send"] is False for t in res["terminals"]))
+        self.assertEqual(cfg_file.read_bytes(), before, "离线降级不得补写令牌或改配置")
+        self.assertFalse(ids_file.exists(), "离线降级不得分配 #K 号")
+
+        httpd, token, svc = create_http_server(host="127.0.0.1", port=0, preferred_provider="native")
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            def post(path, body, headers):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                raw = json.dumps(body).encode()
+                conn.putrequest("POST", path)
+                for k, v in {**headers, "Content-Type": "application/json", "Content-Length": str(len(raw))}.items():
+                    conn.putheader(k, v)
+                conn.endheaders(raw)
+                resp = conn.getresponse()
+                data = json.loads(resp.read() or b"{}")
+                conn.close()
+                return resp.status, data
+
+            with mock.patch.object(server, "is_loopback_client", return_value=False):
+                code, data = post("/api/config", {"ai_access": {"mode": "same_project_send"}}, {"X-AgyKeep-Token": token})
+            self.assertEqual((code, data.get("code")), (403, "LOCAL_ONLY"))
+            self.assertNotEqual(ui_config.load_ui_config()["ai_access"]["mode"], "same_project_send")
+            # 非 ASCII 令牌头：401，绝不 500 / 断连
+            code_na, _ = post("/api/ai/whoami", {}, {"X-ShellKeep-AI-Token": "é".encode("latin-1")})
+            self.assertEqual(code_na, 401)
+            code_na2, _ = post("/api/config", {}, {"X-AgyKeep-Token": "ü".encode("latin-1")})
+            self.assertEqual(code_na2, 401)
+            # 参数类型校验（HTTP 侧）
+            ai_tok = ui_config.load_ui_config()["ai_access"]["ai_token"]
+            code_t, data_t = post("/api/ai/send", {"target_ref": "r", "expected_project": "p", "expected_agent": "agy",
+                                                    "text": "hi", "dry_run": "false"}, {"X-ShellKeep-AI-Token": ai_tok})
+            self.assertEqual((code_t, data_t.get("code")), (400, "INVALID_PARAMS"))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # 前端：AI 接入控件本机专用、确认按钮 finally 恢复、按 project_key 分组、stop_failed 独立失败态
+        idx_html = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        pop_html = (PROJECT_ROOT / "web" / "popover.html").read_text(encoding="utf-8")
+        self.assertIn('class="mini-seg local-only" id="aiAccessModeSeg"', idx_html)
+        self.assertIn('class="switch-input local-only" data-ai-toggle="require_first_send_confirm"', idx_html)
+        self.assertIn('class="switch-input local-only" data-ai-toggle="flash_on_send"', idx_html)
+        self.assertIn("termProjHashOf", idx_html)
+        self.assertIn('bannerHost.dataset.sig = ""', idx_html)
+        self.assertIn("wrapEl.dataset.sig = ''", pop_html)
+        self.assertIn("client_is_local === false", pop_html)
+        self.assertIn("return 'failed'", pop_html)
+        self.assertIn('return "badge-danger";', idx_html)
+
+    def test_audit_frontend_node_syntax_check(self) -> None:
+        """盲区 8：两个页面的内联脚本都能通过 node --check。"""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("本机没有 node")
+        import re as _re
+
+        for name in ("index.html", "popover.html"):
+            src = (PROJECT_ROOT / "web" / name).read_text(encoding="utf-8")
+            blocks = _re.findall(r"<script(?![^>]*src=)[^>]*>(.*?)</script>", src, _re.S)
+            js = Path(self._tmp.name) / f"{name}.js"
+            js.write_text("\n;\n".join(blocks), encoding="utf-8")
+            proc = subprocess.run([node, "--check", str(js)], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+            self.assertEqual(proc.returncode, 0, f"{name}: {proc.stderr[-800:]}")
+
+
 if __name__ == "__main__":
     unittest.main()

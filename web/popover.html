@@ -261,7 +261,33 @@
   .term-name { font-size: 12.5px; font-weight: 700; display: flex; align-items: center; gap: 6px; min-width: 0; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
   .dot.paused { background: var(--amber); }
-  .term-env { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+  .term-env { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .keep-id { font-family: "SF Mono", Menlo, monospace; font-size: 10.5px; font-weight: 700; color: var(--blue-deep); background: rgba(63, 110, 232, 0.12); border-radius: 5px; padding: 0 5px; flex-shrink: 0; }
+  .wt-branch { font-size: 10px; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
+  .act-badge { font-size: 9.5px; font-weight: 600; border-radius: 99px; padding: 1px 6px; white-space: nowrap; flex-shrink: 0; background: rgba(130, 136, 148, 0.16); color: var(--text-2); }
+  .act-badge.busy { background: rgba(63, 110, 232, 0.14); color: var(--blue-deep); }
+  .act-badge.think { background: rgba(124, 92, 220, 0.16); color: #6d4fd0; }
+  .act-badge.tool { background: rgba(22, 163, 74, 0.14); color: var(--green); }
+  .act-badge.paused { background: rgba(217, 119, 6, 0.14); color: var(--amber); }
+  .act-badge.failed { background: rgba(220, 38, 38, 0.13); color: var(--red, #dc2626); }
+  [data-theme="dark"] .act-badge.think { color: #b4a0f5; }
+  [data-theme="dark"] .act-badge.busy { color: #8fb0ff; }
+  .ai-confirm-wrap { display: none; flex-direction: column; gap: 5px; flex-shrink: 0; max-height: 168px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+  .ai-confirm-more { font-size: 10.5px; color: var(--muted); text-align: center; }
+  .ai-confirm-remote { font-size: 10.5px; color: var(--muted); }
+  .ai-confirm-wrap.show { display: flex; }
+  .ai-confirm-item { display: flex; flex-direction: column; gap: 5px; padding: 7px 10px; border-radius: 11px; border: 1px solid rgba(199, 119, 20, 0.42); background: rgba(217, 119, 6, 0.12); font-size: 11.5px; line-height: 1.45; color: var(--text); }
+  .ai-confirm-actions { display: flex; gap: 6px; justify-content: flex-end; }
+  @keyframes aiFlashPulse {
+    0% { box-shadow: 0 0 0 0 rgba(63, 110, 232, 0.55); }
+    35% { box-shadow: 0 0 0 4px rgba(63, 110, 232, 0.28); border-color: var(--blue); }
+    70% { box-shadow: 0 0 0 2px rgba(63, 110, 232, 0.16); border-color: var(--blue); }
+    100% { box-shadow: 0 0 0 0 rgba(63, 110, 232, 0); }
+  }
+  .term-card.ai-flash { animation: aiFlashPulse 1s ease-in-out 3; }
+  @media (prefers-reduced-motion: reduce) {
+    .term-card.ai-flash { animation: none; border-color: var(--blue); box-shadow: 0 0 0 3px rgba(63, 110, 232, 0.28); }
+  }
   .cmd-line {
     font-family: "SF Mono", Menlo, monospace; font-size: 10.5px; background: var(--code-bg);
     color: var(--text-2); padding: 4px 7px; border-radius: 7px;
@@ -358,6 +384,7 @@
   <div class="banner info" id="toastBanner"></div>
   <div class="pop-rf-bar" id="popBatchRefreshBar"></div>
   <div class="block-alert" id="switchBlockAlert" role="alert" hidden></div>
+  <div class="ai-confirm-wrap" id="aiConfirmWrap" role="alert"></div>
 
   <div class="body" id="mainBody"></div>
 
@@ -686,10 +713,11 @@
         popAutoBtn.title = '低额度自动切号未开启 · 点击打开主窗口配置开启';
       }
     }
+    renderPopAiConfirm(d);
     const sigSlice = activeTab === 'accounts'
       ? JSON.stringify([(d.agents && d.agents[activeAgent]) || null, d.config && d.config.switch_policy, d.busy, showEmails, Array.from(expandedAccs), Array.from(collapsedAccs), Array.from(refreshingUsers), mpNow.run_id, mpNow.done, mpNow.current_user, mpNow.active, (d.unmanaged || []).length, (d.instances || []).length])
       : (activeTab === 'terminals'
-          ? JSON.stringify([d.instances, d.unmanaged, d.busy, d.client_is_local, Array.from(collapsedPopProjs)])
+          ? JSON.stringify([(d.instances || []).map(i => Object.assign({}, i, { idle_seconds: Math.floor(Number(i.idle_seconds || 0) / 60) })), d.unmanaged, d.busy, d.client_is_local, Array.from(collapsedPopProjs), getPopFlashPid(d)])
           : JSON.stringify([d.busy, (d.instances || []).length]));
     const nextSig = `${activeTab}|${activeAgent}|${fastHash(sigSlice)}`;
     if (!forceDom && nextSig === lastRenderSig) {
@@ -883,13 +911,16 @@
         d.instances.forEach((inst, idx) => {
           const rawCwd = String(inst.cwd || '').trim().replace(/\/+$/, '');
           const norm = rawCwd.toLowerCase();
-          const pHash = norm ? `p_${fastHash(norm)}` : 'p_unassigned';
-          const bn = rawCwd ? (inst.project || rawCwd.split('/').filter(Boolean).pop() || 'workspace') : '未归属目录';
+          const pKey = String(inst.project_key || '');
+          const pHash = (pKey && pKey !== 'project_unknown') ? `k_${fastHash(pKey)}` : (norm ? `p_${fastHash(norm)}` : 'p_unassigned');
+          const keyValid = Boolean(pKey && pKey !== 'project_unknown');
+          const bn = (rawCwd || keyValid) ? (inst.project_display || inst.project || rawCwd.split('/').filter(Boolean).pop() || 'workspace') : '未归属目录';
           if (!groupsByHash.has(pHash)) {
             const segs = rawCwd ? rawCwd.split('/').filter(Boolean) : [];
             const parent = segs.length >= 2 ? segs[segs.length - 2] : '';
-            groupsByHash.set(pHash, { hash: pHash, isReal: Boolean(norm), bn, parent, items: [] });
-            if (norm) baseFreq[bn] = (baseFreq[bn] || 0) + 1;
+            const isReal = Boolean(norm) || keyValid;
+            groupsByHash.set(pHash, { hash: pHash, isReal, bn, parent, items: [] });
+            if (isReal) baseFreq[bn] = (baseFreq[bn] || 0) + 1;
           }
           groupsByHash.get(pHash).items.push({ inst, idx });
         });
@@ -897,18 +928,26 @@
         const orderedGroups = [...realGroups, ...(groupsByHash.has('p_unassigned') ? [groupsByHash.get('p_unassigned')] : [])];
         const showGroupHdr = realGroups.length >= 2;
         const canFocusLocal = d.client_is_local !== false;
+        const popFlashPid = getPopFlashPid(d);
         body.innerHTML = orderedGroups.map(grp => {
           let hdrLbl = grp.bn;
           if (grp.isReal && (baseFreq[grp.bn] || 0) > 1 && grp.parent) {
             hdrLbl = `${grp.bn} · ${grp.parent}`;
           }
           const isCol = showGroupHdr && collapsedPopProjs.has(grp.hash);
+          const busyCnt = grp.items.filter(({ inst }) => inst.state === 'running' && ['generating', 'thinking', 'running_tool'].includes(String(inst.activity || ''))).length;
+          const cntTxt = busyCnt > 0 ? `${grp.items.length} 终端 · ${busyCnt} 忙碌` : `${grp.items.length} 终端`;
           const hdrHtml = showGroupHdr
-            ? `<button type="button" class="term-proj-hdr" data-toggle-pop-proj="${esc(grp.hash)}" aria-expanded="${!isCol}" title="${esc(hdrLbl)}"><span class="term-proj-hdr-title">${isCol ? '▸' : '▾'} ${esc(hdrLbl)}</span><span class="term-proj-hdr-cnt">${grp.items.length} 终端</span></button>`
+            ? `<button type="button" class="term-proj-hdr" data-toggle-pop-proj="${esc(grp.hash)}" aria-expanded="${!isCol}" title="${esc(hdrLbl)}${busyCnt > 0 ? '（忙碌含生成、思考、执行工具）' : ''}"><span class="term-proj-hdr-title">${isCol ? '▸' : '▾'} ${esc(hdrLbl)}</span><span class="term-proj-hdr-cnt">${cntTxt}</span></button>`
             : '';
           if (isCol) return hdrHtml;
           const cardsHtml = grp.items.map(({ inst, idx }) => {
             const paused = inst.state === 'paused';
+            const keepChip = formatKeepId(inst) ? `<span class="keep-id" title="ShellKeep 终端编号">${esc(formatKeepId(inst))}</span>` : '';
+            const wtChip = (inst.is_worktree && inst.worktree_branch) ? `<span class="wt-branch" title="git worktree 分支">⎇ ${esc(inst.worktree_branch)}</span>` : '';
+            const actLbl = activityBadgeLabel(inst);
+            const actChip = actLbl ? `<span class="act-badge ${esc(activityBadgeClass(inst))}">${esc(actLbl)}</span>` : '';
+            const flashCls = (popFlashPid && popFlashPid === String(inst.wrap_pid)) ? ' ai-flash' : '';
             const ag = inst.agent || 'agy';
             const agLbl = inst.agent_label || ag.toUpperCase();
             const locBtn = canFocusLocal
@@ -916,11 +955,12 @@
               : '';
             const copyLocBtn = `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-copy-inst-loc="${idx}" title="复制终端位置与编号（发给 AI 精准识别窗口）">复制位置</button>`;
             const projSpan = (showGroupHdr && grp.isReal) ? '' : `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(inst.project)}</span>`;
-            return `<div class="term-card">
+            return `<div class="term-card${flashCls}">
               <div class="term-top">
-                <div class="term-name" style="min-width:0;"><span class="dot ${paused ? 'paused' : ''}"></span><span class="cli-tag ${esc(ag)}">${esc(agLbl)}</span>${projSpan}</div>
-                <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;"><span class="term-env">${esc(formatPopTermApp(inst))} · ${esc(inst.tty || '')}</span>${locBtn}${copyLocBtn}</div>
+                <div class="term-name" style="min-width:0;"><span class="dot ${paused ? 'paused' : ''}"></span><span class="cli-tag ${esc(ag)}">${esc(agLbl)}</span>${keepChip}${projSpan}${wtChip}${actChip}</div>
+                <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">${locBtn}${copyLocBtn}</div>
               </div>
+              <div class="term-env" title="${esc(inst.tty || '')}">${esc(formatPopTermNative(inst))} · ${esc(String(inst.tty || '').replace(/^\/dev\//, ''))}</div>
               <div class="cmd-line" data-copy="${esc(inst.resume_command)}" title="点击复制恢复命令">${esc(inst.resume_command)}</div>
             </div>`;
           }).join('');
@@ -945,6 +985,114 @@
     }
   }
 
+  // ===== 双编号 / 活动状态 / 语义地址 / AI 确认 =====
+  function formatKeepId(term) {
+    const raw = String((term && term.keep_id) || '').trim().replace(/^#+/, '');
+    return raw ? `#${raw}` : '';
+  }
+  function formatPopTermNative(term) {
+    const label = String((term && term.terminal_label) || '').trim();
+    return label || formatPopTermApp(term);
+  }
+  function activityBadgeLabel(term) {
+    const act = String((term && term.activity) || '');
+    const st = String((term && term.state) || '');
+    if (act === 'stop_failed' || st === 'stop_failed') return '暂停失败';
+    if (st === 'paused' || st === 'pausing' || act === 'paused' || act === 'pausing') return '已暂停';
+    if (act === 'resuming' || st === 'resuming') return '恢复中';
+    if (act === 'idle') {
+      const sec = Number(term.idle_seconds);
+      const mins = Number.isFinite(sec) && sec >= 60 ? Math.floor(sec / 60) : 0;
+      return mins >= 1 ? `闲置 ${mins} 分钟` : '闲置';
+    }
+    if (act === 'generating') return '生成中';
+    if (act === 'thinking') return '思考中';
+    if (act === 'running_tool') return '执行工具';
+    if (act === 'unknown') return '状态未知';
+    return '';
+  }
+  function activityBadgeClass(term) {
+    const act = String((term && term.activity) || '');
+    const st = String((term && term.state) || '');
+    if (act === 'stop_failed' || st === 'stop_failed') return 'failed';
+    if (st === 'paused' || st === 'pausing' || act === 'paused' || act === 'pausing' || act === 'resuming' || st === 'resuming') return 'paused';
+    if (act === 'generating') return 'busy';
+    if (act === 'thinking') return 'think';
+    if (act === 'running_tool') return 'tool';
+    return '';
+  }
+  function formatPopSemanticAddress(term) {
+    const project = String((term && (term.project_display || term.project)) || (term && term.cwd ? String(term.cwd).split('/').filter(Boolean).pop() : '') || 'workspace').trim();
+    const agent = String((term && term.agent) || 'agy').toLowerCase();
+    const keep = String((term && term.keep_id) || '').trim().replace(/^#+/, '');
+    return `shellkeep:project=${project};agent=${agent}${keep ? `;keep=${keep}` : ''}`;
+  }
+  // 最近一次 AI 发送要闪烁的 wrap_pid；轮询间隔长于 3 秒，所以没展示过的新事件 15 秒内也算有效
+  let popFlashSeenId = '';
+  function getPopFlashPid(d) {
+    const f = d && d.last_ai_send_flash;
+    if (!f || f.wrap_pid == null || !f.at) return '';
+    const age = Date.now() / 1000 - Number(f.at);
+    const id = String(f.audit_id || f.at);
+    if (!(age >= -2 && (age < 3 || (popFlashSeenId !== id && age < 15)))) return '';
+    if (!(d.instances || []).some(i => String(i.wrap_pid) === String(f.wrap_pid))) return '';
+    // 标记为已展示：下一次轮询若已超过 3 秒就不再重复闪
+    setTimeout(() => { popFlashSeenId = id; }, 0);
+    return String(f.wrap_pid);
+  }
+  const POP_AG_LABELS = { agy: 'AGY', codex: 'Codex', claude: 'Claude', copilot: 'Copilot', kimi: 'Kimi', deepseek: 'DeepSeek' };
+  function formatPopAiParty(p) {
+    p = p || {};
+    const ag = String(p.agent || '').toLowerCase();
+    const agLbl = ag ? (POP_AG_LABELS[ag] || ag.toUpperCase()) : '';
+    const keep = formatKeepId(p);
+    // 弹窗的终端卡片显示项目原名，确认横幅保持同一口径（控制台则按其「显示项目名」开关打码）
+    const proj = String(p.project || '').trim() || '未知项目';
+    return `${proj}${agLbl ? '/' + agLbl : ''}${keep ? ' ' + keep : ''}`;
+  }
+  function renderPopAiConfirm(d) {
+    const wrap = document.getElementById('aiConfirmWrap');
+    if (!wrap) return;
+    const list = Array.isArray(d && d.pending_ai_confirms) ? d.pending_ai_confirms : [];
+    const isLocal = !(d && d.client_is_local === false);
+    const sig = JSON.stringify([isLocal, list.map(c => [c.confirm_id, c.caller, c.target])]);
+    if (wrap.dataset.sig === sig) return;
+    wrap.dataset.sig = sig;
+    wrap.classList.toggle('show', list.length > 0);
+    // 局域网来源不显示允许 / 拒绝按钮（服务端同样只接受本机确认）
+    const actions = c => isLocal
+      ? `<span class="ai-confirm-actions">
+        <button type="button" class="pill-btn primary" style="padding:2px 9px;font-size:10.5px;" data-ai-confirm="${esc(c.confirm_id)}" data-ai-decision="allow">允许本会话</button>
+        <button type="button" class="pill-btn neutral" style="padding:2px 9px;font-size:10.5px;" data-ai-confirm="${esc(c.confirm_id)}" data-ai-decision="deny">拒绝</button>
+      </span>`
+      : '<span class="ai-confirm-remote">请在这台电脑上确认</span>';
+    wrap.innerHTML = list.map(c => `<div class="ai-confirm-item">
+      <span><strong>${esc(formatPopAiParty(c.caller))}</strong> 想向 <strong>${esc(formatPopAiParty(c.target))}</strong> 发送消息</span>
+      ${actions(c)}
+    </div>`).join('') + (list.length > 2 ? `<div class="ai-confirm-more">共 ${list.length} 条待确认，可上下滚动查看</div>` : '');
+  }
+  document.addEventListener('click', async e => {
+    const btn = e.target.closest('[data-ai-confirm]');
+    if (!btn) return;
+    const decision = btn.dataset.aiDecision === 'allow' ? 'allow' : 'deny';
+    const itemBtns = Array.from(btn.closest('.ai-confirm-item').querySelectorAll('button'));
+    itemBtns.forEach(b => { b.disabled = true; });
+    try {
+      const res = await api('/api/ai/confirm', 'POST', { confirm_id: btn.dataset.aiConfirm, decision });
+      if (res && res.ok === false) throw new Error(res.error || '操作失败');
+      showToast((res && res.message) || (decision === 'allow' ? '已允许本会话' : '已拒绝'));
+    } catch (err) {
+      showToast(`处理确认失败：${err.message || '请稍后重试'}`);
+    } finally {
+      // 无论成败都恢复按钮并清掉渲染签名，下一次刷新一定按最新数据重画
+      itemBtns.forEach(b => { b.disabled = false; });
+      const wrapEl = document.getElementById('aiConfirmWrap');
+      if (wrapEl) wrapEl.dataset.sig = '';
+    }
+    lastStatusEtag = '';
+    load(false);
+  });
+
   function formatPopTermApp(term) {
     const rawApp = String((term && term.app) || 'Terminal').trim();
     const tid = String((term && term.terminal_id) || '').trim();
@@ -960,14 +1108,16 @@
     const note = String(term.note || '').trim();
     const projHead = note ? `${project}（${note}）` : project;
     const tag = isUnmanaged ? `[${agLbl} · ${projHead} · 未纳管]` : `[${agLbl} · ${projHead}]`;
-    const parts = [formatPopTermApp(term)];
+    const parts = [];
+    if (formatKeepId(term)) parts.push(`编号 ${formatKeepId(term)}`);
+    parts.push(formatPopTermNative(term));
     if (term.tty) parts.push(`TTY ${term.tty}`);
     const pid = term.child_pid || term.wrap_pid || term.pid;
     if (pid) parts.push(`PID ${pid}`);
     if (term.cwd) parts.push(`目录 ${term.cwd}`);
     const cid = term.last_conversation_id || term.conversation_id || '';
     if (cid) parts.push(`会话 ${cid}`);
-    return `${tag} ${parts.join(' · ')}`;
+    return `${tag} ${parts.join(' · ')}\n${formatPopSemanticAddress(term)}`;
   }
 
   function copyStr(text, toastMsg = '已复制到剪贴板') {
@@ -988,7 +1138,8 @@
         tty: w.tty || '',
         cwd: w.cwd || '',
         project,
-        terminal_id: w.terminal_id || ''
+        terminal_id: w.terminal_id || w.native_terminal_id || '',
+        outer_app: w.outer_app || ''
       });
       if (!r.focused && w.cwd) {
         copyStr(`cd ${w.cwd}`);
@@ -1237,7 +1388,7 @@
       const idx = Number(copyInstLoc.dataset.copyInstLoc);
       const inst = statusData && Array.isArray(statusData.instances) ? statusData.instances[idx] : null;
       if (inst) {
-        copyStr(formatPopTermLocation(inst, false), `已复制终端位置：${formatPopTermApp(inst)}${inst.tty ? ` · ${inst.tty}` : ''}`);
+        copyStr(formatPopTermLocation(inst, false), `已复制终端位置：${formatKeepId(inst) ? formatKeepId(inst) + ' · ' : ''}${formatPopTermNative(inst)}${inst.tty ? ` · ${inst.tty}` : ''}`);
       }
       return;
     }

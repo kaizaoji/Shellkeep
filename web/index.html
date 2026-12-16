@@ -745,6 +745,8 @@
     }
 
     body.remote-client .local-only { display: none !important; }
+    .remote-only-hint { display: none; }
+    body.remote-client .remote-only-hint { display: block; }
 
     .live-proc-step.error {
       background: var(--red-soft);
@@ -3150,6 +3152,62 @@
       gap: 5px;
       transition: all 0.2s var(--ease);
       flex-shrink: 0;
+    }
+
+
+    /* ===== AI 接入（MCP）：编号、活动徽标、确认横幅、闪烁高亮 ===== */
+    .term-keep-id {
+      font-family: "SF Mono", Menlo, monospace;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--blue);
+      background: var(--blue-soft);
+      border-radius: 6px;
+      padding: 1px 6px;
+      flex-shrink: 0;
+    }
+    .term-wt-branch {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .badge-act-idle { background: rgba(130, 136, 148, 0.14); color: var(--text-secondary); }
+    .badge-act-busy { background: var(--blue-soft); color: var(--blue); }
+    .badge-act-think { background: rgba(124, 92, 220, 0.14); color: #6d4fd0; }
+    .badge-act-tool { background: var(--green-soft); color: var(--green); }
+    html[data-theme="dark"] .badge-act-think { color: #b4a0f5; }
+    .ai-confirm-banner {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin: 0 0 8px;
+    }
+    .ai-confirm-banner[hidden] { display: none; }
+    .ai-confirm-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      border-radius: 12px;
+      border: 1px solid rgba(199, 119, 20, 0.42);
+      background: var(--amber-soft);
+      color: var(--text-primary);
+      font-size: 12.5px;
+      line-height: 1.5;
+    }
+    .ai-confirm-item .ai-confirm-actions { display: inline-flex; gap: 6px; flex-shrink: 0; }
+    .ai-mcp-client-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    @keyframes aiFlashPulse {
+      0% { box-shadow: 0 0 0 0 rgba(63, 110, 232, 0.55); }
+      35% { box-shadow: 0 0 0 5px rgba(63, 110, 232, 0.28); border-color: var(--blue); }
+      70% { box-shadow: 0 0 0 2px rgba(63, 110, 232, 0.16); border-color: var(--blue); }
+      100% { box-shadow: 0 0 0 0 rgba(63, 110, 232, 0); }
+    }
+    .terminal-card.ai-flash { animation: aiFlashPulse 1s ease-in-out 3; }
+    @media (prefers-reduced-motion: reduce) {
+      .terminal-card.ai-flash { animation: none; border-color: var(--blue); box-shadow: 0 0 0 3px rgba(63, 110, 232, 0.28); }
     }
 
     .terminal-card.paused {
@@ -6060,8 +6118,10 @@
             </div>
           </div>
 
+          <div class="ai-confirm-banner" id="aiConfirmBanner" role="alert" hidden></div>
+
           <div class="term-locate-bar" id="termLocateBar">
-            <input type="search" class="term-locate-input" id="termSearchInput" placeholder="快速定位终端：项目名 / 备注 / 终端 / TTY / 会话 ID…" autocomplete="off" />
+            <input type="search" class="term-locate-input" id="termSearchInput" placeholder="快速定位终端：#K7 编号 / 项目名 / 备注 / 终端 / TTY / 会话 ID…" autocomplete="off" />
             <div class="term-locate-pills" id="termFilterPills"></div>
             <div class="term-proj-select-host" id="termProjectSelectHost" style="display:none;"></div>
           </div>
@@ -6971,6 +7031,11 @@
       </div>
 
       <div class="mac-group-title">
+        <span>AI 接入（MCP）</span>
+      </div>
+      <div class="mac-settings-group" id="aiAccessSection" style="margin-bottom:14px;"></div>
+
+      <div class="mac-group-title">
         <span>浏览器访问</span>
       </div>
       <div class="mac-settings-group">
@@ -7456,7 +7521,7 @@
         catLabel: "ShellKeep · 自动纳管",
         title: "开启交互式终端零感自动纳管",
         desc: "写入 ~/.zshrc 后，直接敲 agy / codex / claude 即自动受管（非交互脚本自动透传）。",
-        cmd: 'eval "$(agy-keep shell-init)"'
+        cmd: 'eval "$(shellkeep shell-init)"'
       },
       {
         id: "sk_wrap_multi",
@@ -7544,6 +7609,10 @@
 
     // ========= 3. 前端运行时状态（全部业务数据来自真实 /api/status） =========
     const state = {
+      aiAccess: { mode: "off", require_first_send_confirm: true, flash_on_send: true, token_configured: true, mcp_command: "shellkeep mcp" },
+      pendingAiConfirms: [],
+      lastAiSendFlash: null,
+      aiFlashSeenId: "",
       loaded: false,
       version: "",
       agyVersion: "unknown",
@@ -9176,15 +9245,22 @@
         }
         return "p_" + (h >>> 0).toString(36);
       }
+      // 统一分组口径：有有效 project_key 时按项目分组（同仓库子目录 / worktree 归为一组），否则退回按目录
+      function termProjHashOf(item) {
+        const pKey = String((item && item.project_key) || "");
+        if (pKey && pKey !== "project_unknown") return "k_" + hashTermProj(pKey.toLowerCase()).slice(2);
+        return hashTermProj(normTermCwd(item && item.cwd));
+      }
 
       // 构建真实项目元数据（未归属无 cwd 的终端不计入真实项目数，同名不同目录自动补父级目录区分）
       const projMetaByHash = new Map();
       const baseFreq = {};
       scopeInstances.forEach(inst => {
         const rawCwd = String(inst.cwd || "").trim().replace(/\/+$/, "");
-        const norm = normTermCwd(rawCwd);
-        const pHash = hashTermProj(norm);
-        const baseName = rawCwd ? (inst.project || rawCwd.split("/").filter(Boolean).pop() || "workspace") : "";
+        const pKeyValid = Boolean(inst.project_key && inst.project_key !== "project_unknown");
+        const norm = normTermCwd(rawCwd) || (pKeyValid ? String(inst.project_key).toLowerCase() : "");
+        const pHash = termProjHashOf(inst);
+        const baseName = (rawCwd || pKeyValid) ? (inst.project_display || inst.project || rawCwd.split("/").filter(Boolean).pop() || "workspace") : "";
         if (!projMetaByHash.has(pHash)) {
           const segs = rawCwd ? rawCwd.split("/").filter(Boolean) : [];
           const parentName = segs.length >= 2 ? segs[segs.length - 2] : "";
@@ -9268,8 +9344,9 @@
         state.isWorkflowRunning,
         state.defaultPresetId,
         (state.presets || []).map(p => [p.id, p.name, p.risk]),
-        scopeInstances.map(i => [i.wrap_pid, i.child_pid, i.agent, i.state, i.activity, i.cwd, i.tty, i.app, i.terminal_id, i.note, i.effective_preset_id, i.is_override, i.resume_command, i.last_conversation_id]),
-        (termFilterVal === "all" ? state.unmanaged : curAgUnmanaged).map(u => [u.pid, u.agent, u.cwd, u.tty, u.app, u.terminal_id, u.adopt_command]),
+        scopeInstances.map(i => [i.wrap_pid, i.child_pid, i.agent, i.state, i.activity, i.cwd, i.tty, i.app, i.terminal_id, i.note, i.effective_preset_id, i.is_override, i.resume_command, i.last_conversation_id, i.keep_id, i.terminal_label, i.project_display, i.worktree_branch, i.is_worktree, activityIdleBucket(i)]),
+        (termFilterVal === "all" ? state.unmanaged : curAgUnmanaged).map(u => [u.pid, u.agent, u.cwd, u.tty, u.app, u.terminal_id, u.adopt_command, u.keep_id, u.terminal_label, u.activity]),
+        getAiFlashWrapPid(),
       ]);
       if (termList && termList.dataset.renderSig === dashTermSig) {
         updateRestartBtnLabel();
@@ -9301,10 +9378,10 @@
       const visibleInstances = scopeInstances.filter(inst => {
         if (termFilterVal === "paused" && inst.state !== "paused") return false;
         if (termFilterVal.startsWith("app:") && (inst.app || "Terminal") !== termFilterVal.slice(4)) return false;
-        const pHash = hashTermProj(normTermCwd(inst.cwd));
+        const pHash = termProjHashOf(inst);
         if (selProjHash && pHash !== selProjHash) return false;
         if (termSearchVal) {
-          const hay = [inst.agent, inst.agent_label, inst.project, inst.note, inst.app, inst.terminal_id ? `#${inst.terminal_id}` : "", inst.terminal_id, inst.tty, inst.cwd, inst.last_conversation_id, inst.wrap_pid].join(" ").toLowerCase();
+          const hay = [formatKeepId(inst), inst.keep_id, inst.project_display, inst.terminal_label, inst.worktree_branch, inst.agent, inst.agent_label, inst.project, inst.note, inst.app, inst.terminal_id ? `#${inst.terminal_id}` : "", inst.terminal_id, inst.tty, inst.cwd, inst.last_conversation_id, inst.wrap_pid].join(" ").toLowerCase();
           if (!hay.includes(termSearchVal)) return false;
         }
         return true;
@@ -9320,9 +9397,9 @@
       const visibleUnmanaged = showUnmanagedHere
         ? unmanagedScope.filter(u => {
             if (termFilterVal.startsWith("app:") && (u.app || "Terminal") !== termFilterVal.slice(4)) return false;
-            if (selProjHash && hashTermProj(normTermCwd(u.cwd)) !== selProjHash) return false;
+            if (selProjHash && termProjHashOf(u) !== selProjHash) return false;
             if (termSearchVal) {
-              const hay = [u.agent, u.project, u.app, u.terminal_id ? `#${u.terminal_id}` : "", u.terminal_id, u.tty, u.cwd, u.conversation_id, u.pid].join(" ").toLowerCase();
+              const hay = [formatKeepId(u), u.keep_id, u.terminal_label, u.agent, u.project, u.app, u.terminal_id ? `#${u.terminal_id}` : "", u.terminal_id, u.tty, u.cwd, u.conversation_id, u.pid].join(" ").toLowerCase();
               if (!hay.includes(termSearchVal)) return false;
             }
             return true;
@@ -9348,7 +9425,7 @@
         const pidStr = String(inst.wrap_pid);
         const cmd = inst.resume_command || "";
         const isPaused = inst.state === "paused";
-        const isGenerating = !isPaused && inst.activity === "generating";
+        const isGenerating = !isPaused && isBusyActivity(inst.activity);
         const isDangerEff = inst.effective_risk === "danger" || cmd.includes("--dangerously-skip-permissions");
         const curPermVal = inst.override_preset_id || "follow-default";
         const isOverridden = Boolean(inst.is_override);
@@ -9372,9 +9449,10 @@
         );
 
         const dotCls = isPaused ? "paused" : (isGenerating ? "generating" : "");
-        const statusBadgeHtml = isPaused
-          ? `<span class="badge badge-amber" style="font-size:10px; padding:1.5px 6px;">已暂停</span>`
-          : (isGenerating ? `<span class="badge badge-balanced" style="font-size:10px; padding:1.5px 6px;">生成中</span>` : "");
+        const statusBadgeHtml = renderActivityBadgeHtml(inst, isPaused);
+        const keepIdHtml = formatKeepId(inst) ? `<span class="term-keep-id" title="ShellKeep 终端编号">${escapeHtml(formatKeepId(inst))}</span>` : "";
+        const wtBranchHtml = (inst.is_worktree && inst.worktree_branch) ? `<span class="term-wt-branch" title="git worktree 分支">⎇ ${escapeHtml(inst.worktree_branch)}</span>` : "";
+        const flashCls = (getAiFlashWrapPid() && getAiFlashWrapPid() === pidStr) ? "ai-flash" : "";
 
         const termAg = inst.agent || "agy";
         const termAgLbl = inst.agent_label || (termAg === "codex" ? "Codex" : (termAg === "claude" ? "Claude" : "AGY"));
@@ -9386,15 +9464,17 @@
           ? ""
           : `<span class="term-project email-toggle" data-toggle-term-privacy="${escapeHtml(pidStr)}" title="${termShown ? escapeHtml((inst.cwd || inst.project || "") + "（点击重新打码）") : "已隐私打码（点击显示完整项目名与会话 ID）"}">${escapeHtml(shownProj)}</span>`;
         return `
-          <div class="terminal-card ${isPaused ? "paused" : ""} ${isDangerEff ? "danger-override" : ""}">
+          <div class="terminal-card ${isPaused ? "paused" : ""} ${isDangerEff ? "danger-override" : ""} ${flashCls}" data-card-wrap-pid="${escapeHtml(pidStr)}">
             <div class="term-head">
               <div class="term-meta">
                 <input type="checkbox" data-term-select="${escapeHtml(pidStr)}" ${termChecked} style="accent-color:var(--blue); cursor:pointer; flex:none;" title="勾选后可点击顶部「重启」单独重启此终端" aria-label="勾选终端 ${escapeHtml(shownProj)}" />
-                <span class="status-dot ${dotCls}" title="${isPaused ? "已暂停" : (isGenerating ? "正在生成输出" : "空闲运行中")}"></span>
+                <span class="status-dot ${dotCls}" title="${isPaused ? "已暂停" : (isGenerating ? "正在忙碌" : "空闲运行中")}"></span>
                 <span class="cli-badge ${escapeHtml(termAg)}">${escapeHtml(termAgLbl)}</span>
+                ${keepIdHtml}
                 ${projInlineHtml}
+                ${wtBranchHtml}
                 ${noteHtml}
-                <button type="button" class="term-env-link" data-focus-term="${escapeHtml(pidStr)}" title="点击立即跳转到该终端窗口">${escapeHtml(formatTerminalAppLabel(inst))} · ${escapeHtml(inst.tty || "-")}</button>
+                <button type="button" class="term-env-link" data-focus-term="${escapeHtml(pidStr)}" title="点击立即跳转到该终端窗口（${escapeHtml(inst.tty || "-")}）">${escapeHtml(formatTerminalNativeLabel(inst))} · ${escapeHtml(String(inst.tty || "-").replace(/^\/dev\//, ""))}</button>
               </div>
               <div class="term-right-group">
                 ${statusBadgeHtml}
@@ -9429,7 +9509,7 @@
       if (useProjectGrouping) {
         const groupedBuckets = new Map();
         visibleInstances.forEach(inst => {
-          const pHash = hashTermProj(normTermCwd(inst.cwd));
+          const pHash = termProjHashOf(inst);
           if (!groupedBuckets.has(pHash)) groupedBuckets.set(pHash, []);
           groupedBuckets.get(pHash).push(inst);
         });
@@ -9449,11 +9529,11 @@
           if (selCnt > 0 && selCnt < restartablePids.length) {
             indeterminateGroupHashes.push(pHash);
           }
-          const genCnt = items.filter(i => i.state === "running" && i.activity === "generating").length;
+          const genCnt = items.filter(i => i.state === "running" && isBusyActivity(i.activity)).length;
           const countBase = termSearchVal && items.length !== meta.totalCount
             ? `${items.length}/${meta.totalCount} 终端`
             : `${items.length} 终端`;
-          const countTxt = genCnt > 0 ? `${countBase} · ${genCnt} 生成中` : countBase;
+          const countTxt = genCnt > 0 ? `${countBase} · ${genCnt} 忙碌（生成 / 思考 / 执行工具）` : countBase;
           const tipTxt = `${meta.dispLabel}（点击折叠/展开；按住 Option 点击可全部折叠或展开）`;
           return `
             <div class="term-proj-group ${isCollapsed ? "collapsed" : ""}" data-proj-group="${escapeHtml(pHash)}">
@@ -9495,7 +9575,9 @@
                     <span class="cli-badge ${escapeHtml(uAg)}">${escapeHtml(uAgLbl)}</span>
                     <span class="term-project email-toggle" data-toggle-term-privacy="${escapeHtml(wildKey)}" title="${uShown ? escapeHtml((u.cwd || rawProj) + "（点击重新打码）") : "已隐私打码（点击显示完整项目名与会话 ID）"}">${escapeHtml(shownProj)}</span>
                     <span class="badge badge-neutral" style="font-size:9.5px; padding:1px 6px;">未纳管</span>
-                    <button type="button" class="term-env-link" data-focus-wild="${escapeHtml(String(u.pid))}" title="点击立即跳转到该终端窗口">${escapeHtml(formatTerminalAppLabel(u))} · ${escapeHtml(u.tty || "-")} · PID ${escapeHtml(String(u.pid))}</button>
+                    ${formatKeepId(u) ? `<span class="term-keep-id" title="ShellKeep 终端编号">${escapeHtml(formatKeepId(u))}</span>` : ""}
+                    ${u.activity ? renderActivityBadgeHtml(u, false) : ""}
+                    <button type="button" class="term-env-link" data-focus-wild="${escapeHtml(String(u.pid))}" title="点击立即跳转到该终端窗口">${escapeHtml(formatTerminalNativeLabel(u))} · ${escapeHtml(u.tty || "-")} · PID ${escapeHtml(String(u.pid))}</button>
                   </div>
                   <div class="term-right-group">
                     <button type="button" class="pill-btn neutral xs local-only" data-focus-wild="${escapeHtml(String(u.pid))}" title="前置定位到该终端窗口">定位</button>
@@ -9512,6 +9594,7 @@
         : "";
 
       termList.innerHTML = managedHtml + unmanagedHtml;
+      markAiFlashSeen();
       if (indeterminateGroupHashes.length) {
         indeterminateGroupHashes.forEach(h => {
           const gcb = termList.querySelector(`[data-term-group-select="${CSS.escape(h)}"]`);
@@ -10183,7 +10266,8 @@
         switch: { cls: "badge-balanced", label: "切号恢复" },
         account: { cls: "badge-safe", label: "账号管理" },
         terminal: { cls: "badge-sandbox", label: "终端信号" },
-        config: { cls: "badge-adaptive", label: "配置变更" }
+        config: { cls: "badge-adaptive", label: "配置变更" },
+        ai: { cls: "badge-sandbox", label: "AI 转发" }
       };
       return map[log.category] || { cls: "badge-neutral", label: log.category || "系统" };
     }
@@ -10357,6 +10441,7 @@
     }
 
     function renderAll() {
+      renderAiConfirmBanner();
       renderFooterEngine();
       renderActiveViewOnly();
       updateNavBadges();
@@ -10537,6 +10622,9 @@
         }
         state.instances = Array.isArray(data.instances) ? data.instances : [];
         state.unmanaged = Array.isArray(data.unmanaged) ? data.unmanaged : [];
+        if (data.ai_access && typeof data.ai_access === "object") state.aiAccess = Object.assign({}, state.aiAccess, data.ai_access);
+        state.pendingAiConfirms = Array.isArray(data.pending_ai_confirms) ? data.pending_ai_confirms : [];
+        state.lastAiSendFlash = (data.last_ai_send_flash && typeof data.last_ai_send_flash === "object") ? data.last_ai_send_flash : null;
         syncAgentSwitcherUI();
         state.switchState = data.switch_state || state.switchState;
         state.snapshotPath = data.snapshot_path || state.snapshotPath;
@@ -11648,6 +11736,7 @@
 
     // 浏览器访问与账号引擎设置弹窗
     function renderSettingsModal() {
+      renderAiAccessSection();
       const curPm = state.providerMode === "native" ? "native" : "auto";
       document.querySelectorAll("#providerModeSeg [data-provider-mode]").forEach(btn => {
         btn.classList.toggle("active", btn.dataset.providerMode === curPm);
@@ -11690,6 +11779,177 @@
         </div>
       `).join("");
     }
+
+    // ===== AI 接入（MCP）：确认横幅 + 设置区块 =====
+    const AI_AGENT_LABELS = { agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek" };
+    function formatAiPartyLabel(party) {
+      const p = party || {};
+      // 与终端列表同一隐私口径：没打开「显示全部项目名」时项目名打码
+      const projRaw = String(p.project || "").trim();
+      const proj = projRaw ? (state.showAllTermPrivacy ? projRaw : maskProjectName(projRaw)) : "未知项目";
+      const ag = String(p.agent || "").toLowerCase();
+      const agLbl = ag ? (AI_AGENT_LABELS[ag] || ag.toUpperCase()) : "";
+      const keep = formatKeepId(p);
+      return `${proj}${agLbl ? "/" + agLbl : ""}${keep ? " " + keep : ""}`;
+    }
+
+    function renderAiConfirmBanner() {
+      const host = document.getElementById("aiConfirmBanner");
+      if (!host) return;
+      const list = Array.isArray(state.pendingAiConfirms) ? state.pendingAiConfirms : [];
+      const sig = JSON.stringify([state.showAllTermPrivacy, list.map(c => [c.confirm_id, c.caller, c.target])]);
+      if (host.dataset.sig === sig) return;
+      host.dataset.sig = sig;
+      if (!list.length) {
+        host.hidden = true;
+        host.innerHTML = "";
+        return;
+      }
+      host.hidden = false;
+      host.innerHTML = list.map(c => `
+        <div class="ai-confirm-item">
+          <span>${icon("alertCircle", "sm")} <strong>${escapeHtml(formatAiPartyLabel(c.caller))}</strong> 想向 <strong>${escapeHtml(formatAiPartyLabel(c.target))}</strong> 发送消息</span>
+          <span class="ai-confirm-actions">
+            <button type="button" class="pill-btn primary xs local-only" data-ai-confirm="${escapeHtml(c.confirm_id)}" data-ai-decision="allow">允许本会话</button>
+            <button type="button" class="pill-btn neutral xs local-only" data-ai-confirm="${escapeHtml(c.confirm_id)}" data-ai-decision="deny">拒绝</button>
+          </span>
+        </div>
+      `).join("");
+    }
+
+    const AI_MCP_CLIENTS = [
+      { key: "antigravity", name: "Antigravity" },
+      { key: "claude", name: "Claude Code" },
+      { key: "codex", name: "Codex" },
+    ];
+    function renderAiAccessSection() {
+      const host = document.getElementById("aiAccessSection");
+      if (!host) return;
+      const ai = state.aiAccess || {};
+      const mode = ["off", "read_only", "same_project_send"].includes(ai.mode) ? ai.mode : "off";
+      const modes = [["off", "关闭"], ["read_only", "只读观测"], ["same_project_send", "同项目受保护发送"]];
+      const keyHint = ai.token_configured === false
+        ? `<div class="mac-row-sub" style="color:var(--amber);">本机访问密钥尚未就绪，AI 工具暂时连不上，请重启 ShellKeep 后再试。</div>`
+        : "";
+      host.innerHTML = `
+        <div class="mac-settings-row col-layout">
+          <div>
+            <div class="mac-row-label">允许本机 AI 工具查看和协作</div>
+            <div class="mac-row-sub">开启后，本机的 AI 工具可以通过 <code>${escapeHtml(ai.mcp_command || "shellkeep mcp")}</code> 查看同一项目下的终端；选「同项目受保护发送」后，还能在对方空闲时转发一句话。不能跨项目，也不能发送命令。</div>
+            ${keyHint}
+          </div>
+          <div class="mini-seg local-only" id="aiAccessModeSeg" role="radiogroup" aria-label="AI 接入档位" style="align-self:flex-start;">
+            ${modes.map(([val, lbl]) => `<button type="button" class="mini-seg-btn local-only ${mode === val ? "active" : ""}" data-ai-mode="${val}">${lbl}</button>`).join("")}
+          </div>
+          <div class="mac-row-sub remote-only-hint">AI 接入设置只能在这台电脑上修改。</div>
+        </div>
+        <div class="mac-settings-row">
+          <div>
+            <div class="mac-row-label">同项目首次发送需确认</div>
+            <div class="mac-row-sub">AI 第一次向另一个终端发消息时，先弹出提示等你点「允许」</div>
+          </div>
+          <label class="switch-wrap local-only"><input type="checkbox" class="switch-input local-only" data-ai-toggle="require_first_send_confirm" ${ai.require_first_send_confirm !== false ? "checked" : ""} /></label>
+        </div>
+        <div class="mac-settings-row">
+          <div>
+            <div class="mac-row-label">发送时闪烁目标终端</div>
+            <div class="mac-row-sub">消息发出的瞬间，让对应的终端卡片闪一下，方便你看到</div>
+          </div>
+          <label class="switch-wrap local-only"><input type="checkbox" class="switch-input local-only" data-ai-toggle="flash_on_send" ${ai.flash_on_send !== false ? "checked" : ""} /></label>
+        </div>
+        <div class="mac-settings-row col-layout">
+          <div>
+            <div class="mac-row-label">接入配置</div>
+            <div class="mac-row-sub">把 ShellKeep 加到 AI 工具的 MCP 列表里；写入时只合并，不会覆盖你已有的其他服务</div>
+          </div>
+          ${AI_MCP_CLIENTS.map(c => `
+            <div class="ai-mcp-client-row">
+              <span style="font-size:12.5px; font-weight:600;">${escapeHtml(c.name)}</span>
+              <span style="display:inline-flex; gap:6px;">
+                <button type="button" class="pill-btn neutral xs local-only" data-ai-mcp-client="${c.key}" data-ai-mcp-action="preview">复制配置</button>
+                <button type="button" class="pill-btn xs local-only" data-ai-mcp-client="${c.key}" data-ai-mcp-action="write">写入配置</button>
+              </span>
+            </div>`).join("")}
+        </div>
+      `;
+    }
+
+    async function postAiAccessConfig(patch, okFallback) {
+      try {
+        const res = await apiFetch("/api/config", "POST", { ai_access: patch });
+        if (res && res.ok === false) throw new Error(res.error || "保存失败");
+        state.aiAccess = Object.assign({}, state.aiAccess, patch);
+        await fetchStatus(false, true);
+        renderAiAccessSection();
+        showToast((res && res.message) || okFallback);
+      } catch (err) {
+        renderAiAccessSection();
+        showToast(`AI 接入设置保存失败：${err.message || "请稍后重试"}`);
+      }
+    }
+
+    async function handleAiMcpConfig(clientKey, action) {
+      const client = AI_MCP_CLIENTS.find(c => c.key === clientKey);
+      if (!client) return;
+      if (action === "write") {
+        const ok = await showGlassConfirm({
+          title: `写入 ${client.name} 配置`,
+          message: `将把 ShellKeep 的 MCP 配置合并写入 <strong>${escapeHtml(client.name)}</strong> 的配置文件，不会覆盖你已有的其他 MCP 服务。写入后需重启该工具才会生效。`,
+          confirmText: "写入配置",
+          danger: false,
+        });
+        if (!ok) return;
+      }
+      try {
+        const res = await apiFetch("/api/ai/mcp-config", "POST", { client: clientKey, action });
+        if (res && res.ok === false) throw new Error(res.error || "操作失败");
+        if (action === "preview") {
+          copyText(String(res.snippet || ""), res.message || `已复制 ${client.name} 的配置片段`);
+        } else {
+          showToast(`${res.message || "已写入配置"}${res.path ? `（${res.path}）` : ""}`);
+        }
+      } catch (err) {
+        showToast(`${action === "write" ? "写入" : "复制"}配置失败：${err.message || "请稍后重试"}`);
+      }
+    }
+
+    document.addEventListener("click", async e => {
+      const confirmBtn = e.target.closest("[data-ai-confirm]");
+      if (confirmBtn) {
+        const decision = confirmBtn.dataset.aiDecision === "allow" ? "allow" : "deny";
+        const itemBtns = Array.from(confirmBtn.closest(".ai-confirm-item").querySelectorAll("button"));
+        itemBtns.forEach(b => { b.disabled = true; });
+        try {
+          const res = await apiFetch("/api/ai/confirm", "POST", { confirm_id: confirmBtn.dataset.aiConfirm, decision });
+          if (res && res.ok === false) throw new Error(res.error || "操作失败");
+          showToast((res && res.message) || (decision === "allow" ? "已允许本会话" : "已拒绝"));
+        } catch (err) {
+          showToast(`处理确认失败：${err.message || "请稍后重试"}`);
+        } finally {
+          // 无论成败都恢复按钮，并清掉渲染签名，确保横幅按最新数据重画（失败时还能再点）
+          itemBtns.forEach(b => { b.disabled = false; });
+          const bannerHost = document.getElementById("aiConfirmBanner");
+          if (bannerHost) bannerHost.dataset.sig = "";
+        }
+        await fetchStatus(false, true);
+        renderAiConfirmBanner();
+        return;
+      }
+      const modeBtn = e.target.closest("[data-ai-mode]");
+      if (modeBtn) {
+        const next = modeBtn.dataset.aiMode;
+        if (next !== (state.aiAccess || {}).mode) postAiAccessConfig({ mode: next }, "已更新 AI 接入档位");
+        return;
+      }
+      const mcpBtn = e.target.closest("[data-ai-mcp-client]");
+      if (mcpBtn) {
+        handleAiMcpConfig(mcpBtn.dataset.aiMcpClient, mcpBtn.dataset.aiMcpAction === "write" ? "write" : "preview");
+      }
+    });
+    document.addEventListener("change", e => {
+      const tog = e.target.closest && e.target.closest("[data-ai-toggle]");
+      if (tog) postAiAccessConfig({ [tog.dataset.aiToggle]: Boolean(tog.checked) }, "已更新 AI 接入设置");
+    });
 
     let lastUpdateCheckInfo = null;
     function openAboutModal() {
@@ -12276,6 +12536,91 @@
     const WILD_MODAL_DEFAULT_TITLE = document.getElementById("wildModalTitle").innerHTML;
 
     // blockInfo 传入时表示刚刚有操作被拦下：标题改红，并写明「没有执行」和挡住的窗口
+    // ===== 双编号 / 活动状态 / 语义地址 =====
+    // keep_id 原样显示为 #K7（后端给的是 "K7"，兼容已带 # 的写法）
+    function formatKeepId(term) {
+      const raw = String((term && term.keep_id) || "").trim().replace(/^#+/, "");
+      return raw ? `#${raw}` : "";
+    }
+
+    // 优先用后端拼好的人类可读原生位置，没有时回退「应用 + 编号」
+    function formatTerminalNativeLabel(term) {
+      const label = String((term && term.terminal_label) || "").trim();
+      return label || formatTerminalAppLabel(term);
+    }
+
+    function isBusyActivity(activity) {
+      return activity === "generating" || activity === "thinking" || activity === "running_tool";
+    }
+
+    function activityIdleBucket(term) {
+      const sec = Number(term && term.idle_seconds);
+      return Number.isFinite(sec) && sec >= 60 ? Math.floor(sec / 60) : 0;
+    }
+
+    // 返回活动徽标中文文案；无法识别的内部值返回空串（界面不显示英文枚举）
+    function activityBadgeLabel(term) {
+      const act = String((term && term.activity) || "");
+      const st = String((term && term.state) || "");
+      if (act === "stop_failed" || st === "stop_failed") return "暂停失败";
+      if (st === "paused" || st === "pausing" || act === "paused" || act === "pausing") return "已暂停";
+      if (act === "resuming" || st === "resuming") return "恢复中";
+      if (act === "idle") {
+        const mins = activityIdleBucket(term);
+        return mins >= 1 ? `闲置 ${mins} 分钟` : "闲置";
+      }
+      if (act === "generating") return "生成中";
+      if (act === "thinking") return "思考中";
+      if (act === "running_tool") return "执行工具";
+      if (act === "unknown") return "状态未知";
+      return "";
+    }
+
+    function activityBadgeClass(term) {
+      const act = String((term && term.activity) || "");
+      const st = String((term && term.state) || "");
+      if (act === "stop_failed" || st === "stop_failed") return "badge-danger";
+      if (st === "paused" || st === "pausing" || act === "paused" || act === "pausing") return "badge-amber";
+      if (act === "generating") return "badge-act-busy";
+      if (act === "thinking") return "badge-act-think";
+      if (act === "running_tool") return "badge-act-tool";
+      if (act === "stop_failed" || st === "stop_failed") return "badge-danger";
+      if (act === "resuming" || st === "resuming") return "badge-amber";
+      return "badge-act-idle";
+    }
+
+    function renderActivityBadgeHtml(term, isPaused) {
+      const label = isPaused ? "已暂停" : activityBadgeLabel(term);
+      if (!label) return "";
+      const cls = isPaused ? "badge-amber" : activityBadgeClass(term);
+      return `<span class="badge ${cls}" style="font-size:10px; padding:1.5px 6px;">${escapeHtml(label)}</span>`;
+    }
+
+    // 给 AI 用的语义地址：shellkeep:project=...;agent=...;keep=K7
+    function formatSemanticAddress(term) {
+      const project = String((term && (term.project_display || term.project)) || (term && term.cwd ? String(term.cwd).split("/").filter(Boolean).pop() : "") || "workspace").trim();
+      const agent = String((term && term.agent) || "agy").toLowerCase();
+      const keep = String((term && term.keep_id) || "").trim().replace(/^#+/, "");
+      return `shellkeep:project=${project};agent=${agent}${keep ? `;keep=${keep}` : ""}`;
+    }
+
+    // 最近一次 AI 发送要闪烁的受管终端 wrap_pid（字符串，没有则空串）。
+    // 轮询间隔比 3 秒长，所以「没展示过的新事件」在 15 秒内也算有效，避免整个闪烁被轮询错过。
+    function getAiFlashWrapPid() {
+      const f = state.lastAiSendFlash;
+      if (!f || f.wrap_pid == null || !f.at) return "";
+      const age = Date.now() / 1000 - Number(f.at);
+      const seen = state.aiFlashSeenId && state.aiFlashSeenId === String(f.audit_id || f.at);
+      if (!(age >= -2 && (age < 3 || (!seen && age < 15)))) return "";
+      return String(f.wrap_pid);
+    }
+    function markAiFlashSeen() {
+      const f = state.lastAiSendFlash;
+      const pid = getAiFlashWrapPid();
+      if (!f || !pid) return;
+      if (state.instances.some(i => String(i.wrap_pid) === pid)) state.aiFlashSeenId = String(f.audit_id || f.at);
+    }
+
     function formatTerminalAppLabel(term) {
       const rawApp = String((term && term.app) || "Terminal").trim();
       const tid = String((term && term.terminal_id) || "").trim();
@@ -12291,14 +12636,16 @@
       const note = String(term.note || "").trim();
       const projHead = note ? `${project}（${note}）` : project;
       const tag = isUnmanaged ? `[${agLbl} · ${projHead} · 未纳管]` : `[${agLbl} · ${projHead}]`;
-      const parts = [formatTerminalAppLabel(term)];
+      const parts = [];
+      if (formatKeepId(term)) parts.push(`编号 ${formatKeepId(term)}`);
+      parts.push(formatTerminalNativeLabel(term));
       if (term.tty) parts.push(`TTY ${term.tty}`);
       const pid = term.child_pid || term.wrap_pid || term.pid;
       if (pid) parts.push(`PID ${pid}`);
       if (term.cwd) parts.push(`目录 ${term.cwd}`);
       const cid = term.last_conversation_id || term.conversation_id || "";
       if (cid) parts.push(`会话 ${cid}`);
-      return `${tag} ${parts.join(" · ")}`;
+      return `${tag} ${parts.join(" · ")}\n${formatSemanticAddress(term)}`;
     }
 
     // 受管终端和野生进程共用：前置对应的终端窗口，定位不到时复制位置信息兜底
@@ -12309,7 +12656,8 @@
         tty: term.tty || "",
         cwd: term.cwd || "",
         project,
-        terminal_id: term.terminal_id || ""
+        terminal_id: term.terminal_id || term.native_terminal_id || "",
+        outer_app: term.outer_app || ""
       })
         .then(r => {
           showToast(r.message || `已定位到 ${formatTerminalAppLabel(term)} · ${term.tty || project}`);
@@ -13164,7 +13512,7 @@
         const inst = state.instances.find(i => String(i.wrap_pid) === String(copyTermLocBtn.dataset.copyTermLoc));
         if (inst) {
           const locText = formatTerminalLocation(inst, false);
-          copyText(locText, `已复制终端位置：${formatTerminalAppLabel(inst)}${inst.tty ? ` · ${inst.tty}` : ""}`);
+          copyText(locText, `已复制终端位置：${formatKeepId(inst) ? formatKeepId(inst) + " · " : ""}${formatTerminalNativeLabel(inst)}${inst.tty ? ` · ${inst.tty}` : ""}`);
         }
         return;
       }
@@ -13173,7 +13521,7 @@
         const wild = state.unmanaged.find(w => String(w.pid) === String(copyWildLocBtn.dataset.copyWildLoc));
         if (wild) {
           const locText = formatTerminalLocation(wild, true);
-          copyText(locText, `已复制终端位置：${formatTerminalAppLabel(wild)}${wild.tty ? ` · ${wild.tty}` : ""}`);
+          copyText(locText, `已复制终端位置：${formatTerminalNativeLabel(wild)}${wild.tty ? ` · ${wild.tty}` : ""}`);
         }
         return;
       }

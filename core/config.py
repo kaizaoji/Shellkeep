@@ -9,6 +9,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import threading
@@ -128,7 +129,37 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "port": 19527,
         "token": "",
     },
+    # AI 接入（MCP / CLI / HTTP 统一网关）。ai_token 与管理端 web_access.token 严格分离，导出配置时绝不包含
+    "ai_access": {
+        "mode": "off",
+        "ai_token": "",
+        "require_first_send_confirm": True,
+        "flash_on_send": True,
+    },
 }
+
+AI_ACCESS_MODES = ("off", "read_only", "same_project_send")
+
+
+_AI_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{24,128}$")
+
+
+def is_valid_ai_token(tok: Any) -> bool:
+    """AI 令牌只接受 ASCII URL-safe 字符（token_urlsafe 字符集），长度 24–128；非 ASCII 字母数字一律不认。"""
+    return isinstance(tok, str) and bool(_AI_TOKEN_RE.fullmatch(tok))
+
+
+def normalize_ai_access(raw: Any) -> dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    mode = str(src.get("mode") or "off")
+    tok = src.get("ai_token")
+    return {
+        "mode": mode if mode in AI_ACCESS_MODES else "off",
+        # 令牌被改坏（非 ASCII、长度不对）时置空，由 load/save 重新生成
+        "ai_token": tok if is_valid_ai_token(tok) else "",
+        "require_first_send_confirm": bool(src.get("require_first_send_confirm", True)),
+        "flash_on_send": bool(src.get("flash_on_send", True)),
+    }
 
 
 def get_config_file() -> Path:
@@ -269,8 +300,16 @@ def load_ui_config(*, readonly: bool = False) -> dict[str, Any]:
             tok = str(raw["web_access"].get("token") or "")
             wa["token"] = tok
 
-        if not cfg["web_access"]["token"]:
-            cfg["web_access"]["token"] = secrets.token_urlsafe(24)
+        cfg["ai_access"] = normalize_ai_access(raw.get("ai_access"))
+        # AI 令牌必须与管理端 Key 严格不同，相同视为失效并重新生成
+        if cfg["ai_access"]["ai_token"] and cfg["ai_access"]["ai_token"] == cfg["web_access"]["token"]:
+            cfg["ai_access"]["ai_token"] = ""
+
+        if not cfg["web_access"]["token"] or not cfg["ai_access"]["ai_token"]:
+            if not cfg["web_access"]["token"]:
+                cfg["web_access"]["token"] = secrets.token_urlsafe(24)
+            if not cfg["ai_access"]["ai_token"]:
+                cfg["ai_access"]["ai_token"] = secrets.token_urlsafe(32)
             cfg = save_ui_config(cfg)
             return _CONFIG_CACHE_DATA if (readonly and _CONFIG_CACHE_DATA is not None) else cfg
 
@@ -331,7 +370,10 @@ def save_ui_config(cfg: dict[str, Any]) -> dict[str, Any]:
                 "port": int((cfg.get("web_access") or {}).get("port") or 19527),
                 "token": (cfg.get("web_access") or {}).get("token") or secrets.token_urlsafe(24),
             },
+            "ai_access": normalize_ai_access(cfg.get("ai_access")),
         }
+        while not out["ai_access"]["ai_token"] or out["ai_access"]["ai_token"] == out["web_access"]["token"]:
+            out["ai_access"]["ai_token"] = secrets.token_urlsafe(32)
         engine.write_private_json(get_config_file(), out)
         _store_config_cache(get_config_stamp(), out)
         return out
@@ -352,6 +394,19 @@ def sanitize_config_for_response(cfg: dict[str, Any]) -> dict[str, Any]:
         "provider_mode": cfg.get("provider_mode", "auto"),
         "default_preset_id": cfg.get("default_preset_id", "preserve-original"),
         "switch_policy": cfg.get("switch_policy") or {},
+        "ai_access": public_ai_access(cfg),
+    }
+
+
+def public_ai_access(cfg: dict[str, Any]) -> dict[str, Any]:
+    """对外（HTTP 响应 / 页面）展示的 AI 接入摘要，绝不含明文 ai_token。"""
+    aa = normalize_ai_access(cfg.get("ai_access"))
+    return {
+        "mode": aa["mode"],
+        "require_first_send_confirm": aa["require_first_send_confirm"],
+        "flash_on_send": aa["flash_on_send"],
+        "token_configured": bool(aa["ai_token"]),
+        "mcp_command": "shellkeep mcp",
     }
 
 
@@ -366,6 +421,19 @@ def find_preset(preset_id: str, cfg: dict[str, Any] | None = None) -> dict[str, 
         if item["id"] == preset_id:
             return item
     return copy.deepcopy(BUILTIN_PRESETS[0])
+
+
+def peek_ui_config_readonly() -> dict[str, Any]:
+    """零副作用读取（离线只读降级专用）：只读配置文件里 AI 接入与会话备注两项，
+    不补令牌、不写文件、不更新缓存；文件不存在或损坏时按 AI 接入关闭处理。"""
+    raw = engine.read_json(get_config_file(), {})
+    if not isinstance(raw, dict):
+        raw = {}
+    overrides = raw.get("conversation_overrides")
+    return {
+        "ai_access": normalize_ai_access(raw.get("ai_access")),
+        "conversation_overrides": overrides if isinstance(overrides, dict) else {},
+    }
 
 
 def get_override_for_session(
