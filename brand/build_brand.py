@@ -24,12 +24,17 @@ import zlib
 BRAND = pathlib.Path(__file__).resolve().parent
 RENDER = pathlib.Path.home() / ".claude/skills/logo-design/scripts/render_png.py"
 
-CORAL = "#FF6B4A"
-NAVY = "#22304A"
-TILE = "#CFE6DE"
-CREAM = "#F4F1EA"
-UI_LIGHT = "#5B8CFF"  # 界面内变体：蟹身浅蓝
-UI_DEEP = "#1E3E9E"   # 界面内变体：窗口深蓝（取自控制台蓝色系）
+AURORA_BG_TOP = "#0B1A36"
+AURORA_BG_MID = "#132B54"
+AURORA_BG_END = "#221F56"
+AURORA_CYAN = "#5CF2E8"
+AURORA_BLUE = "#53A8FF"
+AURORA_VIOLET = "#8B6CFF"
+NAVY = "#11284B"
+CREAM = "#F5FAFF"
+TILE = "#0E2042"
+UI_LIGHT = "#5EEAD4"  # 界面内变体：极光薄荷→晴蓝蟹身
+UI_DEEP = "#2563EB"   # 界面内变体：极光蓝→紫罗兰终端壳
 
 # 寄居蟹身体（不含瞳孔），256 坐标系
 CRAB = """<rect x="70" y="176" width="18" height="44" rx="9"/>
@@ -57,15 +62,66 @@ WORDMARK_PATHS = """<circle cx="348" cy="140" r="48"/><path d="M396 92 V188"/>
     <circle cx="1152" cy="140" r="48"/><path d="M1104 92 V236"/>"""
 
 
-def color_art(window: str = NAVY, cursor: str = CORAL, pupil: str = NAVY) -> str:
-    return f"""<g fill="{CORAL}">
+def color_art(mode: str = "aurora") -> str:
+    """方案 A · 极光液态寄居蟹：液态玻璃终端壳 + 极光渐变蟹身 + 发光 >_ 提示符。"""
+    if mode == "ui":
+        return f"""<defs>
+    <linearGradient id="skShellUi" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+    <linearGradient id="skCrabUi" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#5EEAD4"/>
+      <stop offset="100%" stop-color="#60A5FA"/>
+    </linearGradient>
+    <linearGradient id="skGlassUi" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+    </linearGradient>
+  </defs>
+  <g fill="url(#skCrabUi)">
     {CRAB}
     {EYES_SOLID}
   </g>
-  <rect x="116" y="44" width="124" height="140" rx="30" fill="{window}"/>
-  <rect x="182" y="96" width="22" height="38" rx="6" fill="{cursor}"/>
-  <circle cx="70" cy="88" r="6.5" fill="{pupil}"/>
-  <circle cx="100" cy="82" r="6.5" fill="{pupil}"/>"""
+  <circle cx="70" cy="88" r="6.5" fill="#0F254A"/>
+  <circle cx="100" cy="82" r="6.5" fill="#0F254A"/>
+  <circle cx="67.5" cy="85.5" r="2.2" fill="#E6FFFF"/>
+  <circle cx="97.5" cy="79.5" r="2.2" fill="#E6FFFF"/>
+  <rect x="116" y="42" width="124" height="144" rx="32" fill="url(#skShellUi)"/>
+  <rect x="118" y="44" width="120" height="68" rx="30" fill="url(#skGlassUi)"/>
+  <rect x="117" y="43" width="122" height="142" rx="31" fill="none" stroke="#E8FBFF" stroke-opacity="0.45" stroke-width="2.5"/>
+  <path d="M148 96 L172 114 L148 132" fill="none" stroke="#FFFFFF" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="184" y="124" width="30" height="12" rx="6" fill="#A5F3FC"/>"""
+    return f"""<defs>
+    <linearGradient id="skShellA" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7EF9F0" stop-opacity="0.96"/>
+      <stop offset="48%" stop-color="#53A8FF" stop-opacity="0.94"/>
+      <stop offset="100%" stop-color="#8B6CFF" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="skCrabA" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#B6FFF7"/>
+      <stop offset="55%" stop-color="#7CD4FF"/>
+      <stop offset="100%" stop-color="#8DA6FF"/>
+    </linearGradient>
+    <linearGradient id="skGlassA" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    </linearGradient>
+  </defs>
+  <g fill="url(#skCrabA)">
+    {CRAB}
+    {EYES_SOLID}
+  </g>
+  <circle cx="70" cy="88" r="6.5" fill="#0D2246"/>
+  <circle cx="100" cy="82" r="6.5" fill="#0D2246"/>
+  <circle cx="67.5" cy="85.5" r="2.3" fill="#E6FFFF"/>
+  <circle cx="97.5" cy="79.5" r="2.3" fill="#E6FFFF"/>
+  <rect x="116" y="42" width="124" height="144" rx="32" fill="url(#skShellA)"/>
+  <rect x="118" y="44" width="120" height="68" rx="30" fill="url(#skGlassA)"/>
+  <rect x="117" y="43" width="122" height="142" rx="31" fill="none" stroke="#E8FBFF" stroke-opacity="0.58" stroke-width="2.5"/>
+  <path d="M148 96 L172 114 L148 132" fill="none" stroke="#082042" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="184" y="124" width="30" height="12" rx="6" fill="#FFFFFF"/>"""
 
 
 def mono_art(ink: str) -> str:
@@ -217,35 +273,48 @@ LOCKUP_SYMBOL = '<g transform="translate(-12 -12) scale(1.1)">{}</g>'
 
 
 def build_logo() -> None:
-    write("logo/symbol-color.svg", svg("0 0 256 256", color_art(), "agy-keep 主图形 彩色"))
-    write("logo/symbol-black.svg", svg("0 0 256 256", mono_art("#000000"), "agy-keep 主图形 黑色"))
-    write("logo/symbol-white.svg", svg("0 0 256 256", mono_art("#FFFFFF"), "agy-keep 主图形 白色"))
-    # 界面内专用变体：控制台是冷色浅蓝玻璃界面，珊瑚红会跳出来，因此界面里改用界面自身的蓝色系
-    ui = color_art(window=UI_DEEP, cursor="#FFFFFF", pupil=UI_DEEP).replace(f'fill="{CORAL}"', f'fill="{UI_LIGHT}"', 1)
-    write("logo/symbol-ui.svg", svg("0 0 256 256", ui, "agy-keep 主图形 界面内蓝色版"))
+    write("logo/symbol-color.svg", svg("0 0 256 256", color_art("aurora"), "ShellKeep 极光液态寄居蟹 彩色"))
+    write("logo/symbol-black.svg", svg("0 0 256 256", mono_art("#000000"), "ShellKeep 主图形 黑色"))
+    write("logo/symbol-white.svg", svg("0 0 256 256", mono_art("#FFFFFF"), "ShellKeep 主图形 白色"))
+    write("logo/symbol-ui.svg", svg("0 0 256 256", color_art("ui"), "ShellKeep 主图形 界面内极光版"))
     lockups = {
-        "lockup-light": (LOCKUP_SYMBOL.format(color_art()) + "\n  " + wordmark(NAVY, CORAL), "浅色底"),
-        "lockup-dark": (LOCKUP_SYMBOL.format(color_art(window=CREAM)) + "\n  " + wordmark(CREAM, CORAL), "深色底"),
+        "lockup-light": (LOCKUP_SYMBOL.format(color_art("ui")) + "\n  " + wordmark(NAVY, UI_DEEP), "浅色底"),
+        "lockup-dark": (LOCKUP_SYMBOL.format(color_art("aurora")) + "\n  " + wordmark(CREAM, AURORA_CYAN), "深色底"),
         "lockup-black": (LOCKUP_SYMBOL.format(mono_art("#000000")) + "\n  " + wordmark("#000000", "#000000"), "黑色单色"),
         "lockup-white": (LOCKUP_SYMBOL.format(mono_art("#FFFFFF")) + "\n  " + wordmark("#FFFFFF", "#FFFFFF"), "白色单色"),
     }
     for name, (body, label) in lockups.items():
-        path = write(f"logo/{name}.svg", svg("0 0 1220 256", body, f"agy-keep 横版组合标 {label}"))
+        path = write(f"logo/{name}.svg", svg("0 0 1220 256", body, f"ShellKeep 横版组合标 {label}"))
         render(path, BRAND / f"logo/png/{name}@2x.png", width=2440, height=512)
-    for name in ("symbol-color", "symbol-black", "symbol-white"):
+    for name in ("symbol-color", "symbol-ui", "symbol-black", "symbol-white"):
         render(BRAND / f"logo/{name}.svg", BRAND / f"logo/png/{name}-1024.png", size=1024)
 
 
 def app_icon_svg(full_bleed: bool, zoom: float = 1.2427) -> str:
-    art = f'<g transform="translate(118 112) scale(3.05)">\n  {color_art()}\n  </g>'
+    bg_defs = f"""<defs>
+    <linearGradient id="appBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="{AURORA_BG_TOP}"/>
+      <stop offset="55%" stop-color="{AURORA_BG_MID}"/>
+      <stop offset="100%" stop-color="{AURORA_BG_END}"/>
+    </linearGradient>
+    <radialGradient id="appGlow" cx="25%" cy="18%" r="72%">
+      <stop offset="0%" stop-color="{AURORA_CYAN}" stop-opacity="0.44"/>
+      <stop offset="58%" stop-color="#60A5FA" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0"/>
+    </radialGradient>
+  </defs>"""
+    art = f'<g transform="translate(118 112) scale(3.05)">\n  {color_art("aurora")}\n  </g>'
     if full_bleed:
-        # 网页触摸图标由系统自己裁圆角，因此底色铺满整张画布，图形按比例放大到与 App 图标观感一致
         return svg("0 0 1024 1024",
-                   f'<rect width="1024" height="1024" fill="{TILE}"/>\n  '
+                   f'{bg_defs}\n  <rect width="1024" height="1024" fill="url(#appBg)"/>\n  '
+                   f'<rect width="1024" height="1024" fill="url(#appGlow)"/>\n  '
                    f'<g transform="translate(512 512) scale({zoom}) translate(-512 -512)">{art}</g>',
-                   "agy-keep 网页触摸图标")
-    return svg("0 0 1024 1024", f'<rect x="100" y="100" width="824" height="824" rx="186" fill="{TILE}"/>\n  {art}',
-               "agy-keep App 图标")
+                   "ShellKeep 极光浮岛 网页触摸图标")
+    return svg("0 0 1024 1024",
+               f'{bg_defs}\n  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#appBg)"/>\n  '
+               f'<rect x="100" y="100" width="824" height="824" rx="186" fill="url(#appGlow)"/>\n  '
+               f'<rect x="102" y="102" width="820" height="820" rx="184" fill="none" stroke="#E8FBFF" stroke-opacity="0.22" stroke-width="4"/>\n  {art}',
+               "ShellKeep 极光浮岛 App 图标")
 
 
 def build_app_icon() -> None:

@@ -26,13 +26,14 @@ python3 brand/build_brand.py
 | `web/` | `icon-192.png` / `icon-512.png`、`site.webmanifest` | 安卓与 PWA，图形落在圆形安全区内 |
 | `menubar/` | `MenubarTemplate.png`（18）/ `MenubarTemplate@2x.png`（36） | macOS 菜单栏模板图标，纯黑加透明，系统自动反色 |
 
-## 配色
+## 配色（2026-12 极光浮岛版 · 方案 A）
 | 用途 | HEX |
 |---|---|
-| 珊瑚红（蟹身、光标） | `#FF6B4A`，16/32px 小图加深为 `#E5432A` 以提高对比 |
-| 墨蓝（窗口壳、文字） | `#22304A` |
-| 浅青绿（App 图标底） | `#CFE6DE`，小图提亮为 `#E4F2EC` |
-| 暖白（深色底上的窗口与文字） | `#F4F1EA` |
+| 极光深海夜底（App 图标底） | `#0B1A36` → `#132B54` → `#221F56` + `#5CF2E8` 极光青径向微光 |
+| 液态玻璃终端壳（暗底/App） | `#7EF9F0` → `#53A8FF` → `#8B6CFF` + 顶部玻璃高光与 `#E8FBFF` 细描边 |
+| 界面内终端壳（`symbol-ui`） | `#38BDF8` → `#2563EB` → `#7C3AED`，配 `#5EEAD4` → `#60A5FA` 蟹身 |
+| 墨蓝（浅色底字标） | `#11284B` |
+| 极光白（深色底字标与光标） | `#F5FAFF` / `#FFFFFF` |
 
 ## 网页接入写法
 ```html

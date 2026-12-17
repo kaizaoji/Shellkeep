@@ -613,7 +613,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
     private func setupWebView() {
         let config = WKWebViewConfiguration()
         config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeepDesktop")
-        config.applicationNameForUserAgent = "ShellKeepDesktop/0.2.34"
+        config.applicationNameForUserAgent = "ShellKeepDesktop/0.3.0"
         let container = NSView(frame: window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1120, height: 780))
         container.autoresizingMask = [.width, .height]
 
@@ -977,35 +977,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             if let img = cachedBrandImage {
                 btn.image = img
-                btn.imagePosition = .imageLeading
+                btn.imagePosition = .imageOnly
                 btn.imageHugsTitle = false
             }
         }
 
         let otherTip = summary.otherUnmanaged > 0 ? " · 其他工具 \(summary.otherUnmanaged) 未纳管" : ""
         let multiTip = otherTip + (summary.multiAgentTooltip.isEmpty ? "" : " | \(summary.multiAgentTooltip)")
-        let labelText: String
         let tipText: String
         if !summary.connected {
-            labelText = "SK"
             tipText = "ShellKeep · 正在连接本地服务"
         } else if summary.unmanaged > 0 {
-            let pctStr = summary.bottleneckPct.map { " · 最低\(formatQuotaPct($0))%" } ?? ""
-            labelText = "\(summary.managed)·\(summary.unmanaged)!\(pctStr)"
-            tipText = "ShellKeep · \(summary.managed) 受管 · 当前 \(summary.unmanaged) 未纳管\(multiTip)"
+            let pctStr = summary.bottleneckPct.map { " · 最低 \(formatQuotaPct($0))%" } ?? ""
+            tipText = "ShellKeep · \(summary.managed) 受管 · 当前 \(summary.unmanaged) 未纳管\(pctStr)\(multiTip)"
         } else if let pct = summary.bottleneckPct {
-            labelText = "\(summary.managed) · \(formatQuotaPct(pct))%"
-            tipText = "ShellKeep · \(summary.managed) 受管\(multiTip)"
+            tipText = "ShellKeep · \(summary.managed) 受管 · 最低 \(formatQuotaPct(pct))%\(multiTip)"
         } else {
-            labelText = "\(summary.managed)"
             tipText = "ShellKeep · \(summary.managed) 受管\(multiTip)"
         }
-        let renderKey = "\(labelText)||\(tipText)"
-        if renderKey == lastRenderedButtonKey {
+        if tipText == lastRenderedButtonKey {
             return
         }
-        lastRenderedButtonKey = renderKey
-        btn.attributedTitle = NSAttributedString(string: "  " + labelText, attributes: menubarTitleAttrs)
+        lastRenderedButtonKey = tipText
+        btn.title = ""
+        btn.attributedTitle = NSAttributedString(string: "")
         btn.toolTip = tipText
     }
 
