@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/kaizaoji/Shellkeep?color=3f6ee8&label=Release)](https://github.com/kaizaoji/Shellkeep/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-74%20Passed-2e9549.svg)](#开发与测试)
+[![Tests](https://img.shields.io/badge/Tests-79%20Passed-2e9549.svg)](#开发与测试)
 [![macOS](https://img.shields.io/badge/macOS-13%2B-111827.svg)](#安装与使用)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20纯标准库-3776AB.svg)](#安装与使用)
 [![Website](https://img.shields.io/badge/Website-shellkeep.kaizaoji.com-2563eb.svg)](https://shellkeep.kaizaoji.com)
@@ -26,7 +26,7 @@
 ### 30 秒快速上手
 
 ```bash
-# 方式一：前往 Releases 下载 ShellKeep-v0.3.1-macOS.dmg 拖入 Applications 启动
+# 方式一：前往 Releases 下载 ShellKeep-v0.3.2-macOS.dmg 拖入 Applications 启动
 # 方式二：直接运行源码脚本（纯 Web 控制台，无需安装 DMG）
 git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
@@ -100,6 +100,7 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
   - 暂停前通过 `lsof` 精准读取每个终端的 `presence/<uuid>.lock` 会话 ID 与完整启动参数（`--model`、`--effort`、`--dangerously-skip-permissions` 等）。
   - 自动检测切号前正在「生成中」的终端：低额度自动切号在高于硬下限时礼貌延后等待空闲（最长 5 分钟），避免打断长任务；切号成功后仅对被中断的 `agy` 终端注入官方一次性 `-i` 续跑指令唤醒子智能体（`subagents / swarm`），闲置终端静默恢复。
   - 总览工作台采用类 Finder 折叠式项目分组与定宽项目下拉筛选器，支持三态分组勾选与 `Option+点击` 一键折叠/展开全部。
+  - **按项目组织的会话记忆与意外断线一键恢复（`session_memory.json`）**：四道零空转捕获防线（`kqueue` 会话目录监听、后台 `refresh_cid` 同步、`SIGHUP` 关窗拦截、`SIGKILL`/系统重启僵死实例原子抢救）确保终端意外关闭后会话 ID 永不消失；支持单会话或整项目串行一键原位恢复至 **iGhostVT**（原生 `ighostvt-cli new --attach` 标签页挂载）、**iTerm2** 与系统 **Terminal**，内置置顶保护、位置提示词剥离与三方防重复拉起校验。
   - 内置瞬态对话锁退避重试（最长约 35 秒），并对凭据不可读/失效的坏号自动临时隔离、直接改选下一个健康备选账号，彻底杜绝反复重启死循环。
 - **多 CLI 分池隔离与零感自动纳管（`shell-init`）**
   - `agy`、`codex`、`claude` 严格分池隔离，切换 AGY 账号绝不打断正在运行的 Codex 或 Claude 终端。
@@ -141,7 +142,7 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 
 ### 方式一：安装 macOS DMG 客户端（推荐）
 
-1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.3.1-macOS.dmg`**；
+1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.3.2-macOS.dmg`**；
 2. 双击打开 DMG，将 `ShellKeep.app` 拖入 `Applications` 文件夹；
 3. **首次打开提示**：由于开源构建未做 Apple 公证签名，首次打开请**右键点击 `ShellKeep.app` → 选择「打开」**（或在终端执行 `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`）；
 4. `ShellKeep.app` 内置了 ShellKeep 的 Python 源码运行时（调用本机已安装的 `python3`），首次启动会自动安装 `~/.local/bin/shellkeep` 并拉起本地 Web 服务（`127.0.0.1:19527`），同时提供桌面客户端、菜单栏弹窗与浏览器 Web 控制台。
@@ -161,7 +162,7 @@ shellkeep ui                     # 自动在浏览器打开 http://127.0.0.1:195
 ```bash
 bash macos-menubar/build_app.sh            # 仅编译本地 .app
 bash macos-menubar/build_app.sh --install  # 安装至 /Applications/ShellKeep.app
-bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.3.1-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.3.2-macOS.dmg
 ```
 
 ---
@@ -172,6 +173,7 @@ bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.3.1-macOS.
 |---|---|
 | `shellkeep ui` | 启动本地 Web 控制台并在浏览器打开（`--no-open` 后台运行，`--lan` 局域网模式） |
 | `shellkeep list` | 查看当前所有受管终端、会话 ID 与状态 |
+| `shellkeep memory` | 按项目查看、置顶、备注或一键原位恢复已断开会话记忆（`list` / `restore` / `restore-project` / `pin` / `note` / `delete` / `prune`） |
 | `shellkeep snapshot` | 手动刷新并输出全部受管终端的恢复命令快照 |
 | `shellkeep shell-init` | 输出 zsh/bash 自动纳管函数（`agy` / `codex` / `claude`） |
 | `agy-wrap` / `codex-wrap` / `claude-wrap` | 手动以受管模式启动对应 CLI（启用 `shell-init` 后无需加 `-wrap`） |
@@ -206,7 +208,7 @@ bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.3.1-macOS.
 python3 -m unittest discover -s tests -v
 ```
 
-全部 54 项单元与端到端测试均在临时隔离状态目录（`STATE_ROOT`）下配合 `DummyProvider` 运行，绝不读写真实账号凭据或打扰运行中的真实终端。欢迎提交 Issue 与 Pull Request！
+全部 79 项单元与端到端测试均在临时隔离状态目录（`STATE_ROOT`）下配合 `DummyProvider` 运行，绝不读写真实账号凭据或打扰运行中的真实终端。欢迎提交 Issue 与 Pull Request！
 
 ---
 

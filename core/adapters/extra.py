@@ -22,6 +22,7 @@ class CopilotAdapter(AgentAdapter):
             bin_name="gh",
             keychain_service="agy-keep.live.copilot",
             keychain_account="default",
+            supports_resume=False,
         )
 
     def resolve_binary(self) -> str:
@@ -82,6 +83,7 @@ class KimiAdapter(AgentAdapter):
             bin_name="kimi",
             keychain_service="agy-keep.live.kimi",
             keychain_account="default",
+            supports_resume=False,
         )
 
     def resolve_binary(self) -> str:
@@ -128,6 +130,7 @@ class DeepSeekAdapter(AgentAdapter):
             bin_name="deepseek",
             keychain_service="agy-keep.live.deepseek",
             keychain_account="default",
+            supports_resume=False,
         )
 
     def resolve_binary(self) -> str:

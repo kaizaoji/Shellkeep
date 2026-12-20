@@ -5496,6 +5496,37 @@
     .badge-act-busy, .badge-act-tool { color:var(--green); }
     .term-keep-id { color:var(--accent); font:600 12px var(--font-mono); background:none; }
     .terminal-list input[type=checkbox] { width:17px !important; height:17px !important; }
+    /* 项目级会话记忆（Aurora Island v2 零硬编码 Token 适配） */
+    #termMemoryBadge.is-active { background:var(--active); border-color:var(--rim); color:var(--accent); }
+    #termMemoryBadge .mem-dot-gold { width:6px; height:6px; border-radius:50%; background:var(--gold); display:inline-block; flex:none; }
+    .term-proj-group-head { display:flex; align-items:center; gap:6px; }
+    .term-proj-badges { margin-left:auto; display:inline-flex; align-items:center; gap:6px; flex:none; }
+    .term-proj-badges .term-proj-count { margin-left:0; }
+    .term-proj-count.is-mem { padding:1px 7px; border-radius:999px; background:var(--sink); border:1px solid var(--line); color:var(--secondary); font-size:11px; display:inline-flex; align-items:center; gap:4px; }
+    .term-proj-count.is-mem.has-unexpected { border-color:color-mix(in srgb, var(--gold) 36%, var(--line)); color:var(--gold); background:var(--amber-soft); }
+    .term-proj-pin-ico { color:var(--gold); display:inline-flex; align-items:center; flex:none; }
+    .term-proj-actions { display:inline-flex; align-items:center; gap:4px; flex:none; margin-left:4px; }
+    .term-mem-divider { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:5px 0 3px; padding:4px 8px; border-radius:10px; border:1px dashed var(--line); background:color-mix(in srgb, var(--sink) 45%, transparent); }
+    .term-mem-divider-toggle { background:none; border:0; padding:0; color:var(--secondary); font-size:11.5px; display:inline-flex; align-items:center; gap:6px; cursor:pointer; min-width:0; text-align:left; }
+    .term-mem-divider-toggle:hover { color:var(--ink); }
+    .terminal-list .terminal-card.is-memory { padding:8px 10px; margin:5px 0; border:1px dashed var(--line); border-radius:12px; background:color-mix(in srgb, var(--sink) 62%, transparent); }
+    .terminal-list .terminal-card.is-memory:hover { background:var(--fog); border-color:var(--rim); }
+    .status-dot.memory { background:transparent !important; box-shadow:none !important; border:1.5px solid var(--muted); }
+    .status-dot.memory.unexpected { border-color:var(--gold); }
+    .mem-reason-pill { font-size:10.5px; font-weight:600; padding:1.5px 7px; border-radius:999px; white-space:nowrap; flex:none; }
+    .mem-reason-pill.unexpected { color:var(--gold); background:var(--amber-soft); border:1px solid color-mix(in srgb, var(--gold) 30%, transparent); }
+    .mem-reason-pill.normal { color:var(--secondary); background:var(--fog); border:1px solid var(--line); }
+    .mem-time-txt, .mem-last-env { font-size:11px; color:var(--muted); white-space:nowrap; }
+    .mem-last-env { font-family:var(--font-mono); }
+    .mem-sid-chip { font:500 11px var(--font-mono); color:var(--secondary); background:var(--sink); border:1px solid var(--line); border-radius:7px; padding:1px 6px; cursor:pointer; }
+    .mem-sid-chip:hover { color:var(--ink); border-color:var(--rim); }
+    .mem-restore-btn { background:var(--active); color:var(--accent); border:1px solid color-mix(in srgb, var(--accent) 35%, transparent); font-weight:600; }
+    .mem-restore-btn:hover:not(:disabled) { background:var(--primary); color:var(--on); border-color:transparent; }
+    .term-act-btn.act-pin.is-pinned { color:var(--gold); background:var(--amber-soft); }
+    .term-act-btn.act-remove:hover { color:var(--red); background:var(--red-soft); }
+    .mem-rescue-banner { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 12px; margin-bottom:8px; border-radius:13px; background:var(--fog); border:1px solid var(--line); font-size:12px; color:var(--secondary); }
+    .mem-more-btn { background:none; border:0; color:var(--accent); font-size:11.5px; padding:4px 6px; cursor:pointer; }
+    .mem-more-btn:hover { text-decoration:underline; }
 
     /* 账号、命令、日志及关于页面 */
     .manage-account-list, .log-cards-list { flex:1 0 auto; overflow:visible; padding:2px; gap:12px; }
@@ -5943,6 +5974,7 @@
             <div style="display:flex; align-items:center; gap:7px; min-width:0;">
               <span class="section-title" id="terminalCountTitle">受管终端 (0/0)</span>
               <button type="button" class="pill-btn amber-cta xs" id="termWildBadge" style="display:none; padding:2px 8px; font-size:10.5px;" title="点击查看当前未纳管窗口与接管命令"></button>
+              <button type="button" class="pill-btn neutral xs" id="termMemoryBadge" style="display:none; padding:2px 9px; font-size:10.5px;" title="点击仅查看按项目保存的可恢复断开会话"></button>
             </div>
             <div class="term-toolbar-groups">
               <div class="term-seg-group" role="group" aria-label="终端工具">
@@ -7081,7 +7113,9 @@
       externalLink: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line>',
       mapPin: '<path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"></path><circle cx="12" cy="10" r="3"></circle>',
       pause: '<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" fill-opacity="0.14"></rect><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" fill-opacity="0.14"></rect>',
-      play: '<polygon points="6 4 20 12 6 20 6 4" fill="currentColor" fill-opacity="0.18"></polygon>'
+      play: '<polygon points="6 4 20 12 6 20 6 4" fill="currentColor" fill-opacity="0.18"></polygon>',
+      pin: '<line x1="12" y1="17" x2="12" y2="22"></line><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z" fill="currentColor" fill-opacity="0.14"></path>',
+      history: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M12 7v5l3 2"></path>'
     };
 
     function icon(name, cls = "sm", extraStyle = "") {
@@ -7576,7 +7610,14 @@
       migImportFileName: "",
       migImportPayload: null,
       newTermApp: "iTerm2",
-      newTermPerm: "follow-default"
+      newTermPerm: "follow-default",
+      sessionMemorySummary: { version: 0, project_count: 0, recoverable_count: 0, unexpected_count: 0, recent_unexpected_count: 0, pinned_count: 0 },
+      sessionMemoryProjects: [],
+      sessionMemoryLoaded: false,
+      expandedMemDrawers: new Set(),
+      expandedMemMore: new Set(),
+      restoringMemoryIds: new Set(),
+      restoringProjKeys: new Set()
     };
 
     // ========= 4. 真实 HTTP API 封装 =========
@@ -7663,6 +7704,13 @@
     }
 
     const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+    function maskTermPath(rawPath) {
+      const s = String(rawPath || "").trim().replace(/\/+$/, "");
+      if (!s) return "";
+      const leaf = s.split("/").filter(Boolean).pop() || s;
+      return `~/…/${maskProjectName(leaf)}`;
+    }
+
     function displayTermProject(inst) {
       const raw = (inst && inst.project) || "workspace";
       return isTermPrivacyShown(inst && inst.wrap_pid) ? raw : maskProjectName(raw);
@@ -7671,7 +7719,36 @@
     function displayTermCommand(cmd, pidStr) {
       const raw = String(cmd || "");
       if (isTermPrivacyShown(pidStr)) return raw;
-      return raw.replace(UUID_RE, m => maskConversationId(m));
+      return raw
+        .replace(/^cd\s+(.+?)\s+&&\s+/, (_m, p1) => {
+          const cleanP = p1.replace(/^['"]|['"]$/g, "");
+          return `cd ${maskTermPath(cleanP)} && `;
+        })
+        .replace(UUID_RE, m => maskConversationId(m));
+    }
+
+    function formatMemAgo(tsSec) {
+      const n = Number(tsSec || 0);
+      if (!n || !Number.isFinite(n)) return "";
+      const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - n));
+      if (diffSec < 60) return "刚刚断开";
+      const mins = Math.floor(diffSec / 60);
+      if (mins < 60) return `${mins}分钟前断开`;
+      const hrs = Math.floor(mins / 60);
+      if (hrs < 24) return `${hrs}小时前断开`;
+      return `${Math.floor(hrs / 24)}天前断开`;
+    }
+
+    function formatMemReasonLabel(reason) {
+      const map = {
+        window_closed: "意外断开·关窗",
+        sigkill_or_crash: "意外断开",
+        system_reboot: "重启前未关",
+        closed_while_paused: "切号时关闭",
+        nonzero_exit: "异常退出",
+        normal_exit: "正常退出"
+      };
+      return map[String(reason || "")] || "已断开";
     }
 
     function syncTermPrivacyToggleButtons() {
@@ -8795,8 +8872,15 @@
     function renderTerminalIsland() {
       const island = document.querySelector(".terminal-island");
       const running = state.instances.filter(term => term.state === "running").length;
-      const label = currentLang === "en" ? "running" : "终端运行中";
-      island.querySelector("span").textContent = `${running}/${state.instances.length} ${label}`;
+      const recCnt = Number((state.sessionMemorySummary && state.sessionMemorySummary.recoverable_count) || 0);
+      if (!running && !state.instances.length && recCnt > 0) {
+        island.querySelector("span").textContent = currentLang === "en"
+          ? `0 running · ${recCnt} recoverable`
+          : `0 运行 · ${recCnt} 可恢复`;
+      } else {
+        const label = currentLang === "en" ? "running" : "终端运行中";
+        island.querySelector("span").textContent = `${running}/${state.instances.length} ${label}`;
+      }
       island.classList.toggle("idle", !running);
     }
 
@@ -9274,29 +9358,104 @@
         return hashTermProj(normTermCwd(item && item.cwd));
       }
 
-      // 构建真实项目元数据（未归属无 cwd 的终端不计入真实项目数，同名不同目录自动补父级目录区分）
+      // 实时与当前运行中受管实例 + 未纳管进程去重，杜绝已恢复会话在记忆列表重影
+      const liveCidSet = new Set();
+      state.instances.forEach(i => {
+        const c = String(i.last_conversation_id || "").trim().toLowerCase();
+        if (c) liveCidSet.add(`${i.agent || "agy"}:${c}`);
+      });
+      state.unmanaged.forEach(u => {
+        const c = String(u.conversation_id || "").trim().toLowerCase();
+        if (c) liveCidSet.add(`${u.agent || "agy"}:${c}`);
+      });
+
+      const rawMemProjects = Array.isArray(state.sessionMemoryProjects) ? state.sessionMemoryProjects : [];
+      const scopeMemoryItems = [];
+      const pinnedProjKeySet = new Set();
+      rawMemProjects.forEach(p => {
+        if (p && p.pinned && p.project_key) pinnedProjKeySet.add(String(p.project_key));
+        (p.items || []).forEach(it => {
+          const ag = String(it.agent || "agy");
+          const cid = String(it.conversation_id || "").trim().toLowerCase();
+          if (!cid || liveCidSet.has(`${ag}:${cid}`)) return;
+          if (termFilterVal !== "all" && !termFilterVal.startsWith("app:") && ag !== dashAg) return;
+          if (termFilterVal.startsWith("app:") && (it.last_app || "Terminal") !== termFilterVal.slice(4)) return;
+          scopeMemoryItems.push(Object.assign({}, it, {
+            project_key: it.project_key || p.project_key || "",
+            project_display: it.project_display || p.project_display || "",
+            project_root: it.project_root || p.project_root || "",
+            project_pinned: Boolean(p.pinned)
+          }));
+        });
+      });
+
+      const memBadgeEl = document.getElementById("termMemoryBadge");
+      if (memBadgeEl) {
+        if (scopeMemoryItems.length > 0) {
+          const recUnexpCnt = scopeMemoryItems.filter(x => x.is_recent_unexpected).length;
+          const isOnlyMem = (state.termActivity || "all") === "memory";
+          memBadgeEl.style.display = "inline-flex";
+          memBadgeEl.classList.toggle("is-active", isOnlyMem);
+          const dotHtml = recUnexpCnt > 0 ? '<span class="mem-dot-gold"></span>' : icon("history", "xs");
+          const nextBadgeHtml = `${dotHtml}<span>${scopeMemoryItems.length} 可恢复记忆</span>`;
+          if (memBadgeEl.dataset.lastHtml !== nextBadgeHtml) {
+            memBadgeEl.innerHTML = nextBadgeHtml;
+            memBadgeEl.dataset.lastHtml = nextBadgeHtml;
+          }
+          memBadgeEl.title = isOnlyMem
+            ? "当前仅显示断开记忆（再次点击恢复显示全部活跃+记忆）"
+            : `按项目保存了 ${scopeMemoryItems.length} 条可恢复会话${recUnexpCnt > 0 ? `（含 ${recUnexpCnt} 条近期意外断开）` : ""}，点击单独筛选`;
+        } else {
+          memBadgeEl.style.display = "none";
+          memBadgeEl.dataset.lastHtml = "";
+          if (state.termActivity === "memory") state.termActivity = "all";
+        }
+      }
+
+      // 构建真实项目元数据（同时合并活跃终端与项目会话记忆，未归属无 cwd 的终端不计入真实项目数）
       const projMetaByHash = new Map();
       const baseFreq = {};
-      scopeInstances.forEach(inst => {
-        const rawCwd = String(inst.cwd || "").trim().replace(/\/+$/, "");
-        const pKeyValid = Boolean(inst.project_key && inst.project_key !== "project_unknown");
-        const norm = normTermCwd(rawCwd) || (pKeyValid ? String(inst.project_key).toLowerCase() : "");
-        const pHash = termProjHashOf(inst);
-        const baseName = (rawCwd || pKeyValid) ? (inst.project_display || inst.project || rawCwd.split("/").filter(Boolean).pop() || "workspace") : "";
+      function registerProjMetaItem(item, isLiveItem) {
+        const rawCwd = String(item.cwd || item.project_root || "").trim().replace(/\/+$/, "");
+        const pKeyValid = Boolean(item.project_key && item.project_key !== "project_unknown");
+        const norm = normTermCwd(rawCwd) || (pKeyValid ? String(item.project_key).toLowerCase() : "");
+        const pHash = termProjHashOf(item);
+        const baseName = (rawCwd || pKeyValid)
+          ? (item.project_display || item.project || rawCwd.split("/").filter(Boolean).pop() || "workspace")
+          : "";
         if (!projMetaByHash.has(pHash)) {
           const segs = rawCwd ? rawCwd.split("/").filter(Boolean) : [];
           const parentName = segs.length >= 2 ? segs[segs.length - 2] : "";
           projMetaByHash.set(pHash, {
             hash: pHash,
+            projectKey: pKeyValid ? String(item.project_key) : "",
             isReal: Boolean(norm),
             baseName: baseName || "未归属目录",
             parentName,
             totalCount: 0,
+            liveCount: 0,
+            memCount: 0,
+            pinned: pKeyValid && pinnedProjKeySet.has(String(item.project_key)),
+            lastMemTs: 0,
+            hasRecentUnexpected: false
           });
           if (norm) baseFreq[baseName] = (baseFreq[baseName] || 0) + 1;
         }
-        projMetaByHash.get(pHash).totalCount += 1;
-      });
+        const m = projMetaByHash.get(pHash);
+        if (!m.projectKey && pKeyValid) m.projectKey = String(item.project_key);
+        if (pKeyValid && pinnedProjKeySet.has(String(item.project_key))) m.pinned = true;
+        if (isLiveItem) {
+          m.liveCount += 1;
+          m.totalCount += 1;
+        } else {
+          m.memCount += 1;
+          m.lastMemTs = Math.max(m.lastMemTs, Number(item.ended_at || item.last_seen_at || 0));
+          if (item.is_recent_unexpected) m.hasRecentUnexpected = true;
+        }
+      }
+      scopeInstances.forEach(inst => registerProjMetaItem(inst, true));
+      scopeMemoryItems.forEach(mem => registerProjMetaItem(mem, false));
+
       projMetaByHash.forEach(meta => {
         if (!meta.isReal) {
           meta.rawLabel = "未归属目录";
@@ -9315,7 +9474,13 @@
       });
       const realProjects = Array.from(projMetaByHash.values())
         .filter(m => m.isReal)
-        .sort((a, b) => a.rawLabel.localeCompare(b.rawLabel, "zh-CN"));
+        .sort((a, b) => {
+          if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+          if ((a.liveCount > 0) !== (b.liveCount > 0)) return a.liveCount > 0 ? -1 : 1;
+          if (a.hasRecentUnexpected !== b.hasRecentUnexpected) return a.hasRecentUnexpected ? -1 : 1;
+          if (a.liveCount === 0 && b.liveCount === 0 && a.lastMemTs !== b.lastMemTs) return b.lastMemTs - a.lastMemTs;
+          return a.rawLabel.localeCompare(b.rawLabel, "zh-CN");
+        });
 
       let selProjHash = String(state.termProjectHash || "");
       if (selProjHash && !realProjects.some(m => m.hash === selProjHash)) {
@@ -9329,11 +9494,16 @@
           projSelectHost.style.display = "inline-flex";
           const projOpts = [
             { value: "", label: `全部项目 (${realProjects.length})`, triggerLabel: `全部项目 (${realProjects.length})` },
-            ...realProjects.map(m => ({
-              value: m.hash,
-              label: `${m.dispLabel} (${m.totalCount})`,
-              triggerLabel: `${m.dispLabel} (${m.totalCount})`,
-            })),
+            ...realProjects.map(m => {
+              const cntDesc = m.liveCount > 0 && m.memCount > 0
+                ? `${m.liveCount}+${m.memCount}记忆`
+                : (m.liveCount > 0 ? `${m.liveCount}` : `${m.memCount}记忆`);
+              return {
+                value: m.hash,
+                label: `${m.dispLabel} (${cntDesc})`,
+                triggerLabel: `${m.dispLabel} (${cntDesc})`,
+              };
+            }),
           ];
           const nextProjSelHtml = renderGlassSelectHtml({
             selectKey: "term-proj",
@@ -9355,17 +9525,24 @@
 
       const activity = state.termActivity || "all";
       const activityHost = document.querySelector(".term-activity-host");
-      if (activityHost.dataset.value !== activity) {
+      const actOpts = [
+        {value:"all", label:"所有活动"}, {value:"busy", label:"忙碌"},
+        {value:"idle", label:"闲置"}, {value:"paused", label:"已暂停"}
+      ];
+      if (scopeMemoryItems.length > 0 || activity === "memory") {
+        actOpts.push({value:"memory", label:`断开记忆 (${scopeMemoryItems.length})`});
+      }
+      const actHostSig = `${activity}:${scopeMemoryItems.length}`;
+      if (activityHost.dataset.sig !== actHostSig) {
         activityHost.innerHTML = renderGlassSelectHtml({
           selectKey: "term-activity", value: activity, compact: true, alignRight: true,
-          options: [
-            {value:"all", label:"所有活动"}, {value:"busy", label:"忙碌"},
-            {value:"idle", label:"闲置"}, {value:"paused", label:"已暂停"}
-          ]
+          options: actOpts
         });
+        activityHost.dataset.sig = actHostSig;
         activityHost.dataset.value = activity;
       }
       function matchesActivity(term) {
+        if (activity === "memory") return false;
         if (activity === "all") return true;
         if (activity === "paused") return term.state === "paused";
         if (term.state === "paused") return false;
@@ -9380,13 +9557,19 @@
         state.showAllTermPrivacy,
         Array.from(state.revealedTerms || []),
         Array.from(state.collapsedTermProjects || []),
+        Array.from(state.expandedMemDrawers || []),
+        Array.from(state.expandedMemMore || []),
+        Array.from(state.restoringMemoryIds || []),
+        Array.from(state.restoringProjKeys || []),
         Array.from(selectedTermPids || []),
         state.busy,
         state.isWorkflowRunning,
         state.defaultPresetId,
+        document.body.classList.contains("remote-client"),
         (state.presets || []).map(p => [p.id, p.name, p.risk]),
         scopeInstances.map(i => [i.wrap_pid, i.child_pid, i.agent, i.state, i.activity, i.cwd, i.tty, i.app, i.terminal_id, i.note, i.effective_preset_id, i.is_override, i.resume_command, i.last_conversation_id, i.keep_id, i.terminal_label, i.project_display, i.worktree_branch, i.is_worktree, activityIdleBucket(i)]),
         (termFilterVal === "all" ? state.unmanaged : curAgUnmanaged).map(u => [u.pid, u.agent, u.cwd, u.tty, u.app, u.terminal_id, u.adopt_command, u.keep_id, u.terminal_label, u.activity]),
+        scopeMemoryItems.map(m => [m.memory_id, m.project_key, m.project_pinned, m.agent, m.conversation_id, m.end_reason, m.ended_at, m.pinned, m.note, m.full_resume_command]),
         getAiFlashWrapPid(),
       ]);
       if (termList && termList.dataset.renderSig === dashTermSig) {
@@ -9399,13 +9582,12 @@
       const termSearchVal = (state.termSearch || "").trim().toLowerCase();
 
       if (filterPillsEl) {
-
         const aguxCnt = scopeInstances.filter(i => (i.app || "") === "agux").length;
         const pills = [{ key: "current", label: `${curAgShort} (${curAgInstances.length})` }];
-        if (state.instances.length > curAgInstances.length) {
+        const totalAnyMem = rawMemProjects.reduce((s, p) => s + ((p.items || []).length), 0);
+        if (state.instances.length > curAgInstances.length || totalAnyMem > scopeMemoryItems.length) {
           pills.push({ key: "all", label: `全部 (${state.instances.length})` });
         }
-
         if (aguxCnt > 0) pills.push({ key: "app:agux", label: `agux (${aguxCnt})` });
         const pillsHtml = pills.map(p =>
           `<button type="button" class="filter-pill ${termFilterVal === p.key ? "active" : ""}" data-term-filter="${escapeHtml(p.key)}" style="padding:2.5px 9px; font-size:11px;">${escapeHtml(p.label)}</button>`
@@ -9428,6 +9610,20 @@
         }
         return true;
       });
+
+      const showMemoriesHere = (activity === "all" || activity === "memory") && termFilterVal !== "paused";
+      const visibleMemories = showMemoriesHere
+        ? scopeMemoryItems.filter(mem => {
+            const pHash = termProjHashOf(mem);
+            if (selProjHash && pHash !== selProjHash) return false;
+            if (termSearchVal) {
+              const hay = [mem.last_keep_id ? `#${mem.last_keep_id}` : "", mem.project_display, mem.last_terminal_label, mem.worktree_branch, mem.agent, mem.note, mem.last_app, mem.last_tty, mem.cwd, mem.conversation_id, formatMemReasonLabel(mem.end_reason)].join(" ").toLowerCase();
+              if (!hay.includes(termSearchVal)) return false;
+            }
+            return true;
+          })
+        : [];
+
       document.getElementById("terminalCountTitle").innerHTML = termFilterVal === "all"
         ? `全部受管终端 (${runningCount}/${state.instances.length})`
         : `<span class="cli-badge ${escapeHtml(dashAg)}" style="margin-right:5px; vertical-align:1px;">${escapeHtml(curAgShort)}</span>受管终端 (${runningCount}/${curAgInstances.length})`;
@@ -9436,9 +9632,8 @@
         document.getElementById("terminalCountTitle").innerHTML = `<span class="cli-badge ${escapeHtml(dashAg)}" style="margin-right:5px; vertical-align:1px;">${escapeHtml(curAgShort)}</span>受管终端 (${visRun}/${visibleInstances.length} · 共 ${scopeInstances.length})`;
       }
 
-
       // 当前工具的未纳管窗口也直接展示在终端列表（带「未纳管」灰标签、隐私打码、一键定位与复制接管命令）
-      const showUnmanagedHere = termFilterVal !== "paused";
+      const showUnmanagedHere = termFilterVal !== "paused" && activity !== "memory";
       const unmanagedScope = termFilterVal === "all" ? state.unmanaged : curAgUnmanaged;
       const visibleUnmanaged = showUnmanagedHere
         ? unmanagedScope.filter(u => {
@@ -9453,20 +9648,20 @@
           })
         : [];
 
-      if (!visibleInstances.length && !visibleUnmanaged.length) {
-        if (!scopeInstances.length && !unmanagedScope.length) {
+      if (!visibleInstances.length && !visibleUnmanaged.length && !visibleMemories.length) {
+        if (!scopeInstances.length && !unmanagedScope.length && !scopeMemoryItems.length) {
           const otherHint = state.instances.length > 0
             ? `<div style="margin-top:6px; font-size:11px; color:var(--text-muted);">其他工具还有 ${state.instances.length} 个受管终端，可点上方「全部」查看。</div>`
             : "";
           termList.innerHTML = `<div class="empty-state">当前没有检测到 ${escapeHtml(curAgShort)} 受管或运行中的终端。<br>点击上方「新建」或在项目目录运行 <code>${escapeHtml(curWrapCmd)}</code> 即可纳管。${otherHint}</div>`;
         } else {
-          termList.innerHTML = `<div class="empty-state">没有匹配的终端窗口，试试清空搜索词或切回全部项目。</div>`;
+          termList.innerHTML = `<div class="empty-state">没有匹配的终端窗口或会话记忆，试试清空搜索词或切回所有活动。</div>`;
         }
         return;
       }
 
       const permOptions = getTerminalPermOptions();
-      const useProjectGrouping = realProjects.length >= 2 && !selProjHash;
+      const useProjectGrouping = (realProjects.length >= 2 || visibleMemories.length > 0) && !selProjHash;
 
       function renderOneManagedCard(inst, hideProjectLabel) {
         const pidStr = String(inst.wrap_pid);
@@ -9551,25 +9746,120 @@
         `;
       }
 
+      const isRemoteClient = document.body.classList.contains("remote-client");
+      function renderOneMemoryCard(mem, hideProjectLabel) {
+        const memKey = `mem:${mem.memory_id}`;
+        const memAg = mem.agent || "agy";
+        const memAgLbl = { agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek" }[memAg] || memAg.toUpperCase();
+        const memShown = isTermPrivacyShown(memKey);
+        const rawProj = mem.project_display || "workspace";
+        const shownProj = memShown ? rawProj : maskProjectName(rawProj);
+        const shownSid = memShown ? mem.conversation_id : maskConversationId(mem.conversation_id);
+        const fullCmd = mem.full_resume_command || mem.wrap_resume_command || "";
+        const shownCmd = displayTermCommand(fullCmd, memKey);
+        const reasonLbl = formatMemReasonLabel(mem.end_reason);
+        const agoTxt = formatMemAgo(mem.ended_at || mem.last_seen_at);
+        const isRestoring = state.restoringMemoryIds && state.restoringMemoryIds.has(mem.memory_id);
+        const lastEnvParts = [];
+        if (mem.last_terminal_label) lastEnvParts.push(mem.last_terminal_label);
+        if (mem.last_tty) lastEnvParts.push(String(mem.last_tty).replace(/^\/dev\//, ""));
+        const lastEnvHtml = lastEnvParts.length
+          ? `<span class="mem-last-env" title="上次运行终端位置（已关闭）">上次: ${escapeHtml(lastEnvParts.join(" · "))}</span>`
+          : "";
+        const wtHtml = (memShown && mem.is_worktree && mem.worktree_branch)
+          ? `<span class="term-wt-branch" title="git worktree 分支">⎇ ${escapeHtml(mem.worktree_branch)}</span>`
+          : "";
+        const projInlineHtml = hideProjectLabel
+          ? ""
+          : `<span class="term-project email-toggle" data-toggle-term-privacy="${escapeHtml(memKey)}" title="${memShown ? escapeHtml((mem.cwd || rawProj) + "（点击重新打码）") : "已隐私打码（点击显示完整项目名与会话 ID）"}">${escapeHtml(shownProj)}</span>`;
+        const noteHtml = isRemoteClient
+          ? (mem.note ? `<span class="term-note-tag" style="cursor:default;">${escapeHtml(mem.note)}</span>` : "")
+          : `<button type="button" class="term-note-tag ${mem.note ? "" : "empty"}" data-edit-term-note="${escapeHtml(memKey)}" title="点击编辑已保存的会话备注">${icon("edit", "xs")}<span>${escapeHtml(mem.note || "备注")}</span></button>`;
+        const restoreBtnHtml = isRemoteClient
+          ? `<button type="button" class="pill-btn neutral xs" data-copy-cmd="${escapeHtml(fullCmd)}" title="局域网远端仅支持复制恢复命令">${icon("copy", "xs")}<span>复制命令</span></button>`
+          : `<button type="button" class="pill-btn xs mem-restore-btn local-only" data-restore-mem="${escapeHtml(mem.memory_id)}" ${(state.busy || isRestoring) ? "disabled" : ""} title="在 ${escapeHtml(mem.last_app || "终端")} 中按原目录与预设一键恢复此对话">${isRestoring ? icon("loader", "xs ui-spin") : icon("play", "xs")}<span>${isRestoring ? "恢复中…" : "恢复"}</span></button>`;
+
+        return `
+          <div class="terminal-card is-memory" data-card-memory-id="${escapeHtml(mem.memory_id)}">
+            <div class="term-head">
+              <div class="term-meta">
+                <span class="status-dot memory ${mem.is_unexpected ? "unexpected" : ""}" title="${escapeHtml(reasonLbl)}"></span>
+                <span class="cli-badge ${escapeHtml(memAg)}" style="opacity:0.88;">${escapeHtml(memAgLbl)}</span>
+                <span class="mem-reason-pill ${mem.is_unexpected ? "unexpected" : "normal"}">${escapeHtml(reasonLbl)}</span>
+                ${agoTxt ? `<span class="mem-time-txt">${escapeHtml(agoTxt)}</span>` : ""}
+                ${projInlineHtml}
+                ${wtHtml}
+                ${noteHtml}
+                <button type="button" class="mem-sid-chip" data-toggle-term-privacy="${escapeHtml(memKey)}" title="${memShown ? "点击重新隐藏会话 ID" : "点击显示完整会话 ID"}">${escapeHtml(shownSid)}</button>
+                ${lastEnvHtml}
+              </div>
+              <div class="term-right-group">
+                ${restoreBtnHtml}
+                <div class="term-action-group local-only" role="group" aria-label="会话记忆操作">
+                  <button type="button" class="term-act-btn act-pin local-only ${mem.pinned ? "is-pinned" : ""}" data-pin-mem="${escapeHtml(mem.memory_id)}" data-pinned="${mem.pinned ? "1" : "0"}" title="${mem.pinned ? "已置顶保护（免自动过期与清理，点击取消）" : "置顶保护此会话记忆"}">
+                    ${icon("pin", "xs")}
+                  </button>
+                  <button type="button" class="term-act-btn act-remove local-only" data-del-mem="${escapeHtml(mem.memory_id)}" data-pinned="${mem.pinned ? "1" : "0"}" title="从项目记忆中移除此会话">
+                    ${icon("trash", "xs")}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <button type="button" class="term-cmd-copy" data-copy-cmd="${escapeHtml(fullCmd)}" title="点击整行复制完整恢复命令（含 cd 项目目录）">
+              <span class="term-cmd-text">${formatCommandHtml(shownCmd)}</span>
+              <span class="term-copy-ico">${icon("copy", "xs")}</span>
+            </button>
+          </div>
+        `;
+      }
+
+      const rescueBannerHtml = (!visibleInstances.length && !visibleUnmanaged.length && visibleMemories.length > 0 && activity !== "memory")
+        ? `<div class="mem-rescue-banner">
+             <span style="display:inline-flex;align-items:center;gap:6px;">${icon("history", "sm")}<span>当前无运行中终端，已为你按项目保留 <strong>${visibleMemories.length}</strong> 条可恢复对话会话</span></span>
+             ${isRemoteClient ? '<span style="font-size:11px;color:var(--muted);">远端仅支持复制恢复命令</span>' : ''}
+           </div>`
+        : "";
+
       let managedHtml = "";
       const indeterminateGroupHashes = [];
       const folderSvg = '<svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>';
       if (useProjectGrouping) {
         const groupedBuckets = new Map();
+        const groupedMemBuckets = new Map();
         visibleInstances.forEach(inst => {
           const pHash = termProjHashOf(inst);
           if (!groupedBuckets.has(pHash)) groupedBuckets.set(pHash, []);
           groupedBuckets.get(pHash).push(inst);
         });
+        visibleMemories.forEach(mem => {
+          const pHash = termProjHashOf(mem);
+          if (!groupedMemBuckets.has(pHash)) groupedMemBuckets.set(pHash, []);
+          groupedMemBuckets.get(pHash).push(mem);
+        });
         const orderedHashes = [
-          ...realProjects.map(m => m.hash).filter(h => groupedBuckets.has(h)),
-          ...(groupedBuckets.has("p_unassigned") ? ["p_unassigned"] : []),
+          ...realProjects.map(m => m.hash).filter(h => groupedBuckets.has(h) || groupedMemBuckets.has(h)),
+          ...((groupedBuckets.has("p_unassigned") || groupedMemBuckets.has("p_unassigned")) ? ["p_unassigned"] : []),
         ];
         window.__visiblePidsByProjHash = {};
-        managedHtml = orderedHashes.map(pHash => {
+        window.__visibleMemsByProjHash = {};
+        managedHtml = orderedHashes.map((pHash, projIdx) => {
           const items = groupedBuckets.get(pHash) || [];
-          const meta = projMetaByHash.get(pHash) || { dispLabel: "未归属目录", totalCount: items.length, isReal: false };
-          const isCollapsed = state.collapsedTermProjects.has(pHash) && !termSearchVal;
+          const memItems = groupedMemBuckets.get(pHash) || [];
+          window.__visibleMemsByProjHash[pHash] = memItems;
+          const meta = projMetaByHash.get(pHash) || { dispLabel: "未归属目录", totalCount: items.length, isReal: false, projectKey: "", pinned: false };
+          const isPureMemGroup = items.length === 0 && memItems.length > 0;
+          // 0 活跃时自动展开前 3 个记忆项目方便一键救回（第 4+ 个折叠）；日常有活跃终端时纯历史项目默认折叠保持清爽
+          let isCollapsed = state.collapsedTermProjects.has(pHash) && !termSearchVal;
+          const defaultCollapsePureMem = isPureMemGroup
+            && activity !== "memory"
+            && !termSearchVal
+            && !meta.pinned
+            && !memItems.some(x => x.is_recent_unexpected)
+            && (visibleInstances.length > 0 || projIdx >= 3);
+          if (defaultCollapsePureMem && !state.expandedMemDrawers.has(`proj:${pHash}`)) {
+            isCollapsed = true;
+          }
+
           const restartablePids = items.filter(i => i.state === "running").map(i => String(i.wrap_pid));
           window.__visiblePidsByProjHash[pHash] = restartablePids;
           const selCnt = restartablePids.filter(pid => selectedTermPids.has(pid)).length;
@@ -9578,30 +9868,104 @@
             indeterminateGroupHashes.push(pHash);
           }
           const genCnt = items.filter(i => i.state === "running" && isBusyActivity(i.activity)).length;
-          const countBase = termSearchVal && items.length !== meta.totalCount
-            ? `${items.length}/${meta.totalCount} 终端`
-            : `${items.length} 终端`;
-          const countTxt = genCnt > 0 ? `${countBase} · ${genCnt} 忙碌（生成 / 思考 / 执行工具）` : countBase;
+          const badgeParts = [];
+          if (items.length > 0) {
+            const countBase = termSearchVal && items.length !== meta.liveCount
+              ? `${items.length}/${meta.liveCount} 活跃`
+              : `${items.length} 活跃`;
+            const countTxt = genCnt > 0 ? `${countBase} · ${genCnt} 忙碌` : countBase;
+            badgeParts.push(`<span class="term-proj-count ${genCnt > 0 ? "generating" : ""}">${escapeHtml(countTxt)}</span>`);
+          }
+          if (memItems.length > 0) {
+            const hasUnexp = memItems.some(x => x.is_unexpected);
+            badgeParts.push(`<span class="term-proj-count is-mem ${hasUnexp ? "has-unexpected" : ""}">${memItems.length} 记忆</span>`);
+          }
+
+          const pKeyAttr = meta.projectKey || (memItems[0] && memItems[0].project_key) || "";
+          const isProjRestoring = pKeyAttr && state.restoringProjKeys && state.restoringProjKeys.has(pKeyAttr);
+          let projActionsHtml = "";
+          if (memItems.length > 0 || meta.pinned) {
+            const batchBtn = memItems.length > 0
+              ? (isRemoteClient
+                  ? `<button type="button" class="pill-btn neutral xs" data-copy-proj-cmds="${escapeHtml(pHash)}" title="复制本项目全部断开会话的恢复脚本">${icon("copy", "xs")}<span>复制 (${memItems.length})</span></button>`
+                  : `<button type="button" class="pill-btn xs mem-restore-btn local-only" data-restore-proj="${escapeHtml(pHash)}" data-proj-key="${escapeHtml(pKeyAttr)}" ${(state.busy || isProjRestoring) ? "disabled" : ""} title="按上次目录与预设串行恢复本项目断开会话">${isProjRestoring ? icon("loader", "xs ui-spin") : icon("play", "xs")}<span>${isProjRestoring ? "恢复中…" : `恢复 (${memItems.length})`}</span></button>`)
+              : "";
+            const pinProjBtn = pKeyAttr
+              ? `<button type="button" class="term-act-btn act-pin local-only ${meta.pinned ? "is-pinned" : ""}" data-pin-proj="${escapeHtml(pKeyAttr)}" data-pinned="${meta.pinned ? "1" : "0"}" title="${meta.pinned ? "取消置顶此项目" : "置顶此项目（排在最前并保护记忆）"}">${icon("pin", "xs")}</button>`
+              : "";
+            const unpinnedCnt = memItems.filter(x => !x.pinned).length;
+            const clearProjBtn = (pKeyAttr && memItems.length > 0)
+              ? `<button type="button" class="term-act-btn act-remove local-only" data-clear-proj-mem="${escapeHtml(pKeyAttr)}" data-proj-label="${escapeHtml(meta.dispLabel)}" data-unpinned-cnt="${unpinnedCnt}" ${unpinnedCnt === 0 ? "disabled" : ""} title="${unpinnedCnt === 0 ? "本项目记忆均已置顶保护" : `清理本项目 ${unpinnedCnt} 条未置顶的断开记忆`}">${icon("trash", "xs")}</button>`
+              : "";
+            projActionsHtml = `<div class="term-proj-actions">${batchBtn}${pinProjBtn}${clearProjBtn}</div>`;
+          }
+
+          let memBodyHtml = "";
+          if (memItems.length > 0) {
+            const showAllInProj = state.expandedMemMore && state.expandedMemMore.has(pHash);
+            const sliceItems = (!showAllInProj && memItems.length > 5 && !termSearchVal) ? memItems.slice(0, 5) : memItems;
+            const moreBtnHtml = (!showAllInProj && memItems.length > 5 && !termSearchVal)
+              ? `<button type="button" class="mem-more-btn" data-expand-mem-more="${escapeHtml(pHash)}">展开其余 ${memItems.length - 5} 条较早记忆</button>`
+              : "";
+
+            if (items.length > 0 && activity !== "memory" && !termSearchVal) {
+              // 混合项目（既有运行中终端，又有断开记忆）：用轻量折叠抽屉承接，近期意外断开默认展开提醒
+              const autoOpen = memItems.some(x => x.is_recent_unexpected);
+              const drawerKey = `drawer:${pHash}`;
+              const isDrawerOpen = state.expandedMemDrawers.has(drawerKey) || (autoOpen && !state.expandedMemDrawers.has(`closed:${pHash}`));
+              const latestAgo = formatMemAgo(memItems[0].ended_at || memItems[0].last_seen_at);
+              const unexpCnt = memItems.filter(x => x.is_unexpected).length;
+              const summaryTxt = unexpCnt > 0
+                ? `${memItems.length} 条断开记忆（${unexpCnt} 条意外断开${latestAgo ? ` · 最近 ${latestAgo}` : ""}）`
+                : `${memItems.length} 条历史会话记忆${latestAgo ? ` · 最近 ${latestAgo}` : ""}`;
+              memBodyHtml = `
+                <div class="term-mem-divider">
+                  <button type="button" class="term-mem-divider-toggle" data-toggle-mem-drawer="${escapeHtml(pHash)}" data-auto-open="${autoOpen ? "1" : "0"}">
+                    <span>${isDrawerOpen ? "▾" : "▸"}</span>
+                    <span>${escapeHtml(summaryTxt)}</span>
+                  </button>
+                  ${isRemoteClient ? "" : `<button type="button" class="pill-btn xs mem-restore-btn local-only" style="padding:1.5px 8px;font-size:10.5px;" data-restore-proj="${escapeHtml(pHash)}" data-proj-key="${escapeHtml(pKeyAttr)}" ${(state.busy || isProjRestoring) ? "disabled" : ""}>一键恢复</button>`}
+                </div>
+                ${isDrawerOpen ? sliceItems.map(m => renderOneMemoryCard(m, Boolean(meta.isReal))).join("") + moreBtnHtml : ""}
+              `;
+            } else {
+              memBodyHtml = sliceItems.map(m => renderOneMemoryCard(m, Boolean(meta.isReal))).join("") + moreBtnHtml;
+            }
+          }
+
           const tipTxt = `${meta.dispLabel}（点击折叠/展开；按住 Option 点击可全部折叠或展开）`;
+          const checkboxHtml = items.length > 0
+            ? `<input type="checkbox" data-term-group-select="${escapeHtml(pHash)}" ${allChecked ? "checked" : ""} ${restartablePids.length ? "" : "disabled"} style="accent-color:var(--blue); cursor:pointer; flex:none;" title="勾选或取消本组当前可见的运行中终端" aria-label="全选项目 ${escapeHtml(meta.dispLabel)} 的终端" />`
+            : `<span style="width:17px;flex:none;display:inline-block;"></span>`;
+
           return `
-            <div class="term-proj-group ${isCollapsed ? "collapsed" : ""}" data-proj-group="${escapeHtml(pHash)}">
+            <div class="term-proj-group ${isCollapsed ? "collapsed" : ""}" data-proj-group="${escapeHtml(pHash)}" data-pure-mem="${isPureMemGroup ? "1" : "0"}">
               <div class="term-proj-group-head">
-                <input type="checkbox" data-term-group-select="${escapeHtml(pHash)}" ${allChecked ? "checked" : ""} ${restartablePids.length ? "" : "disabled"} style="accent-color:var(--blue); cursor:pointer; flex:none;" title="勾选或取消本组当前可见的运行中终端" aria-label="全选项目 ${escapeHtml(meta.dispLabel)} 的终端" />
+                ${checkboxHtml}
                 <button type="button" class="term-proj-toggle" data-toggle-term-proj="${escapeHtml(pHash)}" aria-expanded="${!isCollapsed}" title="${escapeHtml(tipTxt)}">
                   <span class="term-proj-chevron">${icon("chevronDown", "xs")}</span>
                   <span class="term-proj-folder-ico">${folderSvg}</span>
                   <span class="term-proj-title">${escapeHtml(meta.dispLabel)}</span>
-                  <span class="term-proj-count ${genCnt > 0 ? "generating" : ""}">${escapeHtml(countTxt)}</span>
+                  ${meta.pinned ? `<span class="term-proj-pin-ico" title="已置顶项目">${icon("pin", "xs")}</span>` : ""}
+                  <span class="term-proj-badges">${badgeParts.join("")}</span>
                 </button>
+                ${projActionsHtml}
               </div>
               <div class="term-proj-group-body">
                 ${items.map(inst => renderOneManagedCard(inst, Boolean(meta.isReal))).join("")}
+                ${memBodyHtml}
               </div>
             </div>
           `;
         }).join("");
       } else {
-        managedHtml = visibleInstances.map(inst => renderOneManagedCard(inst, false)).join("");
+        window.__visibleMemsByProjHash = { single: visibleMemories };
+        const singleMemsHtml = visibleMemories.length > 0
+          ? (visibleInstances.length > 0
+              ? `<div class="term-mem-divider"><span class="term-mem-divider-toggle" style="cursor:default;">${icon("history", "xs")}<span>本项目的可恢复断开会话 (${visibleMemories.length})</span></span>${isRemoteClient ? "" : `<button type="button" class="pill-btn xs mem-restore-btn local-only" style="padding:1.5px 8px;font-size:10.5px;" data-restore-proj="single" data-proj-key="${escapeHtml((visibleMemories[0] && visibleMemories[0].project_key) || "")}">一键恢复 (${visibleMemories.length})</button>`}</div>`
+              : "") + visibleMemories.map(m => renderOneMemoryCard(m, Boolean(selProjHash))).join("")
+          : "";
+        managedHtml = visibleInstances.map(inst => renderOneManagedCard(inst, false)).join("") + singleMemsHtml;
       }
 
       const unmanagedHtml = visibleUnmanaged.length
@@ -9641,7 +10005,7 @@
           }).join("")
         : "";
 
-      termList.innerHTML = managedHtml + unmanagedHtml;
+      termList.innerHTML = rescueBannerHtml + managedHtml + unmanagedHtml;
       markAiFlashSeen();
       if (indeterminateGroupHashes.length) {
         indeterminateGroupHashes.forEach(h => {
@@ -9653,28 +10017,71 @@
       updateRestartBtnLabel();
     }
 
+    function findMemoryItemById(memId) {
+      const projs = Array.isArray(state.sessionMemoryProjects) ? state.sessionMemoryProjects : [];
+      for (const p of projs) {
+        for (const it of (p.items || [])) {
+          if (String(it.memory_id) === String(memId)) return it;
+        }
+      }
+      return null;
+    }
+
     function enterTermNoteEdit(wrapPidStr) {
-      const inst = state.instances.find(i => String(i.wrap_pid) === String(wrapPidStr));
-      if (!inst) return;
-      state.editingTermNoteId = String(wrapPidStr);
-      const btn = document.querySelector(`[data-edit-term-note="${CSS.escape(String(wrapPidStr))}"]`);
+      const keyStr = String(wrapPidStr || "");
+      let curNote = "";
+      if (keyStr.startsWith("mem:")) {
+        const memObj = findMemoryItemById(keyStr.slice(4));
+        if (!memObj) return;
+        curNote = memObj.note || "";
+      } else {
+        const inst = state.instances.find(i => String(i.wrap_pid) === keyStr);
+        if (!inst) return;
+        curNote = inst.note || "";
+      }
+      const btn = document.querySelector(`[data-edit-term-note="${CSS.escape(keyStr)}"]`);
       if (!btn) return;
+      state.editingTermNoteId = keyStr;
       const inp = document.createElement("input");
       inp.type = "text";
       inp.className = "term-note-input";
-      inp.dataset.termNoteInput = String(wrapPidStr);
-      inp.value = inst.note || "";
+      inp.dataset.termNoteInput = keyStr;
+      inp.value = curNote;
       inp.placeholder = "输入任务备注…";
-      inp.maxLength = 40;
+      inp.maxLength = 60;
       btn.replaceWith(inp);
       inp.focus();
       inp.select();
     }
 
     async function commitTermNoteEdit(wrapPidStr, value, cancelled = false) {
-      if (state.editingTermNoteId !== String(wrapPidStr)) return;
+      const keyStr = String(wrapPidStr || "");
+      if (state.editingTermNoteId !== keyStr) return;
       state.editingTermNoteId = null;
-      const inst = state.instances.find(i => String(i.wrap_pid) === String(wrapPidStr));
+      const tlEl = document.getElementById("terminalList");
+      if (tlEl) tlEl.dataset.renderSig = "";
+      if (keyStr.startsWith("mem:")) {
+        const memId = keyStr.slice(4);
+        const memObj = findMemoryItemById(memId);
+        if (!cancelled && memObj) {
+          const nextNote = String(value || "").trim().slice(0, 60);
+          if ((memObj.note || "") !== nextNote) {
+            try {
+              await apiFetch("/api/session-memory/patch", "POST", { memory_id: memId, note: nextNote });
+              memObj.note = nextNote;
+              showToast(nextNote ? `会话记忆备注已更新为「${nextNote}」` : "已清空会话记忆备注");
+              await fetchSessionMemory(true);
+            } catch (err) {
+              showToast(err.message || "更新备注失败");
+            }
+            renderDashboard();
+            return;
+          }
+        }
+        renderDashboard();
+        return;
+      }
+      const inst = state.instances.find(i => String(i.wrap_pid) === keyStr);
       if (!cancelled && inst) {
         const nextNote = String(value || "").trim().slice(0, 40);
         if ((inst.note || "") !== nextNote) {
@@ -10593,6 +11000,41 @@
       return true;
     }
 
+    let lastMemoryEtag = "";
+    let isFetchingMemory = false;
+    async function fetchSessionMemory(force = false) {
+      if (isFetchingMemory && !force) return;
+      isFetchingMemory = true;
+      try {
+        if (force) lastMemoryEtag = "";
+        const headers = { "X-AgyKeep-Token": authToken };
+        if (lastMemoryEtag) headers["If-None-Match"] = lastMemoryEtag;
+        const resp = await fetch("/api/session-memory?limit=200", {
+          method: "GET",
+          headers,
+          cache: "no-store",
+        });
+        if (resp.status === 304) {
+          state.sessionMemoryLoaded = true;
+          return;
+        }
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok) return;
+        const nextEtag = resp.headers.get("ETag") || "";
+        if (nextEtag) lastMemoryEtag = nextEtag;
+        state.sessionMemoryProjects = Array.isArray(data.projects) ? data.projects : [];
+        if (data.summary && typeof data.summary === "object") {
+          state.sessionMemorySummary = Object.assign({}, state.sessionMemorySummary, data.summary);
+        }
+        state.sessionMemoryLoaded = true;
+        renderTerminalIsland();
+        renderDashboard();
+      } catch (_e) {
+      } finally {
+        isFetchingMemory = false;
+      }
+    }
+
     let lastStatusEtag = "";
     async function fetchStatus(forceAccounts = false, bypassBusy = false, forceProcs = false) {
       const forceAcc = forceAccounts === true;
@@ -10694,6 +11136,16 @@
         state.presets = Array.isArray(data.presets) ? data.presets : [];
         state.webAccess = data.web_access || state.webAccess;
         state.logs = Array.isArray(data.logs) ? data.logs : [];
+        const prevMemVer = Number((state.sessionMemorySummary && state.sessionMemorySummary.version) || 0);
+        const prevRecCnt = Number((state.sessionMemorySummary && state.sessionMemorySummary.recoverable_count) || 0);
+        if (data.session_memory && typeof data.session_memory === "object") {
+          state.sessionMemorySummary = Object.assign({}, state.sessionMemorySummary, data.session_memory);
+        }
+        const nextMemVer = Number((state.sessionMemorySummary && state.sessionMemorySummary.version) || 0);
+        const nextRecCnt = Number((state.sessionMemorySummary && state.sessionMemorySummary.recoverable_count) || 0);
+        if (!state.sessionMemoryLoaded || nextMemVer !== prevMemVer || nextRecCnt !== prevRecCnt) {
+          fetchSessionMemory(nextMemVer !== prevMemVer);
+        }
 
         if (data.refresh_cooldown_left > 0) {
           startRefreshCooldown(data.refresh_cooldown_left);
@@ -13312,9 +13764,9 @@
       const cmdStr = `cd ${dirVal} && ${wrapBin}${flags.length ? " " + flags.join(" ") : ""}`;
       document.getElementById("newTermCmdPreview").innerHTML = formatCommandHtml(cmdStr);
 
-      const isDirectApp = state.newTermApp === "Terminal" || state.newTermApp === "iTerm2";
+      const isDirectApp = state.newTermApp === "Terminal" || state.newTermApp === "iTerm2" || state.newTermApp.toLowerCase() === "ighostvt";
       document.getElementById("newTermAppHint").innerHTML = isDirectApp
-        ? `当前选中 <code>${escapeHtml(state.newTermApp)}</code>（将通过 macOS AppleScript 直接拉起；若失败则自动复制命令）。`
+        ? `当前选中 <code>${escapeHtml(state.newTermApp)}</code>（将原生直接拉起新终端标签页；若失败则自动复制命令）。`
         : `当前选中 <code>${escapeHtml(state.newTermApp)}</code>：提交后自动复制标准启动命令供粘贴执行。`;
     }
 
@@ -13762,21 +14214,232 @@
       const toggleProjBtn = e.target.closest("[data-toggle-term-proj]");
       if (toggleProjBtn) {
         const pHash = String(toggleProjBtn.dataset.toggleTermProj || "");
+        const grpEl = toggleProjBtn.closest("[data-proj-group]");
+        const isPureMem = grpEl && grpEl.dataset.pureMem === "1";
+        const isCurrentlyCollapsed = grpEl ? grpEl.classList.contains("collapsed") : state.collapsedTermProjects.has(pHash);
         if (!state.collapsedTermProjects) state.collapsedTermProjects = new Set();
         if (e.altKey) {
           const allGroupEls = Array.from(document.querySelectorAll("#terminalList [data-proj-group]"));
           const allHashes = allGroupEls.map(el => el.dataset.projGroup).filter(Boolean);
-          const shouldCollapseAll = !state.collapsedTermProjects.has(pHash);
-          if (shouldCollapseAll) allHashes.forEach(h => state.collapsedTermProjects.add(h));
-          else allHashes.forEach(h => state.collapsedTermProjects.delete(h));
-        } else if (state.collapsedTermProjects.has(pHash)) {
+          const shouldCollapseAll = !isCurrentlyCollapsed;
+          if (shouldCollapseAll) {
+            allHashes.forEach(h => { state.collapsedTermProjects.add(h); state.expandedMemDrawers.delete(`proj:${h}`); });
+          } else {
+            allHashes.forEach(h => { state.collapsedTermProjects.delete(h); state.expandedMemDrawers.add(`proj:${h}`); });
+          }
+        } else if (isCurrentlyCollapsed) {
           state.collapsedTermProjects.delete(pHash);
+          if (isPureMem) state.expandedMemDrawers.add(`proj:${pHash}`);
         } else {
           state.collapsedTermProjects.add(pHash);
+          if (isPureMem) state.expandedMemDrawers.delete(`proj:${pHash}`);
         }
         renderDashboard();
         const restoredBtn = document.querySelector(`#terminalList [data-toggle-term-proj="${CSS.escape(pHash)}"]`);
         if (restoredBtn) restoredBtn.focus({ preventScroll: true });
+        return;
+      }
+
+      // 3c. 项目级会话记忆操作（筛选胶囊、折叠抽屉、单条恢复、整项目恢复、置顶、清理）
+      if (e.target.closest("#termMemoryBadge")) {
+        state.termActivity = state.termActivity === "memory" ? "all" : "memory";
+        renderDashboard();
+        return;
+      }
+      const toggleMemDrawerBtn = e.target.closest("[data-toggle-mem-drawer]");
+      if (toggleMemDrawerBtn) {
+        const pHash = String(toggleMemDrawerBtn.dataset.toggleMemDrawer || "");
+        const autoOpen = toggleMemDrawerBtn.dataset.autoOpen === "1";
+        const dKey = `drawer:${pHash}`;
+        const cKey = `closed:${pHash}`;
+        const curOpen = state.expandedMemDrawers.has(dKey) || (autoOpen && !state.expandedMemDrawers.has(cKey));
+        if (curOpen) {
+          state.expandedMemDrawers.delete(dKey);
+          if (autoOpen) state.expandedMemDrawers.add(cKey);
+        } else {
+          state.expandedMemDrawers.add(dKey);
+          state.expandedMemDrawers.delete(cKey);
+        }
+        renderDashboard();
+        return;
+      }
+      const expandMemMoreBtn = e.target.closest("[data-expand-mem-more]");
+      if (expandMemMoreBtn) {
+        const pHash = String(expandMemMoreBtn.dataset.expandMemMore || "");
+        if (pHash) state.expandedMemMore.add(pHash);
+        renderDashboard();
+        return;
+      }
+      const copyProjCmdsBtn = e.target.closest("[data-copy-proj-cmds]");
+      if (copyProjCmdsBtn) {
+        const pHash = String(copyProjCmdsBtn.dataset.copyProjCmds || "");
+        const list = (window.__visibleMemsByProjHash && window.__visibleMemsByProjHash[pHash]) || [];
+        const script = list.map(m => m.full_resume_command || m.wrap_resume_command || "").filter(Boolean).join("\n");
+        if (script) copyText(script, `已复制该项目 ${list.length} 条恢复命令`);
+        return;
+      }
+      const restoreMemBtn = e.target.closest("[data-restore-mem]");
+      if (restoreMemBtn) {
+        const memId = String(restoreMemBtn.dataset.restoreMem || "");
+        if (!memId || state.restoringMemoryIds.has(memId)) return;
+        const doSingleRestore = async (confirmDanger) => {
+          state.restoringMemoryIds.add(memId);
+          renderDashboard();
+          try {
+            const res = await apiFetch("/api/session-memory/restore", "POST", { memory_id: memId, confirm_danger: Boolean(confirmDanger) });
+            if (res.launched) {
+              showToast(res.message || "已原位恢复该终端对话");
+            } else if (res.command) {
+              copyText(res.command, `${res.message || "已生成恢复命令"}（已自动复制到剪贴板）`);
+            }
+            await fetchStatus(false, true, true);
+            await fetchSessionMemory(true);
+          } catch (err) {
+            if (err && err.data && err.data.code === "danger_preset_confirm_required") {
+              const ok = await showGlassConfirm({
+                title: "高权限预设恢复确认",
+                message: `${escapeHtml(err.message)}<br><span style="font-size:11.5px;color:var(--text-muted);">确认后将按该会话关联的高权限预设拉起终端。</span>`,
+                confirmText: "确认恢复",
+                cancelText: "取消",
+                danger: true
+              });
+              if (ok) {
+                state.restoringMemoryIds.delete(memId);
+                return doSingleRestore(true);
+              }
+            } else if (err && err.data && err.data.code === "claude_cwd_missing") {
+              const memObj = findMemoryItemById(memId);
+              if (memObj && memObj.full_resume_command) {
+                copyText(memObj.full_resume_command, `${err.message}（恢复命令已复制到剪贴板）`);
+              } else {
+                showToast(err.message || "恢复会话失败");
+              }
+            } else {
+              showToast(err.message || "恢复会话失败");
+            }
+          } finally {
+            state.restoringMemoryIds.delete(memId);
+            renderDashboard();
+          }
+        };
+        doSingleRestore(false);
+        return;
+      }
+      const restoreProjBtn = e.target.closest("[data-restore-proj]");
+      if (restoreProjBtn) {
+        const pHash = String(restoreProjBtn.dataset.restoreProj || "");
+        const pKey = String(restoreProjBtn.dataset.projKey || "");
+        const list = (window.__visibleMemsByProjHash && window.__visibleMemsByProjHash[pHash]) || [];
+        if (!list.length) return;
+        const memIds = list.slice(0, 8).map(m => m.memory_id);
+        const runBatch = async () => {
+          const lockKey = pKey || pHash;
+          if (state.restoringProjKeys.has(lockKey)) return;
+          state.restoringProjKeys.add(lockKey);
+          renderDashboard();
+          try {
+            const res = await apiFetch("/api/session-memory/restore-project", "POST", {
+              project_key: pKey,
+              memory_ids: memIds,
+              max_count: Math.min(8, memIds.length),
+              interval_ms: 600,
+              confirm_danger: false
+            });
+            showToast(res.message || `已触发恢复 ${(res.restored || []).length} 个终端会话`);
+            await fetchStatus(false, true, true);
+            await fetchSessionMemory(true);
+          } catch (err) {
+            showToast(err.message || "批量恢复项目会话失败");
+          } finally {
+            state.restoringProjKeys.delete(lockKey);
+            renderDashboard();
+          }
+        };
+        if (list.length > 4) {
+          showGlassConfirm({
+            title: "批量恢复项目会话",
+            message: `该项目当前有 <strong style="color:var(--text-primary);">${list.length}</strong> 条断开会话，单次最多按序恢复前 <strong>${Math.min(8, list.length)}</strong> 条（间隔 0.6s 防止窗口拥挤）。确认立即拉起吗？`,
+            confirmText: `恢复 ${Math.min(8, list.length)} 个会话`,
+            cancelText: "取消",
+            danger: false
+          }).then(ok => { if (ok) runBatch(); });
+        } else {
+          runBatch();
+        }
+        return;
+      }
+      const pinMemBtn = e.target.closest("[data-pin-mem]");
+      if (pinMemBtn) {
+        const memId = String(pinMemBtn.dataset.pinMem || "");
+        const nextPin = pinMemBtn.dataset.pinned !== "1";
+        apiFetch("/api/session-memory/patch", "POST", { memory_id: memId, pinned: nextPin })
+          .then(() => {
+            showToast(nextPin ? "已置顶保护该会话记忆（豁免自动过期清理）" : "已取消会话置顶");
+            return fetchSessionMemory(true);
+          })
+          .catch(err => showToast(err.message || "更新置顶失败"));
+        return;
+      }
+      const pinProjBtn = e.target.closest("[data-pin-proj]");
+      if (pinProjBtn) {
+        const pKey = String(pinProjBtn.dataset.pinProj || "");
+        const nextPin = pinProjBtn.dataset.pinned !== "1";
+        apiFetch("/api/session-memory/pin-project", "POST", { project_key: pKey, pinned: nextPin })
+          .then(() => {
+            showToast(nextPin ? "已置顶该项目（始终置顶展示并保护会话记忆）" : "已取消项目置顶");
+            return fetchSessionMemory(true);
+          })
+          .catch(err => showToast(err.message || "更新项目置顶失败"));
+        return;
+      }
+      const delMemBtn = e.target.closest("[data-del-mem]");
+      if (delMemBtn) {
+        const memId = String(delMemBtn.dataset.delMem || "");
+        const isPinned = delMemBtn.dataset.pinned === "1";
+        const execDel = (forceUnpin) => {
+          apiFetch("/api/session-memory/delete", "POST", { memory_id: memId, force_unpin: Boolean(forceUnpin) })
+            .then(() => {
+              showToast("已从项目记忆中移除该会话");
+              fetchStatus(false, true);
+              return fetchSessionMemory(true);
+            })
+            .catch(err => showToast(err.message || "移除会话记忆失败"));
+        };
+        if (isPinned) {
+          showGlassConfirm({
+            title: "移除已置顶的会话记忆",
+            message: "该会话当前处于「置顶保护」状态，确认解除置顶并移除这条会话记忆吗？",
+            confirmText: "确认移除",
+            cancelText: "保留",
+            danger: true
+          }).then(ok => { if (ok) execDel(true); });
+        } else {
+          execDel(false);
+        }
+        return;
+      }
+      const clearProjMemBtn = e.target.closest("[data-clear-proj-mem]");
+      if (clearProjMemBtn) {
+        const pKey = String(clearProjMemBtn.dataset.clearProjMem || "");
+        const pLbl = String(clearProjMemBtn.dataset.projLabel || "该项目");
+        const unpinCnt = Number(clearProjMemBtn.dataset.unpinnedCnt || 0);
+        if (!pKey || unpinCnt <= 0) return;
+        showGlassConfirm({
+          title: "清理项目断开记忆",
+          message: `确认清理项目 <strong style="color:var(--text-primary);">${escapeHtml(pLbl)}</strong> 下 <strong>${unpinCnt}</strong> 条未置顶的断开记忆吗？<br><span style="font-size:11.5px;color:var(--text-muted);">已置顶保护的会话与当前正在运行的终端不会受影响。</span>`,
+          confirmText: `清理 ${unpinCnt} 条记忆`,
+          cancelText: "取消",
+          danger: true
+        }).then(ok => {
+          if (!ok) return;
+          apiFetch("/api/session-memory/cleanup-project", "POST", { project_key: pKey, include_pinned: false })
+            .then(r => {
+              showToast(`已清理 ${r.deleted || 0} 条未置顶记忆`);
+              fetchStatus(false, true);
+              return fetchSessionMemory(true);
+            })
+            .catch(err => showToast(err.message || "清理项目记忆失败"));
+        });
         return;
       }
       const termFilterBtn = e.target.closest("[data-term-filter]");

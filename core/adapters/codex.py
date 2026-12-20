@@ -144,28 +144,54 @@ class CodexAdapter(AgentAdapter):
             pass
         return collected
 
-    def fallback_cid_from_disk(self, cwd: str | None = None, started_after: float = 0.0) -> str | None:
+    def session_watch_dir(self, cwd: str | None = None) -> Path | None:
+        sessions_root = CODEX_HOME / "sessions"
+        if not sessions_root.is_dir():
+            return None
+        today_dir = sessions_root / time.strftime("%Y/%m/%d")
+        return today_dir if today_dir.is_dir() else sessions_root
+
+    def fallback_cid_from_disk(
+        self,
+        cwd: str | None = None,
+        started_after: float = 0.0,
+        exclude_cids: set[str] | None = None,
+    ) -> str | None:
         """扫描 ~/.codex/sessions 最近修改的 rollout JSONL，按首行 session_meta 的 cwd 精准匹配会话 ID。"""
         sessions_root = CODEX_HOME / "sessions"
         if not sessions_root.is_dir():
             return None
-        recent = self._recent_session_files(sessions_root, max_files=30)
+        excluded = {str(x).strip().lower() for x in (exclude_cids or set()) if x}
+        recent_set: dict[str, Path] = {}
+        for fp in self._recent_session_files(sessions_root, max_files=30):
+            recent_set[str(fp)] = fp
+        if started_after > 0:
+            tm = time.localtime(started_after)
+            day_dir = sessions_root / f"{tm.tm_year:04d}" / f"{tm.tm_mon:02d}" / f"{tm.tm_mday:02d}"
+            if day_dir.is_dir():
+                try:
+                    for fp in day_dir.glob("*.jsonl"):
+                        recent_set[str(fp)] = fp
+                except OSError:
+                    pass
         raw_files: list[tuple[float, Path]] = []
-        for fp in recent:
+        for fp in recent_set.values():
             try:
                 raw_files.append((fp.stat().st_mtime, fp))
             except OSError:
                 continue
         raw_files.sort(key=lambda item: item[0], reverse=True)
-        candidates = [fp for _, fp in raw_files[:15]]
+        candidates = [fp for _, fp in raw_files[:25]]
 
         # 严禁对其他终端的 cwd / scwd 调用 Path.resolve()/realpath()，仅做纯字符串路径规范化，彻底杜绝服务进程触碰 ~/Desktop 触发 TCC
         target_cwd = os.path.normpath(os.path.expanduser(cwd)) if cwd else ""
+        matched_sids: list[tuple[float, str]] = []
         for fp in candidates:
             try:
                 st = fp.stat()
                 if started_after and st.st_mtime < started_after - 3.0:
                     continue
+                birth = float(getattr(st, "st_birthtime", 0.0) or st.st_ctime or st.st_mtime)
                 with fp.open("r", encoding="utf-8", errors="ignore") as f:
                     first_line = f.readline(65536).strip()
                 if not first_line:
@@ -179,17 +205,25 @@ class CodexAdapter(AgentAdapter):
                 if not sid:
                     m = UUID_RE.search(fp.name)
                     sid = m.group(0) if m else ""
-                if not sid:
+                if not sid or sid.lower() in excluded:
                     continue
                 if target_cwd:
                     if not scwd:
                         continue
                     if os.path.normpath(os.path.expanduser(scwd)) != target_cwd:
                         continue
-                return sid
+                matched_sids.append((birth, sid))
             except Exception:
                 continue
-        return None
+        if not matched_sids:
+            return None
+        if started_after > 0 and len(matched_sids) > 1:
+            newly_born = [sid for birth, sid in matched_sids if birth >= started_after - 3.0]
+            if len(newly_born) > 1:
+                return None
+            if len(newly_born) == 1:
+                return newly_born[0]
+        return matched_sids[0][1]
 
     def rebuild_resume_argv(self, argv: list[str], conversation_id: str | None) -> list[str]:
         cleaned: list[str] = []

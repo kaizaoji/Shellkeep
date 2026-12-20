@@ -568,6 +568,20 @@
       background:var(--sheet); border:1px solid var(--rim); box-shadow:0 4px 14px var(--shadow);
     }
     .app { position:relative; margin:auto; }
+    /* 弹窗项目会话记忆（Aurora Island v2 语义 Token） */
+    .pop-tab-dot { display:inline-block; width:6px; height:6px; border-radius:50%; background:var(--gold); margin-left:4px; vertical-align:middle; }
+    .pop-mem-alert { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 10px; margin-bottom:8px; border-radius:12px; background:var(--amber-soft); border:1px solid color-mix(in srgb, var(--gold) 32%, transparent); color:var(--ink); font-size:11.5px; }
+    .pop-mem-section-hdr { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 2px 5px; margin-top:6px; border-top:1px solid var(--line); font-size:11.5px; font-weight:600; color:var(--secondary); }
+    .pop-mem-toggle { background:none; border:0; padding:0; color:var(--secondary); font:600 11.5px var(--font-sans); cursor:pointer; display:inline-flex; align-items:center; gap:5px; }
+    .pop-mem-toggle:hover { color:var(--ink); }
+    .pop-mem-link { background:none; border:0; padding:0; color:var(--accent); font-size:11px; cursor:pointer; }
+    .pop-mem-proj-hdr { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:5px 2px 3px; font-size:11.5px; font-weight:600; color:var(--ink); }
+    .term-card.is-memory { border:1px dashed var(--line); background:color-mix(in srgb, var(--sink) 60%, transparent); border-radius:11px; padding:7px 9px; margin-bottom:5px; }
+    .dot.memory { background:transparent !important; box-shadow:none !important; border:1.5px solid var(--muted); }
+    .dot.memory.unexpected { border-color:var(--gold); }
+    .pop-mem-reason { font-size:10px; font-weight:600; padding:1px 6px; border-radius:999px; background:var(--fog); color:var(--secondary); border:1px solid var(--line); }
+    .pop-mem-reason.unexpected { background:var(--amber-soft); color:var(--gold); border-color:color-mix(in srgb, var(--gold) 30%, transparent); }
+    .pop-restore-btn { background:var(--active); color:var(--accent); border:1px solid color-mix(in srgb, var(--accent) 35%, transparent); }
 </style>
 </head>
 <body>
@@ -667,9 +681,67 @@
   let activeAgent = 'agy';
   let statusData = null;
   let showEmails = localStorage.getItem('agy_keep_show_emails') === '1';
+  let showTermPrivacy = localStorage.getItem('agy_keep_show_term_privacy') === '1';
   const expandedAccs = new Set();
   const collapsedAccs = new Set();
   const collapsedPopProjs = new Set();
+  let popMemProjects = [];
+  let popMemLoadedVer = -1;
+  let lastPopMemEtag = '';
+  let popMemInFlight = false;
+  let popMemExpanded = null;
+  const popRestoringIds = new Set();
+  const popDangerConfirmIds = new Set();
+
+  const POP_UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+  function isPopTermShown() {
+    return Boolean(showTermPrivacy || showEmails);
+  }
+  function maskPopProj(name) {
+    const raw = String(name || '').trim();
+    if (!raw) return 'w•••e';
+    if (isPopTermShown()) return raw;
+    if (raw.length <= 2) return raw[0] + '••';
+    if (raw.length <= 5) return `${raw[0]}•••${raw[raw.length - 1]}`;
+    return `${raw.slice(0, 2)}••••${raw.slice(-1)}`;
+  }
+  function maskPopCid(cid) {
+    const raw = String(cid || '').trim();
+    if (isPopTermShown() || raw.length <= 8) return raw;
+    return `${raw.slice(0, 4)}••••${raw.slice(-4)}`;
+  }
+  function maskPopCmd(cmd) {
+    const raw = String(cmd || '');
+    if (isPopTermShown()) return raw;
+    return raw
+      .replace(/^cd\s+(.+?)\s+&&\s+/, (_m, p1) => {
+        const leaf = p1.replace(/^['"]|['"]$/g, '').replace(/\/+$/, '').split('/').filter(Boolean).pop() || 'dir';
+        return `cd ~/…/${maskPopProj(leaf)} && `;
+      })
+      .replace(POP_UUID_RE, m => maskPopCid(m));
+  }
+  function fmtPopMemAgo(tsSec) {
+    const n = Number(tsSec || 0);
+    if (!n || !Number.isFinite(n)) return '';
+    const diff = Math.max(0, Math.floor(Date.now() / 1000 - n));
+    if (diff < 60) return '刚刚';
+    const m = Math.floor(diff / 60);
+    if (m < 60) return `${m}m前`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `${h}h前`;
+    return `${Math.floor(h / 24)}d前`;
+  }
+  function fmtPopMemReason(r) {
+    const map = {
+      window_closed: '意外·关窗',
+      sigkill_or_crash: '意外断开',
+      system_reboot: '重启前未关',
+      closed_while_paused: '切号时关闭',
+      nonzero_exit: '异常退出',
+      normal_exit: '正常退出'
+    };
+    return map[String(r || '')] || '已断开';
+  }
 
   function syncTheme() {
     const saved = localStorage.getItem('agy_keep_theme');
@@ -978,7 +1050,15 @@
       return;
     }
     document.body.classList.toggle('remote-client', d.client_is_local === false);
-    document.getElementById('tabTermLabel').textContent = `终端 ${d.instances.length}`;
+    showTermPrivacy = localStorage.getItem('agy_keep_show_term_privacy') === '1';
+    const memSum = (d && d.session_memory) || {};
+    const recUnexpCnt = Number(memSum.recent_unexpected_count || 0);
+    const recTotCnt = Number(memSum.recoverable_count || 0);
+    const tabTermEl = document.getElementById('tabTermLabel');
+    if (tabTermEl) {
+      const suffix = (!d.instances.length && recTotCnt > 0) ? `0 · ${recTotCnt}可恢` : `${d.instances.length}`;
+      tabTermEl.innerHTML = `终端 ${esc(suffix)}${recUnexpCnt > 0 ? '<span class="pop-tab-dot" title="有近期意外断开的可恢复会话"></span>' : ''}`;
+    }
     const mpNow = (d && d.manual_refresh_progress) || { active: false, done: 0, total: 0, items: [] };
     const popLastEl = document.getElementById('popLastRefreshLabel');
     if (popLastEl) {
@@ -1037,7 +1117,20 @@
     const sigSlice = activeTab === 'accounts'
       ? JSON.stringify([(d.agents && d.agents[activeAgent]) || [d.accounts, d.best_account], d.provider, d.config?.switch_policy || d.switch_policy, d.busy, showEmails, Array.from(expandedAccs), Array.from(collapsedAccs), Array.from(refreshingUsers), mpNow.run_id, mpNow.done, mpNow.current_user, mpNow.active, (d.unmanaged || []).length, (d.instances || []).length])
       : (activeTab === 'terminals'
-          ? JSON.stringify([(d.instances || []).map(i => Object.assign({}, i, { idle_seconds: Math.floor(Number(i.idle_seconds || 0) / 60) })), d.unmanaged, d.busy, d.client_is_local, Array.from(collapsedPopProjs), getPopFlashPid(d)])
+          ? JSON.stringify([
+              (d.instances || []).map(i => Object.assign({}, i, { idle_seconds: Math.floor(Number(i.idle_seconds || 0) / 60) })),
+              d.unmanaged,
+              d.busy,
+              d.client_is_local,
+              isPopTermShown(),
+              Array.from(collapsedPopProjs),
+              getPopFlashPid(d),
+              popMemLoadedVer,
+              popMemProjects,
+              popMemExpanded,
+              Array.from(popRestoringIds),
+              Array.from(popDangerConfirmIds)
+            ])
           : JSON.stringify([d.busy, d.instances.map(term => term.state), d.presets, d.config?.default_preset_id]));
     const nextSig = `${activeTab}|${activeAgent}|${quotaPoolIndex}|${fastHash(sigSlice)}|${fastHash(JSON.stringify(d.unmanaged || []))}`;
     if (!forceDom && nextSig === lastRenderSig) {
@@ -1261,9 +1354,31 @@
     } else if (activeTab === 'terminals') {
       document.getElementById('cliBar').style.display = 'none';
       bestBtn.style.display = 'none';
-      if (!d.instances.length) {
-        body.innerHTML = '<div style="text-align:center;padding:30px;color:var(--muted);font-size:12px;">当前无受管终端（agy-wrap / codex-wrap / claude-wrap）</div>';
-      } else {
+      const canFocusLocal = d.client_is_local !== false;
+      const liveSet = new Set();
+      (d.instances || []).forEach(i => {
+        const c = String(i.last_conversation_id || '').trim().toLowerCase();
+        if (c) liveSet.add(`${i.agent || 'agy'}:${c}`);
+      });
+      (d.unmanaged || []).forEach(u => {
+        const c = String(u.conversation_id || '').trim().toLowerCase();
+        if (c) liveSet.add(`${u.agent || 'agy'}:${c}`);
+      });
+      const dedupMemProjs = (popMemProjects || []).map(p => ({
+        project_key: p.project_key,
+        project_display: p.project_display,
+        pinned: Boolean(p.pinned),
+        items: (p.items || []).filter(it => {
+          const c = String(it.conversation_id || '').trim().toLowerCase();
+          return c && !liveSet.has(`${it.agent || 'agy'}:${c}`);
+        })
+      })).filter(p => p.items.length > 0);
+      const totalMemItems = dedupMemProjs.reduce((s, p) => s + p.items.length, 0);
+      const recentUnexpItems = [];
+      dedupMemProjs.forEach(p => p.items.forEach(it => { if (it.is_recent_unexpected) recentUnexpItems.push(it); }));
+
+      let liveHtml = '';
+      if (d.instances.length) {
         const groupsByHash = new Map();
         const baseFreq = {};
         d.instances.forEach((inst, idx) => {
@@ -1285,12 +1400,13 @@
         const realGroups = Array.from(groupsByHash.values()).filter(g => g.isReal).sort((a, b) => a.bn.localeCompare(b.bn, 'zh-CN'));
         const orderedGroups = [...realGroups, ...(groupsByHash.has('p_unassigned') ? [groupsByHash.get('p_unassigned')] : [])];
         const showGroupHdr = realGroups.length >= 2;
-        const canFocusLocal = d.client_is_local !== false;
         const popFlashPid = getPopFlashPid(d);
-        body.innerHTML = orderedGroups.map(grp => {
-          let hdrLbl = grp.bn;
-          if (grp.isReal && (baseFreq[grp.bn] || 0) > 1 && grp.parent) {
-            hdrLbl = `${grp.bn} · ${grp.parent}`;
+        liveHtml = orderedGroups.map(grp => {
+          const dispBn = grp.isReal ? maskPopProj(grp.bn) : grp.bn;
+          const dispParent = grp.parent ? maskPopProj(grp.parent) : '';
+          let hdrLbl = dispBn;
+          if (grp.isReal && (baseFreq[grp.bn] || 0) > 1 && dispParent) {
+            hdrLbl = `${dispBn} · ${dispParent}`;
           }
           const isCol = showGroupHdr && collapsedPopProjs.has(grp.hash);
           const busyCnt = grp.items.filter(({ inst }) => inst.state === 'running' && ['generating', 'thinking', 'running_tool'].includes(String(inst.activity || ''))).length;
@@ -1302,7 +1418,7 @@
           const cardsHtml = grp.items.map(({ inst, idx }) => {
             const paused = inst.state === 'paused';
             const keepChip = formatKeepId(inst) ? `<span class="keep-id" title="ShellKeep 终端编号">${esc(formatKeepId(inst))}</span>` : '';
-            const wtChip = (inst.is_worktree && inst.worktree_branch) ? `<span class="wt-branch" title="git worktree 分支">⎇ ${esc(inst.worktree_branch)}</span>` : '';
+            const wtChip = (isPopTermShown() && inst.is_worktree && inst.worktree_branch) ? `<span class="wt-branch" title="git worktree 分支">⎇ ${esc(inst.worktree_branch)}</span>` : '';
             const actLbl = activityBadgeLabel(inst);
             const actChip = actLbl ? `${activityWave(!paused && ["generating", "thinking", "running_tool"].includes(inst.activity), inst.activity === "thinking")}<span class="act-badge ${esc(activityBadgeClass(inst))}">${esc(actLbl)}</span>` : '';
             const flashCls = (popFlashPid && popFlashPid === String(inst.wrap_pid)) ? ' ai-flash' : '';
@@ -1312,18 +1428,78 @@
               ? `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-focus-inst="${idx}" title="切换到该终端窗口">定位</button>`
               : '';
             const copyLocBtn = `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-copy-inst-loc="${idx}" title="复制终端位置与编号（发给 AI 精准识别窗口）">复制位置</button>`;
-            const projSpan = (showGroupHdr && grp.isReal) ? '' : `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(inst.project)}</span>`;
+            const projSpan = (showGroupHdr && grp.isReal) ? '' : `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(maskPopProj(inst.project))}</span>`;
+            const shownCmd = maskPopCmd(inst.resume_command);
             return `<div class="term-card${flashCls}">
               <div class="term-top">
                 <div class="term-name" style="min-width:0;"><span class="dot ${paused ? 'paused' : ''}"></span><span class="cli-tag ${esc(ag)}">${esc(agLbl)}</span>${keepChip}${projSpan}${wtChip}${actChip}</div>
                 <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">${locBtn}${copyLocBtn}</div>
               </div>
               <div class="term-env" title="${esc(inst.tty || '')}">${esc(formatPopTermNative(inst))} · ${esc(String(inst.tty || '').replace(/^\/dev\//, ''))}${inst.note ? `<small>${esc(inst.note)}</small>` : ''}</div>
-              <div class="cmd-line" data-copy="${esc(inst.resume_command)}" title="点击复制恢复命令">${esc(inst.resume_command)}</div>
+              <div class="cmd-line" data-copy="${esc(inst.resume_command)}" title="点击复制恢复命令">${esc(shownCmd)}</div>
             </div>`;
           }).join('');
           return hdrHtml + cardsHtml;
         }).join('');
+      }
+
+      let memHtml = '';
+      if (totalMemItems > 0) {
+        const isMemOpen = popMemExpanded === null ? (d.instances.length === 0) : Boolean(popMemExpanded);
+        const alertHtml = (recentUnexpItems.length > 0 && d.instances.length > 0 && !isMemOpen)
+          ? `<div class="pop-mem-alert">
+               <span>${recentUnexpItems.length} 个会话刚刚意外断开</span>
+               <div style="display:flex;gap:5px;flex-shrink:0;">
+                 ${canFocusLocal ? `<button type="button" class="pill-btn pop-restore-btn local-only" style="padding:2px 8px;font-size:10.5px;" data-pop-restore-recent="1">一键恢复</button>` : ''}
+                 <button type="button" class="pill-btn neutral" style="padding:2px 7px;font-size:10.5px;" data-pop-toggle-mem="1">查看</button>
+               </div>
+             </div>`
+          : '';
+        const secHdr = `<div class="pop-mem-section-hdr">
+          <button type="button" class="pop-mem-toggle" data-pop-toggle-mem="1">${isMemOpen ? '▾' : '▸'} 最近断开 · 可恢复 (${totalMemItems})</button>
+          <button type="button" class="pop-mem-link" data-open-accounts="1">管理 ↗</button>
+        </div>`;
+        const projsHtml = isMemOpen
+          ? dedupMemProjs.slice(0, 6).map(p => {
+              const pDisp = maskPopProj(p.project_display || 'workspace');
+              const batchBtn = canFocusLocal && p.items.length > 1
+                ? `<button type="button" class="pill-btn pop-restore-btn local-only" style="padding:1.5px 7px;font-size:10px;" data-pop-restore-proj="${esc(p.project_key)}" ${d.busy ? 'disabled' : ''}>恢复项目 (${Math.min(4, p.items.length)})</button>`
+                : '';
+              const rows = p.items.slice(0, 4).map(it => {
+                const ag = it.agent || 'agy';
+                const rLbl = fmtPopMemReason(it.end_reason);
+                const ago = fmtPopMemAgo(it.ended_at || it.last_seen_at);
+                const fullCmd = it.full_resume_command || it.wrap_resume_command || '';
+                const isRest = popRestoringIds.has(it.memory_id);
+                const needDangerAck = popDangerConfirmIds.has(it.memory_id);
+                const cta = canFocusLocal
+                  ? `<button type="button" class="pill-btn ${needDangerAck ? 'danger' : 'pop-restore-btn'} local-only" style="padding:1.5px 8px;font-size:10px;" data-pop-restore-mem="${esc(it.memory_id)}" ${(d.busy || isRest) ? 'disabled' : ''}>${isRest ? '恢复中…' : (needDangerAck ? '确认高危恢复' : '恢复')}</button>`
+                  : `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-copy="${esc(fullCmd)}">复制</button>`;
+                const lastEnv = [it.last_terminal_label, String(it.last_tty || '').replace(/^\/dev\//, '')].filter(Boolean).join(' · ');
+                return `<div class="term-card is-memory">
+                  <div class="term-top">
+                    <div class="term-name" style="min-width:0;">
+                      <span class="dot memory ${it.is_unexpected ? 'unexpected' : ''}"></span>
+                      <span class="cli-tag ${esc(ag)}">${esc(ag.toUpperCase())}</span>
+                      <span class="pop-mem-reason ${it.is_unexpected ? 'unexpected' : ''}">${esc(rLbl)}</span>
+                      ${ago ? `<span style="font-size:10.5px;color:var(--muted);">${esc(ago)}</span>` : ''}
+                    </div>
+                    <div style="flex-shrink:0;">${cta}</div>
+                  </div>
+                  <div class="term-env">${lastEnv ? `<span>上次: ${esc(lastEnv)}</span>` : ''}${it.note ? `<small>${esc(it.note)}</small>` : ''}</div>
+                  <div class="cmd-line" data-copy="${esc(fullCmd)}" title="点击复制完整恢复命令">${esc(maskPopCmd(fullCmd))}</div>
+                </div>`;
+              }).join('');
+              return `<div class="pop-mem-proj-hdr"><span style="display:inline-flex;align-items:center;gap:4px;"><svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>${esc(pDisp)} (${p.items.length})</span>${batchBtn}</div>${rows}`;
+            }).join('')
+          : '';
+        memHtml = alertHtml + secHdr + projsHtml;
+      }
+
+      if (!d.instances.length && !totalMemItems) {
+        body.innerHTML = '<div style="text-align:center;padding:30px;color:var(--muted);font-size:12px;">当前无受管终端（agy-wrap / codex-wrap / claude-wrap）</div>';
+      } else {
+        body.innerHTML = liveHtml + memHtml;
       }
     } else {
       document.getElementById('cliBar').style.display = 'none';
@@ -1649,6 +1825,28 @@
     }
   }
 
+  async function loadPopSessionMemory(force = false) {
+    if (popMemInFlight && !force) return;
+    popMemInFlight = true;
+    try {
+      if (force) lastPopMemEtag = '';
+      const headers = { 'X-AgyKeep-Token': TOKEN };
+      if (lastPopMemEtag) headers['If-None-Match'] = lastPopMemEtag;
+      const resp = await fetch('/api/session-memory?limit=50', { method: 'GET', headers, cache: 'no-store' });
+      if (resp.status === 304) return;
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) return;
+      const et = resp.headers.get('ETag') || '';
+      if (et) lastPopMemEtag = et;
+      popMemProjects = Array.isArray(data.projects) ? data.projects : [];
+      popMemLoadedVer = Number((data.summary && data.summary.version) || data.version || 0);
+      if (activeTab === 'terminals') render();
+    } catch (_e) {
+    } finally {
+      popMemInFlight = false;
+    }
+  }
+
   let loadedUiVersion = '';
   let loadInFlight = false;
   let loadSeq = 0;
@@ -1678,6 +1876,11 @@
       if (statusData && statusData.config && statusData.config.theme) {
         localStorage.setItem('agy_keep_theme', statusData.config.theme);
         syncTheme();
+      }
+      const memSumNow = (statusData && statusData.session_memory) || {};
+      const memVerNow = Number(memSumNow.version || 0);
+      if ((activeTab === 'terminals' || Number(memSumNow.recent_unexpected_count || 0) > 0) && memVerNow !== popMemLoadedVer) {
+        loadPopSessionMemory(false);
       }
       render();
       if (bodyEl) bodyEl.scrollTop = prevScroll;
@@ -1716,6 +1919,10 @@
     btn.addEventListener('click', () => {
       activeTab = btn.dataset.tab;
       document.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+      if (activeTab === 'terminals') {
+        const memVerNow = Number((statusData && statusData.session_memory && statusData.session_memory.version) || 0);
+        if (popMemLoadedVer < 0 || memVerNow !== popMemLoadedVer) loadPopSessionMemory(false);
+      }
       render();
     });
   });
@@ -1783,6 +1990,76 @@
       if (h) {
         if (collapsedPopProjs.has(h)) collapsedPopProjs.delete(h); else collapsedPopProjs.add(h);
         render();
+      }
+      return;
+    }
+    if (e.target.closest('[data-pop-toggle-mem]')) {
+      const curOpen = popMemExpanded === null ? ((statusData && statusData.instances && statusData.instances.length === 0) || false) : Boolean(popMemExpanded);
+      popMemExpanded = !curOpen;
+      render();
+      return;
+    }
+    const popRestOne = e.target.closest('[data-pop-restore-mem]');
+    if (popRestOne) {
+      const mid = popRestOne.dataset.popRestoreMem;
+      if (!mid || popRestoringIds.has(mid)) return;
+      const confirmedDanger = popDangerConfirmIds.has(mid);
+      popDangerConfirmIds.delete(mid);
+      popRestoringIds.add(mid);
+      render();
+      try {
+        const res = await api('/api/session-memory/restore', 'POST', { memory_id: mid, confirm_danger: confirmedDanger }, 15000);
+        if (res.launched) {
+          showToast(res.message || '已原位恢复会话');
+        } else if (res.command) {
+          copyStr(res.command, '恢复命令已复制，请粘贴到终端执行');
+        }
+        lastStatusEtag = '';
+        await load(false, true);
+        await loadPopSessionMemory(true);
+      } catch (err) {
+        if (err && err.status === 409 && err.data && err.data.code === 'danger_preset_confirm_required') {
+          popDangerConfirmIds.add(mid);
+          setTimeout(() => { if (popDangerConfirmIds.delete(mid)) render(); }, 8000);
+          showToast('该会话含跳过权限参数，请再次点击「确认高危恢复」', false);
+        } else {
+          showToast(err.message || '恢复会话失败');
+        }
+      } finally {
+        popRestoringIds.delete(mid);
+        render();
+      }
+      return;
+    }
+    const popRestProj = e.target.closest('[data-pop-restore-proj]');
+    if (popRestProj) {
+      const pk = popRestProj.dataset.popRestoreProj;
+      if (!pk) return;
+      try {
+        const res = await api('/api/session-memory/restore-project', 'POST', { project_key: pk, max_count: 4, interval_ms: 600 }, 25000);
+        showToast(res.message || '已触发恢复项目断开会话');
+        lastStatusEtag = '';
+        await load(false, true);
+        await loadPopSessionMemory(true);
+      } catch (err) {
+        showToast(err.message || '批量恢复失败');
+      }
+      return;
+    }
+    if (e.target.closest('[data-pop-restore-recent]')) {
+      const ids = [];
+      (popMemProjects || []).forEach(p => (p.items || []).forEach(it => {
+        if (it.is_recent_unexpected && ids.length < 4) ids.push(it.memory_id);
+      }));
+      if (!ids.length) return;
+      try {
+        const res = await api('/api/session-memory/restore-project', 'POST', { memory_ids: ids, max_count: 4, interval_ms: 600 }, 25000);
+        showToast(res.message || '已触发恢复近期意外断开会话');
+        lastStatusEtag = '';
+        await load(false, true);
+        await loadPopSessionMemory(true);
+      } catch (err) {
+        showToast(err.message || '恢复失败');
       }
       return;
     }

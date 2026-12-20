@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/kaizaoji/Shellkeep?color=3f6ee8&label=Release)](https://github.com/kaizaoji/Shellkeep/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-74%20Passed-2e9549.svg)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-79%20Passed-2e9549.svg)](#development--testing)
 [![macOS](https://img.shields.io/badge/macOS-13%2B-111827.svg)](#installation)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20Stdlib%20Only-3776AB.svg)](#installation)
 [![Website](https://img.shields.io/badge/Website-shellkeep.kaizaoji.com-2563eb.svg)](https://shellkeep.kaizaoji.com)
@@ -26,7 +26,7 @@
 ### 30-Second Quick Start
 
 ```bash
-# Option A: Download ShellKeep-v0.3.1-macOS.dmg from Releases & drag to Applications
+# Option A: Download ShellKeep-v0.3.2-macOS.dmg from Releases & drag to Applications
 # Option B: Run directly from source (Web console only, no DMG needed)
 git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
@@ -100,6 +100,7 @@ Every switch, pause, resume, snapshot, and adoption event is persisted locally (
   - Captures active `presence/<uuid>.lock` session IDs and full launch flags (`--model`, `--effort`, `--dangerously-skip-permissions`, etc.) before pausing.
   - Detects terminals in `generating` state before pause: during low-quota auto-switching, politely defers switching (up to 5 minutes while above the hard floor) so active generations aren't interrupted mid-stream; after switching, injects `agy`'s official one-shot `-i` (`--prompt-interactive`) flag to resume interrupted tasks and revive subagents (`subagents / swarm`), while leaving idle terminals quiet.
   - Organizes managed terminals into Finder-style collapsible project groups with 3-state group checkboxes, `Option+Click` collapse/expand all, and a compact project filter dropdown.
+  - **Project-Scoped Session Memory & Crash / Window-Close Recovery (`session_memory.json`)**: 4-layer zero-idle-CPU CID capture (`kqueue` session directory events, background `refresh_cid` sync, `SIGHUP` window-close trap, and atomic `SIGKILL`/reboot dead-instance salvage) ensures closed or crashed terminals never lose their conversation IDs. Recover single conversations or batch-restore an entire project natively into **iGhostVT** (`ighostvt-cli new --cwd ... --attach`), **iTerm2**, or **macOS Terminal** with pin protection, prompt-stripping security, and 3-way anti-duplicate lock verification.
   - Built-in exponential retry (~35s) for transient `in the middle of a turn` locks, plus automatic quarantine for targets with broken/unreadable credentials (skips bad accounts & fails over to the next healthy backup instead of looping).
 - **Per-CLI Isolation & Transparent Wrapping (`shell-init`)**
   - Strict isolation across `agy`, `codex`, and `claude` — switching AGY never interrupts running Codex or Claude terminals.
@@ -141,7 +142,7 @@ Every switch, pause, resume, snapshot, and adoption event is persisted locally (
 
 ### Option 1: macOS DMG App (Recommended)
 
-1. Download **`ShellKeep-v0.3.1-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
+1. Download **`ShellKeep-v0.3.2-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
 2. Open the DMG and drag `ShellKeep.app` into `Applications`.
 3. **First-launch Gatekeeper note:** Because this open-source build is not Apple-notarized, right-click `ShellKeep.app` → **Open** on first launch (or run `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`).
 4. `ShellKeep.app` bundles ShellKeep's Python source runtime (calling your local `python3`), automatically installs `~/.local/bin/shellkeep`, and starts the local Web server (`127.0.0.1:19527`) powering both the desktop app and browser Web console.
@@ -161,7 +162,7 @@ shellkeep ui                     # Opens http://127.0.0.1:19527 in your browser
 ```bash
 bash macos-menubar/build_app.sh            # Build local .app
 bash macos-menubar/build_app.sh --install  # Install to /Applications/ShellKeep.app
-bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.3.1-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.3.2-macOS.dmg
 ```
 
 ---
@@ -172,6 +173,7 @@ bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.3.1-macOS.d
 |---|---|
 | `shellkeep ui` | Start local Web console & open in browser (`--no-open` headless, `--lan` LAN mode) |
 | `shellkeep list` | List all managed terminal instances, conversation IDs, and states |
+| `shellkeep memory` | List, pin, edit notes, or restore project-grouped disconnected sessions (`list`, `restore`, `restore-project`, `pin`, `note`, `delete`, `prune`) |
 | `shellkeep snapshot` | Write & print recovery commands for all managed terminals |
 | `shellkeep shell-init` | Output zsh/bash auto-wrap functions (`agy`, `codex`, `claude`) |
 | `agy-wrap` / `codex-wrap` / `claude-wrap` | Explicitly launch a managed CLI session (optional once `shell-init` is enabled) |
@@ -206,7 +208,7 @@ bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.3.1-macOS.d
 python3 -m unittest discover -s tests -v
 ```
 
-All 54 unit & end-to-end tests run against isolated temporary state directories (`STATE_ROOT`) with `DummyProvider` and never touch real credentials or live terminal sessions. PRs and issue reports are welcome!
+All 79 unit & end-to-end tests run against isolated temporary state directories (`STATE_ROOT`) with `DummyProvider` and never touch real credentials or live terminal sessions. PRs and issue reports are welcome!
 
 ---
 

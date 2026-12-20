@@ -32,7 +32,7 @@ import time
 from typing import Any
 import webbrowser
 
-from . import APP_NAME, REPO_URL, __version__, ai_gateway, config as ui_config, engine
+from . import APP_NAME, REPO_URL, __version__, ai_gateway, config as ui_config, engine, session_memory
 from .adapters import AGENT_ORDER, get_adapter, normalize_agent_id
 from .providers import get_provider
 from .providers import magpie as magpie_provider_mod
@@ -137,6 +137,13 @@ LOCAL_ONLY_PATHS = frozenset(
         "/api/accounts/standalone/delete",
         "/api/ai/confirm",
         "/api/ai/mcp-config",
+        "/api/session-memory/restore",
+        "/api/session-memory/restore-project",
+        "/api/session-memory/patch",
+        "/api/session-memory/pin-project",
+        "/api/session-memory/delete",
+        "/api/session-memory/cleanup-project",
+        "/api/session-memory/prune",
     }
 )
 # AI 网关接口：只允许本机回环访问，并且只认独立的 X-ShellKeep-AI-Token（与管理端 Key 严格分离）
@@ -209,7 +216,13 @@ def normalize_tty_path(raw: str) -> str:
 
 def is_blocked_for_client(path: str, client_ip: str) -> bool:
     """非本机来源访问高危接口时返回 True。"""
-    return path in LOCAL_ONLY_PATHS and not is_loopback_client(client_ip)
+    if is_loopback_client(client_ip):
+        return False
+    if path in LOCAL_ONLY_PATHS:
+        return True
+    if path.startswith("/api/session-memory/"):
+        return True
+    return False
 
 
 def detect_lan_ips() -> list[str]:
@@ -692,6 +705,10 @@ class AgyKeepStateService:
         self._resp_cache_lock = threading.Lock()
         self._status_resp_cache: dict[tuple[str, bool], tuple[tuple[Any, ...], str, bytes, bytes | None]] = {}
         self._badge_resp_cache: dict[str, tuple[tuple[Any, ...], str, bytes]] = {}
+        self._memory_resp_cache: dict[tuple[Any, ...], tuple[tuple[Any, ...], str, bytes]] = {}
+        self._batch_restore_lock = threading.Lock()
+        self._restoring_cids_lock = threading.Lock()
+        self._restoring_cids: dict[tuple[str, str], float] = {}
         self._last_ui_active_mono: float = 0.0
         self._last_ui_agent: str = "agy"
         self._cached_procs_lite: bool = False
@@ -1144,6 +1161,9 @@ class AgyKeepStateService:
                 cache_b = getattr(self, "_badge_resp_cache", None)
                 if isinstance(cache_b, dict):
                     cache_b.clear()
+                cache_m = getattr(self, "_memory_resp_cache", None)
+                if isinstance(cache_m, dict):
+                    cache_m.clear()
 
     def rotate_token(self) -> str:
         new_tok = secrets.token_urlsafe(24)
@@ -2444,18 +2464,27 @@ class AgyKeepStateService:
                 or (wa["mode"] == "local" and self.bound_host == "0.0.0.0"),
             },
             "logs": list(reversed(self._logs)) if include_logs else [],
+            "session_memory": session_memory.build_memory_summary(
+                live_instances=enriched_instances,
+                unmanaged_procs=unmanaged,
+            ),
             "ai_access": ui_config.public_ai_access(cfg),
             "pending_ai_confirms": self.ai_gateway.pending_confirms_public(),
             "last_ai_send_flash": dict(self.ai_gateway.last_flash) if self.ai_gateway.last_flash else None,
         }
 
-    def _get_disk_stamps_fast(self) -> tuple[Any, Any, str]:
+    def _get_disk_stamps_fast(self) -> tuple[Any, Any, str, Any]:
         """将跨进程外部磁盘修改探测合并在 250ms 窗口内（进程内一切变更通过 _bump_state_rev 0ms 即刻清空缓存）。"""
         mono = time.monotonic()
         cached = getattr(self, "_disk_stamp_cache", None)
         if cached is not None and (mono - cached[0]) < 0.25:
             return cached[1]
-        val = (ui_config.get_config_stamp(), _switch_states_stamp(), web_ui_version())
+        val = (
+            ui_config.get_config_stamp(),
+            _switch_states_stamp(),
+            web_ui_version(),
+            session_memory._file_stamp(session_memory.get_session_memory_file()),
+        )
         self._disk_stamp_cache = (mono, val)
         return val
 
@@ -2464,7 +2493,7 @@ class AgyKeepStateService:
         mr_active = bool(mr.get("active"))
         mr_fin = float(mr.get("finished_at") or 0.0)
         mr_retained = mr_active or (mr_fin > 0.0 and (time.time() - mr_fin) < 8.0)
-        cfg_stamp, sw_stamp, ui_ver = self._get_disk_stamps_fast()
+        cfg_stamp, sw_stamp, ui_ver, mem_stamp = self._get_disk_stamps_fast()
         def_cur = (getattr(self, "_deferred_auto_switch", None) or {}).get(req_agent)
         def_sig = (int(def_cur.get("busy_terminals") or 0), str(def_cur.get("target") or "")) if isinstance(def_cur, dict) else None
         base = (
@@ -2483,6 +2512,7 @@ class AgyKeepStateService:
             def_sig,
             cfg_stamp,
             sw_stamp,
+            mem_stamp,
             getattr(getattr(self, "ai_gateway", None), "rev", 0),
         )
         if for_badge:
@@ -3557,20 +3587,80 @@ class AgyKeepStateService:
                 self._busy = False
                 self._op_lock.release()
 
+    @staticmethod
+    def _normalize_terminal_launch_app(raw_app: Any) -> str:
+        val = str(raw_app or "Terminal").strip()
+        low = val.lower()
+        if low in ("terminal", "apple_terminal", "terminal.app", ""):
+            return "Terminal"
+        if low in ("iterm", "iterm2", "iterm.app"):
+            return "iTerm2"
+        if low in ("ighostvt", "ighost", "ighostvt.app"):
+            return "iGhostVT"
+        return val[:40]
+
+    def _exec_terminal_app_launch(self, app: str, cwd_path: Path, wrap_cmd_only: str, full_cd_cmd: str) -> bool:
+        """在指定终端宿主中拉起受管命令（原生支持 Terminal / iTerm2 / iGhostVT，绝不拼入未校验 app 名）。"""
+        safe_cmd = full_cd_cmd.replace("\r", " ").replace("\n", " ").replace("\\", "\\\\").replace('"', '\\"')
+        if app == "Terminal":
+            script = f'tell application "Terminal"\nactivate\ndo script "{safe_cmd}"\nend tell'
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=6, check=False)
+            return r.returncode == 0
+        if app == "iTerm2" and Path("/Applications/iTerm.app").exists():
+            script = (
+                'tell application "iTerm"\nactivate\n'
+                'create window with default profile\n'
+                f'tell current session of current window to write text "{safe_cmd}"\nend tell'
+            )
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=6, check=False)
+            return r.returncode == 0
+        if app == "iGhostVT":
+            cli_bin = engine.resolve_ighostvt_cli_bin()
+            if cli_bin:
+                # 走纯 argv 数组（shell=False），并在交互登录 zsh 中执行已完整 shlex.quote 的受管命令，结束后保留交互 Shell
+                zsh_line = f"export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; {wrap_cmd_only}; exec /bin/zsh -i"
+                r1 = subprocess.run(
+                    [cli_bin, "new", "--cwd", str(cwd_path), "--attach", "--", "/bin/zsh", "-ilc", zsh_line],
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                    check=False,
+                )
+                if r1.returncode == 0:
+                    subprocess.run(["open", "-a", "iGhostVT"], capture_output=True, timeout=3, check=False)
+                    return True
+                # 若 iGhostVT 窗口尚未打开导致 --attach 失败，先拉起 App 再创建并 attach
+                subprocess.run(["open", "-a", "iGhostVT"], capture_output=True, timeout=3, check=False)
+                r2 = subprocess.run(
+                    [cli_bin, "new", "--cwd", str(cwd_path), "--", "/bin/zsh", "-ilc", zsh_line],
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                    check=False,
+                )
+                if r2.returncode == 0:
+                    sid_new = (r2.stdout or "").strip().splitlines()[0].strip() if (r2.stdout or "").strip() else ""
+                    if sid_new.isdigit():
+                        subprocess.run([cli_bin, "app", "attach", sid_new], capture_output=True, timeout=4, check=False)
+                    return True
+        return False
+
     def launch_terminal(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         cwd = str(body.get("cwd") or str(Path.home())).strip()
+        if any(ord(c) < 32 or ord(c) == 127 for c in cwd):
+            return 400, {"ok": False, "error": "目录路径包含非法控制字符。"}
         expanded_cwd = os.path.expanduser(cwd)
         cwd_norm = (
             os.path.normpath(expanded_cwd)
             if os.path.isabs(expanded_cwd)
             else os.path.normpath(os.path.join(str(Path.home()), expanded_cwd))
         )
-        # 若目标位于 ~/Desktop 等受 TCC 保护目录，服务进程不做 stat/is_dir，直接交由 Terminal/iTerm2 自身在 shell 中 cd
+        # 若目标位于 ~/Desktop 等受 TCC 保护目录，服务进程不做 stat/is_dir，直接交由 Terminal/iTerm2/iGhostVT 自身在 shell 中 cd
         if not _is_tcc_protected_user_path(cwd_norm) and not Path(cwd_norm).is_dir():
             return 400, {"ok": False, "error": f"目录不存在：{cwd}"}
         cwd_path = Path(cwd_norm)
 
-        app = str(body.get("app") or "Terminal")
+        app = self._normalize_terminal_launch_app(body.get("app") or "Terminal")
         ag = normalize_agent_id(body.get("agent") or "agy")
         adapter = get_adapter(ag)
         preset_id = str(body.get("preset_id") or "")
@@ -3589,9 +3679,8 @@ class AgyKeepStateService:
                 if tok in ("resume", "--last", "--continue", "-c"):
                     continue
                 flags.append(str(tok))
-        cmd_str = f"cd {shlex.quote(str(cwd_path))} && {adapter.wrap_cmd}" + (
-            (" " + " ".join(shlex.quote(f) for f in flags)) if flags else ""
-        )
+        wrap_cmd_only = adapter.wrap_cmd + ((" " + " ".join(shlex.quote(f) for f in flags)) if flags else "")
+        cmd_str = f"cd {shlex.quote(str(cwd_path))} && {wrap_cmd_only}"
 
         if note:
             note_trimmed = note[:40]
@@ -3600,20 +3689,7 @@ class AgyKeepStateService:
                 lambda c: c["conversation_overrides"].setdefault(key, {}).__setitem__("note", note_trimmed)
             )
 
-        launched = False
-        safe_cmd = cmd_str.replace("\r", " ").replace("\n", " ").replace("\\", "\\\\").replace('"', '\\"')
-        if app == "Terminal":
-            script = f'tell application "Terminal"\nactivate\ndo script "{safe_cmd}"\nend tell'
-            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=6, check=False)
-            launched = r.returncode == 0
-        elif app == "iTerm2" and Path("/Applications/iTerm.app").exists():
-            script = (
-                'tell application "iTerm"\nactivate\n'
-                'create window with default profile\n'
-                f'tell current session of current window to write text "{safe_cmd}"\nend tell'
-            )
-            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=6, check=False)
-            launched = r.returncode == 0
+        launched = self._exec_terminal_app_launch(app, cwd_path, wrap_cmd_only, cmd_str)
 
         self._invalidate_procs_cache()
         self._add_log("terminal", "ok" if launched else "info", "拉起受管终端", f"{app} · {cwd_path.name}")
@@ -3623,6 +3699,436 @@ class AgyKeepStateService:
             "command": cmd_str,
             "message": f"已在 {app} 中拉起受管终端。" if launched else f"{app} 请手动粘贴执行以下启动命令（已可一键复制）：",
         }
+
+    def get_session_memory_cached(
+        self,
+        *,
+        project_key: str = "",
+        agent: str = "",
+        include_agux_members: bool = False,
+        limit: int = 200,
+        client_is_local: bool = True,
+        if_none_match: str | None = None,
+    ) -> tuple[int, str, bytes]:
+        """带 ETag 与版本缓存的项目会话记忆查询（版本未变时 0 JSON 重建直接返回 304 / 内存 bytes）。"""
+        safe_limit = max(1, min(200, int(limit or 200)))
+        safe_proj = str(project_key or "").strip()[:200]
+        safe_ag = normalize_agent_id(agent) if str(agent or "").strip() else ""
+        cfg_stamp, _, _, mem_stamp = self._get_disk_stamps_fast()
+        ver_tuple = (
+            getattr(self, "_state_rev", 0),
+            getattr(self, "_procs_gen", 0),
+            cfg_stamp,
+            mem_stamp,
+            client_is_local,
+        )
+        cache_key = (safe_proj, safe_ag, bool(include_agux_members), safe_limit, client_is_local)
+        with self._resp_cache_lock:
+            hit = self._memory_resp_cache.get(cache_key)
+        if hit is not None and hit[0] == ver_tuple:
+            _, etag, raw_bytes = hit
+            if if_none_match and if_none_match == etag:
+                return int(HTTPStatus.NOT_MODIFIED), etag, b""
+            return 200, etag, raw_bytes
+
+        cfg = ui_config.load_ui_config(readonly=True)
+        instances = self._cached_instances
+        unmanaged = self._cached_unmanaged
+        if instances is None:
+            instances = engine.load_live_instances(cleanup_stale=False, refresh_cid=False, agent=None)
+        if unmanaged is None:
+            unmanaged = []
+
+        view = session_memory.build_memory_view(
+            live_instances=instances,
+            unmanaged_procs=unmanaged,
+            cfg=cfg,
+            project_filter=safe_proj,
+            agent_filter=safe_ag,
+            include_agux_members=include_agux_members,
+            limit=safe_limit,
+        )
+        view["client_is_local"] = client_is_local
+        raw_bytes = json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        etag = '"' + hashlib.sha1(raw_bytes).hexdigest()[:16] + '"'
+        with self._resp_cache_lock:
+            if len(self._memory_resp_cache) >= 12:
+                self._memory_resp_cache.clear()
+            self._memory_resp_cache[cache_key] = (ver_tuple, etag, raw_bytes)
+        if if_none_match and if_none_match == etag:
+            return int(HTTPStatus.NOT_MODIFIED), etag, b""
+        return 200, etag, raw_bytes
+
+    def _try_reserve_restore_cid(self, agent: str, cid: str) -> bool:
+        """在互斥锁内原子检查 60s 幂等冷却并预占位，彻底消除并发恢复请求同时通过检查的竞态窗口。"""
+        ag = normalize_agent_id(agent)
+        cid_low = cid.strip().lower()
+        now = time.time()
+        with self._restoring_cids_lock:
+            expired = [k for k, ts in self._restoring_cids.items() if (now - ts) >= 60.0]
+            for k in expired:
+                self._restoring_cids.pop(k, None)
+            if (ag, cid_low) in self._restoring_cids:
+                return False
+            self._restoring_cids[(ag, cid_low)] = now
+            return True
+
+    def _release_restore_cid(self, agent: str, cid: str) -> None:
+        key = (normalize_agent_id(agent), cid.strip().lower())
+        with self._restoring_cids_lock:
+            self._restoring_cids.pop(key, None)
+
+    def _is_cid_currently_active(
+        self,
+        agent: str,
+        cid: str,
+        *,
+        live_instances: list[dict[str, Any]] | None = None,
+        unmanaged_procs: list[dict[str, Any]] | None = None,
+    ) -> tuple[bool, str]:
+        """三方交集检查：受管活跃实例 ∪ 未纳管野生进程 ∪ AGY presence/<uuid>.lock。"""
+        ag = normalize_agent_id(agent)
+        cid_low = cid.strip().lower()
+
+        insts = (
+            live_instances
+            if live_instances is not None
+            else engine.load_live_instances(cleanup_stale=False, refresh_cid=True, agent=None)
+        )
+        for inst in insts:
+            if (
+                normalize_agent_id(inst.get("agent") or "agy") == ag
+                and str(inst.get("last_conversation_id") or "").strip().lower() == cid_low
+            ):
+                return True, "managed_active"
+
+        unms = (
+            unmanaged_procs
+            if unmanaged_procs is not None
+            else engine.get_unmanaged_processes(instances=insts, agent=ag)
+        )
+        for unm in unms:
+            if (
+                normalize_agent_id(unm.get("agent") or "agy") == ag
+                and str(unm.get("conversation_id") or "").strip().lower() == cid_low
+            ):
+                return True, "unmanaged_active"
+
+        if ag == "agy" and engine.is_agy_presence_lock_active(cid_low):
+            return True, "presence_lock_active"
+        return False, ""
+
+    def restore_session_memory(
+        self,
+        body: dict[str, Any],
+        *,
+        _preloaded_live: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """安全原位恢复单条会话记忆：严格从服务端记忆读取 cwd/cid/agent/base_argv，绝不信任客户端传入参数。"""
+        if self._busy:
+            return 409, {"ok": False, "code": "busy", "error": "当前正在执行切号或升级操作，请稍后再恢复会话。"}
+
+        mem_id = str(body.get("memory_id") or "").strip()
+        if not session_memory.is_valid_memory_id(mem_id):
+            return 400, {"ok": False, "code": "invalid_memory_id", "error": "无效的会话记忆 ID。"}
+
+        proj, entry = session_memory.find_memory_entry(mem_id)
+        if proj is None or entry is None:
+            return 404, {"ok": False, "code": "not_found", "error": "未找到该会话记忆，可能已被清理。"}
+
+        ag = normalize_agent_id(entry.get("agent") or "agy")
+        cid = session_memory.validate_conversation_id(entry.get("conversation_id"), ag)
+        if not cid:
+            return 400, {"ok": False, "code": "unsupported_resume", "error": f"{ag.upper()} 暂不支持会话 ID 原位恢复。"}
+
+        if not self._try_reserve_restore_cid(ag, cid):
+            return 409, {
+                "ok": False,
+                "code": "restoring_cooldown",
+                "error": "该会话刚刚已触发恢复，请等待终端窗口加载完成（60 秒防重复保护）。",
+            }
+
+        keep_reservation = False
+        try:
+            if _preloaded_live is not None:
+                live_insts, live_unms = _preloaded_live
+            else:
+                live_insts = engine.load_live_instances(cleanup_stale=True, refresh_cid=True, agent=None)
+                live_unms = engine.get_unmanaged_processes(instances=live_insts, agent=ag)
+
+            is_live, live_reason = self._is_cid_currently_active(
+                ag, cid, live_instances=live_insts, unmanaged_procs=live_unms
+            )
+            if is_live:
+                return 409, {
+                    "ok": False,
+                    "code": live_reason or "already_running",
+                    "error": "该会话当前已在某个终端窗口中运行，为避免会话锁冲突已阻止重复拉起。",
+                }
+
+            saved_cwd = str(entry.get("cwd") or "")
+            proj_root = str(proj.get("project_root") or "")
+            allow_fallback = bool(body.get("use_project_root", True)) and ag != "claude"
+            ok_cwd, chosen_cwd, cwd_warn, used_fb = session_memory.validate_restore_cwd(
+                saved_cwd, fallback_root=(proj_root if allow_fallback else "")
+            )
+            if not ok_cwd:
+                if ag == "claude" and proj_root and saved_cwd != proj_root:
+                    return 400, {
+                        "ok": False,
+                        "code": "claude_cwd_missing",
+                        "error": f"原工作树目录已不存在（{saved_cwd}）。Claude Code 会话文件绑定原目录路径，换目录将无法加载历史记录，请复制命令或重建目录后恢复。",
+                    }
+                return 400, {"ok": False, "code": cwd_warn or "cwd_missing", "error": f"项目目录不存在或不可用：{saved_cwd or proj_root}"}
+
+            cfg = ui_config.load_ui_config(readonly=True)
+            req_preset_id = str(body.get("preset_id") or "").strip()
+            if req_preset_id:
+                eff_preset = ui_config.find_preset(req_preset_id, cfg)
+            else:
+                eff_preset, _ = ui_config.resolve_effective_preset(cfg, cid, chosen_cwd)
+
+            final_argv_r, wrap_cmd_only, _ = session_memory.build_resume_commands(
+                ag, cid, entry.get("base_argv") or [], eff_preset
+            )
+            is_danger_restore = eff_preset.get("risk") == "danger" or any(
+                f in ("--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox")
+                for f in final_argv_r
+            )
+            if is_danger_restore and not bool(body.get("confirm_danger", False)):
+                return 409, {
+                    "ok": False,
+                    "code": "danger_preset_confirm_required",
+                    "error": f"会话恢复命令包含高权限跳过参数（预设：{eff_preset.get('name')}），请确认后再恢复。",
+                }
+
+            req_app = str(body.get("app") or "").strip()
+            pref_app = req_app or str(entry.get("last_app") or "Terminal")
+            app = self._normalize_terminal_launch_app(pref_app)
+
+            cwd_path = Path(chosen_cwd)
+            full_cmd = f"cd {shlex.quote(str(cwd_path))} && {wrap_cmd_only}"
+
+            launched = self._exec_terminal_app_launch(app, cwd_path, wrap_cmd_only, full_cmd)
+            if launched:
+                keep_reservation = True
+                with self._restoring_cids_lock:
+                    self._restoring_cids[(ag, cid.strip().lower())] = time.time()
+                session_memory.patch_memory_entry(mem_id, mark_restored=True)
+
+            self._invalidate_procs_cache()
+            self._bump_state_rev()
+            proj_disp = str(proj.get("project_display") or cwd_path.name)
+            self._add_log(
+                "terminal",
+                "ok" if launched else "info",
+                f"恢复项目会话 · {get_adapter(ag).short_label}",
+                f"{proj_disp} · {app} · {cid[:8]}",
+            )
+            fb_tip = "（原工作树已移除，已在主仓库根目录恢复）" if used_fb else ""
+            return 200, {
+                "ok": True,
+                "memory_id": mem_id,
+                "launched": launched,
+                "app": app,
+                "cwd": str(cwd_path),
+                "used_fallback_root": used_fb,
+                "command": full_cmd,
+                "message": (
+                    f"已在 {app} 中原位恢复 {proj_disp} 的 {get_adapter(ag).short_label} 会话{fb_tip}。"
+                    if launched
+                    else f"{app} 不支持自动弹窗，已生成恢复命令（可直接粘贴执行）："
+                ),
+            }
+        finally:
+            if not keep_reservation:
+                self._release_restore_cid(ag, cid)
+
+    def restore_project_memories(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """整项目串行恢复断开会话（单批硬上限 8 个、强制串行间隔 300~5000ms、全局互斥锁防并发弹窗风暴）。"""
+        if self._busy:
+            return 409, {"ok": False, "code": "busy", "error": "当前正在执行切号或升级操作，请稍后再恢复。"}
+
+        if not self._batch_restore_lock.acquire(blocking=False):
+            return 409, {"ok": False, "code": "batch_in_progress", "error": "已有批量恢复任务正在执行，请等待完成。"}
+
+        try:
+            proj_key = str(body.get("project_key") or "").strip()
+            raw_ids = body.get("memory_ids")
+            req_ids = [str(x).strip() for x in raw_ids if session_memory.is_valid_memory_id(x)] if isinstance(raw_ids, list) else []
+            if not proj_key and not req_ids:
+                return 400, {"ok": False, "error": "必须提供 project_key 或 memory_ids。"}
+
+            try:
+                max_count = min(8, max(1, int(body.get("max_count") or 4)))
+            except (TypeError, ValueError):
+                max_count = 4
+            try:
+                interval_ms = min(5000, max(300, int(body.get("interval_ms") or 600)))
+            except (TypeError, ValueError):
+                interval_ms = 600
+
+            live_insts = engine.load_live_instances(cleanup_stale=True, refresh_cid=True, agent=None)
+            live_unms = engine.get_unmanaged_processes(instances=live_insts, agent=None)
+            cfg = ui_config.load_ui_config(readonly=True)
+            view = session_memory.build_memory_view(
+                live_instances=live_insts,
+                unmanaged_procs=live_unms,
+                cfg=cfg,
+                project_filter=proj_key if not req_ids else "",
+                limit=200,
+            )
+
+            candidates: list[dict[str, Any]] = []
+            id_allow = set(req_ids)
+            for p in (view.get("projects") or []):
+                for item in (p.get("items") or []):
+                    if id_allow and item.get("memory_id") not in id_allow:
+                        continue
+                    candidates.append(item)
+
+            if not candidates:
+                return 200, {"ok": True, "restored": [], "skipped": [], "failed": [], "message": "该项目当前没有待恢复的断开会话。"}
+
+            selected = candidates[:max_count]
+            skipped_overflow = [x["memory_id"] for x in candidates[max_count:]]
+            req_app = str(body.get("app") or "").strip()
+            req_preset = str(body.get("preset_id") or "").strip()
+            confirm_danger = bool(body.get("confirm_danger", False))
+
+            restored: list[dict[str, Any]] = []
+            skipped: list[dict[str, Any]] = [{"memory_id": mid, "reason": "exceeded_max_count"} for mid in skipped_overflow]
+            failed: list[dict[str, Any]] = []
+
+            for idx, item in enumerate(selected):
+                mid = str(item.get("memory_id") or "")
+                if item.get("effective_preset_risk") == "danger" and not confirm_danger:
+                    skipped.append({"memory_id": mid, "reason": "danger_preset_skipped"})
+                    continue
+                if idx > 0:
+                    time.sleep(interval_ms / 1000.0)
+                sub_body: dict[str, Any] = {
+                    "memory_id": mid,
+                    "confirm_danger": confirm_danger,
+                }
+                if req_app:
+                    sub_body["app"] = req_app
+                if req_preset:
+                    sub_body["preset_id"] = req_preset
+                code_r, res_r = self.restore_session_memory(sub_body, _preloaded_live=(live_insts, live_unms))
+                if code_r == 200 and res_r.get("ok"):
+                    restored.append({
+                        "memory_id": mid,
+                        "launched": bool(res_r.get("launched")),
+                        "app": res_r.get("app"),
+                        "command": res_r.get("command"),
+                    })
+                elif code_r == 409:
+                    skipped.append({"memory_id": mid, "reason": res_r.get("code") or "already_running"})
+                else:
+                    failed.append({"memory_id": mid, "error": res_r.get("error") or "restore_failed"})
+
+            self._bump_state_rev()
+            return 200, {
+                "ok": True,
+                "restored": restored,
+                "skipped": skipped,
+                "failed": failed,
+                "total_candidates": len(candidates),
+                "message": f"已完成批量恢复：成功处理 {len(restored)} 个，跳过 {len(skipped)} 个，失败 {len(failed)} 个。",
+            }
+        finally:
+            self._batch_restore_lock.release()
+
+    def patch_session_memory(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        mem_id = str(body.get("memory_id") or "").strip()
+        if not session_memory.is_valid_memory_id(mem_id):
+            return 400, {"ok": False, "error": "无效的会话记忆 ID。"}
+        pinned_arg: bool | None = None
+        if "pinned" in body and body["pinned"] is not None:
+            if not isinstance(body["pinned"], bool):
+                return 400, {"ok": False, "error": "pinned 必须是布尔值。"}
+            pinned_arg = body["pinned"]
+        note_arg: str | None = None
+        if "note" in body and body["note"] is not None:
+            if not isinstance(body["note"], str):
+                return 400, {"ok": False, "error": "note 必须是字符串。"}
+            note_arg = body["note"]
+        ok, entry = session_memory.patch_memory_entry(mem_id, pinned=pinned_arg, note=note_arg)
+        if not ok or entry is None:
+            return 404, {"ok": False, "error": "未找到该会话记忆。"}
+        self._bump_state_rev()
+        return 200, {"ok": True, "item": entry}
+
+    def pin_project_memory(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        pk = str(body.get("project_key") or "").strip()
+        if not pk or len(pk) > 200:
+            return 400, {"ok": False, "error": "无效的项目标识。"}
+        pinned = bool(body.get("pinned", True))
+        ok = session_memory.set_project_pinned(pk, pinned)
+        if not ok:
+            return 404, {"ok": False, "error": "未找到该项目的会话记忆。"}
+        self._bump_state_rev()
+        return 200, {"ok": True, "project_key": pk, "pinned": pinned}
+
+    def delete_session_memory(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        mem_id = str(body.get("memory_id") or "").strip()
+        force_unpin = bool(body.get("force_unpin", False))
+        ok, reason, _ = session_memory.delete_memory_entry(mem_id, force_unpin=force_unpin)
+        if not ok:
+            if reason == "pinned_protected":
+                return 409, {"ok": False, "code": "pinned_protected", "error": "该会话记忆已置顶保护，请先取消置顶后再移除。"}
+            if reason == "invalid_id":
+                return 400, {"ok": False, "error": "无效的会话记忆 ID。"}
+            return 404, {"ok": False, "error": "未找到该会话记忆。"}
+        self._bump_state_rev()
+        return 200, {"ok": True, "memory_id": mem_id}
+
+    def cleanup_project_session_memory(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        pk = str(body.get("project_key") or "").strip()
+        if not pk or len(pk) > 200:
+            return 400, {"ok": False, "error": "无效的项目标识。"}
+        inc_pin = bool(body.get("include_pinned", False))
+        insts = self._cached_instances or engine.load_live_instances(cleanup_stale=False, refresh_cid=False)
+        live_set = {
+            (normalize_agent_id(i.get("agent") or "agy"), str(i.get("last_conversation_id") or "").strip().lower())
+            for i in insts
+            if str(i.get("last_conversation_id") or "").strip()
+        }
+        found, deleted, kept = session_memory.cleanup_project_memory(
+            pk, include_pinned=inc_pin, live_cids=live_set
+        )
+        if not found:
+            return 404, {"ok": False, "error": "未找到该项目的会话记忆。"}
+        self._bump_state_rev()
+        return 200, {"ok": True, "deleted": deleted, "kept": kept}
+
+    def prune_session_memory(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            days = int(body.get("older_than_days") or session_memory.RETENTION_DAYS_DEFAULT)
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "older_than_days 必须是整数。"}
+        if days < 1 or days > 3650:
+            return 400, {"ok": False, "error": "older_than_days 超出允许范围（1~3650）。"}
+        keep_pinned = bool(body.get("keep_pinned", True))
+        dry_run = bool(body.get("dry_run", True))
+        if not dry_run and not bool(body.get("confirm", False)):
+            return 400, {"ok": False, "error": "执行物理过期清理需传入 confirm=true。"}
+        insts = self._cached_instances or engine.load_live_instances(cleanup_stale=False, refresh_cid=False)
+        live_set = {
+            (normalize_agent_id(i.get("agent") or "agy"), str(i.get("last_conversation_id") or "").strip().lower())
+            for i in insts
+            if str(i.get("last_conversation_id") or "").strip()
+        }
+        res = session_memory.prune_expired_memories(
+            older_than_days=days,
+            keep_pinned=keep_pinned,
+            dry_run=dry_run,
+            live_cids=live_set,
+        )
+        if not dry_run:
+            self._bump_state_rev()
+        return 200, {"ok": True, "dry_run": dry_run, **res}
 
     def _maybe_auto_refresh_quota(
         self,
@@ -6200,6 +6706,40 @@ def create_http_server(
                 self._send_json(200, status_payload, enable_etag=False)
                 return
 
+            if path == "/api/session-memory":
+                if not self._check_auth():
+                    return
+                from urllib.parse import parse_qs, urlparse
+
+                qs_m = parse_qs(urlparse(self.path).query)
+                proj_q = qs_m.get("project_key", [""])[0]
+                ag_q = qs_m.get("agent", [""])[0]
+                inc_mem = qs_m.get("include_agux_members", ["0"])[0] in ("1", "true")
+                try:
+                    lim_q = int(qs_m.get("limit", ["200"])[0])
+                except (TypeError, ValueError):
+                    lim_q = 200
+                client_local = is_loopback_client(str(self.client_address[0]))
+                code_m, etag_m, body_m = service.get_session_memory_cached(
+                    project_key=proj_q,
+                    agent=ag_q,
+                    include_agux_members=inc_mem,
+                    limit=lim_q,
+                    client_is_local=client_local,
+                    if_none_match=self.headers.get("If-None-Match"),
+                )
+                self.send_response(code_m)
+                self.send_header("ETag", etag_m)
+                self.send_header("Cache-Control", "no-cache")
+                if code_m == HTTPStatus.NOT_MODIFIED:
+                    self.end_headers()
+                    return
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body_m)))
+                self.end_headers()
+                self.wfile.write(body_m)
+                return
+
             if path == "/api/progress":
                 if not self._check_auth():
                     return
@@ -6334,6 +6874,34 @@ def create_http_server(
             if path in ("/api/unmanaged/adopt", "/api/terminal/adopt"):
                 code, res = service.adopt_unmanaged(body)
                 service._bump_state_rev()
+                self._send_json(code, res)
+                return
+            if path == "/api/session-memory/restore":
+                code, res = service.restore_session_memory(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/session-memory/restore-project":
+                code, res = service.restore_project_memories(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/session-memory/patch":
+                code, res = service.patch_session_memory(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/session-memory/pin-project":
+                code, res = service.pin_project_memory(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/session-memory/delete":
+                code, res = service.delete_session_memory(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/session-memory/cleanup-project":
+                code, res = service.cleanup_project_session_memory(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/session-memory/prune":
+                code, res = service.prune_session_memory(body)
                 self._send_json(code, res)
                 return
             if path == "/api/ai/confirm":

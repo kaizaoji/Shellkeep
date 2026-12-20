@@ -7133,6 +7133,463 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         self.assertEqual(lines2[-1]["from"], "new@gmail.com")
         self.assertEqual(lines2[-1]["to"], "third@gmail.com")
 
+    def test_session_memory_store_permissions_sanitization_and_quotas(self) -> None:
+        """回归验证：项目级会话记忆 0600 存储、位置 Prompt 剥离、cwd 临时备注晋升、agux-members 子配额与置顶保护。"""
+        from core import config as ui_config, engine, session_memory as sm
+
+        proj_dir = Path(self._tmp.name) / "demo_proj"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        cid1 = "11111111-2222-3333-4444-555555555555"
+
+        # 1) 参数清洗：剥离位置提问、-i、--system-prompt、旧会话 ID 与控制字符，仅保留白名单配置参数
+        cleaned = sm.sanitize_argv_for_memory(
+            [
+                "--resume", cid1,
+                "--model", "claude-opus-4-6",
+                "--permission-mode", "plan",
+                "--system-prompt", "SECRET_PROMPT",
+                "-i", "续跑敏感文本",
+                "--unknown-exec", "rm -rf /",
+                "帮我重置数据库密码 123456",
+            ],
+            "claude",
+        )
+        self.assertEqual(cleaned, ["--model", "claude-opus-4-6", "--permission-mode", "plan"])
+        cleaned_codex = sm.sanitize_argv_for_memory(
+            ["--profile", "prod", "-p", "ONE_SHOT_PROMPT_MUST_NOT_PERSIST", "--full-auto", "初始位置提问"],
+            "codex",
+        )
+        self.assertEqual(cleaned_codex, ["--profile", "prod", "--full-auto"])
+        self.assertIsNone(sm.validate_conversation_id("not-a-uuid; rm -rf /", "agy"))
+        self.assertIsNone(sm.validate_conversation_id(cid1, "copilot"), "不支持恢复的 CLI 必须拒绝录入会话记忆")
+
+        # 2) 新建终端时的 cwd:<path> 临时备注在首次捕获 CID 时自动晋升到 conversation_overrides[cid]
+        ui_config.update_ui_config_atomic(
+            lambda c: c.setdefault("conversation_overrides", {}).__setitem__(f"cwd:{proj_dir}", {"note": "重构鉴权模块"})
+        )
+        wrote = sm.upsert_session_memory(
+            agent="agy",
+            conversation_id=cid1,
+            cwd=str(proj_dir),
+            project_key="pk_demo:demo_proj",
+            project_display="demo_proj",
+            project_root=str(proj_dir),
+            argv=["--effort", "high", "-i", "初始提问不落盘"],
+            app="iGhostVT",
+            native_terminal_id="80",
+            tty="/dev/ttys012",
+            lifecycle="unexpected_exit",
+            end_reason="window_closed",
+        )
+        self.assertTrue(wrote)
+        mem_file = sm.get_session_memory_file()
+        self.assertTrue(mem_file.exists())
+        self.assertEqual(mem_file.stat().st_mode & 0o777, 0o600)
+        raw_txt = mem_file.read_text(encoding="utf-8")
+        self.assertNotIn("初始提问不落盘", raw_txt)
+        cfg_after = ui_config.load_ui_config(readonly=True)
+        self.assertEqual((cfg_after.get("conversation_overrides") or {}).get(cid1, {}).get("note"), "重构鉴权模块")
+
+        # 3) agux-members/<member_id> 路径自动收敛回主 STATE_ROOT，且子配额（15 条）绝不挤掉用户主会话
+        member_root = Path(engine.STATE_ROOT) / "agux-members" / "worker01"
+        for i in range(20):
+            mcid = f"aaaaaaaa-bbbb-cccc-dddd-{i:012d}"
+            sm.upsert_session_memory(
+                agent="agy",
+                conversation_id=mcid,
+                cwd=str(proj_dir),
+                project_key="pk_demo:demo_proj",
+                project_display="demo_proj",
+                project_root=str(proj_dir),
+                lifecycle="exited",
+                end_reason="normal_exit",
+                root=member_root,
+            )
+        self.assertFalse((member_root / "session_memory.json").exists(), "不应在子目录产生分裂的 session_memory.json")
+        view_main = sm.build_memory_view()
+        self.assertEqual(view_main["summary"]["recoverable_count"], 1, "默认视图应过滤 agux_member 子会话")
+        self.assertEqual(view_main["summary"]["agux_member_hidden_count"], 15, "agux_member 子配额应精确裁剪在 15 条以内")
+        self.assertEqual(view_main["projects"][0]["items"][0]["conversation_id"], cid1)
+
+        # 4) 置顶保护：置顶后拒绝普通删除，且项目清理跳过置顶项
+        mem_id = view_main["projects"][0]["items"][0]["memory_id"]
+        ok_p, _ = sm.patch_memory_entry(mem_id, pinned=True, note="核心主线不可删")
+        self.assertTrue(ok_p)
+        ok_del, reason_del, _ = sm.delete_memory_entry(mem_id, force_unpin=False)
+        self.assertFalse(ok_del)
+        self.assertEqual(reason_del, "pinned_protected")
+        found_c, deleted_c, kept_c = sm.cleanup_project_memory("pk_demo:demo_proj", include_pinned=False)
+        self.assertTrue(found_c)
+        self.assertEqual(deleted_c, 15)  # 15 条未置顶的 agux_member 被清理，1 条置顶主会话保留
+        self.assertEqual(kept_c, 1)
+
+        # 5) 锁文件符号链接防御（O_NOFOLLOW + S_ISREG）
+        lock_file = sm.get_session_memory_lock_file()
+        lock_file.unlink(missing_ok=True)
+        victim = Path(self._tmp.name) / "victim_target.txt"
+        victim.write_text("keep", encoding="utf-8")
+        victim.chmod(0o644)
+        lock_file.symlink_to(victim)
+        try:
+            wrote_sym, _ = sm.update_session_memory_atomic(lambda _d: True)
+            self.assertFalse(wrote_sym, "发现 .session_memory.lock 为符号链接时必须拒绝写入与 fchmod")
+            self.assertEqual(victim.stat().st_mode & 0o777, 0o644)
+        finally:
+            lock_file.unlink(missing_ok=True)
+
+    def test_session_memory_wrap_sighup_and_dead_instance_salvage_e2e(self) -> None:
+        """端到端验证：
+        1) 受管 wrap 收到 SIGHUP（关窗）时捕获 CID 并归档为 window_closed；
+        2) 进程被 SIGKILL / 重启留下死实例文件时，load_live_instances(cleanup_stale=True) 原子抢救归档且同目录双开不串号。
+        """
+        from unittest import mock
+        from core import engine, session_memory as sm
+
+        work_dir = Path(self._tmp.name) / "sighup_proj"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        fake_claude_home = Path(self._tmp.name) / "fake_claude"
+        from core.adapters import claude as claude_mod
+
+        enc = claude_mod._encode_claude_project_dir(os.path.normpath(str(work_dir)))
+        cproj_dir = fake_claude_home / "projects" / enc
+        cproj_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1) 真实子进程运行 wrap_cli（用 dummy claude 脚本创建会话 jsonl），发送 SIGHUP 模拟直接关闭终端标签页
+        cid_hup = "22222222-3333-4444-5555-666666666666"
+        dummy_cli = Path(self._tmp.name) / "dummy_claude.py"
+        dummy_cli.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, signal, sys, time\n"
+            f"p = pathlib.Path({str(cproj_dir / (cid_hup + '.jsonl'))!r})\n"
+            "p.write_text('{\"type\":\"user\"}\\n', encoding='utf-8')\n"
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+            "while True:\n"
+            "    time.sleep(0.2)\n",
+            encoding="utf-8",
+        )
+        dummy_cli.chmod(0o755)
+
+        runner = (
+            "import os, sys; "
+            f"sys.path.insert(0, {str(PROJECT_ROOT)!r}); "
+            "from pathlib import Path; "
+            "from core import engine; "
+            "from core.adapters import claude as cm; "
+            f"cm.CLAUDE_HOME = Path({str(fake_claude_home)!r}); "
+            "sys.exit(engine.run_wrap_loop([], agent='claude'))"
+        )
+        env_sub = {
+            **os.environ,
+            "AGY_KEEP_STATE_DIR": str(engine.STATE_ROOT),
+            "CLAUDE_BIN": str(dummy_cli),
+        }
+        proc = subprocess.Popen(
+            [sys.executable, "-c", runner],
+            cwd=str(work_dir),
+            env=env_sub,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.time() + 6.0
+            inst_file = engine.INSTANCES_DIR / f"{proc.pid}.json"
+            while time.time() < deadline and (not inst_file.exists() or not (cproj_dir / f"{cid_hup}.jsonl").exists()):
+                time.sleep(0.05)
+            self.assertTrue(inst_file.exists(), "wrap 实例文件应已创建")
+            os.kill(proc.pid, signal.SIGHUP)
+            proc.wait(timeout=8.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            for pipe_h in (proc.stdout, proc.stderr):
+                if pipe_h is not None:
+                    pipe_h.close()
+
+        self.assertFalse((engine.INSTANCES_DIR / f"{proc.pid}.json").exists(), "SIGHUP 退出后应清理实例文件")
+        view1 = sm.build_memory_view()
+        cids1 = {it["conversation_id"]: it for p in view1["projects"] for it in p["items"]}
+        self.assertIn(cid_hup, cids1, "SIGHUP 关窗后会话 ID 必须被抢救进项目记忆")
+        self.assertEqual(cids1[cid_hup]["end_reason"], "window_closed")
+        self.assertTrue(cids1[cid_hup]["is_unexpected"])
+
+        # 2) 模拟 SIGKILL 崩溃死实例 + 同目录存在另一个在线活跃会话（验证 exclude_cids 防串号 + 重启前时间判定）
+        cid_live = "33333333-4444-5555-6666-777777777777"
+        cid_dead = "44444444-5555-6666-7777-888888888888"
+        now_ts = time.time()
+        f_dead = cproj_dir / f"{cid_dead}.jsonl"
+        f_live = cproj_dir / f"{cid_live}.jsonl"
+        f_dead.write_text('{"type":"user"}\n', encoding="utf-8")
+        f_live.write_text('{"type":"user"}\n', encoding="utf-8")
+        os.utime(f_dead, (now_ts - 5, now_ts - 5))
+        os.utime(f_live, (now_ts, now_ts))  # f_live 更新，若不排除存活 CID 会误抢 f_live！
+
+        # 写入一个存活受管实例（使用当前测试进程 PID）与一个已死亡实例（PID 999991）
+        my_pid = os.getpid()
+        live_file = engine.INSTANCES_DIR / f"{my_pid}.json"
+        dead_file = engine.INSTANCES_DIR / "999991.json"
+        engine.write_private_json(
+            live_file,
+            {
+                "agent": "claude",
+                "wrap_pid": my_pid,
+                "child_pid": None,
+                "cwd": str(work_dir),
+                "project_key": "pk_sighup:sighup_proj",
+                "project_display": "sighup_proj",
+                "project_root": str(work_dir),
+                "state": "running",
+                "last_conversation_id": cid_live,
+                "updated_at": now_ts,
+            },
+        )
+        engine.write_private_json(
+            dead_file,
+            {
+                "agent": "claude",
+                "wrap_pid": 999991,
+                "child_pid": 999992,
+                "cwd": str(work_dir),
+                "project_key": "pk_sighup:sighup_proj",
+                "project_display": "sighup_proj",
+                "project_root": str(work_dir),
+                "state": "running",
+                "started_at_ms": int((now_ts - 30) * 1000),
+                "last_conversation_id": None,
+                "updated_at": now_ts - 10,
+            },
+        )
+        try:
+            with (
+                mock.patch.object(claude_mod, "CLAUDE_HOME", fake_claude_home),
+                mock.patch.object(sm, "get_system_boot_time", return_value=now_ts - 1),
+            ):
+                live_list = engine.load_live_instances(cleanup_stale=True, refresh_cid=False)
+            self.assertEqual(len(live_list), 1)
+            self.assertFalse(dead_file.exists())
+            view2 = sm.build_memory_view(live_instances=live_list)
+            cids2 = {it["conversation_id"]: it for p in view2["projects"] for it in p["items"]}
+            self.assertIn(cid_dead, cids2, "死实例必须通过磁盘兜底找回自身会话 ID 且排除在线 cid_live")
+            self.assertNotIn(cid_live, cids2, "正在运行的会话必须从断开恢复视图自动去重隐藏")
+            self.assertEqual(cids2[cid_dead]["end_reason"], "system_reboot", "早于 boot_time 的死实例应标记为重启前未关闭")
+        finally:
+            live_file.unlink(missing_ok=True)
+            dead_file.unlink(missing_ok=True)
+
+    def test_session_memory_http_api_security_restore_ighostvt_and_cli_mcp(self) -> None:
+        """全面验证 HTTP API 鉴权、LOCAL_ONLY 局域网拦截、ETag 304、防重入三方锁、iGhostVT 原生拉起、批量恢复节流、CLI 与 MCP 只读计数。"""
+        import http.client
+        from unittest import mock
+        import agy_keep as entry_mod
+        from core import engine, server, session_memory as sm
+
+        proj_root = Path(self._tmp.name) / "api_proj"
+        wt_gone = Path(self._tmp.name) / "api_proj_wt_deleted"
+        proj_root.mkdir(parents=True, exist_ok=True)
+
+        cid_agy = "55555555-6666-7777-8888-999999999999"
+        cid_claude = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+        cid_b1 = "77777777-8888-9999-aaaa-bbbbbbbbbbb1"
+        cid_b2 = "77777777-8888-9999-aaaa-bbbbbbbbbbb2"
+        cid_b3 = "77777777-8888-9999-aaaa-bbbbbbbbbbb3"
+
+        # AGY 记录原目录为已删除的临时 worktree（应自动回退至 proj_root），Claude 记录原目录不存在（应报 claude_cwd_missing）
+        sm.upsert_session_memory(
+            agent="agy",
+            conversation_id=cid_agy,
+            cwd=str(wt_gone),
+            project_key="pk_api:api_proj",
+            project_display="api_proj",
+            project_root=str(proj_root),
+            argv=["--effort", "high"],
+            app="iGhostVT",
+            lifecycle="unexpected_exit",
+            end_reason="sigkill_or_crash",
+        )
+        sm.upsert_session_memory(
+            agent="claude",
+            conversation_id=cid_claude,
+            cwd=str(wt_gone),
+            project_key="pk_api:api_proj",
+            project_display="api_proj",
+            project_root=str(proj_root),
+            app="Terminal",
+            lifecycle="unexpected_exit",
+            end_reason="window_closed",
+        )
+        for cb in (cid_b1, cid_b2, cid_b3):
+            sm.upsert_session_memory(
+                agent="codex",
+                conversation_id=cb,
+                cwd=str(proj_root),
+                project_key="pk_batch:api_proj",
+                project_display="batch_proj",
+                project_root=str(proj_root),
+                app="Terminal",
+                lifecycle="exited",
+                end_reason="normal_exit",
+            )
+
+        mem_agy_id = sm.make_memory_id("pk_api:api_proj", "agy", cid_agy)
+        mem_claude_id = sm.make_memory_id("pk_api:api_proj", "claude", cid_claude)
+
+        # 1) 局域网非回环来源必须拦截全部 /api/session-memory/* 写接口
+        for write_path in (
+            "/api/session-memory/restore",
+            "/api/session-memory/restore-project",
+            "/api/session-memory/patch",
+            "/api/session-memory/pin-project",
+            "/api/session-memory/delete",
+            "/api/session-memory/cleanup-project",
+            "/api/session-memory/prune",
+            "/api/session-memory/any-future-subpath",
+        ):
+            self.assertTrue(server.is_blocked_for_client(write_path, "192.168.1.50"), write_path)
+            self.assertFalse(server.is_blocked_for_client(write_path, "127.0.0.1"), write_path)
+        self.assertFalse(server.is_blocked_for_client("/api/session-memory", "192.168.1.50"))
+
+        # 2) HTTP ETag 304 与 /api/status?lite=1 轻量摘要（不含完整 projects 列表）
+        httpd, tok, svc = server.create_http_server(host="127.0.0.1", port=0, preferred_provider="native")
+        t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            port_n = httpd.server_address[1]
+            conn = http.client.HTTPConnection("127.0.0.1", port_n, timeout=5)
+            # 无 Token -> 401
+            conn.request("GET", "/api/session-memory")
+            r_unauth = conn.getresponse()
+            r_unauth.read()
+            self.assertEqual(r_unauth.status, 401)
+
+            # 带 Token -> 200 + ETag，再次请求 -> 304
+            conn.request("GET", "/api/session-memory", headers={"X-AgyKeep-Token": tok})
+            r_m1 = conn.getresponse()
+            b_m1 = json.loads(r_m1.read().decode("utf-8"))
+            etag_m = r_m1.getheader("ETag")
+            self.assertEqual(r_m1.status, 200)
+            self.assertTrue(etag_m)
+            self.assertGreaterEqual(b_m1["summary"]["recoverable_count"], 5)
+
+            conn.request("GET", "/api/session-memory", headers={"X-AgyKeep-Token": tok, "If-None-Match": etag_m})
+            r_m2 = conn.getresponse()
+            r_m2.read()
+            self.assertEqual(r_m2.status, 304)
+
+            # /api/status?lite=1 仅带 session_memory 摘要，不带 projects 大数组
+            conn.request("GET", "/api/status?lite=1&agent=agy", headers={"X-AgyKeep-Token": tok})
+            r_st = conn.getresponse()
+            b_st = json.loads(r_st.read().decode("utf-8"))
+            self.assertEqual(r_st.status, 200)
+            self.assertIn("recoverable_count", b_st.get("session_memory") or {})
+            self.assertNotIn("projects", b_st.get("session_memory") or {})
+            conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # 3) 防重复拉起三方校验（AGY presence 锁占用 -> 409）
+        with (
+            mock.patch.object(engine, "load_live_instances", return_value=[]),
+            mock.patch.object(engine, "get_unmanaged_processes", return_value=[]),
+            mock.patch.object(engine, "is_agy_presence_lock_active", return_value=True),
+        ):
+            c_lock, res_lock = svc.restore_session_memory({"memory_id": mem_agy_id})
+        self.assertEqual(c_lock, 409)
+        self.assertEqual(res_lock.get("code"), "presence_lock_active")
+
+        # 4) Claude 原目录缺失报 400 claude_cwd_missing；AGY 原 worktree 缺失自动回退主仓库并通过 iGhostVT 原生拉起（且忽略恶意客户端伪造 cwd/argv）
+        with (
+            mock.patch.object(engine, "load_live_instances", return_value=[]),
+            mock.patch.object(engine, "get_unmanaged_processes", return_value=[]),
+        ):
+            c_cl, res_cl = svc.restore_session_memory({"memory_id": mem_claude_id})
+        self.assertEqual(c_cl, 400)
+        self.assertEqual(res_cl.get("code"), "claude_cwd_missing")
+
+        launched_cmds: list[list[str]] = []
+
+        def _fake_subproc_run(cmd, **kw):
+            launched_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="91\n", stderr="")
+
+        with (
+            mock.patch.object(engine, "load_live_instances", return_value=[]),
+            mock.patch.object(engine, "get_unmanaged_processes", return_value=[]),
+            mock.patch.object(engine, "is_agy_presence_lock_active", return_value=False),
+            mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value="/Applications/iGhostVT.app/Contents/MacOS/ighostvt-cli"),
+            mock.patch.object(server.subprocess, "run", side_effect=_fake_subproc_run),
+        ):
+            # 高风险预设默认必须返回 409 danger_preset_confirm_required，且回滚恢复预占位锁不锁死后续确认请求
+            c_dng, res_dng = svc.restore_session_memory({
+                "memory_id": mem_agy_id,
+                "preset_id": "skip-perms",
+            })
+            self.assertEqual(c_dng, 409)
+            self.assertEqual(res_dng.get("code"), "danger_preset_confirm_required")
+
+            c_ok, res_ok = svc.restore_session_memory({
+                "memory_id": mem_agy_id,
+                "cwd": "/etc",
+                "argv": ["; rm -rf /"],
+                "conversation_id": "evil",
+            })
+            self.assertEqual(c_ok, 200, res_ok)
+            self.assertTrue(res_ok.get("launched"))
+            self.assertTrue(res_ok.get("used_fallback_root"))
+            self.assertEqual(res_ok.get("cwd"), str(proj_root))
+            self.assertNotIn("/etc", res_ok.get("command") or "")
+            self.assertNotIn("rm -rf", res_ok.get("command") or "")
+            self.assertTrue(any(cmd[0].endswith("ighostvt-cli") and "new" in cmd and "--attach" in cmd for cmd in launched_cmds))
+
+            # 60 秒恢复幂等锁：紧接着二次点击同一会话应返回 409 restoring_cooldown
+            c_dup, res_dup = svc.restore_session_memory({"memory_id": mem_agy_id})
+            self.assertEqual(c_dup, 409)
+            self.assertEqual(res_dup.get("code"), "restoring_cooldown")
+
+        # 5) 整项目批量恢复遵守 max_count 与最小串行间隔
+        sleep_calls: list[float] = []
+        launch_calls: list[str] = []
+        with (
+            mock.patch.object(engine, "load_live_instances", return_value=[]),
+            mock.patch.object(engine, "get_unmanaged_processes", return_value=[]),
+            mock.patch.object(svc, "_exec_terminal_app_launch", side_effect=lambda app, cwd_p, wcmd, fcmd: (launch_calls.append(fcmd) or True)),
+            mock.patch.object(server.time, "sleep", side_effect=lambda s: sleep_calls.append(s)),
+        ):
+            c_bp, res_bp = svc.restore_project_memories({
+                "project_key": "pk_batch:api_proj",
+                "max_count": 2,
+                "interval_ms": 450,
+            })
+        self.assertEqual(c_bp, 200, res_bp)
+        self.assertEqual(len(res_bp.get("restored") or []), 2)
+        self.assertEqual(len(launch_calls), 2)
+        self.assertEqual(len(sleep_calls), 1)
+        self.assertAlmostEqual(sleep_calls[0], 0.45, places=2)
+
+        # 6) CLI `shellkeep memory list --json` & AI Gateway `recently_disconnected_count` 只读不泄露原始 CID
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(engine, "load_live_instances", return_value=[]),
+            mock.patch.object(engine, "get_unmanaged_processes", return_value=[]),
+            redirect_stdout(buf),
+        ):
+            rc_cli = entry_mod.run_keep(["memory", "list", "--json"])
+        self.assertEqual(rc_cli, 0)
+        cli_out = json.loads(buf.getvalue())
+        self.assertTrue(cli_out.get("ok"))
+
+        from core import config as ui_config
+        ui_config.update_ui_config_atomic(lambda c: c.setdefault("ai_access", {}).__setitem__("mode", "read_only"))
+        gw_res = svc.ai_gateway.list_terminals({"known": False}, scope="all", instances=[])
+        self.assertTrue(gw_res.get("ok"))
+        self.assertGreaterEqual(int(gw_res.get("recently_disconnected_count") or 0), 5)
+        for d_it in (gw_res.get("disconnected_sessions") or []):
+            self.assertNotIn("conversation_id", d_it, "MCP/AI 网关不得暴露原始会话 UUID")
+            self.assertNotIn("full_resume_command", d_it)
+
 
 if __name__ == "__main__":
     unittest.main()

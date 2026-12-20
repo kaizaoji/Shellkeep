@@ -154,6 +154,7 @@ class AgentAdapter:
     bin_name: str
     keychain_service: str = ""
     keychain_account: str = ""
+    supports_resume: bool = True
 
     def resolve_binary(self) -> str:
         raise NotImplementedError
@@ -167,7 +168,15 @@ class AgentAdapter:
     def parse_cid_from_lsof(self, lsof_output: str) -> str | None:
         raise NotImplementedError
 
-    def fallback_cid_from_disk(self, cwd: str | None = None, started_after: float = 0.0) -> str | None:
+    def session_watch_dir(self, cwd: str | None = None) -> Path | None:
+        return None
+
+    def fallback_cid_from_disk(
+        self,
+        cwd: str | None = None,
+        started_after: float = 0.0,
+        exclude_cids: set[str] | None = None,
+    ) -> str | None:
         return None
 
     def rebuild_resume_argv(self, argv: list[str], conversation_id: str | None) -> list[str]:

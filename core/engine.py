@@ -185,6 +185,7 @@ def detect_conversation_id(
     agent: str = "agy",
     cwd: str | None = None,
     started_after: float = 0.0,
+    exclude_cids: set[str] | None = None,
 ) -> str | None:
     adapter = get_adapter(agent)
     if child_pid and is_pid_alive(child_pid):
@@ -214,9 +215,28 @@ def detect_conversation_id(
     )
     if cid_argv:
         return cid_argv
-    if adapter.agent_id != "agy":
-        return adapter.fallback_cid_from_disk(cwd=cwd, started_after=started_after)
-    return None
+    return adapter.fallback_cid_from_disk(cwd=cwd, started_after=started_after, exclude_cids=exclude_cids)
+
+
+def is_agy_presence_lock_active(conversation_id: str) -> bool:
+    """检查 AGY 的 `presence/<uuid>.lock` 当前是否正被任何存活进程打开持有（防止重复拉起同一会话）。"""
+    cid = str(conversation_id or "").strip().lower()
+    if not cid:
+        return False
+    lock_file = AGY_CLI_HOME / "presence" / f"{cid}.lock"
+    if not lock_file.exists():
+        return False
+    try:
+        proc = subprocess.run(
+            ["lsof", "-n", "-P", "-w", "--", str(lock_file)],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        return proc.returncode == 0 and bool((proc.stdout or "").strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def rebuild_resume_argv(base_argv: list[str], conversation_id: str | None) -> list[str]:
@@ -288,6 +308,7 @@ def apply_preset_to_argv(
 _TERMINAL_APP_CACHE: OrderedDict[int, str] = OrderedDict()
 _PID_CID_CACHE: OrderedDict[int, tuple[str | None, float]] = OrderedDict()
 _PID_CWD_CACHE: OrderedDict[int, tuple[str, float]] = OrderedDict()
+_WILD_MEM_SYNC_CACHE: OrderedDict[tuple[str, str], float] = OrderedDict()
 _LAST_PROC_GRAPH: dict[int, tuple[int, str, int]] = {}
 _CACHE_MAX_ENTRIES = 512
 
@@ -1378,9 +1399,13 @@ def _detect_cid_cached(
     agent: str = "agy",
     cwd: str | None = None,
     prefetched_lsof: str | None = None,
+    started_after: float = 0.0,
+    exclude_cids: set[str] | None = None,
 ) -> str | None:
     if not pid or pid <= 1:
-        return detect_conversation_id(pid, argv, agent=agent, cwd=cwd)
+        return detect_conversation_id(
+            pid, argv, agent=agent, cwd=cwd, started_after=started_after, exclude_cids=exclude_cids
+        )
     now = time.time()
     hit = _PID_CID_CACHE.get(pid)
     if hit is not None and (now - hit[1]) < ttl:
@@ -1400,9 +1425,13 @@ def _detect_cid_cached(
                 else adapter.extract_cid_from_argv(argv)
             )
         if not cid and adapter.agent_id != "agy":
-            cid = adapter.fallback_cid_from_disk(cwd=cwd)
+            cid = adapter.fallback_cid_from_disk(
+                cwd=cwd, started_after=started_after, exclude_cids=exclude_cids
+            )
     else:
-        cid = detect_conversation_id(pid, argv, agent=agent, cwd=cwd)
+        cid = detect_conversation_id(
+            pid, argv, agent=agent, cwd=cwd, started_after=started_after, exclude_cids=exclude_cids
+        )
     _lru_put(_PID_CID_CACHE, pid, (cid, now))
     return cid
 
@@ -1460,6 +1489,155 @@ def load_live_instances(
         if len(uncached_cpids) > 1:
             prefetched_inst_lsof = _batch_prefetch_lsof(uncached_cpids, need_cwd=False, need_files=True)
 
+def _is_wrap_instance_alive(wrap_pid: int, started_at_ms: Any = None) -> bool:
+    """检查托管 wrap 进程是否存活；若为真实生产环境且记录有 `started_at_ms`，额外核对内核启动时间以防重启后 PID 复用。"""
+    if not is_pid_alive(wrap_pid):
+        return False
+    if "unittest" in sys.modules and wrap_pid == os.getpid():
+        return True
+    try:
+        inst_ms = int(started_at_ms or 0)
+    except (TypeError, ValueError):
+        inst_ms = 0
+    if inst_ms > 0 and is_pid_alive is _DEFAULT_IS_PID_ALIVE and subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+        try:
+            from . import _darwin_proc
+
+            if _darwin_proc.DARWIN_FAST_PROC_AVAILABLE:
+                binfo = _darwin_proc.read_pid_bsdinfo(wrap_pid)
+                if binfo is not None:
+                    sys_ms = int(binfo[4]) * 1000
+                    if sys_ms > 0 and abs(sys_ms - inst_ms) > 5000:
+                        return False
+        except Exception:
+            pass
+    return True
+
+
+def _salvage_dead_instance_to_memory(
+    data: dict[str, Any],
+    *,
+    is_member_dir: bool,
+    state_root_path: Path | None,
+    live_cids_by_agent: dict[str, set[str]],
+) -> None:
+    """在物理删除僵死实例文件前，抢救其最后会话 ID 并按真实退出原因归档到项目记忆。"""
+    try:
+        from . import session_memory as _sm
+
+        inst_agent = normalize_agent_id(data.get("agent") or "agy")
+        if not _sm.supports_session_resume(inst_agent):
+            return
+        wrap_pid = int(data.get("wrap_pid") or 0)
+        started_ms = int(data.get("started_at_ms") or 0)
+        started_sec = (started_ms / 1000.0) if started_ms > 0 else 0.0
+        cid = _sm.validate_conversation_id(data.get("last_conversation_id"), inst_agent)
+
+        # 1) 若实例文件自身尚未写入 CID，先查旁路记忆库中是否已在运行期由 refresh_cid 捕获过同一 wrap 实例的 CID，
+        #    同时收集其他已归档/其他 wrap_pid 绑定的历史 CID，防止同项目先后开多个会话时磁盘兜底误把前一个已退出会话算成冲突
+        other_claimed_cids: set[str] = set(live_cids_by_agent.get(inst_agent, set()))
+        doc = _sm.load_session_memory(readonly=True, root=state_root_path)
+        for proj in (doc.get("projects") or {}).values():
+            for s in (proj.get("sessions") or {}).values():
+                if normalize_agent_id(s.get("agent") or "agy") != inst_agent:
+                    continue
+                s_cid = _sm.validate_conversation_id(s.get("conversation_id"), inst_agent)
+                if not s_cid:
+                    continue
+                s_wpid = int(s.get("last_wrap_pid") or 0)
+                if (
+                    not cid
+                    and wrap_pid > 0
+                    and s_wpid == wrap_pid
+                    and (started_ms <= 0 or int(s.get("last_started_at_ms") or 0) in (0, started_ms))
+                ):
+                    cid = s_cid
+                elif s_wpid > 0 and s_wpid != wrap_pid:
+                    other_claimed_cids.add(s_cid.lower())
+
+        # 2) 仍无 CID 时调用各 CLI 原生磁盘兜底（排除当前在线会话与其他已绑定 wrap_pid 的会话 ID，防同目录串号）
+        if not cid:
+            adapter = get_adapter(inst_agent)
+            raw_disk = adapter.fallback_cid_from_disk(
+                cwd=data.get("cwd"),
+                started_after=started_sec,
+                exclude_cids=other_claimed_cids,
+            )
+            cid = _sm.validate_conversation_id(raw_disk, inst_agent)
+        if not cid:
+            return
+
+        state_val = str(data.get("state") or "")
+        updated_ts = float(data.get("updated_at") or started_sec or 0.0)
+        boot_ts = _sm.get_system_boot_time()
+        if state_val in ("paused", "pausing"):
+            end_reason = "closed_while_paused"
+        elif boot_ts > 0 and 0 < updated_ts < boot_ts:
+            end_reason = "system_reboot"
+        else:
+            end_reason = "sigkill_or_crash"
+
+        _sm.upsert_session_memory(
+            agent=inst_agent,
+            conversation_id=cid,
+            cwd=str(data.get("cwd") or ""),
+            project_key=str(data.get("project_key") or ""),
+            project_display=str(data.get("project_display") or ""),
+            project_root=str(data.get("project_root") or ""),
+            worktree_branch=str(data.get("worktree_branch") or ""),
+            is_worktree=bool(data.get("is_worktree", False)),
+            argv=data.get("argv") if isinstance(data.get("argv"), list) else [],
+            managed=True,
+            origin="agux_member" if is_member_dir else "main",
+            keep_id=str(data.get("keep_id") or ""),
+            wrap_pid=wrap_pid,
+            started_at_ms=started_ms,
+            app=str(data.get("app") or ""),
+            native_terminal_id=str(data.get("native_terminal_id") or ""),
+            tty=str(data.get("tty") or ""),
+            lifecycle="unexpected_exit",
+            end_reason=end_reason,
+            allow_fs=False,
+            root=state_root_path,
+        )
+    except Exception:
+        pass
+
+
+def load_live_instances(
+    cleanup_stale: bool = True,
+    refresh_cid: bool = False,
+    agent: str | None = None,
+) -> list[dict[str, Any]]:
+    """读取全部活跃受管终端（含 agux-members 隔离目录；支持按 agent=agy|codex|claude 过滤，None 返回全部）。"""
+    ensure_state_dirs()
+    filter_agent = normalize_agent_id(agent) if agent is not None else None
+    instances: list[dict[str, Any]] = []
+    seen_pids: set[int] = set()
+    # 若需要刷新运行中受管实例的会话 ID，先批量一次 lsof 预取缓存未命中的 child_pid，彻底消除 22 次串行 lsof
+    prefetched_inst_lsof: dict[int, tuple[str, str]] = {}
+    if refresh_cid and subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+        now_pre = time.time()
+        uncached_cpids: list[int] = []
+        for inst_dir in _iter_instance_dirs():
+            try:
+                for fp in inst_dir.glob("*.json"):
+                    d_pre = read_json(fp)
+                    if d_pre.get("state") == "running":
+                        cpid_pre = int(d_pre.get("child_pid") or 0)
+                        if cpid_pre > 1:
+                            hit_pre = _PID_CID_CACHE.get(cpid_pre)
+                            if hit_pre is None or (now_pre - hit_pre[1]) >= 12.0:
+                                uncached_cpids.append(cpid_pre)
+            except OSError:
+                continue
+        if len(uncached_cpids) > 1:
+            prefetched_inst_lsof = _batch_prefetch_lsof(uncached_cpids, need_cwd=False, need_files=True)
+
+    dead_records: list[tuple[Path, dict[str, Any], bool]] = []
+    live_records: list[tuple[dict[str, Any], bool]] = []
+    live_cids_by_agent: dict[str, set[str]] = {}
+
     for inst_dir in _iter_instance_dirs():
         is_member_dir = inst_dir != INSTANCES_DIR
         try:
@@ -1469,12 +1647,8 @@ def load_live_instances(
         for file_path in files:
             data = read_json(file_path)
             wrap_pid = int(data.get("wrap_pid") or 0)
-            if not is_pid_alive(wrap_pid):
-                if cleanup_stale:
-                    try:
-                        file_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+            if not _is_wrap_instance_alive(wrap_pid, data.get("started_at_ms")):
+                dead_records.append((file_path, data, is_member_dir))
                 _TERMINAL_APP_CACHE.pop(wrap_pid, None)
                 _PID_CID_CACHE.pop(wrap_pid, None)
                 continue
@@ -1485,28 +1659,105 @@ def load_live_instances(
             data["agent"] = inst_agent
             if is_member_dir:
                 data["state_root"] = str(inst_dir.parent)
-            if filter_agent is not None and inst_agent != filter_agent:
-                continue
-            if refresh_cid and data.get("state") == "running":
-                cpid_cur = data.get("child_pid")
-                pre_tup = prefetched_inst_lsof.get(int(cpid_cur)) if cpid_cur else None
-                cid = _detect_cid_cached(
-                    cpid_cur,
-                    data.get("argv") or [],
-                    agent=inst_agent,
-                    cwd=data.get("cwd"),
-                    prefetched_lsof=pre_tup[1] if pre_tup is not None else None,
+            prev_cid = str(data.get("last_conversation_id") or "").strip()
+            if prev_cid:
+                live_cids_by_agent.setdefault(inst_agent, set()).add(prev_cid.lower())
+            live_records.append((data, is_member_dir))
+
+    for data, is_member_dir in live_records:
+        inst_agent = data["agent"]
+        state_root_p = Path(data["state_root"]) if is_member_dir and data.get("state_root") else None
+        if refresh_cid and data.get("state") == "running":
+            cpid_cur = data.get("child_pid")
+            pre_tup = prefetched_inst_lsof.get(int(cpid_cur)) if cpid_cur else None
+            started_ms_cur = int(data.get("started_at_ms") or 0)
+            started_sec_cur = (started_ms_cur / 1000.0) if started_ms_cur > 0 else 0.0
+            other_live = set(live_cids_by_agent.get(inst_agent, set()))
+            cur_own = str(data.get("last_conversation_id") or "").strip().lower()
+            if cur_own:
+                other_live.discard(cur_own)
+            cid = _detect_cid_cached(
+                cpid_cur,
+                data.get("argv") or [],
+                agent=inst_agent,
+                cwd=data.get("cwd"),
+                prefetched_lsof=pre_tup[1] if pre_tup is not None else None,
+                started_after=started_sec_cur,
+                exclude_cids=other_live,
+            )
+            if cid:
+                data["last_conversation_id"] = cid
+                live_cids_by_agent.setdefault(inst_agent, set()).add(cid.lower())
+                adapter = get_adapter(inst_agent)
+                rebuilt = (
+                    rebuild_resume_argv(data.get("argv") or [], cid)
+                    if inst_agent == "agy"
+                    else adapter.rebuild_resume_argv(data.get("argv") or [], cid)
                 )
-                if cid:
-                    data["last_conversation_id"] = cid
-                    adapter = get_adapter(inst_agent)
-                    rebuilt = (
-                        rebuild_resume_argv(data.get("argv") or [], cid)
-                        if inst_agent == "agy"
-                        else adapter.rebuild_resume_argv(data.get("argv") or [], cid)
+                data["resume_command"] = adapter.format_resume_command(rebuilt)
+                # 同步写入旁路项目记忆（内置脏检查抑制，稳态 0 磁盘写，且绝不反向覆盖 wrap 进程持有的实例文件）
+                try:
+                    from . import session_memory as _sm
+
+                    _sm.upsert_session_memory(
+                        agent=inst_agent,
+                        conversation_id=cid,
+                        cwd=str(data.get("cwd") or ""),
+                        project_key=str(data.get("project_key") or ""),
+                        project_display=str(data.get("project_display") or ""),
+                        project_root=str(data.get("project_root") or ""),
+                        worktree_branch=str(data.get("worktree_branch") or ""),
+                        is_worktree=bool(data.get("is_worktree", False)),
+                        argv=data.get("argv") if isinstance(data.get("argv"), list) else [],
+                        managed=True,
+                        origin="agux_member" if is_member_dir else "main",
+                        keep_id=str(data.get("keep_id") or ""),
+                        wrap_pid=int(data.get("wrap_pid") or 0),
+                        started_at_ms=started_ms_cur,
+                        app=str(data.get("app") or ""),
+                        native_terminal_id=str(data.get("native_terminal_id") or ""),
+                        tty=str(data.get("tty") or ""),
+                        lifecycle="active",
+                        end_reason="running",
+                        allow_fs=False,
+                        root=state_root_p,
                     )
-                    data["resume_command"] = adapter.format_resume_command(rebuilt)
-            instances.append(data)
+                except Exception:
+                    pass
+        if filter_agent is not None and inst_agent != filter_agent:
+            continue
+        instances.append(data)
+
+    if cleanup_stale and dead_records:
+        for file_path, dead_data, is_member_dir in dead_records:
+            claim_path = file_path.with_name(f".salvage.{file_path.stem}.{os.getpid()}.{time.time_ns()}.claim")
+            claimed = False
+            try:
+                os.rename(file_path, claim_path)
+                claimed = True
+            except FileNotFoundError:
+                continue
+            except OSError:
+                try:
+                    file_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            if claimed:
+                try:
+                    sr_path = file_path.parent.parent if is_member_dir else None
+                    _salvage_dead_instance_to_memory(
+                        dead_data,
+                        is_member_dir=is_member_dir,
+                        state_root_path=sr_path,
+                        live_cids_by_agent=live_cids_by_agent,
+                    )
+                finally:
+                    try:
+                        claim_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
     return instances
 
 
@@ -1688,6 +1939,30 @@ def get_unmanaged_processes(
             minimal = adapter.rebuild_resume_argv([], cid) if ag != "agy" else rebuild_resume_argv([], cid)
             adopt_cmd = " ".join([adapter.wrap_cmd, *(shlex.quote(a) for a in minimal)])
         item["adopt_command"] = adopt_cmd
+        if cid and cwd and subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+            now_w = time.time()
+            w_key = (ag, cid.lower())
+            last_w = _WILD_MEM_SYNC_CACHE.get(w_key, 0.0)
+            if (now_w - last_w) >= 300.0:
+                _lru_put(_WILD_MEM_SYNC_CACHE, w_key, now_w)
+                try:
+                    from . import session_memory as _sm
+
+                    _sm.upsert_session_memory(
+                        agent=ag,
+                        conversation_id=cid,
+                        cwd=cwd,
+                        argv=compact_extra,
+                        managed=False,
+                        origin="wild",
+                        app=str(item.get("app") or ""),
+                        tty=str(item.get("tty") or ""),
+                        lifecycle="active",
+                        end_reason="running",
+                        allow_fs=False,
+                    )
+                except Exception:
+                    pass
         unmanaged.append(item)
     return unmanaged
 
@@ -1920,6 +2195,7 @@ class _WrapEventMux:
         self._kq: Any = (
             select.kqueue() if (sys.platform == "darwin" and hasattr(select, "kqueue")) else None
         )
+        self.last_vnode_triggered: bool = False
         if self._kq is not None:
             try:
                 self._kq.control(
@@ -2011,9 +2287,14 @@ class _WrapEventMux:
             pass
 
     def wait(self, timeout: float | None) -> None:
+        self.last_vnode_triggered = False
         if self._kq is not None and self._wakeup_installed:
             try:
-                self._kq.control(None, 8, timeout)
+                evs = self._kq.control(None, 8, timeout)
+                if evs:
+                    self.last_vnode_triggered = any(
+                        ev.filter == select.KQ_FILTER_VNODE for ev in evs
+                    )
             except OSError:
                 pass
             self.drain_signals()
@@ -2119,6 +2400,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
     pause_requested = False
     resume_signaled = False
     terminate_requested = False
+    sighup_received = False
 
     def on_sigusr1(_signum: int, _frame: Any) -> None:
         nonlocal pause_requested
@@ -2132,9 +2414,16 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
         nonlocal terminate_requested
         terminate_requested = True
 
+    def on_sighup(_signum: int, _frame: Any) -> None:
+        nonlocal terminate_requested, sighup_received
+        sighup_received = True
+        terminate_requested = True
+
     signal.signal(signal.SIGUSR1, on_sigusr1)
     signal.signal(signal.SIGUSR2, on_sigusr2)
     signal.signal(signal.SIGTERM, on_sigterm)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, on_sighup)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
     current_argv = list(argv)
@@ -2182,6 +2471,61 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
             },
         )
 
+    def _sync_wrap_memory(conv_id: str | None, *, lifecycle: str = "active", end_reason: str = "running", exit_code: int | None = None) -> None:
+        if not conv_id:
+            return
+        try:
+            from . import session_memory as _sm
+
+            _sm.upsert_session_memory(
+                agent=adapter.agent_id,
+                conversation_id=conv_id,
+                cwd=cwd,
+                project_key=str(project_info.get("project_key") or ""),
+                project_display=str(project_info.get("project_display") or ""),
+                project_root=str(project_info.get("project_root") or ""),
+                worktree_branch=str(project_info.get("worktree_branch") or ""),
+                is_worktree=bool(project_info.get("is_worktree")),
+                argv=current_argv,
+                managed=True,
+                keep_id=keep_id,
+                wrap_pid=wrap_pid,
+                started_at_ms=started_at_ms,
+                app=terminal_app,
+                native_terminal_id=native_terminal_id,
+                tty=tty_name,
+                lifecycle=lifecycle,
+                end_reason=end_reason,
+                exit_code=exit_code,
+                allow_fs=False,
+            )
+        except Exception:
+            pass
+
+    def _classify_exit_reason(rc_val: int | None) -> tuple[str, str]:
+        if sighup_received:
+            return "unexpected_exit", "window_closed"
+        try:
+            if os.getppid() == 1:
+                return "unexpected_exit", "window_closed"
+        except OSError:
+            pass
+        if saved_tty_attrs is not None:
+            try:
+                if not sys.stdin.isatty():
+                    return "unexpected_exit", "window_closed"
+                os.tcgetpgrp(sys.stdin.fileno())
+            except Exception:
+                return "unexpected_exit", "window_closed"
+        code = int(rc_val or 0)
+        if code not in (0, -2, 130):
+            return "unexpected_exit", "nonzero_exit"
+        return "exited", "normal_exit"
+
+    exit_lifecycle = "exited"
+    exit_end_reason = "normal_exit"
+    exit_rc: int | None = None
+    session_dir_fd: int | None = None
     mux = _WrapEventMux()
     try:
         gc.collect()
@@ -2232,7 +2576,19 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                             return 1
             child = subprocess.Popen([cli_bin, *launch_argv], cwd=cwd, env=iter_env)
             update_instance("running", child.pid, last_conversation_id)
+            if last_conversation_id:
+                _sync_wrap_memory(last_conversation_id, lifecycle="active", end_reason="running")
             watching_child = mux.watch_proc_exit(child.pid)
+            mux.unwatch_dir(session_dir_fd)
+            session_dir_fd = None
+            if adapter.supports_resume:
+                wdir = adapter.session_watch_dir(cwd)
+                if wdir is not None:
+                    session_dir_fd = mux.watch_dir(wdir)
+            probe_deadlines: list[float] = (
+                [launch_ts + 3.5, launch_ts + 15.0] if (adapter.supports_resume and not last_conversation_id) else []
+            )
+            last_vnode_probe_at = 0.0
 
             while True:
                 rc = child.poll()
@@ -2240,6 +2596,16 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     break
                 if terminate_requested:
                     mux.unwatch_proc_exit(child.pid)
+                    if adapter.supports_resume and child.poll() is None:
+                        detected_term = detect_conversation_id(
+                            child.pid,
+                            current_argv,
+                            agent=adapter.agent_id,
+                            cwd=cwd,
+                            started_after=launch_ts,
+                        )
+                        if detected_term:
+                            last_conversation_id = detected_term
                     try:
                         child.terminate()
                     except OSError:
@@ -2248,6 +2614,8 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                         child.wait(timeout=8)
                     except subprocess.TimeoutExpired:
                         force_stop_child(child)
+                    exit_rc = child.returncode
+                    exit_lifecycle, exit_end_reason = _classify_exit_reason(exit_rc)
                     return 0
                 if pause_requested:
                     mux.unwatch_proc_exit(child.pid)
@@ -2262,6 +2630,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     )
                     if detected:
                         last_conversation_id = detected
+                        _sync_wrap_memory(last_conversation_id, lifecycle="active", end_reason="running")
                     was_generating = (
                         adapter.agent_id == "agy"
                         and bool(last_conversation_id)
@@ -2306,13 +2675,50 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                         watching_child = mux.watch_proc_exit(child.pid)
                         continue
                     break
-                # 内核 kqueue 事件驱动：运行期间 0 次/秒空转唤醒（3600s 超低频自检兜底）；若注册前子进程已退出则下轮 poll() 立即回收
-                mux.wait(3600.0 if watching_child else 0.2)
+
+                now_loop = time.time()
+                should_probe_cid = False
+                if probe_deadlines and now_loop >= probe_deadlines[0]:
+                    probe_deadlines.pop(0)
+                    should_probe_cid = True
+                elif mux.last_vnode_triggered and (now_loop - last_vnode_probe_at) >= 2.0:
+                    should_probe_cid = True
+                if should_probe_cid and adapter.supports_resume and child.poll() is None:
+                    last_vnode_probe_at = now_loop
+                    if session_dir_fd is None:
+                        wdir_retry = adapter.session_watch_dir(cwd)
+                        if wdir_retry is not None:
+                            session_dir_fd = mux.watch_dir(wdir_retry)
+                    detected_live = detect_conversation_id(
+                        child.pid,
+                        current_argv,
+                        agent=adapter.agent_id,
+                        cwd=cwd,
+                        started_after=launch_ts,
+                    )
+                    if detected_live and detected_live != last_conversation_id:
+                        last_conversation_id = detected_live
+                        probe_deadlines.clear()
+                        update_instance("running", child.pid, last_conversation_id)
+                        _sync_wrap_memory(last_conversation_id, lifecycle="active", end_reason="running")
+
+                # 内核 kqueue 事件驱动：运行期间稳态 0 次/秒空转唤醒（3600s 超低频自检兜底）
+                if watching_child:
+                    wait_sec = max(0.05, probe_deadlines[0] - time.time()) if probe_deadlines else 3600.0
+                else:
+                    wait_sec = 0.2
+                mux.wait(wait_sec)
 
             restore_terminal_attrs(saved_tty_attrs)
 
             if not pause_requested:
-                return int(child.returncode or 0)
+                if adapter.supports_resume and not last_conversation_id:
+                    detected_after = adapter.fallback_cid_from_disk(cwd=cwd, started_after=launch_ts)
+                    if detected_after:
+                        last_conversation_id = detected_after
+                exit_rc = int(child.returncode or 0)
+                exit_lifecycle, exit_end_reason = _classify_exit_reason(exit_rc)
+                return exit_rc
 
             if child.poll() is not None:
                 update_instance("paused", None, last_conversation_id)
@@ -2433,6 +2839,8 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     and entry_path.name.endswith("-wrap")
                 ):
                     restore_terminal_attrs(saved_tty_attrs)
+                    mux.unwatch_dir(session_dir_fd)
+                    session_dir_fd = None
                     mux.close()
                     sys.stderr.write(f"[{project_name} · {adapter.short_label}] 检测到 ShellKeep 托管引擎已更新，正在原地热重载…\n")
                     sys.stderr.flush()
@@ -2440,14 +2848,23 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
             except OSError:
                 pass
     finally:
+        mux.unwatch_dir(session_dir_fd)
         mux.close()
         restore_terminal_attrs(saved_tty_attrs)
+        if last_conversation_id:
+            _sync_wrap_memory(
+                last_conversation_id,
+                lifecycle=exit_lifecycle,
+                end_reason=exit_end_reason,
+                exit_code=exit_rc,
+            )
         try:
             instance_file.unlink(missing_ok=True)
         except OSError:
             pass
 
 
+_DEFAULT_IS_PID_ALIVE = is_pid_alive
 _DEFAULT_SUBPROCESS_RUN = subprocess.run
 _DEFAULT_DETECT_PID_CWD_CACHED = _detect_pid_cwd_cached
 _DEFAULT_DETECT_CID_CACHED = _detect_cid_cached

@@ -603,6 +603,43 @@ class AiGateway:
             "terminals": items,
             "other_projects_count": other,
         }
+        try:
+            from . import session_memory as _sm
+
+            if want_all or caller.get("known"):
+                p_filter = "" if want_all else str(caller.get("project_key") or "")
+                mem_view = _sm.build_memory_view(
+                    live_instances=insts,
+                    project_filter=p_filter,
+                    agent_filter=ag_filter,
+                    limit=20,
+                )
+                disc_count = sum(int(p.get("recoverable_count") or 0) for p in (mem_view.get("projects") or []))
+                res["recently_disconnected_count"] = disc_count
+                if disc_count > 0:
+                    now_ts = time.time()
+                    disc_preview: list[dict[str, Any]] = []
+                    for p_obj in (mem_view.get("projects") or []):
+                        for m_it in (p_obj.get("items") or [])[:5]:
+                            ended_t = float(m_it.get("ended_at") or m_it.get("last_seen_at") or 0.0)
+                            disc_preview.append({
+                                "memory_ref": m_it.get("memory_id"),
+                                "project": p_obj.get("project_display"),
+                                "agent": m_it.get("agent"),
+                                "note": m_it.get("note") or "",
+                                "end_reason": m_it.get("end_reason"),
+                                "is_unexpected": bool(m_it.get("is_unexpected")),
+                                "ended_ago_seconds": max(0, int(now_ts - ended_t)) if ended_t > 0 else None,
+                            })
+                            if len(disc_preview) >= 5:
+                                break
+                        if len(disc_preview) >= 5:
+                            break
+                    res["disconnected_sessions"] = disc_preview
+            else:
+                res["recently_disconnected_count"] = 0
+        except Exception:
+            res["recently_disconnected_count"] = 0
         if not caller.get("known") and not want_all:
             res["hint"] = "无法确认你属于哪个受管终端，当前项目列表为空；可用 scope=all 查看全部（只读）。"
         return res

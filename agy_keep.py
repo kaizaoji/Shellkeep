@@ -194,6 +194,8 @@ def print_help() -> None:
         "  shellkeep --pick          在终端列出各账号剩余额度并按编号选择切号\n"
         "  shellkeep <账号邮箱/别名>  命令行免交互直切到指定账号并恢复全部终端\n"
         "  shellkeep list            查看当前受管终端与未受管的野生进程\n"
+        "  shellkeep memory [list|restore|restore-project|pin|note|delete|prune]\n"
+        "                            查看与一键恢复按项目保存的意外断开/历史终端会话记忆\n"
         "  shellkeep terminals [--json] [--project 名称] [--agent agy|claude|codex] [--all]\n"
         "                            经 AI 网关列出终端（默认只列当前项目，需在设置里开启 AI 接入）\n"
         "  shellkeep mcp             启动 Stdio MCP 服务（供 Antigravity / Claude Code / Codex 接入）\n"
@@ -246,6 +248,164 @@ def print_ai_terminals(argv: list[str]) -> int:
     return 0
 
 
+def run_memory_cli(argv: list[str]) -> int:
+    """shellkeep memory：按项目查看、一键原位恢复、置顶、备注或清理已断开会话记忆。"""
+    from core import config as ui_config, session_memory
+
+    sub = argv[0] if argv and not argv[0].startswith("-") else "list"
+    rest = argv[1:] if (argv and not argv[0].startswith("-")) else list(argv)
+    as_json = "--json" in rest
+
+    def _opt_val(flag: str, default: str = "") -> str:
+        if flag in rest:
+            idx = rest.index(flag)
+            if idx + 1 < len(rest):
+                return rest[idx + 1]
+        return default
+
+    if sub in ("list", "ls"):
+        live = engine.load_live_instances(cleanup_stale=True, refresh_cid=True)
+        unm = engine.get_unmanaged_processes(instances=live)
+        proj_q = _opt_val("--project")
+        ag_q = _opt_val("--agent")
+        inc_m = "--include-members" in rest
+        view = session_memory.build_memory_view(
+            live_instances=live,
+            unmanaged_procs=unm,
+            cfg=ui_config.load_ui_config(readonly=True),
+            project_filter=proj_q,
+            agent_filter=ag_q,
+            include_agux_members=inc_m,
+            limit=200,
+        )
+        if as_json:
+            print(json.dumps(view, ensure_ascii=False, indent=2))
+            return 0
+        projs = view.get("projects") or []
+        if not projs:
+            print("当前没有已断开的可恢复项目会话记忆。")
+            return 0
+        reason_map = {
+            "window_closed": "意外断开·关窗",
+            "sigkill_or_crash": "意外断开·崩溃/强退",
+            "system_reboot": "重启前未关闭",
+            "closed_while_paused": "切号期间关闭",
+            "nonzero_exit": "异常退出",
+            "normal_exit": "正常退出",
+        }
+        for p in projs:
+            pin_tag = " [置顶]" if p.get("pinned") else ""
+            print(f"\n📁 {p.get('project_display')}{pin_tag} ({p.get('project_key')}) — {p.get('recoverable_count')} 条可恢复")
+            for it in (p.get("items") or []):
+                r_lbl = reason_map.get(str(it.get("end_reason") or ""), str(it.get("end_reason") or "已断开"))
+                pin_s = "📌 " if it.get("pinned") else ""
+                note_s = f" · 备注:{it['note']}" if it.get("note") else ""
+                print(
+                    f"  {pin_s}{it.get('memory_id')} [{str(it.get('agent') or '').upper()}] {r_lbl}"
+                    f" · {it.get('last_terminal_label') or '终端'}{note_s}\n"
+                    f"    命令: {it.get('full_resume_command')}"
+                )
+        return 0
+
+    from core.server import AgyKeepStateService
+
+    svc = AgyKeepStateService()
+    pos = [x for x in rest if not x.startswith("-")]
+    if sub == "restore":
+        if not pos:
+            print("用法：shellkeep memory restore <MEMORY_ID> [--app Terminal|iTerm2|iGhostVT] [--preset PRESET_ID] [--confirm-danger]")
+            return 1
+        code, res = svc.restore_session_memory({
+            "memory_id": pos[0],
+            "app": _opt_val("--app"),
+            "preset_id": _opt_val("--preset"),
+            "confirm_danger": ("--confirm-danger" in rest),
+        })
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(res.get("message") or res.get("error") or "")
+            if res.get("command") and not res.get("launched"):
+                print(f"  {res['command']}")
+        return 0 if code == 200 and res.get("ok") else 1
+
+    if sub == "restore-project":
+        if not pos:
+            print("用法：shellkeep memory restore-project <PROJECT_KEY> [--max-count 4] [--interval-ms 600]")
+            return 1
+        body_rp: dict[str, Any] = {"project_key": pos[0]}
+        mc = _opt_val("--max-count")
+        im = _opt_val("--interval-ms")
+        if mc:
+            body_rp["max_count"] = mc
+        if im:
+            body_rp["interval_ms"] = im
+        if _opt_val("--app"):
+            body_rp["app"] = _opt_val("--app")
+        if _opt_val("--preset"):
+            body_rp["preset_id"] = _opt_val("--preset")
+        code, res = svc.restore_project_memories(body_rp)
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(res.get("message") or res.get("error") or "")
+        return 0 if code == 200 and res.get("ok") else 1
+
+    if sub in ("pin", "unpin"):
+        if not pos:
+            print(f"用法：shellkeep memory {sub} <MEMORY_ID>")
+            return 1
+        code, res = svc.patch_session_memory({"memory_id": pos[0], "pinned": (sub == "pin")})
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print("已更新置顶状态。" if code == 200 else (res.get("error") or "失败"))
+        return 0 if code == 200 else 1
+
+    if sub == "note":
+        if len(pos) < 2:
+            print("用法：shellkeep memory note <MEMORY_ID> <备注文本>")
+            return 1
+        code, res = svc.patch_session_memory({"memory_id": pos[0], "note": " ".join(pos[1:])})
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print("已更新会话备注。" if code == 200 else (res.get("error") or "失败"))
+        return 0 if code == 200 else 1
+
+    if sub in ("delete", "rm", "forget"):
+        if not pos:
+            print("用法：shellkeep memory delete <MEMORY_ID> [--force]")
+            return 1
+        code, res = svc.delete_session_memory({"memory_id": pos[0], "force_unpin": ("--force" in rest)})
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print("已移除会话记忆。" if code == 200 else (res.get("error") or "失败"))
+        return 0 if code == 200 else 1
+
+    if sub == "prune":
+        days_s = _opt_val("--older-than-days", "30")
+        dry = "--apply" not in rest and "--confirm" not in rest
+        code, res = svc.prune_session_memory({
+            "older_than_days": days_s,
+            "keep_pinned": ("--include-pinned" not in rest),
+            "dry_run": dry,
+            "confirm": (not dry),
+        })
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif code == 200:
+            prefix = "[预览 dry-run] " if dry else ""
+            print(f"{prefix}将清理 {res.get('deleted', 0)} 条过期记录，保留 {res.get('kept', 0)} 条。" + ("（加 --confirm 真正执行）" if dry else ""))
+        else:
+            print(res.get("error") or "清理失败")
+        return 0 if code == 200 else 1
+
+    print(f"未知 memory 子命令：{sub}")
+    return 1
+
+
 def run_keep(argv: list[str]) -> int:
     engine.ensure_state_dirs()
 
@@ -266,6 +426,8 @@ def run_keep(argv: list[str]) -> int:
         return 0
     if cmd in ("list", "--list", "-l"):
         return print_status_list()
+    if cmd in ("memory", "history"):
+        return run_memory_cli(argv[1:])
     if cmd == "mcp":
         from core.mcp_server import run_stdio_server
 

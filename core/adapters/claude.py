@@ -128,38 +128,77 @@ class ClaudeAdapter(AgentAdapter):
                     found.append(m.group(0))
         return found[-1] if found else None
 
-    def fallback_cid_from_disk(self, cwd: str | None = None, started_after: float = 0.0) -> str | None:
+    @staticmethod
+    def _resolve_claude_proj_dir(projects_root: Path, cwd: str) -> Path | None:
+        resolved = os.path.normpath(os.path.expanduser(cwd))
+        candidates = [resolved]
+        if resolved.startswith(("/var/", "/tmp/")):
+            candidates.append(f"/private{resolved}")
+        elif resolved.startswith(("/private/var/", "/private/tmp/")):
+            candidates.append(resolved[len("/private"):])
+        for cand in candidates:
+            p = projects_root / _encode_claude_project_dir(cand)
+            if p.is_dir():
+                return p
+        return None
+
+    def session_watch_dir(self, cwd: str | None = None) -> Path | None:
+        projects_root = CLAUDE_HOME / "projects"
+        if cwd:
+            proj_dir = self._resolve_claude_proj_dir(projects_root, cwd)
+            if proj_dir is not None:
+                return proj_dir
+        return projects_root if projects_root.is_dir() else None
+
+    def fallback_cid_from_disk(
+        self,
+        cwd: str | None = None,
+        started_after: float = 0.0,
+        exclude_cids: set[str] | None = None,
+    ) -> str | None:
         """从 ~/.claude/projects/<encoded-cwd>/<UUID>.jsonl 定位最近活跃的会话 UUID。
         注意：严禁在此对其他终端的 cwd 调用 Path.resolve()/realpath()，避免当 cwd 位于 ~/Desktop 等目录时由服务进程触发 macOS TCC 校验！
         """
         projects_root = CLAUDE_HOME / "projects"
         if not projects_root.is_dir() or not cwd:
             return None
-        resolved = os.path.normpath(os.path.expanduser(cwd))
-        proj_dir = projects_root / _encode_claude_project_dir(resolved)
-        if not proj_dir.is_dir():
+        proj_dir = self._resolve_claude_proj_dir(projects_root, cwd)
+        if proj_dir is None:
             return None
-        raw_files: list[tuple[float, Path]] = []
+        excluded = {str(x).strip().lower() for x in (exclude_cids or set()) if x}
+        raw_files: list[tuple[float, float, Path, str]] = []
         try:
             for fp in proj_dir.glob("*.jsonl"):
+                m = UUID_RE.fullmatch(fp.stem)
+                if not m:
+                    continue
+                cid = m.group(0)
+                if cid.lower() in excluded:
+                    continue
                 try:
-                    raw_files.append((fp.stat().st_mtime, fp))
+                    st = fp.stat()
+                    birth = float(getattr(st, "st_birthtime", 0.0) or st.st_ctime or st.st_mtime)
+                    raw_files.append((st.st_mtime, birth, fp, cid))
                 except OSError:
                     continue
         except OSError:
             return None
         raw_files.sort(key=lambda item: item[0], reverse=True)
-        candidates = [fp for _, fp in raw_files[:10]]
-        for fp in candidates:
-            try:
-                if started_after and fp.stat().st_mtime < started_after - 3.0:
-                    continue
-                m = UUID_RE.fullmatch(fp.stem)
-                if m:
-                    return m.group(0)
-            except OSError:
+        matched: list[tuple[float, float, str]] = []
+        for mtime, birth, _, cid in raw_files[:10]:
+            if started_after and mtime < started_after - 3.0:
                 continue
-        return None
+            matched.append((mtime, birth, cid))
+        if not matched:
+            return None
+        if started_after > 0 and len(matched) > 1:
+            # 若同一目录在该终端启动后新建了 >=2 个未占用的并发会话，拒绝盲猜以防同目录多窗口串号
+            newly_born = [cid for _, birth, cid in matched if birth >= started_after - 3.0]
+            if len(newly_born) > 1:
+                return None
+            if len(newly_born) == 1:
+                return newly_born[0]
+        return matched[0][2]
 
     def rebuild_resume_argv(self, argv: list[str], conversation_id: str | None) -> list[str]:
         cleaned: list[str] = []

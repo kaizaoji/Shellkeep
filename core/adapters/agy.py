@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import time
 from typing import Any
 
@@ -109,6 +110,68 @@ class AgyAdapter(AgentAdapter):
             return presence_cids[-1]
         if db_cids:
             return db_cids[-1]
+        return None
+
+    def session_watch_dir(self, cwd: str | None = None) -> Path | None:
+        presence_dir = AGY_CLI_HOME / "presence"
+        if presence_dir.is_dir():
+            return presence_dir
+        return AGY_CLI_HOME if AGY_CLI_HOME.is_dir() else None
+
+    def fallback_cid_from_disk(
+        self,
+        cwd: str | None = None,
+        started_after: float = 0.0,
+        exclude_cids: set[str] | None = None,
+    ) -> str | None:
+        """AGY 死后唯一时间窗兜底：仅当 `started_after > 0`、排除存活会话与子智能体（`parent_references` 非空）后
+        恰好命中唯一 1 个顶层会话 `.db` 时才返回，彻底杜绝多窗口串号与子智能体误识别。
+        """
+        if started_after <= 0:
+            return None
+        conv_dir = AGY_CLI_HOME / "conversations"
+        if not conv_dir.is_dir():
+            return None
+        excluded = {str(x).strip().lower() for x in (exclude_cids or set()) if x}
+        candidates: list[tuple[float, Path, str]] = []
+        try:
+            for fp in conv_dir.glob("*.db"):
+                m = UUID_RE.fullmatch(fp.stem)
+                if not m:
+                    continue
+                cid = m.group(0).lower()
+                if cid in excluded:
+                    continue
+                try:
+                    st = fp.stat()
+                except OSError:
+                    continue
+                birth = float(getattr(st, "st_birthtime", 0.0) or st.st_ctime or st.st_mtime)
+                # 仅接受在该终端启动后新建（或首次落盘）的顶层会话文件
+                if st.st_mtime < started_after - 2.0 or birth < started_after - 5.0:
+                    continue
+                candidates.append((st.st_mtime, fp, cid))
+        except OSError:
+            return None
+        if not candidates:
+            return None
+        top_level_cids: list[str] = []
+        for _, fp, cid in sorted(candidates, key=lambda item: item[0], reverse=True)[:8]:
+            is_subagent = False
+            try:
+                conn = sqlite3.connect(f"file:{fp}?mode=ro", uri=True, timeout=0.4)
+                try:
+                    row = conn.execute("SELECT 1 FROM parent_references LIMIT 1").fetchone()
+                    if row is not None:
+                        is_subagent = True
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                pass
+            if not is_subagent:
+                top_level_cids.append(cid)
+        if len(top_level_cids) == 1:
+            return top_level_cids[0]
         return None
 
     def rebuild_resume_argv(self, argv: list[str], conversation_id: str | None) -> list[str]:
