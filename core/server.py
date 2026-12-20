@@ -46,6 +46,9 @@ from .providers.native import (
     _read_isolated_agy_credential,
     _read_keychain_secret,
     _read_live_credential,
+    cleanup_private_temp_dir,
+    make_private_temp_dir,
+    reap_stale_temp_dirs,
     shutdown_active_native_probes,
 )
 
@@ -725,6 +728,9 @@ class AgyKeepStateService:
         self._recently_switched_from: dict[str, float] = {}
         # 切号失败临时隔离表：key = "agent:user(小写)"，value = {"until", "kind", "reason"}
         self._switch_quarantine: dict[str, dict[str, Any]] = {}
+        # 自动切号遇未受管野生进程拦截的退避状态：key = agent，value = {"pids": frozenset[int], "streak": int, "until": float}
+        self._auto_switch_blocked_state: dict[str, dict[str, Any]] = {}
+        self._last_temp_reap_at: float = 0.0
         self._last_block_notify_at: dict[str, float] = {}
         self._last_no_backup_log_at: dict[str, float] = {}
         self._quota_refresh_lock = threading.Lock()
@@ -1034,6 +1040,13 @@ class AgyKeepStateService:
                 magpie_provider_mod.inspect_or_reap_claude_usage_probes(reap_older_than_sec=120.0)
             except Exception:
                 pass
+            try:
+                with self._login_lock:
+                    active_td = {self._login_temp_home} if self._login_temp_home else set()
+                reap_stale_temp_dirs(max_age_sec=1200.0, active_paths=active_td)
+                self._last_temp_reap_at = time.time()
+            except Exception:
+                pass
             # 启动自愈（防上次服务被 SIGKILL 导致添加 Codex/Claude 新号期间暂存的原凭据滞留在 stash 中）
             try:
                 with self._login_lock:
@@ -1058,6 +1071,11 @@ class AgyKeepStateService:
             while not self._stopping and not self._bg_stop_event.is_set():
                 try:
                     self._run_auto_quota_tick()
+                    if (time.time() - getattr(self, "_last_temp_reap_at", 0.0)) >= 3600.0:
+                        self._last_temp_reap_at = time.time()
+                        with self._login_lock:
+                            active_td = {self._login_temp_home} if self._login_temp_home else set()
+                        reap_stale_temp_dirs(max_age_sec=1200.0, active_paths=active_td)
                 except Exception:
                     pass
                 if self._bg_stop_event.wait(25.0):
@@ -1180,7 +1198,8 @@ class AgyKeepStateService:
 
     def _persist_logs_locked(self) -> None:
         try:
-            engine.write_private_json(self._run_logs_file(), list(self._logs)[-200:])
+            payload = json.dumps(list(self._logs)[-200:], ensure_ascii=False, separators=(",", ":")) + "\n"
+            engine.write_private_text(self._run_logs_file(), payload)
         except Exception:
             pass
 
@@ -1240,9 +1259,26 @@ class AgyKeepStateService:
         if not hasattr(self, "_logs_lock") or not hasattr(self, "_logs"):
             return
         with self._logs_lock:
-            self._logs.append(entry)
-            if isinstance(self._logs, list) and len(self._logs) > 200:
-                self._logs = self._logs[-200:]
+            # 连续完全相同的告警/信息条目原地合并，避免同一故障反复刷爆 200 条日志环形缓冲并放大写盘体积
+            last_entry = self._logs[-1] if len(self._logs) > 0 else None
+            if (
+                isinstance(last_entry, dict)
+                and not entry["sessions"]
+                and not (last_entry.get("sessions") or [])
+                and last_entry.get("category") == category
+                and last_entry.get("level") == level
+                and last_entry.get("title") == title
+                and last_entry.get("summary") == summary
+            ):
+                last_entry["date"] = entry["date"]
+                last_entry["time"] = entry["time"]
+                last_entry["repeat_count"] = int(last_entry.get("repeat_count") or 1) + 1
+                if entry["steps"]:
+                    last_entry["steps"] = entry["steps"]
+            else:
+                self._logs.append(entry)
+                if isinstance(self._logs, list) and len(self._logs) > 200:
+                    self._logs = self._logs[-200:]
             self._persist_logs_locked()
         self._bump_state_rev()
 
@@ -1459,18 +1495,27 @@ class AgyKeepStateService:
                     single_items = provider.list_accounts(target_ag)
             except Exception as exc:
                 single_err = str(exc)
+            changed_single = False
             with self._accounts_lock:
                 if self._accounts_gen != start_gen and expected_gen is not None:
                     return
                 if self._cached_accounts_by_agent is None:
                     self._cached_accounts_by_agent = {ag: [] for ag in AGENT_ORDER}
-                if not single_err or not self._cached_accounts_by_agent.get(target_ag):
+                    changed_single = True
+                prev_items = self._cached_accounts_by_agent.get(target_ag)
+                prev_err = self._cached_errors_by_agent.get(target_ag, "")
+                if not single_err or not prev_items:
+                    if prev_items != single_items:
+                        changed_single = True
                     self._cached_accounts_by_agent[target_ag] = single_items
+                if prev_err != single_err:
+                    changed_single = True
                 self._cached_errors_by_agent[target_ag] = single_err
                 self._cached_accounts_at = time.time()
                 snap_accounts = dict(self._cached_accounts_by_agent)
                 snap_errors = dict(self._cached_errors_by_agent)
-            self._bump_state_rev()
+            if changed_single:
+                self._bump_state_rev()
             self._maybe_auto_switch(snap_accounts, snap_errors, c, async_run=True)
             return
 
@@ -1486,13 +1531,20 @@ class AgyKeepStateService:
                 accounts_by_agent["agy"] = provider.list_accounts()
         except Exception as exc:
             errors_by_agent["agy"] = str(exc)
+        changed_all = False
         with self._accounts_lock:
             if self._accounts_gen != start_gen:
                 return
+            if (
+                self._cached_accounts_by_agent != accounts_by_agent
+                or self._cached_errors_by_agent != errors_by_agent
+            ):
+                changed_all = True
             self._cached_accounts_by_agent = accounts_by_agent
             self._cached_errors_by_agent = errors_by_agent
             self._cached_accounts_at = time.time()
-        self._bump_state_rev()
+        if changed_all:
+            self._bump_state_rev()
         self._maybe_auto_switch(accounts_by_agent, errors_by_agent, c, async_run=True)
 
     def _quarantined_users(self, ag: str) -> set[str]:
@@ -1585,6 +1637,22 @@ class AgyKeepStateService:
                 last_at = self._last_auto_switch_at.get(ag, 0.0)
                 if now - last_at < cooldown:
                     continue
+                blk_map = getattr(self, "_auto_switch_blocked_state", None)
+                if blk_map is None:
+                    blk_map = {}
+                    self._auto_switch_blocked_state = blk_map
+                blk_entry = blk_map.get(ag)
+                if isinstance(blk_entry, dict) and now < float(blk_entry.get("until") or 0.0):
+                    # 若已知该平台的未受管进程已清空，立刻解除退避；否则在指数退避窗口内直接跳过
+                    cached_unm_chk = getattr(self, "_cached_unmanaged", None)
+                    if cached_unm_chk is not None:
+                        ag_still_unm = [u for u in cached_unm_chk if normalize_agent_id(u.get("agent") or "agy") == ag]
+                        if not ag_still_unm:
+                            blk_map.pop(ag, None)
+                        else:
+                            continue
+                    else:
+                        continue
             merged_ag = self._merge_hybrid_accounts(accounts_by_agent.get(ag) or [], cfg, ag, provider.name)
             enr = self._enrich_accounts(merged_ag, cfg, ag)
             active_acc = next((a for a in enr if a.get("active")), None)
@@ -1716,6 +1784,56 @@ class AgyKeepStateService:
                 def_map.pop(ag, None)
                 self._bump_state_rev()
 
+            # 预检前置：在写「触发低额度自动切号」日志或花费 10~12s 实测目标号额度之前，
+            # 先查进程缓存是否存在挡路的未受管野生进程；同一批 PID 持续挡路时指数退避（5→10→20→40→60 分钟）且静默不刷日志。
+            cached_unm_all = getattr(self, "_cached_unmanaged", None)
+            if cached_unm_all is not None:
+                ag_unm = [u for u in cached_unm_all if normalize_agent_id(u.get("agent") or "agy") == ag]
+                if ag_unm:
+                    pids = frozenset(int(u.get("pid") or 0) for u in ag_unm if u.get("pid"))
+                    should_log_block = True
+                    with self._auto_switch_lock:
+                        blk_map = getattr(self, "_auto_switch_blocked_state", None)
+                        if blk_map is None:
+                            blk_map = {}
+                            self._auto_switch_blocked_state = blk_map
+                        prev_blk = blk_map.get(ag)
+                        if (
+                            isinstance(prev_blk, dict)
+                            and pids
+                            and prev_blk.get("pids")
+                            and pids.issubset(prev_blk["pids"])
+                        ):
+                            streak = int(prev_blk.get("streak") or 1) + 1
+                            backoff_sec = min(3600, cooldown * (2 ** min(streak - 1, 4)))
+                            blk_map[ag] = {"pids": prev_blk["pids"], "streak": streak, "until": now + backoff_sec}
+                            self._last_auto_switch_at[ag] = now
+                            should_log_block = False
+                        else:
+                            blk_map[ag] = {"pids": pids, "streak": 1, "until": now + cooldown}
+                            self._last_auto_switch_at[ag] = now
+                    if should_log_block:
+                        ag_ad = get_adapter(ag)
+                        block_desc = "、".join(
+                            f"{u.get('project') or '未知项目'}(PID {u.get('pid')}{' · ' + str(u.get('tty')) if u.get('tty') else ''})"
+                            for u in ag_unm[:4]
+                        )
+                        if len(ag_unm) > 4:
+                            block_desc += f" 等 {len(ag_unm)} 个"
+                        self._add_log(
+                            "switch",
+                            "warn",
+                            f"{ag_ad.short_label} 切号预检拦截",
+                            f"发现 {len(ag_unm)} 个未受管 {ag_ad.bin_name} 进程：{block_desc}",
+                        )
+                        self._notify_auto_switch_blocked(ag, ag_unm)
+                    continue
+                else:
+                    with self._auto_switch_lock:
+                        blk_map = getattr(self, "_auto_switch_blocked_state", None)
+                        if isinstance(blk_map, dict):
+                            blk_map.pop(ag, None)
+
             with self._auto_switch_lock:
                 if now - self._last_auto_switch_at.get(ag, 0.0) < cooldown:
                     continue
@@ -1806,7 +1924,22 @@ class AgyKeepStateService:
                     with self._auto_switch_lock:
                         self._last_auto_switch_at.pop(target_ag, None)
                 elif code == 409 and isinstance(res, dict) and res.get("unmanaged"):
-                    self._notify_auto_switch_blocked(target_ag, res.get("unmanaged") or [])
+                    unm_list = res.get("unmanaged") or []
+                    pids = frozenset(int(u.get("pid") or 0) for u in unm_list if isinstance(u, dict) and u.get("pid"))
+                    now_b = time.time()
+                    with self._auto_switch_lock:
+                        blk_map = getattr(self, "_auto_switch_blocked_state", None)
+                        if blk_map is None:
+                            blk_map = {}
+                            self._auto_switch_blocked_state = blk_map
+                        prev_blk = blk_map.get(target_ag)
+                        if isinstance(prev_blk, dict) and pids and prev_blk.get("pids") and pids.issubset(prev_blk["pids"]):
+                            streak = int(prev_blk.get("streak") or 1) + 1
+                            backoff_sec = min(3600, cd * (2 ** min(streak - 1, 4)))
+                            blk_map[target_ag] = {"pids": prev_blk["pids"], "streak": streak, "until": now_b + backoff_sec}
+                        else:
+                            blk_map[target_ag] = {"pids": pids, "streak": 1, "until": now_b + cd}
+                    self._notify_auto_switch_blocked(target_ag, unm_list)
                 elif code != 200 and ("middle of a turn" in err_txt or "once it has finished" in err_txt):
                     with self._auto_switch_lock:
                         self._last_auto_switch_at[target_ag] = time.time() - max(0, cd - 30)
@@ -1879,13 +2012,21 @@ class AgyKeepStateService:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         instances = engine.load_live_instances(cleanup_stale=True, refresh_cid=(not lite), agent=None)
         unmanaged = engine.get_unmanaged_processes(instances, agent=None)
+        changed = False
         with self._procs_lock:
             if expected_gen is None or self._procs_gen == expected_gen:
+                if (
+                    self._cached_instances != instances
+                    or self._cached_unmanaged != unmanaged
+                    or self._cached_procs_lite != lite
+                ):
+                    changed = True
                 self._cached_instances = instances
                 self._cached_unmanaged = unmanaged
                 self._cached_procs_at = time.time()
                 self._cached_procs_lite = lite
-        self._bump_state_rev()
+        if changed:
+            self._bump_state_rev()
         return instances, unmanaged
 
     def _trigger_procs_refresh_async(self, *, lite: bool = False) -> None:
@@ -2089,6 +2230,7 @@ class AgyKeepStateService:
         force_accounts: bool = False,
         force_procs: bool = False,
         agent: str = "agy",
+        include_logs: bool = True,
     ) -> dict[str, Any]:
         req_agent = normalize_agent_id(agent)
         cfg = ui_config.load_ui_config(readonly=(not force_accounts))
@@ -2231,7 +2373,7 @@ class AgyKeepStateService:
         cur_ag_data = agents_summary[req_agent]
         enriched_accounts = cur_ag_data["accounts"]
         best_account = cur_ag_data["best_account"]
-        if now >= getattr(self, "_next_auto_quota_check_at", 0.0):
+        if not getattr(self, "_bg_started", False) and now >= getattr(self, "_next_auto_quota_check_at", 0.0):
             self._next_auto_quota_check_at = now + 20.0
             all_ag_accounts = {ag_k: (ag_v.get("accounts") or []) for ag_k, ag_v in agents_summary.items()}
             self._maybe_auto_refresh_quota(cfg, req_agent, provider, enriched_accounts, all_agents_accounts=all_ag_accounts)
@@ -2293,7 +2435,7 @@ class AgyKeepStateService:
                 or (wa["mode"] == "lan" and self.bound_host == "127.0.0.1")
                 or (wa["mode"] == "local" and self.bound_host == "0.0.0.0"),
             },
-            "logs": list(reversed(self._logs)),
+            "logs": list(reversed(self._logs)) if include_logs else [],
             "ai_access": ui_config.public_ai_access(cfg),
             "pending_ai_confirms": self.ai_gateway.pending_confirms_public(),
             "last_ai_send_flash": dict(self.ai_gateway.last_flash) if self.ai_gateway.last_flash else None,
@@ -2360,16 +2502,17 @@ class AgyKeepStateService:
         client_is_local: bool,
         if_none_match: str | None,
         accept_gzip: bool,
+        lite: bool = False,
     ) -> tuple[int, str, bytes, bool]:
         """预序列化 + 预 gzip 响应缓存：
         - ETag 命中直接 O(1) 返回 304（< 0.02ms，零字典构造、零 JSON 序列化、零 SHA1、零 gzip）；
-        - 200 缓存命中直接返回内存 bytes（< 0.04ms）。
+        - 200 缓存命中直接返回内存 bytes（< 0.04ms）；lite=True 时省略 200 条完整日志专供菜单栏弹窗轻载轮询。
         """
         ag_norm = normalize_agent_id(req_agent)
         self._last_ui_agent = ag_norm
         self._schedule_background_swr(interactive_ui=True)
         ver_tuple = self._compute_status_ver_tuple(ag_norm, client_is_local, for_badge=False)
-        cache_key = (ag_norm, client_is_local)
+        cache_key = (ag_norm, client_is_local, bool(lite))
         with self._resp_cache_lock:
             hit = self._status_resp_cache.get(cache_key)
         if hit is not None and hit[0] == ver_tuple:
@@ -2386,7 +2529,7 @@ class AgyKeepStateService:
                 return 200, etag, gz_bytes, True
             return 200, etag, raw_bytes, False
 
-        payload = self.get_status(force_accounts=False, force_procs=False, agent=ag_norm)
+        payload = self.get_status(force_accounts=False, force_procs=False, agent=ag_norm, include_logs=(not lite))
         payload["client_is_local"] = client_is_local
         payload["ui_version"] = web_ui_version()
         raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -2395,7 +2538,7 @@ class AgyKeepStateService:
         ver_after = self._compute_status_ver_tuple(ag_norm, client_is_local, for_badge=False)
         if ver_after == ver_tuple:
             with self._resp_cache_lock:
-                if len(self._status_resp_cache) >= 16:
+                if len(self._status_resp_cache) >= 8:
                     self._status_resp_cache.clear()
                 self._status_resp_cache[cache_key] = (ver_tuple, etag, raw_bytes, gz_bytes)
         if if_none_match and if_none_match == etag:
@@ -2459,7 +2602,7 @@ class AgyKeepStateService:
         if bottleneck_pct is None and min_rem_by_ag:
             bottleneck_pct = min(min_rem_by_ag.values())
 
-        if time.time() >= getattr(self, "_next_auto_quota_check_at", 0.0):
+        if not getattr(self, "_bg_started", False) and time.time() >= getattr(self, "_next_auto_quota_check_at", 0.0):
             self._next_auto_quota_check_at = time.time() + 30.0
             enr_cur = all_ag_accounts.get(req_agent) or self._enrich_accounts(
                 self._merge_hybrid_accounts(cached_map.get(req_agent), cfg, req_agent, provider.name),
@@ -2846,6 +2989,37 @@ class AgyKeepStateService:
                     "error": "当前为无 Magpie 独立模式：请先点「仅暂停全部终端」，完成官方登录后再点「全部恢复」。",
                 }
 
+            # 1. 最先针对当前 CLI 预检野生进程（分池隔离）：避免先花费 10~25s 实时复核备选账号额度后才被未受管进程拦截！
+            # 若首次检测到，隔 1.2s 复检一次以过滤瞬时短命子进程
+            instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
+            unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
+            if unmanaged:
+                time.sleep(1.2)
+                instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
+                unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
+            if unmanaged:
+                block_desc = "、".join(
+                    f"{u.get('project') or '未知项目'}(PID {u.get('pid')}{' · ' + str(u.get('tty')) if u.get('tty') else ''})"
+                    for u in unmanaged[:4]
+                )
+                if len(unmanaged) > 4:
+                    block_desc += f" 等 {len(unmanaged)} 个"
+                steps.append({"label": f"1. 预检 {adapter.short_label} 野生进程", "status": "error", "detail": f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程（{block_desc}），已强制拦截"})
+                self._add_log(
+                    "switch",
+                    "warn",
+                    f"{adapter.short_label} 切号预检拦截",
+                    f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程：{block_desc}",
+                    steps=steps,
+                )
+                return 409, {
+                    "ok": False,
+                    "error": f"检测到 {len(unmanaged)} 个未通过 {adapter.wrap_cmd} 启动的 {adapter.bin_name} 进程，请先手动退出后再切号（其他 CLI 终端不受影响）。",
+                    "unmanaged": unmanaged,
+                }
+            steps.append({"label": f"1. 预检 {adapter.short_label} 野生进程", "status": "ok", "detail": f"0 野生，{len(instances)} 个受管终端"})
+            self._progress_mark(0, "ok", f"{len(instances)} 个受管终端")
+
             if auto_best or not target:
                 raw_accounts = _call_provider_list_accounts(provider, ag, passive=True)
                 hybrid_accounts = self._merge_hybrid_accounts(raw_accounts, cfg, ag, provider.name)
@@ -2973,37 +3147,6 @@ class AgyKeepStateService:
                 if not verified_target:
                     return 502, {"ok": False, "error": f"实时复核 {adapter.short_label} 备选账号额度未通过或已超时，已安全中止智能切号。"}
                 target = verified_target
-
-            # 1. 仅针对当前 CLI 预检野生进程（分池隔离）；若首次检测到，隔 1.2s 复检一次以过滤瞬时短命子进程
-            instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
-            unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
-            if unmanaged:
-                time.sleep(1.2)
-                instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
-                unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
-            if unmanaged:
-                block_desc = "、".join(
-                    f"{u.get('project') or '未知项目'}(PID {u.get('pid')}{' · ' + str(u.get('tty')) if u.get('tty') else ''})"
-                    for u in unmanaged[:4]
-                )
-                if len(unmanaged) > 4:
-                    block_desc += f" 等 {len(unmanaged)} 个"
-                steps.append({"label": f"1. 预检 {adapter.short_label} 野生进程", "status": "error", "detail": f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程（{block_desc}），已强制拦截"})
-                self._add_log(
-                    "switch",
-                    "warn",
-                    f"{adapter.short_label} 切号预检拦截",
-                    f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程：{block_desc}",
-                    steps=steps,
-                    sessions=self._build_log_sessions(unmanaged),
-                )
-                return 409, {
-                    "ok": False,
-                    "error": f"检测到 {len(unmanaged)} 个未通过 {adapter.wrap_cmd} 启动的 {adapter.bin_name} 进程，请先手动退出后再切号（其他 CLI 终端不受影响）。",
-                    "unmanaged": unmanaged,
-                }
-            steps.append({"label": f"1. 预检 {adapter.short_label} 野生进程", "status": "ok", "detail": f"0 野生，{len(instances)} 个受管终端"})
-            self._progress_mark(0, "ok", f"{len(instances)} 个受管终端")
             self._progress_mark(1, "running")
 
             # 2. 仅暂停当前 CLI 受管终端并备份快照（先置 paused_any 防止异常时已发 SIGUSR1 的终端无人唤醒）
@@ -4775,7 +4918,7 @@ class AgyKeepStateService:
                 pass
         if temp_home is not None:
             try:
-                shutil.rmtree(temp_home, ignore_errors=True)
+                cleanup_private_temp_dir(temp_home)
             except Exception:
                 pass
         if stashed_ag:
@@ -4989,13 +5132,12 @@ class AgyKeepStateService:
             try:
                 adapter = get_adapter("agy")
                 cli_bin = adapter.resolve_binary()
-                temp_home = Path(tempfile.mkdtemp(prefix="shellkeep-agy-login-"))
-                os.chmod(temp_home, 0o700)
+                temp_home = make_private_temp_dir("shellkeep-agy-login-")
                 iso_env = _isolated_agy_env(temp_home)
                 iso_env["AGY_UNIFIED_LOGIN"] = "0"
             except Exception as exc:
                 if temp_home is not None:
-                    shutil.rmtree(temp_home, ignore_errors=True)
+                    cleanup_private_temp_dir(temp_home)
                 return 500, {"ok": False, "error": f"准备 AGY 隔离登录环境失败：{exc}"}
 
             ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
@@ -5897,6 +6039,9 @@ def create_http_server(
         return etag, raw, gz
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        timeout = 15
+
         def log_message(self, format: str, *args: Any) -> None:
             return
 
@@ -5937,6 +6082,8 @@ def create_http_server(
             length = int(self.headers.get("Content-Length") or "0")
             if length <= 0:
                 return {}
+            if length > 262144:
+                self.close_connection = True
             raw = self.rfile.read(min(length, 262144))
             try:
                 data = json.loads(raw.decode("utf-8"))
@@ -6002,6 +6149,7 @@ def create_http_server(
                     return
                 force = "force=1" in self.path
                 force_procs = "force_procs=1" in self.path
+                lite_mode = "lite=1" in self.path
                 ag_param = "agy"
                 if "agent=" in self.path:
                     m_ag = re.search(r"agent=([a-zA-Z0-9_-]+)", self.path)
@@ -6015,6 +6163,7 @@ def create_http_server(
                         client_is_local=client_local,
                         if_none_match=self.headers.get("If-None-Match"),
                         accept_gzip=accept_gz,
+                        lite=lite_mode,
                     )
                     self.send_response(code_s)
                     self.send_header("ETag", etag_s)
@@ -6031,7 +6180,12 @@ def create_http_server(
                     self.wfile.write(body_s)
                     return
 
-                status_payload = service.get_status(force_accounts=force, force_procs=force_procs, agent=ag_param)
+                status_payload = service.get_status(
+                    force_accounts=force,
+                    force_procs=force_procs,
+                    agent=ag_param,
+                    include_logs=(not lite_mode),
+                )
                 # 页面据此隐藏局域网访问时用不了的按钮（打开终端、升级 agy），不用点了才报错
                 status_payload["client_is_local"] = client_local
                 status_payload["ui_version"] = web_ui_version()

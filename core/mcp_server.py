@@ -11,13 +11,12 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import socket
 import sys
 from typing import Any, BinaryIO, Callable
-from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from . import __version__, ai_gateway, config as ui_config, engine
+from . import __version__
 
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 RESOURCE_URI = "shellkeep://project/current/terminals"
@@ -114,10 +113,60 @@ def _log(msg: str) -> None:
     sys.stderr.flush()
 
 
+_PINNED_STATE_ROOT: Path | None = None
+
+
+def _state_root() -> Path:
+    """不主动导入 core.engine（省去 2400+ 行与 adapters 内存开销）；若单元测试已加载 engine 则复用其 STATE_ROOT。"""
+    eng = sys.modules.get("core.engine")
+    if eng is not None and hasattr(eng, "STATE_ROOT"):
+        return Path(eng.STATE_ROOT)
+    if _PINNED_STATE_ROOT is not None:
+        return _PINNED_STATE_ROOT
+    override = os.environ.get("AGY_KEEP_STATE_DIR") or os.environ.get("AGY_SWITCH_STATE_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    return (Path.home() / ".local" / "state" / "agy-switch").resolve()
+
+
+def _config_file() -> Path:
+    cfg_mod = sys.modules.get("core.config")
+    if cfg_mod is not None and hasattr(cfg_mod, "get_config_file"):
+        return Path(cfg_mod.get_config_file())
+    return _state_root() / "ui_config.json"
+
+
+def _read_config_json() -> dict[str, Any]:
+    cfg_mod = sys.modules.get("core.config")
+    if cfg_mod is not None and hasattr(cfg_mod, "peek_ui_config_readonly"):
+        try:
+            data = cfg_mod.peek_ui_config_readonly()
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            pass
+    try:
+        raw = json.loads(_config_file().read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _runtime_port() -> int:
     """读取守护进程启动时登记的实际端口（临时 --port 也能自动发现）；登记进程已退出则忽略。"""
     try:
-        data = json.loads((engine.STATE_ROOT / "runtime_port").read_text(encoding="utf-8"))
+        data = json.loads((_state_root() / "runtime_port").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return 0
     if not isinstance(data, dict):
@@ -126,7 +175,7 @@ def _runtime_port() -> int:
     pid = data.get("pid")
     if not isinstance(port, int) or not (1 <= port <= 65535) or not isinstance(pid, int) or pid <= 1:
         return 0
-    return port if engine.is_pid_alive(pid) else 0
+    return port if _is_pid_alive(pid) else 0
 
 
 def _daemon_port() -> int:
@@ -137,7 +186,7 @@ def _daemon_port() -> int:
     if port:
         return port
     try:
-        port_cfg = (engine.read_json(ui_config.get_config_file(), {}).get("web_access") or {}).get("port")
+        port_cfg = (_read_config_json().get("web_access") or {}).get("port")
         return int(port_cfg) if isinstance(port_cfg, int) and 1 <= port_cfg <= 65535 else 19527
     except Exception:
         return 19527
@@ -155,64 +204,65 @@ class DaemonTimeout(Exception):
     """守护进程连上了但在超时内没有回应：结果未知（可能已经发出），绝不能自动重试。"""
 
 
-class _NoRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        return None
-
-
-def _build_opener() -> Any:
-    # ProxyHandler({}) 彻底绕过系统 / 环境变量里的 HTTP 代理：请求只发往本机回环，令牌绝不经过代理
-    return build_opener(ProxyHandler({}), _NoRedirectHandler())
-
-
-def _is_timeout(exc: BaseException) -> bool:
-    if isinstance(exc, (TimeoutError, socket.timeout)):
-        return True
-    reason = getattr(exc, "reason", None)
-    return isinstance(reason, (TimeoutError, socket.timeout))
-
-
 def call_daemon(path: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+    """直连本机回环 http.client.HTTPConnection：天然绕过系统代理与重定向，且不加载 ssl / email / _scproxy。"""
+    import http.client
+
     try:
-        token = ui_config.peek_ui_config_readonly()["ai_access"].get("ai_token") or ""
+        token = str((_read_config_json().get("ai_access") or {}).get("ai_token") or "")
     except Exception:
         token = ""
     body = json.dumps({**payload, "caller_env": _caller_env()}, ensure_ascii=False).encode("utf-8")
-    req = Request(
-        f"http://127.0.0.1:{_daemon_port()}{path}",
-        data=body,
-        method="POST",
-        headers={"Content-Type": "application/json", "X-ShellKeep-AI-Token": token},
-    )
     wait = timeout if timeout is not None else (SEND_TIMEOUT_SEC if path == "/api/ai/send" else DEFAULT_TIMEOUT_SEC)
+    conn = http.client.HTTPConnection("127.0.0.1", _daemon_port(), timeout=wait)
     try:
-        with _build_opener().open(req, timeout=wait) as resp:
-            return json.loads(resp.read().decode("utf-8") or "{}")
-    except HTTPError as exc:
-        # 含被拒绝跟随的重定向（3xx）：只认守护进程返回的 JSON 对象，其余一律按 HTTP 错误处理
+        conn.request(
+            "POST",
+            path,
+            body=body,
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+                "X-ShellKeep-AI-Token": token,
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        raw_resp = resp.read().decode("utf-8", errors="replace")
+        if 200 <= resp.status < 300:
+            data = json.loads(raw_resp or "{}")
+            return data if isinstance(data, dict) else {"ok": False, "code": "BAD_RESPONSE", "error": "守护进程返回的内容无法解析。"}
+        # 含被拒绝跟随的重定向（3xx）与 4xx/5xx：只认守护进程返回的 JSON 对象，其余一律按 HTTP 错误处理
         try:
-            data = json.loads(exc.read().decode("utf-8") or "null")
-        except (ValueError, OSError):
+            data = json.loads(raw_resp or "null")
+        except ValueError:
             data = None
         if isinstance(data, dict) and data:
             return data
-        return {"ok": False, "code": "HTTP_ERROR", "error": f"守护进程返回 HTTP {exc.code}"}
-    except (URLError, ConnectionError, TimeoutError, OSError) as exc:
-        if _is_timeout(exc):
-            raise DaemonTimeout(str(exc)) from exc
+        return {"ok": False, "code": "HTTP_ERROR", "error": f"守护进程返回 HTTP {resp.status}"}
+    except (TimeoutError, socket.timeout) as exc:
+        raise DaemonTimeout(str(exc)) from exc
+    except (http.client.HTTPException, ConnectionError, OSError) as exc:
         raise DaemonUnavailable(str(exc)) from exc
     except ValueError:
         return {"ok": False, "code": "BAD_RESPONSE", "error": "守护进程返回的内容无法解析。"}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _local_fallback(tool: str, args: dict[str, Any]) -> dict[str, Any]:
-    """守护进程不可用时的只读降级：直接读状态文件，并标 stale。"""
+    """守护进程不可用时的只读降级：直接读状态文件，并标 stale（按需延迟导入重模块）。"""
     if tool in ("resolve_target", "send_to_terminal"):
         return {
             "ok": False,
             "code": "DAEMON_UNAVAILABLE",
             "error": "ShellKeep 后台服务没有运行，无法解析或发送。请让用户打开 ShellKeep 菜单栏 App 或运行 shellkeep ui --no-open。",
         }
+    from . import ai_gateway, config as ui_config
+
     gw = ai_gateway.AiGateway(service=None)
     # 离线降级零写入：不补令牌、不分配 #K 号、不写配置；全部终端 can_send=False
     gw.offline = True
@@ -479,7 +529,12 @@ def serve(stdin: BinaryIO, stdout: BinaryIO, daemon: Callable[[str, dict[str, An
 
 
 def run_stdio_server() -> int:
-    engine.pin_paths_to_absolute()
+    global _PINNED_STATE_ROOT
+    eng = sys.modules.get("core.engine")
+    if eng is not None and hasattr(eng, "pin_paths_to_absolute"):
+        eng.pin_paths_to_absolute()
+    else:
+        _PINNED_STATE_ROOT = _state_root()
     _log(f"ShellKeep MCP v{__version__} 已启动（守护进程端口 {_daemon_port()}）")
     try:
         return serve(sys.stdin.buffer, sys.stdout.buffer)

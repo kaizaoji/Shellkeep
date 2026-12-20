@@ -45,6 +45,102 @@ from .magpie import _safe_subprocess_cwd
 
 _ACTIVE_NATIVE_LOCK = threading.Lock()
 _ACTIVE_NATIVE_PROCS: set[subprocess.Popen[Any]] = set()
+_ACTIVE_NATIVE_TEMP_DIRS: set[Path] = set()
+_EPHEMERAL_TEMP_PREFIXES = (
+    "shellkeep-agy-fast-",
+    "shellkeep-agy-usage-",
+    "shellkeep-agy-login-",
+    "shellkeep-tier-ws-",
+)
+
+
+def _private_tmp_root() -> Path:
+    root = engine.STATE_ROOT / "tmp"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    return root
+
+
+def make_private_temp_dir(prefix: str, *, track: bool = True) -> Path:
+    """在 0700 私有状态目录（STATE_ROOT/tmp）下创建临时隔离目录并登记，确保异常或 os._exit(0) 前也能统一销毁令牌副本。"""
+    base = _private_tmp_root()
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=str(base)))
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    if track:
+        with _ACTIVE_NATIVE_LOCK:
+            _ACTIVE_NATIVE_TEMP_DIRS.add(path)
+    return path
+
+
+def cleanup_private_temp_dir(path: Path | None) -> None:
+    if path is None:
+        return
+    with _ACTIVE_NATIVE_LOCK:
+        _ACTIVE_NATIVE_TEMP_DIRS.discard(path)
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def reap_stale_temp_dirs(
+    max_age_sec: float = 1200.0,
+    active_paths: set[Path] | None = None,
+    *,
+    include_system_tmp: bool = True,
+) -> int:
+    """安全收割上次异常退出/强杀遗留的临时隔离目录（仅删本用户拥有、非软链、超期且非活跃目录，避免 OAuth 令牌副本长期滞留磁盘）。"""
+    removed = 0
+    now = time.time()
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    with _ACTIVE_NATIVE_LOCK:
+        protected = {p.resolve() for p in _ACTIVE_NATIVE_TEMP_DIRS}
+    if active_paths:
+        for p in active_paths:
+            try:
+                protected.add(Path(p).resolve())
+            except OSError:
+                pass
+    roots: list[Path] = []
+    state_tmp = engine.STATE_ROOT / "tmp"
+    if state_tmp.is_dir():
+        roots.append(state_tmp)
+    if include_system_tmp:
+        for cand_tmp in (Path(tempfile.gettempdir()), Path("/tmp")):
+            if cand_tmp.is_dir():
+                try:
+                    resolved_c = cand_tmp.resolve()
+                except OSError:
+                    resolved_c = cand_tmp
+                if all(r.resolve() != resolved_c for r in roots):
+                    roots.append(cand_tmp)
+    for root in roots:
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not any(entry.name.startswith(pref) for pref in _EPHEMERAL_TEMP_PREFIXES):
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                st = entry.lstat()
+                if my_uid is not None and st.st_uid != my_uid:
+                    continue
+                if (now - st.st_mtime) < max_age_sec:
+                    continue
+                if entry.resolve() in protected:
+                    continue
+                shutil.rmtree(entry, ignore_errors=True)
+                if not entry.exists():
+                    removed += 1
+            except OSError:
+                continue
+    return removed
 
 
 def _terminate_native_pgrp_safely(proc: subprocess.Popen[Any], grace_sec: float = 1.5) -> None:
@@ -93,12 +189,16 @@ def _terminate_native_pgrp_safely(proc: subprocess.Popen[Any], grace_sec: float 
 
 
 def shutdown_active_native_probes(grace_sec: float = 0.25) -> int:
-    """服务退出时终止所有仍在运行的 Native 探测进程组。"""
+    """服务退出时终止所有仍在运行的 Native 探测进程组，并销毁其临时隔离目录（防 os._exit 跳过 finally 留下令牌副本）。"""
     with _ACTIVE_NATIVE_LOCK:
         procs = list(_ACTIVE_NATIVE_PROCS)
         _ACTIVE_NATIVE_PROCS.clear()
+        temp_dirs = list(_ACTIVE_NATIVE_TEMP_DIRS)
+        _ACTIVE_NATIVE_TEMP_DIRS.clear()
     for p in procs:
         _terminate_native_pgrp_safely(p, grace_sec=grace_sec)
+    for td in temp_dirs:
+        shutil.rmtree(td, ignore_errors=True)
     return len(procs)
 
 
@@ -695,7 +795,7 @@ def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None
         master_fd, slave_fd = pty.openpty()
     except Exception:
         return ""
-    probe_ws = Path(tempfile.mkdtemp(prefix="shellkeep-tier-ws-"))
+    probe_ws = make_private_temp_dir("shellkeep-tier-ws-")
     try:
         os.chmod(probe_ws, 0o700)
         fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
@@ -720,7 +820,7 @@ def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None
     except Exception:
         os.close(slave_fd)
         os.close(master_fd)
-        shutil.rmtree(probe_ws, ignore_errors=True)
+        cleanup_private_temp_dir(probe_ws)
         return ""
     os.close(slave_fd)
     with _ACTIVE_NATIVE_LOCK:
@@ -772,7 +872,7 @@ def detect_current_account_tier(timeout_sec: float = 10.0, home_dir: Path | None
             os.close(master_fd)
         except OSError:
             pass
-        shutil.rmtree(probe_ws, ignore_errors=True)
+        cleanup_private_temp_dir(probe_ws)
     return detected
 
 
@@ -2522,21 +2622,19 @@ class NativeProvider(AccountProvider):
                     if (live_cli_dir / fn).is_file()
                 ]
                 if tok_candidates:
-                    tmp_fast = Path(tempfile.mkdtemp(prefix="shellkeep-agy-fast-"))
-                    os.chmod(tmp_fast, 0o700)
-                    fast_cli_dir = tmp_fast / ".gemini" / "antigravity-cli"
+                    ephemeral_fast_home = make_private_temp_dir("shellkeep-agy-fast-")
+                    fast_cli_dir = ephemeral_fast_home / ".gemini" / "antigravity-cli"
                     fast_cli_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
                     for fn in tok_candidates:
                         shutil.copy2(live_cli_dir / fn, fast_cli_dir / fn)
                         os.chmod(fast_cli_dir / fn, 0o600)
                     uni_marker = Path.home() / ".gemini" / "antigravity-unified-session"
                     if uni_marker.is_file():
-                        shutil.copy2(uni_marker, tmp_fast / ".gemini" / "antigravity-unified-session")
-                        os.chmod(tmp_fast / ".gemini" / "antigravity-unified-session", 0o600)
-                    ephemeral_fast_home = tmp_fast
+                        shutil.copy2(uni_marker, ephemeral_fast_home / ".gemini" / "antigravity-unified-session")
+                        os.chmod(ephemeral_fast_home / ".gemini" / "antigravity-unified-session", 0o600)
             except Exception:
                 if ephemeral_fast_home is not None:
-                    shutil.rmtree(ephemeral_fast_home, ignore_errors=True)
+                    cleanup_private_temp_dir(ephemeral_fast_home)
                     ephemeral_fast_home = None
 
         run_home = home_dir if home_dir is not None else ephemeral_fast_home
@@ -2604,7 +2702,7 @@ class NativeProvider(AccountProvider):
             return [], "无法读取 agy usage"
         finally:
             if ephemeral_fast_home is not None:
-                shutil.rmtree(ephemeral_fast_home, ignore_errors=True)
+                cleanup_private_temp_dir(ephemeral_fast_home)
 
     def _query_slot_usage_isolated(
         self,
@@ -2621,7 +2719,7 @@ class NativeProvider(AccountProvider):
         if not oauth_json:
             return [], f"槽位 {slot_user} 凭据格式不支持后台独立查额，请重新登录更新。", ""
 
-        tmp_home = Path(tempfile.mkdtemp(prefix="shellkeep-agy-usage-"))
+        tmp_home = make_private_temp_dir("shellkeep-agy-usage-")
         try:
             os.chmod(tmp_home, 0o700)
             cli_dir = tmp_home / ".gemini" / "antigravity-cli"
@@ -2649,7 +2747,7 @@ class NativeProvider(AccountProvider):
                     return [], f"保存续期后的 AGY 令牌失败（{wb_err}），为保护登录态已中止更新", ""
             return windows, raw, detected_tier
         finally:
-            shutil.rmtree(tmp_home, ignore_errors=True)
+            cleanup_private_temp_dir(tmp_home)
 
     @staticmethod
     def _persist_slot_refresh_outcome(

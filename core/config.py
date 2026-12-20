@@ -380,10 +380,15 @@ def save_ui_config(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def update_ui_config_atomic(mutator: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
-    """在互斥锁内执行 读 -> 改 -> 写，防止并发后台线程用旧快照覆盖最新配置。"""
+    """在互斥锁内执行 读 -> 改 -> 写，防止并发后台线程用旧快照覆盖最新配置；内容无变化时跳过落盘避免磁盘抖动与缓存失效。"""
     with _CONFIG_LOCK:
+        cfg_file = get_config_file()
         cfg = load_ui_config()
+        before_json = json.dumps(cfg, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         mutator(cfg)
+        after_json = json.dumps(cfg, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if cfg_file.exists() and before_json == after_json:
+            return cfg
         return save_ui_config(cfg)
 
 

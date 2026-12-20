@@ -6883,6 +6883,187 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
             proc = subprocess.run([node, "--check", str(js)], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
             self.assertEqual(proc.returncode, 0, f"{name}: {proc.stderr[-800:]}")
 
+    def test_four_model_runtime_logs_perf_and_hygiene_regressions(self) -> None:
+        """2026-12-20 四模型（Pi/Claude/Codex/AGY）联合运维审计回归：
+        1. 自动切号遇未受管进程时先于实时额度复核拦截、同一批 PID 指数退避、清空后即刻解除；
+        2. switch_account(auto_best=True) 先预检野生进程再复核额度，且拦截日志不塞 sessions 膨胀；
+        3. _add_log 连续相同条目合并 repeat_count 且 run_logs.json 紧凑落盘；
+        4. 临时隔离目录建在 STATE_ROOT/tmp、退出统一清理且支持过期孤儿目录收割；
+        5. update_ui_config_atomic 内容无变更时跳过落盘；
+        6. shellkeep mcp 快路径不加载 core.engine / ai_gateway / urllib.request / ssl；
+        7. /api/status?lite=1 省略日志、HTTP/1.1 保活正常。
+        """
+        import http.client
+        from core import config as ui_config, engine, server
+        from core.providers import native as native_mod
+
+        # 1. 自动切号预检前置 + 指数退避 + 零浪费实时额度探测
+        refresh_calls: list[tuple[str, str | None]] = []
+
+        class StaleMagpieProvider:
+            name = "magpie"
+            display_name = "Magpie"
+            supports_direct_switch = True
+            supports_multi_quota = True
+
+            def list_accounts(self, agent: str = "agy", **_kw: Any) -> list[dict[str, Any]]:
+                return accounts_map.get(agent, [])
+
+            def list_all_accounts(self, **_kw: Any) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+                return accounts_map, {k: "" for k in accounts_map}
+
+            def refresh_quota(self, agent: str = "agy", user: str | None = None) -> tuple[bool, str]:
+                refresh_calls.append((agent, user))
+                return True, "ok"
+
+        stale_ts = "2020-01-01T00:00:00Z"
+        accounts_map = {
+            "claude": [
+                {"user": "low@example.com", "cli_agent": "claude", "active": True, "on": True,
+                 "quota_read_at": stale_ts, "windows": [{"name": "5h", "remaining": 1}]},
+                {"user": "backup@example.com", "cli_agent": "claude", "active": False, "on": True,
+                 "quota_read_at": stale_ts, "windows": [{"name": "5h", "remaining": 90}]},
+            ],
+            "agy": [], "codex": [], "copilot": [], "kimi": [], "deepseek": [],
+        }
+        cfg = ui_config.load_ui_config()
+        cfg["switch_policy"]["auto_switch_enabled"] = True
+        cfg["switch_policy"]["low_quota_threshold"] = 5
+        cfg["switch_policy"]["auto_switch_cooldown_sec"] = 300
+        ui_config.save_ui_config(cfg)
+
+        svc = server.AgyKeepStateService(preferred_provider="magpie")
+        svc._resolve_provider = lambda _c: StaleMagpieProvider()
+        svc._cached_unmanaged = [
+            {"agent": "claude", "pid": 44001, "project": "ext-proj", "tty": "ttys036"},
+            {"agent": "claude", "pid": 44002, "project": "ext-proj2", "tty": "ttys037"},
+        ]
+        # 首次触发：被缓存中的未受管进程直接拦截，不得调用 refresh_quota，只写 1 条拦截日志（无 sessions）
+        res1 = svc._maybe_auto_switch(accounts_map, {}, cfg, async_run=False)
+        self.assertEqual(res1, [])
+        self.assertEqual(refresh_calls, [])
+        warn_logs = [x for x in svc._logs if x.get("title") == "Claude 切号预检拦截"]
+        self.assertEqual(len(warn_logs), 1)
+        self.assertEqual(warn_logs[0].get("sessions"), [])
+
+        # 冷却过后同一批 PID 仍在：指数退避拉长（> 300s），且不再新增重复日志、不调用 refresh_quota
+        svc._last_auto_switch_at["claude"] = 0.0
+        svc._auto_switch_blocked_state["claude"]["until"] = 0.0
+        res2 = svc._maybe_auto_switch(accounts_map, {}, cfg, async_run=False)
+        self.assertEqual(res2, [])
+        self.assertEqual(refresh_calls, [])
+        self.assertEqual(len([x for x in svc._logs if x.get("title") == "Claude 切号预检拦截"]), 1)
+        self.assertGreaterEqual(svc._auto_switch_blocked_state["claude"]["streak"], 2)
+        self.assertGreater(svc._auto_switch_blocked_state["claude"]["until"] - time.time(), 450.0)
+
+        # 未受管进程清空后：立刻解除退避状态
+        svc._cached_unmanaged = []
+        svc._last_auto_switch_at["claude"] = 0.0
+        switched_targets: list[str | None] = []
+        svc.switch_account = lambda target=None, auto_best=False, agent="agy", **kw: (switched_targets.append(target) or (200, {"ok": True}))
+        res3 = svc._maybe_auto_switch(accounts_map, {}, cfg, async_run=False)
+        self.assertEqual(res3, [("claude", "backup@example.com")])
+        self.assertNotIn("claude", svc._auto_switch_blocked_state)
+
+        # 2. switch_account(auto_best=True) 也必须先预检野生进程再复核目标号额度
+        svc2 = server.AgyKeepStateService(preferred_provider="magpie")
+        svc2._resolve_provider = lambda _c: StaleMagpieProvider()
+        refresh_calls.clear()
+        orig_load_live = engine.load_live_instances
+        orig_get_unm = engine.get_unmanaged_processes
+        orig_sleep = server.time.sleep
+        try:
+            engine.load_live_instances = lambda **kw: []
+            engine.get_unmanaged_processes = lambda insts, agent=None: [{"agent": "claude", "pid": 55001, "project": "wild", "tty": "ttys009"}]
+            server.time.sleep = lambda _s: None
+            code_sw, body_sw = svc2.switch_account(target=None, auto_best=True, agent="claude")
+        finally:
+            engine.load_live_instances = orig_load_live
+            engine.get_unmanaged_processes = orig_get_unm
+            server.time.sleep = orig_sleep
+        self.assertEqual(code_sw, 409)
+        self.assertTrue(body_sw.get("unmanaged"))
+        self.assertEqual(refresh_calls, [])
+        self.assertEqual(svc2._logs[-1].get("sessions"), [])
+
+        # 3. 连续相同日志合并 repeat_count + 紧凑写盘
+        svc2.clear_logs()
+        svc2._add_log("switch", "warn", "重复测试", "同样摘要")
+        svc2._add_log("switch", "warn", "重复测试", "同样摘要")
+        self.assertEqual(len(svc2._logs), 1)
+        self.assertEqual(svc2._logs[-1].get("repeat_count"), 2)
+        raw_logs_txt = (engine.STATE_ROOT / "run_logs.json").read_text(encoding="utf-8")
+        self.assertNotIn("\n  ", raw_logs_txt)
+
+        # 4. 临时隔离目录收归 STATE_ROOT/tmp + 退出销毁 + 过期收割
+        td_active = native_mod.make_private_temp_dir("shellkeep-agy-fast-")
+        self.assertEqual(td_active.parent, engine.STATE_ROOT / "tmp")
+        td_stale = native_mod.make_private_temp_dir("shellkeep-agy-fast-", track=False)
+        old_ts = time.time() - 3600.0
+        os.utime(td_stale, (old_ts, old_ts))
+        reaped = native_mod.reap_stale_temp_dirs(max_age_sec=600.0, include_system_tmp=False)
+        self.assertGreaterEqual(reaped, 1)
+        self.assertFalse(td_stale.exists())
+        self.assertTrue(td_active.exists())
+        native_mod.shutdown_active_native_probes(grace_sec=0.05)
+        self.assertFalse(td_active.exists())
+
+        # 5. update_ui_config_atomic 内容不变时跳过重写
+        cfg_file = ui_config.get_config_file()
+        before_mtime = cfg_file.stat().st_mtime_ns
+        time.sleep(0.02)
+        ui_config.update_ui_config_atomic(lambda _c: None)
+        self.assertEqual(cfg_file.stat().st_mtime_ns, before_mtime)
+
+        # 6. agy_keep.py mcp 快路径不加载重模块（core.engine / ai_gateway / urllib.request / ssl）且真实 JSON-RPC initialize 正常回应
+        probe_py = (
+            "import sys; sys.argv = ['shellkeep', 'mcp']; "
+            "import core.mcp_server as m; "
+            "bad = [k for k in ('core.engine', 'core.ai_gateway', 'core.config', 'urllib.request', 'ssl') if k in sys.modules]; "
+            "print(','.join(bad))"
+        )
+        r_mcp = subprocess.run([sys.executable, "-c", probe_py], cwd=str(PROJECT_ROOT), capture_output=True, text=True, timeout=15)
+        self.assertEqual(r_mcp.returncode, 0, r_mcp.stderr)
+        self.assertEqual(r_mcp.stdout.strip(), "", f"MCP 启动前意外加载了重模块: {r_mcp.stdout}")
+        init_req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n"
+        r_e2e = subprocess.run(
+            [sys.executable, str(PROJECT_ROOT / "agy_keep.py"), "mcp"],
+            input=init_req,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={**os.environ, "AGY_KEEP_STATE_DIR": str(engine.STATE_ROOT)},
+        )
+        self.assertEqual(r_e2e.returncode, 0, r_e2e.stderr)
+        init_reply = json.loads(r_e2e.stdout.strip().splitlines()[0])
+        self.assertEqual(init_reply.get("id"), 1)
+        self.assertIn("serverInfo", init_reply.get("result") or {})
+
+        # 7. /api/status?lite=1 省略日志 + HTTP/1.1 响应
+        httpd, tok, http_svc = server.create_http_server(host="127.0.0.1", port=0, preferred_provider="native")
+        http_svc._add_log("switch", "info", "测试日志", "验证 lite 模式过滤")
+        t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            port_n = httpd.server_address[1]
+            conn = http.client.HTTPConnection("127.0.0.1", port_n, timeout=5)
+            conn.request("GET", "/api/status?lite=1&agent=agy", headers={"X-AgyKeep-Token": tok})
+            resp1 = conn.getresponse()
+            body1 = json.loads(resp1.read().decode("utf-8"))
+            self.assertEqual(resp1.status, 200)
+            self.assertEqual(resp1.version, 11)
+            self.assertEqual(body1.get("logs"), [])
+            # 复用同一 HTTP/1.1 连接发第二次请求（完整模式应包含日志）
+            conn.request("GET", "/api/status?agent=agy", headers={"X-AgyKeep-Token": tok})
+            resp2 = conn.getresponse()
+            body2 = json.loads(resp2.read().decode("utf-8"))
+            self.assertEqual(resp2.status, 200)
+            self.assertGreaterEqual(len(body2.get("logs") or []), 1)
+            conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

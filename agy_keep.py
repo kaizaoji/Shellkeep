@@ -24,6 +24,18 @@ if ".app/Contents/" in str(PROJECT_ROOT):
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+# 超轻内存快路径：`shellkeep mcp` 会被每个 AI CLI 会话常驻拉起（本机常有 15+ 并发实例），
+# 在导入 core.engine / adapters 之前直接分发至纯标准库 stdio MCP，单进程可省数 MB 常驻 RSS。
+if (
+    __name__ == "__main__"
+    and len(sys.argv) >= 2
+    and sys.argv[1] == "mcp"
+    and Path(sys.argv[0]).name not in ("agy-wrap", "codex-wrap", "claude-wrap")
+):
+    from core.mcp_server import run_stdio_server
+
+    raise SystemExit(run_stdio_server())
+
 # 极致内存优化：顶层仅导入轻量托管引擎（`*-wrap` 常驻终端进程绝不导入 4,600+ 行 core.server / http.server / urllib / providers）
 from core import __version__, engine
 

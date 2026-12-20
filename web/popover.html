@@ -177,6 +177,7 @@
     .wave{height:18px;display:inline-flex;gap:2px;align-items:center}
     .wave i{width:2px;background:currentColor;border-radius:4px}
     .wave.live i:nth-child(odd){animation:wave 1.5s ease-in-out alternate infinite}
+    body.app-unfocused .wave.live i{animation-play-state:paused !important}
     .wave.live i:nth-child(3n){animation-delay:-.8s}
     @keyframes wave{to{transform:scaleY(.36)}}
     input[type=checkbox]:not(.switch-input),input[type=radio]{appearance:none;-webkit-appearance:none;position:relative;display:inline-grid;place-content:center;cursor:pointer;width:17px;height:17px;padding:0;margin:0;flex:none;border-radius:6px;background:var(--fog);border:1px solid var(--line);box-shadow:inset 0 1px 0 var(--rim);transition:background .18s,border-color .18s,box-shadow .18s,transform .15s}
@@ -1662,8 +1663,8 @@
       const prevScroll = bodyEl ? bodyEl.scrollTop : 0;
       const agQs = `agent=${encodeURIComponent(activeAgent || 'agy')}`;
       const statusUrl = forceAcc
-        ? `/api/status?force=1&${agQs}`
-        : (forcePr ? `/api/status?force_procs=1&${agQs}` : `/api/status?${agQs}`);
+        ? `/api/status?force=1&lite=1&${agQs}`
+        : (forcePr ? `/api/status?force_procs=1&lite=1&${agQs}` : `/api/status?lite=1&${agQs}`);
       if (forceAcc || forcePr) lastStatusEtag = '';
       const nextData = await api(statusUrl, 'GET', null, forceAcc ? 45000 : 12000, !forceAcc && !forcePr);
       if (nextData && nextData.__notModified) return;
@@ -1952,6 +1953,7 @@
     clearPopStaggerTimer();
   }
   window.__skSetVisible = function (visible) {
+    document.body.classList.toggle('app-unfocused', !visible);
     if (visible) {
       startPopPolling();
       load(false);
