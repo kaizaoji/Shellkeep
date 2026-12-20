@@ -47,9 +47,11 @@ from .providers.native import (
     _read_keychain_secret,
     _read_live_credential,
     cleanup_private_temp_dir,
+    detect_live_agy_email,
     make_private_temp_dir,
     reap_stale_temp_dirs,
     shutdown_active_native_probes,
+    sync_magpie_agy_switch_timeline,
 )
 
 
@@ -1045,6 +1047,12 @@ class AgyKeepStateService:
                     active_td = {self._login_temp_home} if self._login_temp_home else set()
                 reap_stale_temp_dirs(max_age_sec=1200.0, active_paths=active_td)
                 self._last_temp_reap_at = time.time()
+            except Exception:
+                pass
+            try:
+                live_agy_em = detect_live_agy_email()
+                if live_agy_em:
+                    sync_magpie_agy_switch_timeline(to_email=live_agy_em)
             except Exception:
                 pass
             # 启动自愈（防上次服务被 SIGKILL 导致添加 Codex/Claude 新号期间暂存的原凭据滞留在 stash 中）

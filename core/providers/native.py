@@ -143,6 +143,70 @@ def reap_stale_temp_dirs(
     return removed
 
 
+def sync_magpie_agy_switch_timeline(
+    to_email: str,
+    from_email: str = "",
+    *,
+    switches_file: Path | None = None,
+) -> bool:
+    """若本机已存在 Magpie 的 ~/.config/magpie/agy-switches.jsonl，追加一条标准切号时间线，
+    让 Magpie「观测 / 用量 / 请求」里的本地 AGY 会话自动归属到 ShellKeep 最新切换的邮箱。
+    不创建不存在的 Magpie 目录，不触碰任何其他 Magpie 配置，失败静默忽略绝不影响切号主流程。
+    """
+    to_clean = str(to_email or "").strip()
+    if not to_clean or "@" not in to_clean:
+        return False
+    target = switches_file if switches_file is not None else MAGPIE_AGY_SWITCHES_FILE
+    # 单测安全护栏：未显式重定向路径时绝不触碰宿主机真实 ~/.config/magpie
+    if switches_file is None and "unittest" in sys.modules and target == (Path.home() / ".config" / "magpie" / "agy-switches.jsonl"):
+        return False
+    try:
+        if not target.exists() or target.is_symlink() or not target.is_file():
+            return False
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(target), flags)
+        with os.fdopen(fd, "r+", encoding="utf-8", errors="ignore") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                raw_text = fh.read()
+                last_to = ""
+                for ln in reversed(raw_text.splitlines()):
+                    ln_s = ln.strip()
+                    if not ln_s:
+                        continue
+                    try:
+                        obj = json.loads(ln_s)
+                        if isinstance(obj, dict):
+                            last_to = str(obj.get("to") or "").strip()
+                    except ValueError:
+                        pass
+                    break
+                if last_to.lower() == to_clean.lower():
+                    return False
+                from_clean = str(from_email or "").strip()
+                if not from_clean or from_clean.lower() == to_clean.lower():
+                    from_clean = last_to
+                entry: dict[str, str] = {
+                    "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                }
+                if from_clean and from_clean.lower() != to_clean.lower():
+                    entry["from"] = from_clean
+                entry["to"] = to_clean
+                line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
+                prefix = "\n" if raw_text and not raw_text.endswith("\n") else ""
+                fh.seek(0, os.SEEK_END)
+                fh.write(prefix + line)
+                fh.flush()
+                return True
+            finally:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    except OSError:
+        return False
+
+
 def _terminate_native_pgrp_safely(proc: subprocess.Popen[Any], grace_sec: float = 1.5) -> None:
     """整组安全终止 start_new_session=True 的 Native 探测子进程组（SIGTERM -> 等待 -> 整组 SIGKILL -> wait + 关管道）。"""
     pgid: int | None = None
@@ -206,6 +270,7 @@ AGY_KEYCHAIN_SERVICE = "gemini"
 AGY_KEYCHAIN_ACCOUNT = "antigravity"
 AGY_UNIFIED_KEYCHAIN_ACCOUNT = "antigravity-unified"
 AGY_OAUTH_TOKEN_FILE = Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+MAGPIE_AGY_SWITCHES_FILE = Path.home() / ".config" / "magpie" / "agy-switches.jsonl"
 CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
 CLAUDE_LOCAL_CONFIG_FILE = Path.home() / ".claude.json"
 CLAUDE_OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -3751,6 +3816,9 @@ class NativeProvider(AccountProvider):
                 slot_obj_box.append(slot_obj)
 
             ui_config.update_ui_config_atomic(_commit)
+            if ag == "agy" and not use_magpie_mode and not has_stashed_original:
+                if activate_first_isolated or (isolated_home is None and capture_keychain and not raw_api_key):
+                    sync_magpie_agy_switch_timeline(to_email=email)
 
             if has_stashed_original and stashed_secret:
                 r_ok, r_err = _write_live_credential(ag, stashed_secret)
@@ -4025,5 +4093,7 @@ class NativeProvider(AccountProvider):
                         c["standalone_active_user"] = slot_user
 
                 ui_config.update_ui_config_atomic(_mark_active)
+                if ag == "agy":
+                    sync_magpie_agy_switch_timeline(to_email=slot_user, from_email=prev_active_u)
                 return True, f"已通过独立槽位将 {ag.upper()} 切换到 {slot_user}"
         return False, "账号切换并发冲突，请重试。"

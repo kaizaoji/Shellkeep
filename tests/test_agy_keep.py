@@ -7064,6 +7064,75 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_sync_magpie_agy_switch_timeline(self) -> None:
+        """回归验证：ShellKeep 本地 AGY 切号/启动自愈同步 Magpie ~/.config/magpie/agy-switches.jsonl 时间线。"""
+        from unittest import mock
+        from core import config as ui_config
+        from core.providers import native as native_mod
+
+        tmp_path = Path(self._tmp.name) / "magpie_timeline_test"
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        # 1) 文件不存在时静默跳过，绝不创建目录或文件
+        missing = tmp_path / "no-magpie" / "agy-switches.jsonl"
+        self.assertFalse(native_mod.sync_magpie_agy_switch_timeline("a@gmail.com", switches_file=missing))
+        self.assertFalse(missing.exists())
+        self.assertFalse(missing.parent.exists())
+
+        # 2) 已存在且末尾无换行时：安全补换行后追加标准 JSONL，自动从上一行继承 from
+        sw_file = tmp_path / "agy-switches.jsonl"
+        sw_file.write_text('{"at":"2026-12-17T18:55:24.6705Z","to":"old@gmail.com"}', encoding="utf-8")
+        ok1 = native_mod.sync_magpie_agy_switch_timeline("new@gmail.com", switches_file=sw_file)
+        self.assertTrue(ok1)
+        lines1 = [json.loads(ln) for ln in sw_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(lines1), 2)
+        self.assertEqual(lines1[-1]["from"], "old@gmail.com")
+        self.assertEqual(lines1[-1]["to"], "new@gmail.com")
+        self.assertTrue(lines1[-1]["at"].endswith("Z"))
+
+        # 3) 幂等去重（忽略大小写）：同账号不重复追加
+        self.assertFalse(native_mod.sync_magpie_agy_switch_timeline("NEW@gmail.com", switches_file=sw_file))
+        self.assertEqual(len(sw_file.read_text(encoding="utf-8").splitlines()), 2)
+
+        # 4) 拒绝符号链接（防越权写入）
+        real_other = tmp_path / "other.jsonl"
+        real_other.write_text('{"at":"2026-12-17T00:00:00Z","to":"x@gmail.com"}\n', encoding="utf-8")
+        sym_file = tmp_path / "sym-switches.jsonl"
+        sym_file.symlink_to(real_other)
+        self.assertFalse(native_mod.sync_magpie_agy_switch_timeline("y@gmail.com", switches_file=sym_file))
+        self.assertEqual(len(real_other.read_text(encoding="utf-8").splitlines()), 1)
+
+        # 5) 单测默认安全护栏：不传 switches_file 时绝不触碰宿主机真实 ~/.config/magpie
+        self.assertFalse(native_mod.sync_magpie_agy_switch_timeline("guard@gmail.com"))
+
+        # 6) NativeProvider.switch_account 切换 AGY 独立槽位后自动同步时间线
+        ui_config.update_ui_config_atomic(
+            lambda c: (
+                c.__setitem__(
+                    "standalone_slots",
+                    [
+                        {"user": "new@gmail.com", "cli_agent": "agy", "has_keychain_slot": True},
+                        {"user": "third@gmail.com", "cli_agent": "agy", "has_keychain_slot": True},
+                    ],
+                ),
+                c.__setitem__("standalone_active_users", {"agy": "new@gmail.com"}),
+                c.__setitem__("standalone_active_user", "new@gmail.com"),
+            )
+        )
+        np = native_mod.NativeProvider()
+        with (
+            mock.patch.object(native_mod, "MAGPIE_AGY_SWITCHES_FILE", sw_file),
+            mock.patch.object(native_mod, "_read_keychain_secret", return_value=(True, '{"refresh_token":"tok3"}')),
+            mock.patch.object(native_mod, "_read_live_credential", return_value=(True, '{"refresh_token":"tok2"}')),
+            mock.patch.object(native_mod, "_write_keychain_secret", return_value=(True, "")),
+            mock.patch.object(native_mod, "_write_live_credential", return_value=(True, "")),
+        ):
+            ok_sw, msg_sw = np.switch_account("third@gmail.com", agent="agy")
+        self.assertTrue(ok_sw, msg_sw)
+        lines2 = [json.loads(ln) for ln in sw_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(lines2), 3)
+        self.assertEqual(lines2[-1]["from"], "new@gmail.com")
+        self.assertEqual(lines2[-1]["to"], "third@gmail.com")
+
 
 if __name__ == "__main__":
     unittest.main()
