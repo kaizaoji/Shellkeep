@@ -5006,14 +5006,24 @@ echo $! > {shlex.quote(str(upg_gc_file))}
 
                 class _FakeProc:
                     def __init__(self, args, **kw):
-                        seen_envs.append(kw.get("env"))
+                        self._is_agy_usage = isinstance(args, (list, tuple)) and len(args) >= 2 and args[0] == "/usr/local/bin/agy" and args[1] == "usage"
+                        if self._is_agy_usage:
+                            seen_envs.append(kw.get("env"))
                         self.returncode = 0
                         self.pid = 999999
                         self.stdout = None
                         self.stderr = None
                         self.stdin = None
 
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *exc):
+                        return False
+
                     def communicate(self, timeout=None):
+                        if not self._is_agy_usage:
+                            return ("", "")
                         seen_timeouts.append(timeout)
                         if mode["timeout"]:
                             raise subprocess.TimeoutExpired(cmd="agy usage", timeout=timeout)
@@ -7589,6 +7599,390 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         for d_it in (gw_res.get("disconnected_sessions") or []):
             self.assertNotIn("conversation_id", d_it, "MCP/AI 网关不得暴露原始会话 UUID")
             self.assertNotIn("full_resume_command", d_it)
+
+    def test_v032_managed_wrap_hot_reload_not_misclassified_as_unmanaged(self) -> None:
+        """v0.3.2 线上事故专项回归：
+        1) os.execv 热重载后内核进程启动时间早于 started_at_ms，绝不可被 _is_wrap_instance_alive 误杀；
+        2) 实例 JSON 瞬时缺失时，只要祖先链上存在活体 *-wrap 进程，get_unmanaged_processes 绝不可将其判为未纳管；
+        3) agux_test / internal_probe / 隔离目录 agux_member 不进入未纳管列表，且野生进程绝不自动写入 session_memory；
+        4) adopt_unmanaged 拒绝杀死受管 wrap 子进程、原生回拉 iGhostVT、部分失败时 ok=False & can_continue_switch=False。
+        """
+        from unittest import mock
+        from core import engine, server, session_memory as sm
+
+        now_ms = int(time.time() * 1000)
+        two_days_earlier_ms = now_ms - 48 * 3600 * 1000
+        ten_min_later_ms = now_ms + 600 * 1000
+
+        # 1) _is_wrap_instance_alive 方向性判定 + 命令行二次确认
+        with (
+            mock.patch.object(engine, "is_pid_alive", return_value=True),
+            mock.patch.object(engine, "get_kernel_proc_start_ms", return_value=two_days_earlier_ms),
+            mock.patch.object(engine, "is_live_shellkeep_wrap_pid", return_value=False),
+        ):
+            self.assertTrue(
+                engine._is_wrap_instance_alive(12345, started_at_ms=now_ms),
+                "os.execv 热重载后内核启动时间早于注册时间必须视为存活",
+            )
+
+        with (
+            mock.patch.object(engine, "is_pid_alive", return_value=True),
+            mock.patch.object(engine, "get_kernel_proc_start_ms", return_value=ten_min_later_ms),
+            mock.patch.object(engine, "is_live_shellkeep_wrap_pid", return_value=False),
+        ):
+            self.assertFalse(
+                engine._is_wrap_instance_alive(12345, started_at_ms=now_ms),
+                "内核启动时间显著晚于注册时间且不再是 wrap 进程时，应识别为真实 PID 复用",
+            )
+
+        with (
+            mock.patch.object(engine, "is_pid_alive", return_value=True),
+            mock.patch.object(engine, "get_kernel_proc_start_ms", return_value=ten_min_later_ms),
+            mock.patch.object(engine, "is_live_shellkeep_wrap_pid", return_value=True),
+        ):
+            self.assertTrue(
+                engine._is_wrap_instance_alive(12345, started_at_ms=now_ms),
+                "即使时间偏移超阈值，只要进程实为活体 *-wrap 就绝不可误杀",
+            )
+
+        # 2) is_cmdline_shellkeep_wrap 严格检验可执行/脚本位，且兼容 macOS KERN_PROCARGS2 真实格式（含重复 argv[0]）
+        self.assertTrue(engine.is_cmdline_shellkeep_wrap("python3 /Users/macgpt/.local/bin/agy-wrap --conversation abc"))
+        self.assertTrue(engine.is_cmdline_shellkeep_wrap(
+            "/Library/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python "
+            "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3 /Users/macgpt/.local/bin/agy-wrap"
+        ))
+        self.assertTrue(engine.is_cmdline_shellkeep_wrap("/usr/bin/python3 -B /Applications/ShellKeep.app/Contents/Resources/runtime/agy_keep.py wrap"))
+        self.assertFalse(engine.is_cmdline_shellkeep_wrap("/usr/bin/grep agy-wrap /tmp/log.txt"))
+        self.assertFalse(engine.is_cmdline_shellkeep_wrap("claude -p 'explain agy-wrap'"))
+
+        # 2b) 真实路径验证（不 mock is_live_shellkeep_wrap_pid）：普通 zsh -> agy 绝不被误判为受管 wrap，
+        # 且 3 元组 _LAST_PROC_GRAPH (ppid, comm, start_ms) 遇到 Python 祖先时真正调用 sysctl cmdline 识别 wrap
+        from core import _darwin_proc
+        fake_cmdline_map = {
+            2001: ("/Library/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python", "/usr/bin/python3 /Users/u/.local/bin/agy-wrap"),
+            5001: ("/bin/zsh", "-zsh"),
+        }
+        with (
+            mock.patch.object(engine, "is_pid_alive", return_value=True),
+            mock.patch.object(_darwin_proc, "DARWIN_FAST_PROC_AVAILABLE", True),
+            mock.patch.object(_darwin_proc, "read_pid_cmdline_fast", side_effect=lambda p: fake_cmdline_map.get(p)),
+        ):
+            self.assertTrue(engine.is_live_shellkeep_wrap_pid(2001), "真实 macOS Python agy-wrap 命令行必须识别为 True")
+            self.assertFalse(
+                engine.is_live_shellkeep_wrap_pid(5001, expected_child_pid=4001),
+                "普通 zsh 即使传入真实子进程 PID 也绝不可误判为受管 wrap（否则一键纳管全部失效）",
+            )
+
+        # 2c) 切号归零校验：不因引号内提示词含 flag/路径特征误放行用户进程，正常用户目录 agy-work-123 不被误删，且已知受管子进程绝不跳过
+        self.assertEqual(
+            engine.classify_cli_process_scope("claude -p 'check /.config/magpie/ and claude-work-501'", "/Users/u/Projects/app")[0],
+            "user",
+            "用户提示词含探针关键词绝不可误归类为内部探针",
+        )
+        self.assertEqual(
+            engine.classify_cli_process_scope('agy -p "explain --cwd /x/.agux-test/demo"', "/projects/demo")[0],
+            "user",
+            "引号内提示词含 --cwd /.agux-test 绝不可误归类为 agux_test",
+        )
+        self.assertFalse(
+            sm._is_polluted_unpinned_entry({"managed": True, "cwd": "/projects/agy-work-123"}),
+            "正常用户目录 /projects/agy-work-123 绝不可被误判为临时探针污染而清理",
+        )
+        blocking_out = engine.filter_switch_blocking_processes(
+            [
+                {"pid": 7771, "args": "claude --resume abc"},
+                {"pid": 7772, "args": "claude --settings /Users/u/.agux/members/m1/settings.json"},
+            ],
+            instances=[{"wrap_pid": 7770, "child_pid": 7771}],
+            agent="claude",
+        )
+        self.assertEqual([p["pid"] for p in blocking_out], [7771], "仍在退出的受管子进程 7771 必须保留阻断，隔离成员 7772 跳过")
+
+        # 3) get_unmanaged_processes：使用真实 3 元组 _LAST_PROC_GRAPH + 真实 is_live_shellkeep_wrap_pid（无 instances JSON）
+        fake_procs = [
+            {"pid": 2002, "ppid": 2001, "agent": "agy", "stat": "S+", "tty": "ttys001", "args": "agy --conversation 11111111-2222-3333-4444-555555555555"},
+            {"pid": 3001, "ppid": 1, "agent": "claude", "stat": "S+", "tty": "ttys002", "args": "claude --resume 22222222-2222-3333-4444-555555555555"},
+            {"pid": 3002, "ppid": 1, "agent": "claude", "stat": "S+", "tty": "ttys003", "args": "claude --resume 33333333-2222-3333-4444-555555555555"},
+            {"pid": 3003, "ppid": 1, "agent": "claude", "stat": "S+", "tty": "ttys004", "args": "claude --resume 44444444-2222-3333-4444-555555555555"},
+            {"pid": 4001, "ppid": 5001, "agent": "agy", "stat": "S+", "tty": "ttys005", "args": "agy --conversation 55555555-2222-3333-4444-555555555555"},
+        ]
+        cwd_map = {
+            2002: "/Users/u/Projects/demo",
+            3001: "/private/var/folders/xx/yy/T/claude-work-501",
+            3002: "/Users/u/.agux-test/copy-qa-123",
+            3003: "/Users/u/Projects/hubline/.agux/worktrees/copy-ios-123",
+            4001: "/Users/u/Projects/real_wild",
+        }
+        fake_3tuple_graph = {
+            2001: (5001, "Python", 1000),
+            2002: (2001, "agy", 1001),
+            5001: (1, "zsh", 900),
+            4001: (5001, "agy", 1002),
+        }
+        with (
+            mock.patch.object(engine, "load_live_instances", return_value=[]),
+            mock.patch.object(engine, "list_live_processes", return_value=fake_procs),
+            mock.patch.object(engine, "_LAST_PROC_GRAPH", fake_3tuple_graph),
+            mock.patch.object(engine, "is_pid_alive", return_value=True),
+            mock.patch.object(_darwin_proc, "DARWIN_FAST_PROC_AVAILABLE", True),
+            mock.patch.object(_darwin_proc, "read_pid_cmdline_fast", side_effect=lambda p: fake_cmdline_map.get(p)),
+            mock.patch.object(engine, "_detect_pid_cwd_cached", side_effect=lambda p: cwd_map.get(p, "")),
+            mock.patch.object(engine, "_detect_cid_cached", side_effect=lambda p, *a, **kw: "55555555-2222-3333-4444-555555555555" if p == 4001 else ""),
+            mock.patch.object(engine, "detect_terminal_app", return_value="iGhostVT"),
+            mock.patch.object(sm, "upsert_session_memory", side_effect=AssertionError("野生未纳管扫描严禁自动写 session_memory.json")),
+        ):
+            unmanaged = engine.get_unmanaged_processes(agent=None)
+        unm_pids = [int(u["pid"]) for u in unmanaged]
+        self.assertEqual(unm_pids, [4001], f"仅真实野生 4001 应保留，受管子进程 2002 与测试/成员进程 3001-3003 必须过滤: {unmanaged}")
+        self.assertIn("cd /Users/u/Projects/real_wild &&", unmanaged[0].get("full_adopt_command") or "")
+
+        # 4) adopt_unmanaged：拒绝误杀受管子进程 + 原生拉起 iGhostVT + 部分失败返回 ok=False & can_continue_switch=False
+        svc = server.AgyKeepStateService(preferred_provider="native")
+        fake_wild_list = [
+            {
+                "pid": 2002,
+                "ppid": 2001,
+                "agent": "agy",
+                "cwd": "/Users/u/Projects/demo",
+                "app": "iGhostVT",
+                "adopt_command": "agy-wrap --conversation 11111111-2222-3333-4444-555555555555",
+            },
+            {
+                "pid": 4001,
+                "ppid": 1,
+                "agent": "agy",
+                "cwd": "/Users/u/Projects/real_wild",
+                "app": "iGhostVT",
+                "adopt_command": "agy-wrap --conversation 55555555-2222-3333-4444-555555555555",
+            },
+        ]
+        killed_pids: list[int] = []
+        launched_apps: list[tuple[str, str, str]] = []
+
+        def _fake_adopt_kill(p: int, sig: int) -> None:
+            if sig == 0:
+                if p in killed_pids:
+                    raise ProcessLookupError()
+                return
+            killed_pids.append(p)
+
+        with (
+            mock.patch.object(engine, "get_unmanaged_processes", return_value=fake_wild_list),
+            mock.patch.object(engine, "is_live_shellkeep_wrap_pid", side_effect=lambda p, expected_child_pid=0: p == 2001),
+            mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value="/Applications/iGhostVT.app/Contents/MacOS/ighostvt-cli"),
+            mock.patch.object(server.os, "kill", side_effect=_fake_adopt_kill),
+            mock.patch.object(
+                svc,
+                "_exec_terminal_app_launch",
+                side_effect=lambda app, cwd_p, wcmd, fcmd: (launched_apps.append((app, str(cwd_p), wcmd)) or True),
+            ),
+        ):
+            code_part, res_part = svc.adopt_unmanaged({"pids": [2002, 4001]})
+        self.assertEqual(code_part, 200)
+        self.assertNotIn(2002, killed_pids, "绝不可向活体 *-wrap 的受管子进程发送 SIGTERM")
+        self.assertIn(4001, killed_pids)
+        self.assertEqual(launched_apps[0][0], "iGhostVT", "iGhostVT 未纳管窗口必须原生接管回 iGhostVT 而非新开 Terminal.app")
+        self.assertFalse(res_part["ok"], "存在失败/跳过项时 ok 必须为 False")
+        self.assertFalse(res_part["can_continue_switch"], "部分失败时绝不可自动继续切号")
+
+    def test_v032_project_key_unification_memory_dedup_and_cleanup(self) -> None:
+        """v0.3.2 项目分组去重与污染记忆清理专项回归：
+        1) _git_project_identity 与 allow_fs=False 对同仓库根目录产出完全一致的 project_key；
+        2) canonicalize_project_key 零 syscall 将旧 .git 哈希 Key 归并至新 Key；
+        3) _normalize_loaded_doc 自动合并分裂的同根目录项目、保留置顶/备注/会话，并清理未置顶的 .agux-test / claude-work-501 污染；
+        4) make_memory_id 跨 project_key 迁移保持稳定，find_memory_entry 兼容旧 memory_id；
+        5) ai_gateway.enrich_terminal_identities 用 session_memory 补齐缺少 project_key 的旧实例。
+        """
+        import hashlib
+        from core import ai_gateway, engine, session_memory as sm
+
+        repo_root = Path(self._tmp.name) / "hubline"
+        (repo_root / ".git").mkdir(parents=True, exist_ok=True)
+        canon_root = engine._canon_path_str(str(repo_root))
+
+        # 1) git 路径与 TCC-safe (allow_fs=False) 路径产出完全一致的 project_key
+        id_git = engine.normalize_project_identity(str(repo_root), allow_fs=True)
+        id_nofs = engine.normalize_project_identity(str(repo_root), allow_fs=False)
+        self.assertEqual(id_git["project_key"], id_nofs["project_key"])
+        self.assertEqual(id_git["project_root"], canon_root)
+
+        # 2) 旧 sha1(root/.git)[:8]:name 通过零 syscall canonicalize_project_key 自动升级
+        legacy_hash = hashlib.sha1(f"{canon_root}/.git".encode("utf-8")).hexdigest()[:8]
+        legacy_pk = f"{legacy_hash}:hubline"
+        self.assertNotEqual(legacy_pk, id_git["project_key"])
+        self.assertEqual(
+            engine.canonicalize_project_key(legacy_pk, str(repo_root), "hubline"),
+            id_git["project_key"],
+        )
+
+        # 3) _normalize_loaded_doc 合并分裂项目 + 清理未置顶污染 + 保留已置顶条目
+        cid_a = "11111111-aaaa-bbbb-cccc-000000000001"
+        cid_b = "11111111-aaaa-bbbb-cccc-000000000002"
+        cid_dirty = "11111111-aaaa-bbbb-cccc-000000000003"
+        cid_dirty_pin = "11111111-aaaa-bbbb-cccc-000000000004"
+        raw_doc = {
+            "schema": sm.SCHEMA_VERSION,
+            "version": 1,
+            "updated_at": time.time(),
+            "projects": {
+                legacy_pk: {
+                    "project_key": legacy_pk,
+                    "project_display": "hubline",
+                    "project_root": canon_root,
+                    "pinned": True,
+                    "sessions": {
+                        f"agy:{cid_a}": {
+                            "agent": "agy",
+                            "conversation_id": cid_a,
+                            "cwd": canon_root,
+                            "lifecycle": "unexpected_exit",
+                            "end_reason": "window_closed",
+                            "note": "主线任务",
+                            "pinned": True,
+                            "ended_at": time.time() - 60,
+                        }
+                    },
+                },
+                id_git["project_key"]: {
+                    "project_key": id_git["project_key"],
+                    "project_display": "hubline",
+                    "project_root": canon_root,
+                    "pinned": False,
+                    "sessions": {
+                        f"claude:{cid_b}": {
+                            "agent": "claude",
+                            "conversation_id": cid_b,
+                            "cwd": canon_root,
+                            "lifecycle": "exited",
+                            "end_reason": "normal_exit",
+                            "ended_at": time.time() - 30,
+                        }
+                    },
+                },
+                "deadbeef:claude-work-501": {
+                    "project_key": "deadbeef:claude-work-501",
+                    "project_display": "claude-work-501",
+                    "project_root": "/private/var/folders/xx/yy/T/claude-work-501",
+                    "pinned": False,
+                    "sessions": {
+                        f"claude:{cid_dirty}": {
+                            "agent": "claude",
+                            "conversation_id": cid_dirty,
+                            "cwd": "/private/var/folders/xx/yy/T/claude-work-501",
+                            "lifecycle": "active",
+                            "origin": "wild",
+                            "managed": False,
+                            "pinned": False,
+                        }
+                    },
+                },
+                "cafebabe:copy-qa-pin": {
+                    "project_key": "cafebabe:copy-qa-pin",
+                    "project_display": "copy-qa-pin",
+                    "project_root": "/Users/u/.agux-test/copy-qa-pin",
+                    "pinned": False,
+                    "sessions": {
+                        f"claude:{cid_dirty_pin}": {
+                            "agent": "claude",
+                            "conversation_id": cid_dirty_pin,
+                            "cwd": "/Users/u/.agux-test/copy-qa-pin",
+                            "lifecycle": "exited",
+                            "pinned": True,
+                        }
+                    },
+                },
+            },
+        }
+        mem_file = sm.get_session_memory_file()
+        engine.write_private_json(mem_file, raw_doc)
+        doc_loaded = sm.load_session_memory(readonly=False)
+        projs = doc_loaded["projects"]
+        self.assertNotIn(legacy_pk, projs, "旧 .git Key 必须已自动归并")
+        self.assertIn(id_git["project_key"], projs)
+        merged_hub = projs[id_git["project_key"]]
+        self.assertTrue(merged_hub["pinned"], "归并项目必须保留 pinned=True")
+        self.assertIn(f"agy:{cid_a}", merged_hub["sessions"])
+        self.assertIn(f"claude:{cid_b}", merged_hub["sessions"])
+        self.assertEqual(merged_hub["sessions"][f"agy:{cid_a}"]["note"], "主线任务")
+        self.assertNotIn("deadbeef:claude-work-501", projs, "未置顶临时探针污染必须自动清理")
+        self.assertIn("cafebabe:copy-qa-pin", projs, "用户显式置顶条目必须保留")
+
+        # 4) 稳定 memory_id 与旧 memory_id 查找 + 删除全链路兼容
+        stable_id = sm.make_memory_id(id_git["project_key"], "agy", cid_a)
+        legacy_mid = sm._make_legacy_memory_id(legacy_pk, "agy", cid_a)
+        legacy_mid_b = sm._make_legacy_memory_id(legacy_pk, "claude", cid_b)
+        self.assertEqual(stable_id, sm.make_memory_id(legacy_pk, "agy", cid_a))
+        found_new = sm.find_memory_entry(stable_id, doc=doc_loaded)
+        found_old = sm.find_memory_entry(legacy_mid, doc=doc_loaded)
+        self.assertIsNotNone(found_new[1])
+        self.assertIsNotNone(found_old[1])
+        self.assertEqual(found_new[1]["conversation_id"], cid_a)
+        self.assertEqual(found_old[1]["conversation_id"], cid_a)
+        ok_del_legacy, reason_del_legacy, _ = sm.delete_memory_entry(legacy_mid_b)
+        self.assertTrue(ok_del_legacy, f"旧 memory_id 必须支持正常删除: {reason_del_legacy}")
+
+        # 4b) $HOME 绝不可通过 known_roots 前缀吞并子目录项目
+        home_hit = engine.match_project_by_known_roots(
+            str(Path.home() / "Projects" / "other_repo"),
+            [{"project_key": "aaaa1111:home", "project_display": "home", "project_root": str(Path.home())}],
+        )
+        self.assertIsNone(home_hit, "$HOME 不可前缀匹配其下任意子项目")
+
+        # 5) ai_gateway.enrich_terminal_identities 零 I/O 补齐旧实例 project_key
+        legacy_insts = [{
+            "wrap_pid": 88888,
+            "agent": "claude",
+            "cwd": str(repo_root),
+            "tty": "/dev/ttys019",
+            "app": "iGhostVT",
+        }]
+        ai_gateway.enrich_terminal_identities(legacy_insts)
+        self.assertEqual(legacy_insts[0]["project_key"], id_git["project_key"])
+
+    def test_v032_frontend_copy_stability_and_ui_contracts(self) -> None:
+        """v0.3.2 前端复制回执、防点击吞噬、未纳管柔光卡片与 Swift 剪贴板回执契约回归校验。"""
+        idx_html = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        pop_html = (PROJECT_ROOT / "web" / "popover.html").read_text(encoding="utf-8")
+        swift_src = (PROJECT_ROOT / "macos-menubar" / "AgyKeepMenuBar.swift").read_text(encoding="utf-8")
+
+        # 1) 彻底消除导致粗黑虚线的 inline border-style:dashed
+        self.assertNotIn("border-style:dashed;", idx_html)
+        self.assertIn("terminal-card is-unmanaged", idx_html)
+        self.assertIn(".term-section-divider", idx_html)
+
+        # 2) :active scale(.965) 排除整行与命令复制按钮
+        self.assertIn(":not(.term-cmd-copy-btn):not(.term-proj-toggle)", idx_html)
+        self.assertIn(":not(.term-proj-hdr):not(.pop-mem-toggle):not(.cmd-copy-btn)", pop_html)
+
+        # 3) 命令复制拆分可划选 code + 独立复制按钮 + agyKeepCopy 回执 + 后台重绘延迟护栏
+        for token in (
+            'class="term-cmd-row"',
+            'class="term-cmd-copy-btn"',
+            "handlers.agyKeepCopy",
+            "function syncExecCopy(",
+            "state.termPointerActive",
+            "state.pendingTermRender",
+            "body.native-desktop-app .toast",
+            "res.can_continue_switch === false",
+        ):
+            self.assertIn(token, idx_html, f"index.html 缺少关键修复契约: {token}")
+
+        for token in (
+            'class="cmd-line-row"',
+            'class="cmd-copy-btn"',
+            "handlers.agyKeepCopy",
+            "function syncExecCopyPop(",
+            "res.can_continue_switch === false",
+            "popPointerActive",
+            "pendingPopRender",
+        ):
+            self.assertIn(token, pop_html, f"popover.html 缺少关键修复契约: {token}")
+
+        # 4) Swift 原生剪贴板回读校验处理器
+        self.assertIn("final class CopyPasteboardReplyHandler: NSObject, WKScriptMessageHandlerWithReply", swift_src)
+        self.assertIn('name: "agyKeepCopy"', swift_src)
+        self.assertIn("pb.string(forType: .string) == text", swift_src)
+        self.assertIn('if let text = body["text"] as? String, !text.isEmpty', swift_src)
 
 
 if __name__ == "__main__":

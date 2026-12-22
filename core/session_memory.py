@@ -103,6 +103,12 @@ def validate_conversation_id(cid: Any, agent: str | None = "agy") -> str | None:
 
 
 def make_memory_id(project_key: str, agent: str, conversation_id: str) -> str:
+    """仅由 (agent, conversation_id) 派生稳定 ID：项目合并或目录迁移后 memory_id 保持不变，已打开页面不会 404。"""
+    raw = f"{normalize_agent_id(agent)}:{conversation_id.strip().lower()}"
+    return "sm_" + hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+def _make_legacy_memory_id(project_key: str, agent: str, conversation_id: str) -> str:
     raw = f"{project_key.strip()}:{normalize_agent_id(agent)}:{conversation_id.strip().lower()}"
     return "sm_" + hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
@@ -292,6 +298,30 @@ def _file_stamp(path: Path) -> tuple[str, int, int, int]:
         return (str(path), 0, 0, -1)
 
 
+def _is_polluted_unpinned_entry(entry: dict[str, Any], proj_root: str = "") -> bool:
+    """严格识别历史遗留的临时探针/自动化测试污染条目：
+    凡用户置顶、含备注、曾被手动恢复过、或正常受管用户目录中的记录一律永不自动删除。"""
+    if entry.get("pinned"):
+        return False
+    if str(entry.get("note") or "").strip():
+        return False
+    if int(entry.get("restore_count") or 0) > 0:
+        return False
+    cwd_s = str(entry.get("cwd") or proj_root or "")
+    is_managed = bool(entry.get("managed", True))
+    scope, _ = engine.classify_cli_process_scope("", cwd_s, managed=is_managed)
+    if scope in ("internal_probe", "agux_test"):
+        return True
+    if not is_managed and entry.get("origin") == "wild":
+        canon = engine._canon_path_str(cwd_s) if cwd_s else ""
+        if (canon.startswith("/private/var/folders/") and "/T/" in canon) or "/.agux/worktrees/" in canon:
+            return True
+    return False
+
+
+_HASH_PROJECT_KEY_RE = re.compile(r"^[0-9a-f]{8}:")
+
+
 def _normalize_loaded_doc(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return _empty_doc()
@@ -299,9 +329,28 @@ def _normalize_loaded_doc(raw: Any) -> dict[str, Any]:
     if not isinstance(projects_raw, dict):
         projects_raw = {}
     clean_projects: dict[str, dict[str, Any]] = {}
+    root_to_pk: dict[str, str] = {}
+
     for pkey, pval in projects_raw.items():
         if not isinstance(pkey, str) or not pkey.strip() or len(pkey) > 200 or not isinstance(pval, dict):
             continue
+        p_disp = _clean_control_chars(pval.get("project_display") or pkey, 120)
+        p_root = _clean_control_chars(pval.get("project_root") or "", 4096)
+        p_pinned = bool(pval.get("pinned", False))
+        # 归并旧 `.git` Key 与同根目录分裂项目（零文件系统调用，100% TCC 安全）
+        canon_root = engine._canon_path_str(p_root) if p_root else ""
+        m_wt = re.match(r"^(.*?)/\.agux/worktrees/([^/]+)(?:/.*)?$", canon_root)
+        if m_wt and m_wt.group(1):
+            canon_root = m_wt.group(1)
+            p_root = canon_root
+            p_disp = Path(canon_root).name or p_disp
+        canon_pk = engine.canonicalize_project_key(pkey, p_root, p_disp)
+        if canon_root and _HASH_PROJECT_KEY_RE.match(canon_pk):
+            if canon_root in root_to_pk:
+                canon_pk = root_to_pk[canon_root]
+            else:
+                root_to_pk[canon_root] = canon_pk
+
         sessions_raw = pval.get("sessions")
         if not isinstance(sessions_raw, dict):
             sessions_raw = {}
@@ -313,32 +362,79 @@ def _normalize_loaded_doc(raw: Any) -> dict[str, Any]:
             cid = validate_conversation_id(sval.get("conversation_id"), ag)
             if not cid:
                 continue
+            if not p_pinned and _is_polluted_unpinned_entry(sval, p_root):
+                continue
             canon_skey = f"{ag}:{cid}"
             entry = dict(sval)
             entry["agent"] = ag
             entry["conversation_id"] = cid
-            entry["memory_id"] = make_memory_id(pkey, ag, cid)
-            entry["project_key"] = pkey
+            entry["memory_id"] = make_memory_id(canon_pk, ag, cid)
+            entry["project_key"] = canon_pk
             entry["base_argv"] = sanitize_argv_for_memory(entry.get("base_argv") or [], ag)
             entry["pinned"] = bool(entry.get("pinned", False))
             entry["note"] = _clean_control_chars(entry.get("note") or "", 160)
+            if m_wt:
+                entry["origin"] = "agux_member"
+                entry["is_worktree"] = True
+                entry["worktree_branch"] = entry.get("worktree_branch") or m_wt.group(2)
             clean_sessions[canon_skey] = entry
-        if not clean_sessions and not bool(pval.get("pinned", False)):
+        if not clean_sessions and not p_pinned:
             continue
-        clean_projects[pkey] = {
-            "project_key": pkey,
-            "project_display": _clean_control_chars(pval.get("project_display") or pkey, 120),
-            "project_root": _clean_control_chars(pval.get("project_root") or "", 4096),
-            "known_roots": [
-                _clean_control_chars(r, 4096)
-                for r in (pval.get("known_roots") or [])
-                if isinstance(r, str) and r.strip()
-            ][:16],
-            "pinned": bool(pval.get("pinned", False)),
-            "first_seen_at": float(pval.get("first_seen_at") or 0.0),
-            "last_active_at": float(pval.get("last_active_at") or 0.0),
-            "sessions": clean_sessions,
-        }
+
+        known_r = [
+            _clean_control_chars(r, 4096)
+            for r in (pval.get("known_roots") or [])
+            if isinstance(r, str) and r.strip()
+        ]
+        if p_root and p_root not in known_r:
+            known_r.insert(0, p_root)
+
+        existing = clean_projects.get(canon_pk)
+        if existing is None:
+            clean_projects[canon_pk] = {
+                "project_key": canon_pk,
+                "project_display": p_disp,
+                "project_root": p_root,
+                "known_roots": known_r[:16],
+                "pinned": p_pinned,
+                "first_seen_at": float(pval.get("first_seen_at") or 0.0),
+                "last_active_at": float(pval.get("last_active_at") or 0.0),
+                "sessions": clean_sessions,
+            }
+        else:
+            existing["pinned"] = bool(existing.get("pinned") or p_pinned)
+            if p_disp and (not existing.get("project_display") or existing.get("project_display") == "project_unknown"):
+                existing["project_display"] = p_disp
+            if p_root and not existing.get("project_root"):
+                existing["project_root"] = p_root
+            for kr in known_r:
+                if kr not in existing["known_roots"]:
+                    existing["known_roots"].append(kr)
+            existing["known_roots"] = existing["known_roots"][:16]
+            fs_a = float(existing.get("first_seen_at") or 0.0)
+            fs_b = float(pval.get("first_seen_at") or 0.0)
+            if fs_b > 0 and (fs_a <= 0 or fs_b < fs_a):
+                existing["first_seen_at"] = fs_b
+            existing["last_active_at"] = max(float(existing.get("last_active_at") or 0.0), float(pval.get("last_active_at") or 0.0))
+            ex_sess = existing["sessions"]
+            for ck, ent in clean_sessions.items():
+                prev_e = ex_sess.get(ck)
+                if prev_e is None:
+                    ex_sess[ck] = ent
+                else:
+                    newer, older = (
+                        (ent, prev_e)
+                        if float(ent.get("last_seen_at") or 0.0) >= float(prev_e.get("last_seen_at") or 0.0)
+                        else (prev_e, ent)
+                    )
+                    merged_e = dict(newer)
+                    merged_e["pinned"] = bool(newer.get("pinned") or older.get("pinned"))
+                    merged_e["note"] = newer.get("note") or older.get("note") or ""
+                    merged_e["managed"] = bool(newer.get("managed") or older.get("managed"))
+                    merged_e["restore_count"] = max(int(newer.get("restore_count") or 0), int(older.get("restore_count") or 0))
+                    merged_e["project_key"] = canon_pk
+                    merged_e["memory_id"] = make_memory_id(canon_pk, merged_e["agent"], merged_e["conversation_id"])
+                    ex_sess[ck] = merged_e
     return {
         "schema": SCHEMA_VERSION,
         "version": max(1, int(raw.get("version") or 1)),
@@ -577,6 +673,26 @@ def _resolve_project_meta_from_inputs(
     pr = _clean_control_chars(project_root, 4096)
     clean_cwd = _clean_control_chars(cwd, 4096)
 
+    # 先统一升级旧 `.git` Key，确保同仓库永远落入同一 canonical project_key
+    if pk and pk != "project_unknown":
+        pk = engine.canonicalize_project_key(pk, pr or clean_cwd, pd)
+
+    # 若 known_projects 里已有同规范化 project_root 的标准哈希项目，直接归并到其 canonical key
+    canon_pr = engine._canon_path_str(pr or clean_cwd) if (pr or clean_cwd) else ""
+    can_merge_by_root = (not pk or pk == "project_unknown" or bool(_HASH_PROJECT_KEY_RE.match(pk)))
+    if canon_pr and known_projects and can_merge_by_root:
+        for kp_key, kp_val in known_projects.items():
+            if kp_key == "project_unknown":
+                continue
+            if pk and pk != "project_unknown" and not _HASH_PROJECT_KEY_RE.match(kp_key):
+                continue
+            kp_r = engine._canon_path_str(str(kp_val.get("project_root") or "")) if kp_val.get("project_root") else ""
+            if kp_r and kp_r == canon_pr:
+                pk = kp_key
+                pd = pd or str(kp_val.get("project_display") or "")
+                pr = str(kp_val.get("project_root") or pr)
+                break
+
     if (not pk or pk == "project_unknown") and clean_cwd and known_projects:
         known_list: list[dict[str, Any]] = []
         for kp_key, kp_val in known_projects.items():
@@ -587,7 +703,8 @@ def _resolve_project_meta_from_inputs(
                     known_list.append({
                         "project_key": kp_key,
                         "project_display": kp_val.get("project_display") or "",
-                        "project_root": kp_val.get("project_root") or kr,
+                        "project_root": kr,
+                        "main_root": kp_val.get("project_root") or kr,
                     })
         hit = engine.match_project_by_known_roots(clean_cwd, known_list)
         if hit and hit.get("project_key"):
@@ -601,21 +718,20 @@ def _resolve_project_meta_from_inputs(
         if pinfo.get("project_key") and pinfo.get("project_key") != "project_unknown":
             pk = str(pinfo["project_key"])
             pd = pd or str(pinfo.get("project_display") or "")
-            pr = pr or str(pinfo.get("project_root") or "")
+            pr = pr or str(pinfo.get("main_root") or pinfo.get("project_root") or "")
         elif clean_cwd:
-            norm_c = os.path.normpath(os.path.expanduser(clean_cwd))
-            base_name = Path(norm_c).name or norm_c
-            digest = hashlib.sha1(norm_c.encode("utf-8", errors="ignore")).hexdigest()[:10]
-            pk = f"{digest}:{base_name}"
+            canon_c = engine._canon_path_str(clean_cwd)
+            base_name = Path(canon_c).name or canon_c
+            pk = engine._project_key_for(canon_c, base_name)
             pd = pd or base_name
-            pr = pr or norm_c
+            pr = pr or canon_c
 
     if not pk:
         pk = "project_unknown"
     if not pd:
         pd = Path(clean_cwd).name if clean_cwd else "未知项目"
     if not pr and clean_cwd:
-        pr = os.path.normpath(os.path.expanduser(clean_cwd))
+        pr = engine._canon_path_str(clean_cwd)
     return pk, pd, pr
 
 
@@ -652,11 +768,15 @@ def upsert_session_memory(
     if not cid:
         return False
 
-    _, detected_member = resolve_memory_state_root(root)
-    eff_member = _clean_control_chars(agux_member_id or detected_member, 80)
-    eff_origin = "agux_member" if eff_member else (origin if origin in ("main", "wild", "agux_member") else "main")
-    safe_argv = sanitize_argv_for_memory(argv or [], ag)
     clean_cwd = _clean_control_chars(cwd, 4096)
+    proc_scope, scope_member = engine.classify_cli_process_scope("", clean_cwd, managed=managed)
+    if proc_scope in ("internal_probe", "agux_test", "ephemeral_wild_tmp"):
+        return False
+
+    _, detected_member = resolve_memory_state_root(root)
+    eff_member = _clean_control_chars(agux_member_id or detected_member or scope_member, 80)
+    eff_origin = "agux_member" if (eff_member or proc_scope == "agux_member") else (origin if origin in ("main", "wild", "agux_member") else "main")
+    safe_argv = sanitize_argv_for_memory(argv or [], ag)
     clean_app = _clean_control_chars(app, 64)
     clean_tty = _clean_control_chars(tty, 64)
     clean_keep = _clean_control_chars(keep_id, 24)
@@ -825,20 +945,42 @@ def upsert_session_memory(
     return wrote
 
 
+def _entry_matches_memory_id(
+    pkey: str,
+    proj: dict[str, Any],
+    entry: dict[str, Any],
+    target_id: str,
+) -> bool:
+    if entry.get("memory_id") == target_id:
+        return True
+    e_ag = str(entry.get("agent") or "agy")
+    e_cid = str(entry.get("conversation_id") or "")
+    if _make_legacy_memory_id(pkey, e_ag, e_cid) == target_id:
+        return True
+    p_root = str(proj.get("project_root") or "")
+    canon_r = engine._canon_path_str(p_root) if p_root else ""
+    if canon_r:
+        git_h = hashlib.sha1(f"{canon_r}/.git".encode("utf-8", errors="ignore")).hexdigest()[:8]
+        suffix = pkey.split(":", 1)[1] if ":" in pkey else (Path(canon_r).name or "project")
+        if _make_legacy_memory_id(f"{git_h}:{suffix}", e_ag, e_cid) == target_id:
+            return True
+    return False
+
+
 def find_memory_entry(
     memory_id: str,
     *,
     doc: dict[str, Any] | None = None,
     root: Path | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """按 `memory_id` 查找 `(project_dict, session_entry_dict)`。"""
+    """按 `memory_id` 查找 `(project_dict, session_entry_dict)`（同时兼容旧版含 project_key 派生的 ID）。"""
     if not is_valid_memory_id(memory_id):
         return None, None
     target = memory_id.strip()
     cur_doc = doc if doc is not None else load_session_memory(readonly=False, root=root)
-    for proj in (cur_doc.get("projects") or {}).values():
+    for pkey, proj in (cur_doc.get("projects") or {}).items():
         for entry in (proj.get("sessions") or {}).values():
-            if entry.get("memory_id") == target:
+            if _entry_matches_memory_id(pkey, proj, entry, target):
                 return proj, entry
     return None, None
 
@@ -933,11 +1075,12 @@ def delete_memory_entry(
     reason_box: list[str] = ["not_found"]
 
     def _mutate(doc: dict[str, Any]) -> bool:
+        target = memory_id.strip()
         projects = doc.get("projects") or {}
         for pkey, proj in list(projects.items()):
             sessions = proj.get("sessions") or {}
             for skey, entry in list(sessions.items()):
-                if entry.get("memory_id") == memory_id.strip():
+                if _entry_matches_memory_id(pkey, proj, entry, target):
                     if entry.get("pinned") and not force_unpin:
                         reason_box[0] = "pinned_protected"
                         return False

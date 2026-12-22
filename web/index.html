@@ -113,7 +113,7 @@
     input::placeholder, textarea::placeholder { color: var(--muted); }
     button { cursor: pointer; border: 1px solid var(--line); background: var(--fog); border-radius: 12px; }
     button:disabled { cursor: default; opacity: .5; }
-    button:active:not(:disabled) { transform: scale(.965); }
+    button:active:not(:disabled):not(.term-cmd-copy):not(.term-cmd-copy-btn):not(.term-proj-toggle):not(.term-mem-divider-toggle):not(.term-proj-hdr) { transform: scale(.965); }
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .window-shell, .app {
       background: var(--glass);
@@ -5317,6 +5317,7 @@
     body.native-desktop-app .modal-backdrop { padding-top:40px; }
     body.native-desktop-app .modal-backdrop .modal-card { max-height:calc(100dvh - 60px); }
     body.native-desktop-app .topbar { padding-top:4px; min-height:56px; }
+    body.native-desktop-app .toast { top:46px; }
     .mac-title-center, #footerOpenWebLabel {
       position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); pointer-events:none;
     }
@@ -5491,6 +5492,101 @@
     .term-note-tag { color:var(--accent); }
     .term-act-btn { width:27px; height:27px; color:var(--secondary); border-radius:50%; }
     .term-cmd-copy { padding:4px 8px; min-height:26px; background:var(--sink); border:none; border-radius:10px; color:var(--secondary); }
+    .term-cmd-row {
+      width:100%;
+      display:flex;
+      align-items:center;
+      justify-content:space-between;
+      gap:8px;
+      padding:3px 4px 3px 9px;
+      min-height:28px;
+      border-radius:10px;
+      border:1px solid transparent;
+      background:var(--sink);
+      font-family:var(--font-mono);
+      font-size:11.5px;
+      color:var(--secondary);
+      min-width:0;
+      transition:background-color .16s var(--ease), border-color .16s var(--ease);
+    }
+    .term-cmd-row:hover {
+      border-color:var(--line);
+      background:color-mix(in srgb, var(--accent) 8%, var(--sink));
+    }
+    .term-cmd-row .term-cmd-text {
+      display:block;
+      overflow:hidden;
+      text-overflow:ellipsis;
+      white-space:nowrap;
+      min-width:0;
+      flex:1;
+      font-family:var(--font-mono);
+      font-size:11.5px;
+      line-height:1.45;
+      -webkit-user-select:text;
+      user-select:text;
+      cursor:text;
+    }
+    .term-cmd-copy-btn {
+      flex:none;
+      display:inline-flex;
+      align-items:center;
+      justify-content:center;
+      gap:4px;
+      min-height:22px;
+      padding:2px 8px;
+      border-radius:7px;
+      border:1px solid var(--line);
+      background:var(--fog);
+      color:var(--secondary);
+      font-family:var(--font-sans);
+      font-size:11px;
+      font-weight:500;
+      line-height:1.2;
+      cursor:pointer;
+      white-space:nowrap;
+      transition:background-color .14s var(--ease), color .14s var(--ease), border-color .14s var(--ease);
+    }
+    .term-cmd-copy-btn:hover {
+      color:var(--ink);
+      border-color:var(--rim);
+      background:var(--active);
+    }
+    .term-cmd-copy-btn:active {
+      background:color-mix(in srgb, var(--accent) 20%, var(--fog));
+    }
+    .term-cmd-copy-btn.is-copied {
+      color:var(--green);
+      border-color:color-mix(in srgb, var(--green) 42%, var(--line));
+      background:color-mix(in srgb, var(--green) 14%, var(--fog));
+    }
+    .term-cmd-copy-btn.is-failed {
+      color:var(--red);
+      border-color:color-mix(in srgb, var(--red) 42%, var(--line));
+      background:var(--red-soft);
+    }
+    .term-section-divider {
+      display:flex;
+      align-items:center;
+      justify-content:space-between;
+      gap:8px;
+      margin:12px 0 6px;
+      padding:4px 2px 2px;
+      font-size:11.5px;
+      font-weight:600;
+      color:var(--secondary);
+    }
+    .terminal-list .terminal-card.is-unmanaged {
+      padding:9px 11px;
+      margin:6px 0;
+      border:1px dashed color-mix(in srgb, var(--gold) 38%, var(--line));
+      border-radius:13px;
+      background:color-mix(in srgb, var(--amber-soft) 45%, var(--sink));
+    }
+    .terminal-list .terminal-card.is-unmanaged:hover {
+      border-color:color-mix(in srgb, var(--gold) 56%, var(--rim));
+      background:color-mix(in srgb, var(--amber-soft) 65%, var(--fog));
+    }
     .term-cmd-text { font-size:11.5px; }
     .badge-act-think { color:var(--week); }
     .badge-act-busy, .badge-act-tool { color:var(--green); }
@@ -7603,6 +7699,8 @@
       revealedTerms: new Set(),
       hiddenTerms: new Set(),
       editingTermNoteId: null,
+      termPointerActive: false,
+      pendingTermRender: false,
       pendingDangerAction: null,
       refreshCooldown: 0,
       migTab: "export",
@@ -8370,33 +8468,101 @@
       toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
     }
 
-    function copyText(text, successMsg) {
-      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.agyKeepDesktop) {
-        try {
-          window.webkit.messageHandlers.agyKeepDesktop.postMessage({ action: "copy", text: String(text || "") });
-          showToast(successMsg || "已复制到剪贴板");
-          return;
-        } catch (e) {}
-      }
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text)
-          .then(() => showToast(successMsg || "已复制到剪贴板"))
-          .catch(() => fallbackCopy(text, successMsg));
+    function flashCopyBtnState(btn, ok) {
+      if (!btn || !btn.classList || !btn.classList.contains("term-cmd-copy-btn")) return;
+      if (!btn.dataset.origHtml) btn.dataset.origHtml = btn.innerHTML;
+      clearTimeout(btn.__copyTimer);
+      btn.classList.remove("is-copied", "is-failed");
+      if (ok) {
+        btn.classList.add("is-copied");
+        btn.innerHTML = `${icon("check", "xs")}<span>已复制</span>`;
       } else {
-        fallbackCopy(text, successMsg);
+        btn.classList.add("is-failed");
+        btn.innerHTML = `${icon("alertCircle", "xs")}<span>失败</span>`;
       }
+      btn.__copyTimer = setTimeout(() => {
+        if (!document.contains(btn)) return;
+        btn.classList.remove("is-copied", "is-failed");
+        if (btn.dataset.origHtml) btn.innerHTML = btn.dataset.origHtml;
+      }, 1600);
     }
 
-    function fallbackCopy(text, successMsg) {
+    function syncExecCopy(str) {
+      if (!str) return false;
+      const prevActive = document.activeElement;
       const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
+      ta.value = str;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;opacity:0;pointer-events:none;font-size:16px;-webkit-user-select:text;user-select:text;";
       document.body.appendChild(ta);
-      ta.select();
-      try { document.execCommand("copy"); } catch (e) {}
-      document.body.removeChild(ta);
-      showToast(successMsg || "已复制到剪贴板");
+      let ok = false;
+      try {
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, str.length);
+        ok = document.execCommand("copy") === true;
+      } catch (e) {
+        ok = false;
+      } finally {
+        document.body.removeChild(ta);
+        if (prevActive && typeof prevActive.focus === "function" && document.contains(prevActive)) {
+          try { prevActive.focus({ preventScroll: true }); } catch (_) {}
+        }
+      }
+      return ok;
+    }
+
+    function reportCopyResult(ok, successMsg, triggerBtn) {
+      flashCopyBtnState(triggerBtn, ok);
+      if (ok) {
+        showToast(successMsg || "已复制到剪贴板");
+      } else {
+        showToast("复制失败，请直接选中命令按 ⌘C");
+      }
+      return ok;
+    }
+
+    async function copyText(text, successMsg, triggerBtn = null) {
+      const str = String(text == null ? "" : text);
+      if (!str.trim()) {
+        flashCopyBtnState(triggerBtn, false);
+        showToast("当前没有可复制的内容");
+        return false;
+      }
+      const handlers = window.webkit && window.webkit.messageHandlers;
+      // 1) 首选新版 Swift WKScriptMessageHandlerWithReply：真正写入 NSPasteboard 并回读校验后再回执
+      if (handlers && handlers.agyKeepCopy && typeof handlers.agyKeepCopy.postMessage === "function") {
+        try {
+          const reply = await handlers.agyKeepCopy.postMessage({ text: str });
+          if (reply && reply.ok === true) {
+            return reportCopyResult(true, successMsg, triggerBtn);
+          }
+        } catch (e) {}
+      }
+      // 2) 兼容旧版客户端桥接（仅在无 agyKeepCopy 回执通道时走 legacy 通道）
+      if (handlers && handlers.agyKeepDesktop && typeof handlers.agyKeepDesktop.postMessage === "function" && !(handlers.agyKeepCopy)) {
+        try {
+          handlers.agyKeepDesktop.postMessage({ action: "copy", text: str });
+          return reportCopyResult(true, successMsg, triggerBtn);
+        } catch (e) {}
+      }
+      // 3) 浏览器 / 兜底路径：非安全上下文（如局域网 IP）优先同步 execCommand，安全上下文优先 Clipboard API
+      if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(str);
+          return reportCopyResult(true, successMsg, triggerBtn);
+        } catch (e) {
+          const ok = syncExecCopy(str);
+          return reportCopyResult(ok, successMsg, triggerBtn);
+        }
+      }
+      const ok = syncExecCopy(str);
+      return reportCopyResult(ok, successMsg, triggerBtn);
+    }
+
+    function fallbackCopy(text, successMsg, triggerBtn = null) {
+      const ok = syncExecCopy(String(text == null ? "" : text));
+      return reportCopyResult(ok, successMsg, triggerBtn);
     }
 
     function requestDangerSkipConfirm({ dirs, onConfirm }) {
@@ -9330,12 +9496,21 @@
         }
       }
 
-      // 若正在行内编辑备注或打开下拉菜单，跳过重绘终端列表，防止打断用户交互焦点
+      // 若正在行内编辑备注、打开下拉菜单、按住鼠标点击或划选命令文本，跳过本次重绘并标记待刷，防止打断点击/复制
       if (state.editingTermNoteId) return;
       const termList = document.getElementById("terminalList");
       const termLocateBarEl = document.getElementById("termLocateBar");
       if (termList && termList.querySelector(".glass-select.open")) return;
       if (termLocateBarEl && termLocateBarEl.querySelector(".glass-select.open")) return;
+      if (termList) {
+        const sel = window.getSelection ? window.getSelection() : null;
+        const hasTermSel = Boolean(sel && !sel.isCollapsed && sel.anchorNode && termList.contains(sel.anchorNode));
+        if (state.termPointerActive || hasTermSel) {
+          state.pendingTermRender = true;
+          return;
+        }
+      }
+      state.pendingTermRender = false;
 
       if (!state.collapsedTermProjects) state.collapsedTermProjects = new Set();
       function normTermCwd(rawCwd) {
@@ -9351,11 +9526,32 @@
         }
         return "p_" + (h >>> 0).toString(36);
       }
-      // 统一分组口径：有有效 project_key 时按项目分组（同仓库子目录 / worktree 归为一组），否则退回按目录
+      // 前端兜底路径合并：同一归一化项目根目录即使某条旧数据缺少 project_key，也强制归入同一分组，杜绝双项目标题
+      const canonicalHashByNormRoot = new Map();
+      function rememberCanonicalProjRoot(item) {
+        if (!item) return;
+        const pKey = String(item.project_key || "");
+        if (!pKey || pKey === "project_unknown") return;
+        const normRoot = normTermCwd(item.project_root || item.cwd);
+        if (!normRoot) return;
+        if (!canonicalHashByNormRoot.has(normRoot)) {
+          canonicalHashByNormRoot.set(normRoot, "k_" + hashTermProj(pKey.toLowerCase()).slice(2));
+        }
+      }
+      scopeInstances.forEach(rememberCanonicalProjRoot);
+      (Array.isArray(state.sessionMemoryProjects) ? state.sessionMemoryProjects : []).forEach(p => {
+        rememberCanonicalProjRoot(p);
+        (p.items || []).forEach(rememberCanonicalProjRoot);
+      });
+      // 统一分组口径：有有效 project_key 时按项目分组（同仓库子目录 / worktree 归为一组），否则按已知规范根目录或目录聚合
       function termProjHashOf(item) {
+        const normRoot = normTermCwd(item && (item.project_root || item.cwd));
+        if (normRoot && canonicalHashByNormRoot.has(normRoot)) {
+          return canonicalHashByNormRoot.get(normRoot);
+        }
         const pKey = String((item && item.project_key) || "");
         if (pKey && pKey !== "project_unknown") return "k_" + hashTermProj(pKey.toLowerCase()).slice(2);
-        return hashTermProj(normTermCwd(item && item.cwd));
+        return hashTermProj(normRoot);
       }
 
       // 实时与当前运行中受管实例 + 未纳管进程去重，杜绝已恢复会话在记忆列表重影
@@ -9567,8 +9763,8 @@
         state.defaultPresetId,
         document.body.classList.contains("remote-client"),
         (state.presets || []).map(p => [p.id, p.name, p.risk]),
-        scopeInstances.map(i => [i.wrap_pid, i.child_pid, i.agent, i.state, i.activity, i.cwd, i.tty, i.app, i.terminal_id, i.note, i.effective_preset_id, i.is_override, i.resume_command, i.last_conversation_id, i.keep_id, i.terminal_label, i.project_display, i.worktree_branch, i.is_worktree, activityIdleBucket(i)]),
-        (termFilterVal === "all" ? state.unmanaged : curAgUnmanaged).map(u => [u.pid, u.agent, u.cwd, u.tty, u.app, u.terminal_id, u.adopt_command, u.keep_id, u.terminal_label, u.activity]),
+        scopeInstances.map(i => [i.wrap_pid, i.child_pid, i.agent, i.state, i.activity, i.cwd, i.tty, i.app, i.terminal_id, i.note, i.effective_preset_id, i.is_override, i.resume_command, i.full_resume_command, i.last_conversation_id, i.keep_id, i.terminal_label, i.project_key, i.project_root, i.project_display, i.worktree_branch, i.is_worktree, activityIdleBucket(i)]),
+        (termFilterVal === "all" ? state.unmanaged : curAgUnmanaged).map(u => [u.pid, u.agent, u.cwd, u.tty, u.app, u.terminal_id, u.adopt_command, u.full_adopt_command, u.keep_id, u.terminal_label, u.activity]),
         scopeMemoryItems.map(m => [m.memory_id, m.project_key, m.project_pinned, m.agent, m.conversation_id, m.end_reason, m.ended_at, m.pinned, m.note, m.full_resume_command]),
         getAiFlashWrapPid(),
       ]);
@@ -9577,6 +9773,8 @@
         return;
       }
       const prevTermScrollTop = termList ? termList.scrollTop : 0;
+      const activeScrollPanel = document.querySelector(".view-panel.active");
+      const prevPanelScrollTop = activeScrollPanel ? activeScrollPanel.scrollTop : 0;
       if (termList) termList.dataset.renderSig = dashTermSig;
       const filterPillsEl = document.getElementById("termFilterPills");
       const termSearchVal = (state.termSearch || "").trim().toLowerCase();
@@ -9701,6 +9899,7 @@
         const termShown = isTermPrivacyShown(pidStr);
         const shownProj = displayTermProject(inst);
         const shownCmd = displayTermCommand(cmd, pidStr);
+        const copyCmd = inst.full_resume_command || cmd;
         const termChecked = selectedTermPids.has(pidStr) ? "checked" : "";
         const projInlineHtml = hideProjectLabel
           ? ""
@@ -9738,10 +9937,10 @@
                 ${permSelectHtml}
               </div>
             </div>
-            <button type="button" class="term-cmd-copy" data-copy-cmd="${escapeHtml(cmd)}" title="点击整行复制完整恢复命令">
-              <span class="term-cmd-text">${formatCommandHtml(shownCmd)}</span>
-              <span class="term-copy-ico">${icon("copy", "xs")}</span>
-            </button>
+            <div class="term-cmd-row">
+              <code class="term-cmd-text">${formatCommandHtml(shownCmd)}</code>
+              <button type="button" class="term-cmd-copy-btn" data-copy-cmd="${escapeHtml(copyCmd)}" title="复制完整恢复命令（含 cd 目录）">${icon("copy", "xs")}<span>复制</span></button>
+            </div>
           </div>
         `;
       }
@@ -9805,10 +10004,10 @@
                 </div>
               </div>
             </div>
-            <button type="button" class="term-cmd-copy" data-copy-cmd="${escapeHtml(fullCmd)}" title="点击整行复制完整恢复命令（含 cd 项目目录）">
-              <span class="term-cmd-text">${formatCommandHtml(shownCmd)}</span>
-              <span class="term-copy-ico">${icon("copy", "xs")}</span>
-            </button>
+            <div class="term-cmd-row">
+              <code class="term-cmd-text">${formatCommandHtml(shownCmd)}</code>
+              <button type="button" class="term-cmd-copy-btn" data-copy-cmd="${escapeHtml(fullCmd)}" title="复制完整恢复命令（含 cd 项目目录）">${icon("copy", "xs")}<span>复制</span></button>
+            </div>
           </div>
         `;
       }
@@ -9942,7 +10141,7 @@
             <div class="term-proj-group ${isCollapsed ? "collapsed" : ""}" data-proj-group="${escapeHtml(pHash)}" data-pure-mem="${isPureMemGroup ? "1" : "0"}">
               <div class="term-proj-group-head">
                 ${checkboxHtml}
-                <button type="button" class="term-proj-toggle" data-toggle-term-proj="${escapeHtml(pHash)}" aria-expanded="${!isCollapsed}" title="${escapeHtml(tipTxt)}">
+                <button type="button" class="term-proj-toggle" data-toggle-term-proj="${escapeHtml(pHash)}" aria-expanded="${!isCollapsed}" aria-label="${escapeHtml(tipTxt)}">
                   <span class="term-proj-chevron">${icon("chevronDown", "xs")}</span>
                   <span class="term-proj-folder-ico">${folderSvg}</span>
                   <span class="term-proj-title">${escapeHtml(meta.dispLabel)}</span>
@@ -9969,7 +10168,7 @@
       }
 
       const unmanagedHtml = visibleUnmanaged.length
-        ? (visibleInstances.length ? `<div style="font-size:11px; font-weight:600; color:var(--text-muted); padding:6px 2px 2px;">未纳管窗口 (${visibleUnmanaged.length}) · 点击复制接管命令</div>` : "") +
+        ? `<div class="term-section-divider"><span>未纳管窗口 (${visibleUnmanaged.length})</span><span style="font-weight:400; color:var(--muted);">点击复制接管命令</span></div>` +
           visibleUnmanaged.map(u => {
             const wildKey = `wild:${u.pid}`;
             const uAg = u.agent || dashAg || "agy";
@@ -9978,12 +10177,13 @@
             const rawProj = u.project || "workspace";
             const shownProj = uShown ? rawProj : maskProjectName(rawProj);
             const adoptCmd = u.adopt_command || `${curWrapCmd}${u.conversation_id ? ` --resume ${u.conversation_id}` : ""}`;
+            const copyAdoptCmd = u.full_adopt_command || adoptCmd;
             const shownAdoptCmd = displayTermCommand(adoptCmd, wildKey);
             return `
-              <div class="terminal-card" style="opacity:0.92; border-style:dashed;">
+              <div class="terminal-card is-unmanaged">
                 <div class="term-head">
                   <div class="term-meta">
-                    <span class="status-dot" style="background:var(--text-muted); box-shadow:none;" title="原生启动，未通过 wrap 纳管"></span>
+                    <span class="status-dot" style="background:var(--gold); box-shadow:none;" title="原生启动，未通过 wrap 纳管"></span>
                     <span class="cli-badge ${escapeHtml(uAg)}">${escapeHtml(uAgLbl)}</span>
                     <span class="term-project email-toggle" data-toggle-term-privacy="${escapeHtml(wildKey)}" title="${uShown ? escapeHtml((u.cwd || rawProj) + "（点击重新打码）") : "已隐私打码（点击显示完整项目名与会话 ID）"}">${escapeHtml(shownProj)}</span>
                     <span class="badge badge-neutral" style="font-size:9.5px; padding:1px 6px;">未纳管</span>
@@ -9996,15 +10196,16 @@
                     <button type="button" class="pill-btn neutral xs" data-copy-wild-loc="${escapeHtml(String(u.pid))}" title="复制终端位置与编号（发给 AI 精准识别窗口）">${icon("mapPin", "xs")}<span>复制位置</span></button>
                   </div>
                 </div>
-                <button type="button" class="term-cmd-copy" data-copy-cmd="${escapeHtml(adoptCmd)}" title="点击复制接管命令（在原窗口退出后粘贴运行即可纳管）">
-                  <span class="term-cmd-text">${formatCommandHtml(shownAdoptCmd)}</span>
-                  <span class="term-copy-ico">${icon("copy", "xs")}</span>
-                </button>
+                <div class="term-cmd-row">
+                  <code class="term-cmd-text">${formatCommandHtml(shownAdoptCmd)}</code>
+                  <button type="button" class="term-cmd-copy-btn" data-copy-cmd="${escapeHtml(copyAdoptCmd)}" title="复制完整接管命令（在原窗口退出后粘贴运行即可纳管）">${icon("copy", "xs")}<span>复制</span></button>
+                </div>
               </div>
             `;
           }).join("")
         : "";
 
+      if (typeof window.__skHideTooltip === "function") window.__skHideTooltip();
       termList.innerHTML = rescueBannerHtml + managedHtml + unmanagedHtml;
       markAiFlashSeen();
       if (indeterminateGroupHashes.length) {
@@ -10014,6 +10215,7 @@
         });
       }
       termList.scrollTop = prevTermScrollTop;
+      if (activeScrollPanel) activeScrollPanel.scrollTop = prevPanelScrollTop;
       updateRestartBtnLabel();
     }
 
@@ -11510,6 +11712,7 @@
         activeTarget = null;
         tipEl.classList.remove("show");
       }
+      window.__skHideTooltip = hideTip;
 
       function positionTip(el, text) {
         tipEl.textContent = text;
@@ -11544,6 +11747,7 @@
       }
 
       document.addEventListener("pointerover", (e) => {
+        if (activeTarget && !document.contains(activeTarget)) hideTip();
         const el = e.target && e.target.closest ? e.target.closest("[title], [data-sk-tip]") : null;
         if (!el) {
           hideTip();
@@ -13422,7 +13626,7 @@
         adoptGoBtn.innerHTML = `<span>纳管并切号中…</span>`;
         try {
           const res = await apiFetch("/api/unmanaged/adopt", "POST", { pids });
-          if (!res.ok) {
+          if (!res.ok || res.can_continue_switch === false) {
             showToast(res.message || "部分窗口未能自动纳管，请手动退出后重试");
             await fetchStatus(false, true, true);
             renderWildProcessModal();
@@ -14522,7 +14726,7 @@
       // 7. 复制命令
       const copyBtn = e.target.closest("[data-copy-cmd]");
       if (copyBtn) {
-        copyText(copyBtn.dataset.copyCmd, "已复制命令到剪贴板");
+        copyText(copyBtn.dataset.copyCmd, "已复制命令到剪贴板", copyBtn);
         return;
       }
 
@@ -15061,6 +15265,34 @@
     }
 
 
+    // 终端列表按压 / 划选期间延迟后台重绘，杜绝点击复制时 DOM 被后台轮询刷新撕裂
+    const __termListGuardEl = document.getElementById("terminalList");
+    if (__termListGuardEl) {
+      __termListGuardEl.addEventListener("pointerdown", () => {
+        state.termPointerActive = true;
+      }, true);
+      const releaseTermPointer = () => {
+        if (!state.termPointerActive) return;
+        state.termPointerActive = false;
+        if (state.pendingTermRender) {
+          setTimeout(() => {
+            if (!state.termPointerActive && state.pendingTermRender) {
+              renderDashboard();
+            }
+          }, 80);
+        }
+      };
+      window.addEventListener("pointerup", releaseTermPointer, true);
+      window.addEventListener("pointercancel", releaseTermPointer, true);
+      window.addEventListener("blur", releaseTermPointer);
+      document.addEventListener("selectionchange", () => {
+        if (!state.pendingTermRender || state.termPointerActive) return;
+        const sel = window.getSelection ? window.getSelection() : null;
+        const stillSelecting = Boolean(sel && !sel.isCollapsed && sel.anchorNode && __termListGuardEl.contains(sel.anchorNode));
+        if (!stillSelecting) renderDashboard();
+      });
+    }
+
     // 启动首次加载 + 自适应低耗轮询：
     // - 聚焦前台：10s 轮询（ETag 304 零重绘）；
     // - 窗口在屏幕可见但未聚焦（如用户在旁侧终端敲代码同时查看面板）：暂停 CSS 动画（app-unfocused 零 GPU 消耗），保留 30s 轻量 ETag 同步最新后台刷新额度；
@@ -15068,6 +15300,7 @@
     let __skMainWinActive = !document.hidden && (typeof document.hasFocus === "function" ? document.hasFocus() : true);
     let __skMainPollTimer = null;
     let __skMainPollIntervalMs = 0;
+    let __skFocusFetchTimer = null;
     function __skDesiredPollMs() {
       if (document.hidden || document.querySelector(".modal-backdrop.open")) return 0;
       return __skMainWinActive ? 10000 : 30000;
@@ -15086,7 +15319,12 @@
             if (__skDesiredPollMs() > 0) fetchStatus(false);
           }, wantMs);
         }
-        if (triggerImmediate) fetchStatus(false, true);
+        if (triggerImmediate) {
+          clearTimeout(__skFocusFetchTimer);
+          __skFocusFetchTimer = setTimeout(() => {
+            if (__skDesiredPollMs() > 0) fetchStatus(false, false);
+          }, 220);
+        }
       } else if (__skMainPollTimer) {
         clearInterval(__skMainPollTimer);
         __skMainPollTimer = null;

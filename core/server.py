@@ -2323,6 +2323,8 @@ class AgyKeepStateService:
             preset, is_override = ui_config.resolve_effective_preset(cfg, cid, cwd, preset_index=preset_idx)
             eff_argv = engine.apply_preset_to_argv(inst.get("argv") or [], cid, preset, agent=ag)
             eff_cmd = adapter.format_resume_command(eff_argv)
+            wrap_resume_cmd = " ".join([adapter.wrap_cmd, *(shlex.quote(str(a)) for a in eff_argv)]).strip()
+            full_resume_cmd = f"cd {shlex.quote(cwd)} && {wrap_resume_cmd}" if cwd else wrap_resume_cmd
             if (
                 "--dangerously-skip-permissions" in eff_argv
                 or "--dangerously-bypass-approvals-and-sandbox" in eff_argv
@@ -2341,6 +2343,7 @@ class AgyKeepStateService:
             enriched["effective_risk"] = preset["risk"]
             enriched["is_override"] = is_override
             enriched["resume_command"] = eff_cmd
+            enriched["full_resume_command"] = full_resume_cmd
             enriched_instances.append(enriched)
 
         # 双编号与项目归属：#K 稳定短号 + 宿主原生编号（iGhostVT #SID / iTerm2 W1:T2 / tmux 窗格…），全程零 AppleScript
@@ -3195,10 +3198,11 @@ class AgyKeepStateService:
             else:
                 steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"无运行中 {adapter.short_label} 受管终端"})
 
-            scan_ok, remaining = engine.list_live_processes_checked(ag)
+            scan_ok, raw_remaining = engine.list_live_processes_checked(ag)
             if not scan_ok:
                 steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": "系统进程表 ps 查询超时，为保护凭据一致性已中止切号"})
                 return 503, {"ok": False, "error": "系统繁忙导致进程状态校验超时，已安全中止切号并自动恢复受管终端。"}
+            remaining = engine.filter_switch_blocking_processes(raw_remaining, instances, agent=ag)
             if remaining and instances:
                 # 若仍有受管 wrap 停留在 running（偶发信号丢失），补发一次 SIGUSR1 并短暂等待自然退出
                 still_running_wraps = [
@@ -3215,10 +3219,11 @@ class AgyKeepStateService:
                     wait_sig = time.time() + 2.5
                     while time.time() < wait_sig:
                         instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
-                        scan_ok_retry, remaining = engine.list_live_processes_checked(ag)
+                        scan_ok_retry, raw_rem_retry = engine.list_live_processes_checked(ag)
                         if not scan_ok_retry:
                             steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": "等待期间系统进程表 ps 查询超时，已中止切号"})
                             return 503, {"ok": False, "error": "系统繁忙导致进程状态校验超时，已安全中止切号并自动恢复受管终端。"}
+                        remaining = engine.filter_switch_blocking_processes(raw_rem_retry, instances, agent=ag)
                         if not remaining:
                             break
                         if not any(i.get("state") == "running" for i in instances):
@@ -3266,10 +3271,11 @@ class AgyKeepStateService:
                             if not any(i.get("state") in ("running", "pausing") for i in refreshed_insts):
                                 break
                             time.sleep(0.12)
-                        scan_ok_after_kill, remaining = engine.list_live_processes_checked(ag)
+                        scan_ok_after_kill, raw_rem_after = engine.list_live_processes_checked(ag)
                         if not scan_ok_after_kill:
                             steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": "收尾清理后系统进程表 ps 查询超时，已中止切号"})
                             return 503, {"ok": False, "error": "系统繁忙导致进程状态校验超时，已安全中止切号并自动恢复受管终端。"}
+                        remaining = engine.filter_switch_blocking_processes(raw_rem_after, instances, agent=ag)
 
             if remaining:
                 enriched_unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
@@ -4530,12 +4536,22 @@ class AgyKeepStateService:
             cwd_path = Path(cwd_norm)
             project = str(info.get("project") or cwd_path.name)
             orig_app = str(info.get("app") or "Terminal")
-            # 仅 Terminal / iTerm2 支持 AppleScript 无缝新开窗口，其余（如 agux / ighostvt）回落到 Terminal
-            target_app = preferred_app if preferred_app in ("Terminal", "iTerm2") else (
-                orig_app if orig_app in ("Terminal", "iTerm2") else "Terminal"
+            # 复用统一终端拉起能力（原生支持 iGhostVT 新标签挂载、iTerm2 与系统 Terminal，不再强行弹 Terminal.app）
+            norm_pref = self._normalize_terminal_launch_app(preferred_app) if preferred_app else ""
+            norm_orig = self._normalize_terminal_launch_app(orig_app)
+            target_app = norm_pref if norm_pref in ("Terminal", "iTerm2", "iGhostVT") else (
+                norm_orig if norm_orig in ("Terminal", "iTerm2", "iGhostVT") else "Terminal"
             )
             if target_app == "iTerm2" and not Path("/Applications/iTerm.app").exists():
                 target_app = "Terminal"
+            if target_app == "iGhostVT" and not engine.resolve_ighostvt_cli_bin():
+                target_app = "Terminal"
+
+            # 0) 二次核验父进程：若其父进程本身就是活着的 ShellKeep wrap，绝不杀子进程！
+            ppid_target = int(info.get("ppid") or 0)
+            if ppid_target > 1 and engine.is_live_shellkeep_wrap_pid(ppid_target):
+                failed.append({"pid": pid, "project": project, "reason": "该终端实际已在受管 wrap 进程树下运行，已安全跳过"})
+                continue
 
             # 1) 优雅发送 SIGTERM，等待最多 3 秒让原 CLI 落盘会话
             try:
@@ -4562,22 +4578,9 @@ class AgyKeepStateService:
                 failed.append({"pid": pid, "project": project, "reason": "原进程 3 秒内未退出，请先手动 /exit 后再试"})
                 continue
 
-            # 2) 在原目录拉起受管 wrap 恢复命令
+            # 2) 在原目录、原终端宿主中拉起受管 wrap 恢复命令
             cmd_str = f"cd {shlex.quote(str(cwd_path))} && {adopt_cmd}"
-            safe_cmd = cmd_str.replace("\r", " ").replace("\n", " ").replace("\\", "\\\\").replace('"', '\\"')
-            launched = False
-            if target_app == "iTerm2":
-                script = (
-                    'tell application "iTerm"\nactivate\n'
-                    'create window with default profile\n'
-                    f'tell current session of current window to write text "{safe_cmd}"\nend tell'
-                )
-                r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=6, check=False)
-                launched = r.returncode == 0
-            else:
-                script = f'tell application "Terminal"\nactivate\ndo script "{safe_cmd}"\nend tell'
-                r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=6, check=False)
-                launched = r.returncode == 0
+            launched = self._exec_terminal_app_launch(target_app, cwd_path, adopt_cmd, cmd_str)
 
             if launched:
                 adopted.append({
@@ -4593,10 +4596,12 @@ class AgyKeepStateService:
                 failed.append({"pid": pid, "project": project, "reason": f"原进程已退出，但拉起 {target_app} 失败，请手动执行：{adopt_cmd}"})
 
         self._invalidate_procs_cache()
+        all_ok = len(adopted) > 0 and len(failed) == 0
         summary = f"成功纳管 {len(adopted)} 个窗口" + (f"，失败 {len(failed)} 个" if failed else "")
-        self._add_log("terminal", "ok" if adopted and not failed else "warn", "一键无缝纳管未受管终端", summary, sessions=self._build_log_sessions(adopted))
+        self._add_log("terminal", "ok" if all_ok else "warn", "一键无缝纳管未受管终端", summary, sessions=self._build_log_sessions(adopted))
         return 200, {
-            "ok": len(adopted) > 0,
+            "ok": all_ok,
+            "can_continue_switch": all_ok,
             "adopted": adopted,
             "failed": failed,
             "message": summary,

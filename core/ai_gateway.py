@@ -441,10 +441,11 @@ class AiGateway:
                     sys_ms = int(self.proc_start_reader(pid_a) or 0)
                 except Exception:
                     sys_ms = 0
-                if inst_ms > 0 and sys_ms > 0 and abs(sys_ms - inst_ms) > WRAP_START_TOLERANCE_MS:
-                    # PID 被复用：这个祖先进程不是登记的那个 wrap，继续往上找
-                    pid_reused = True
-                    continue
+                if inst_ms > 0 and sys_ms > 0 and (sys_ms - inst_ms) > WRAP_START_TOLERANCE_MS:
+                    # 仅内核启动时间明显晚于登记时间才可能是 PID 复用；若 cmdline 确认仍是 ShellKeep wrap 则放行
+                    if not engine.is_live_shellkeep_wrap_pid(pid_a, expected_child_pid=int(cand.get("child_pid") or 0)):
+                        pid_reused = True
+                        continue
                 matched = cand
                 verified = True
                 break
@@ -1224,7 +1225,36 @@ def enrich_terminal_identities(
     """就地补齐 keep_id / started_at_ms / project_key / terminal_id / terminal_label / capabilities。
     新版 wrap 已在实例文件里写好这些字段；旧版 wrap 缺失时在服务端按进程启动时间补分配，保证 #K 号稳定。
     readonly=True（离线只读降级）时绝不分配新的 #K 号、不写任何文件。"""
-    known = [i for i in items if i.get("project_key") and i.get("project_root")]
+    # 先对已有实例执行纯字符串旧 `.git` Key 升级，再纳入 session_memory 已知项目根（0 I/O、0 TCC），杜绝老实例分裂成同名重复组
+    known: list[dict[str, Any]] = []
+    for i in items:
+        if i.get("project_key"):
+            i["project_key"] = engine.canonicalize_project_key(
+                i.get("project_key"),
+                i.get("main_root") or i.get("project_root") or i.get("cwd") or "",
+                i.get("project_display") or "",
+            )
+            if i.get("project_root"):
+                known.append(i)
+    try:
+        from . import session_memory as _sm
+
+        mem_doc = _sm.load_session_memory(readonly=True)
+        home_canon = engine._canon_path_str(str(Path.home()))
+        for pk_m, pv_m in (mem_doc.get("projects") or {}).items():
+            if pk_m == "project_unknown":
+                continue
+            for kr_m in [pv_m.get("project_root", ""), *(pv_m.get("known_roots") or [])]:
+                kr_canon = engine._canon_path_str(kr_m) if kr_m else ""
+                if kr_canon and kr_canon not in (home_canon, os.sep):
+                    known.append({
+                        "project_key": pk_m,
+                        "project_display": pv_m.get("project_display") or "",
+                        "project_root": kr_m,
+                        "main_root": pv_m.get("project_root") or kr_m,
+                    })
+    except Exception:
+        pass
     need_sid = sid_map is None and any(str(i.get("app") or "").lower() == "ighostvt" for i in items)
     if need_sid:
         try:

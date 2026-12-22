@@ -43,6 +43,29 @@ final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+/// 带真实写入回执的原生剪贴板处理器：写入 NSPasteboard 并回读验证后再向 JS Promise 返回结果
+@available(macOS 11.0, *)
+final class CopyPasteboardReplyHandler: NSObject, WKScriptMessageHandlerWithReply {
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping (Any?, String?) -> Void
+    ) {
+        guard let body = message.body as? [String: Any],
+              let text = body["text"] as? String,
+              !text.isEmpty
+        else {
+            replyHandler(["ok": false, "reason": "empty"], nil)
+            return
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let wrote = pb.setString(text, forType: .string)
+        let verified = wrote && (pb.string(forType: .string) == text)
+        replyHandler(["ok": verified], nil)
+    }
+}
+
 final class AgyKeepBridge {
     private let configPath: URL
     private var managedServerProcess: Process?
@@ -476,6 +499,9 @@ final class PopoverViewController: NSViewController, WKScriptMessageHandler, WKN
         }
         let config = WKWebViewConfiguration()
         config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeep")
+        if #available(macOS 11.0, *) {
+            config.userContentController.addScriptMessageHandler(CopyPasteboardReplyHandler(), contentWorld: .page, name: "agyKeepCopy")
+        }
         let wv = WKWebView(frame: view.bounds, configuration: config)
         wv.autoresizingMask = [.width, .height]
         wv.navigationDelegate = self
@@ -521,6 +547,9 @@ final class PopoverViewController: NSViewController, WKScriptMessageHandler, WKN
         wv.stopLoading()
         wv.navigationDelegate = nil
         wv.configuration.userContentController.removeScriptMessageHandler(forName: "agyKeep")
+        if #available(macOS 11.0, *) {
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: "agyKeepCopy", contentWorld: .page)
+        }
         wv.removeFromSuperview()
         self.webView = nil
         self.hasLoadedOnce = false
@@ -588,7 +617,7 @@ final class PopoverViewController: NSViewController, WKScriptMessageHandler, WKN
                 teardownWebView(force: false)
             }
         case "copy":
-            if let text = body["text"] as? String {
+            if let text = body["text"] as? String, !text.isEmpty {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             }
@@ -653,12 +682,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
     deinit {
         NotificationCenter.default.removeObserver(self)
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "agyKeepDesktop")
+        if #available(macOS 11.0, *) {
+            webView?.configuration.userContentController.removeScriptMessageHandler(forName: "agyKeepCopy", contentWorld: .page)
+        }
     }
 
     private func setupWebView() {
         let config = WKWebViewConfiguration()
         config.userContentController.add(WeakScriptMessageHandler(self), name: "agyKeepDesktop")
-        config.applicationNameForUserAgent = "ShellKeepDesktop/0.3.2"
+        if #available(macOS 11.0, *) {
+            config.userContentController.addScriptMessageHandler(CopyPasteboardReplyHandler(), contentWorld: .page, name: "agyKeepCopy")
+        }
+        config.applicationNameForUserAgent = "ShellKeepDesktop/0.3.3"
         let container = NSView(frame: window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1120, height: 780))
         container.autoresizingMask = [.width, .height]
 
@@ -741,6 +776,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
             wv.navigationDelegate = nil
             wv.uiDelegate = nil
             wv.configuration.userContentController.removeScriptMessageHandler(forName: "agyKeepDesktop")
+            if #available(macOS 11.0, *) {
+                wv.configuration.userContentController.removeScriptMessageHandler(forName: "agyKeepCopy", contentWorld: .page)
+            }
             wv.removeFromSuperview()
             webView = nil
         }
@@ -807,7 +845,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
         case "zoomWindow":
             window?.zoom(nil)
         case "copy":
-            if let text = body["text"] as? String {
+            if let text = body["text"] as? String, !text.isEmpty {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             }

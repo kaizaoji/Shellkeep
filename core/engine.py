@@ -536,12 +536,14 @@ def _terminal_ids_file() -> Path:
     return STATE_ROOT / "terminal_ids.json"
 
 
-def allocate_keep_id(wrap_pid: int, started_at_ms: int) -> str:
+def allocate_keep_id(wrap_pid: int, started_at_ms: int, preferred_keep_id: str = "") -> str:
     """按 (wrap_pid, started_at_ms) 分配单调递增短号并持久化；同一指纹重复调用返回同一号，号码永不回收复用。
-    用 fcntl 文件锁保证多个终端同时启动时不撞号。"""
+    用 fcntl 文件锁保证多个终端同时启动时不撞号；热重载传入合法 preferred_keep_id 时直接沿用原短号。"""
     import fcntl
 
     fp_key = f"{int(wrap_pid)}:{int(started_at_ms)}"
+    pref = str(preferred_keep_id or "").strip()
+    pref_ok = bool(re.fullmatch(r"K\d{1,9}", pref))
     ensure_state_dirs()
     ids_file = _terminal_ids_file()
     lock_path = ids_file.with_name(".terminal_ids.lock")
@@ -563,7 +565,12 @@ def allocate_keep_id(wrap_pid: int, started_at_ms: int) -> str:
                 m_no = re.fullmatch(r"K(\d{1,9})", str((item or {}).get("keep_id") or "")) if isinstance(item, dict) else None
                 if m_no:
                     next_no = max(next_no, int(m_no.group(1)) + 1)
-            keep_id = f"K{next_no}"
+            if pref_ok:
+                keep_id = pref
+                next_no = max(next_no, int(pref[1:]) + 1)
+            else:
+                keep_id = f"K{next_no}"
+                next_no += 1
             assigned[fp_key] = {"keep_id": keep_id, "at": time.time()}
             # 只保留最近 256 条指纹，防止文件无限增长；号码由 next 单调递增，不会因清理而复用。
             # 淘汰时保护当前指纹与仍在运行的 wrap 进程，避免活跃终端的 #K 号被挤掉后重新分配
@@ -582,7 +589,7 @@ def allocate_keep_id(wrap_pid: int, started_at_ms: int) -> str:
                     if pid_s.isdigit() and is_pid_alive(int(pid_s)):
                         continue
                     kept.pop(key_old, None)
-            write_private_json(ids_file, {"next": next_no + 1, "assigned": kept})
+            write_private_json(ids_file, {"next": next_no, "assigned": kept})
             return keep_id
         finally:
             try:
@@ -636,13 +643,25 @@ def normalize_project_identity(cwd: str | None, *, allow_fs: bool = True, ttl_se
             return dict(hit[1])
 
     if not allow_fs:
+        canon = _canon_path_str(expanded)
+        wt_branch = ""
+        is_wt = False
+        m_wt = re.match(r"^(.*?)/\.(?:agux|claude)/worktrees/([^/]+)(?:/.*)?$", canon)
+        if m_wt and m_wt.group(1):
+            base_root = m_wt.group(1)
+            wt_branch = m_wt.group(2)
+            is_wt = True
+        else:
+            base_root = canon
+        disp = Path(base_root).name or base_root
         info = {
-            "project_key": _project_key_for(expanded, Path(expanded).name),
-            "project_display": Path(expanded).name or expanded,
-            "project_root": expanded,
-            "realpath": expanded,
-            "worktree_branch": "",
-            "is_worktree": False,
+            "project_key": _project_key_for(base_root, disp),
+            "project_display": disp,
+            "project_root": base_root,
+            "main_root": base_root,
+            "realpath": canon,
+            "worktree_branch": wt_branch,
+            "is_worktree": is_wt,
             "project_unknown": False,
             "source": "string",
         }
@@ -693,10 +712,12 @@ def _git_project_identity(real: str) -> dict[str, Any] | None:
         branch = br.stdout.strip() if br.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         branch = ""
+    main_root_canon = _canon_path_str(main_root)
     return {
-        "project_key": _project_key_for(common_dir, display),
+        "project_key": _project_key_for(main_root_canon, display),
         "project_display": display,
         "project_root": toplevel,
+        "main_root": main_root_canon,
         "realpath": real,
         "worktree_branch": branch,
         "is_worktree": git_dir != common_dir,
@@ -761,26 +782,60 @@ def _canon_path_str(path: str) -> str:
     return norm
 
 
+def canonicalize_project_key(project_key: str | None, root_or_cwd: str | None = "", display: str | None = "") -> str:
+    """零系统调用纯字符串旧 Key 升级：把历史上用 `root/.git` 算出的旧 project_key
+    确定性映射为标准 `main_root` project_key，彻底消除同仓库新老实例分裂成两个同名项目组。"""
+    pk = str(project_key or "").strip()
+    if not pk or pk == "project_unknown":
+        return pk
+    raw_root = str(root_or_cwd or "").strip()
+    if not raw_root:
+        return pk
+    canon = _canon_path_str(raw_root)
+    m_wt = re.match(r"^(.*?)/\.(?:agux|claude)/worktrees/[^/]+(?:/.*)?$", canon)
+    if m_wt and m_wt.group(1):
+        canon = m_wt.group(1)
+    disp = str(display or "").strip() or (pk.split(":", 1)[1] if ":" in pk else "") or Path(canon).name
+    # 检查是否命中旧版 `.git` 哈希（包含 normpath 与 /private 两种形式）
+    norm_raw = os.path.normpath(os.path.expanduser(raw_root))
+    for cand_r in (canon, norm_raw):
+        if pk == _project_key_for(os.path.join(cand_r, ".git"), disp):
+            return _project_key_for(canon, disp)
+        if cand_r != canon and pk == _project_key_for(cand_r, disp):
+            return _project_key_for(canon, disp)
+    return pk
+
+
 def match_project_by_known_roots(path: str | None, known: list[dict[str, Any]]) -> dict[str, Any] | None:
     """纯字符串：把路径归到已知受管实例的项目根（取最长前缀），服务进程据此避免对 TCC 目录做 realpath/git。"""
     norm = _canon_path_str(str(path or "")) if path else ""
     if not norm:
         return None
+    home_canon = _canon_path_str(str(Path.home()))
     best: dict[str, Any] | None = None
     best_len = -1
     for item in known:
-        for root_key in ("project_root", "realpath"):
+        for root_key in ("project_root", "main_root", "realpath"):
             root = str(item.get(root_key) or "")
             if not root or not str(item.get("project_key") or "") or item.get("project_key") == "project_unknown":
                 continue
             root_n = _canon_path_str(root)
-            if (norm == root_n or norm.startswith(root_n.rstrip(os.sep) + os.sep)) and len(root_n) > best_len:
+            # 严禁把 $HOME 或根目录当作前缀吞并其下全部子项目（仅允许精确目录命中）
+            if root_n in (home_canon, os.sep):
+                matched = (norm == root_n)
+            else:
+                matched = (norm == root_n or norm.startswith(root_n.rstrip(os.sep) + os.sep))
+            if matched and len(root_n) > best_len:
                 best = item
                 best_len = len(root_n)
     if best is None:
         return None
     return {
-        "project_key": str(best.get("project_key")),
+        "project_key": canonicalize_project_key(
+            str(best.get("project_key")),
+            str(best.get("main_root") or best.get("project_root") or ""),
+            str(best.get("project_display") or ""),
+        ),
         "project_display": str(best.get("project_display") or ""),
         "project_root": str(best.get("project_root") or ""),
         "realpath": norm,
@@ -848,13 +903,17 @@ def is_resident_helper_process(comm: str, cmdline: str) -> bool:
 
 
 def _proc_cmdline_for(pid: int) -> str:
+    if pid <= 1:
+        return ""
     try:
         from . import _darwin_proc
 
         if _darwin_proc.DARWIN_FAST_PROC_AVAILABLE and subprocess.run is _DEFAULT_SUBPROCESS_RUN:
             res = _darwin_proc.read_pid_cmdline_fast(pid)
-            if res is not None:
-                return f"{res[0]} {res[1]}"
+            if res is None:
+                return ""
+            # read_pid_cmdline_fast 返回 (exec_path, full_argv_str)，full_argv_str 已含 argv[0]，不可再拼接 exec_path
+            return str(res[1] or res[0] or "").strip()
     except Exception:
         pass
     try:
@@ -1459,38 +1518,210 @@ def _find_instance_file(wrap_pid: int) -> Path | None:
     return None
 
 
-def load_live_instances(
-    cleanup_stale: bool = True,
-    refresh_cid: bool = False,
-    agent: str | None = None,
-) -> list[dict[str, Any]]:
-    """读取全部活跃受管终端（含 agux-members 隔离目录；支持按 agent=agy|codex|claude 过滤，None 返回全部）。"""
-    ensure_state_dirs()
-    filter_agent = normalize_agent_id(agent) if agent is not None else None
-    instances: list[dict[str, Any]] = []
-    seen_pids: set[int] = set()
-    # 若需要刷新运行中受管实例的会话 ID，先批量一次 lsof 预取缓存未命中的 child_pid，彻底消除 22 次串行 lsof
-    prefetched_inst_lsof: dict[int, tuple[str, str]] = {}
-    if refresh_cid and subprocess.run is _DEFAULT_SUBPROCESS_RUN:
-        now_pre = time.time()
-        uncached_cpids: list[int] = []
-        for inst_dir in _iter_instance_dirs():
-            try:
-                for fp in inst_dir.glob("*.json"):
-                    d_pre = read_json(fp)
-                    if d_pre.get("state") == "running":
-                        cpid_pre = int(d_pre.get("child_pid") or 0)
-                        if cpid_pre > 1:
-                            hit_pre = _PID_CID_CACHE.get(cpid_pre)
-                            if hit_pre is None or (now_pre - hit_pre[1]) >= 12.0:
-                                uncached_cpids.append(cpid_pre)
-            except OSError:
-                continue
-        if len(uncached_cpids) > 1:
-            prefetched_inst_lsof = _batch_prefetch_lsof(uncached_cpids, need_cwd=False, need_files=True)
+_WRAP_SCRIPT_NAMES = frozenset({
+    "agy-wrap", "codex-wrap", "claude-wrap", "copilot-wrap", "kimi-wrap", "deepseek-wrap", "agy_keep.py",
+})
+_INTERNAL_PROBE_PATH_RE = re.compile(
+    r"(?:^|/)(?:claude|codex|agy)-work-\d+(?:/|$)|(?:^|/)magpie-claude-[^/]+(?:/|$)|(?:^|/)shellkeep-(?:probe|runtime|tier-ws|agy-fast|agy-usage|agy-login)-",
+    re.IGNORECASE,
+)
+_SYSTEM_TEMP_PREFIXES = ("/private/var/folders/", "/private/tmp/", "/private/var/tmp/")
+_AGUX_MEMBER_PATH_RE = re.compile(r"/\.?agux/members/([^/\s\"']+)", re.IGNORECASE)
+_AGUX_WORKTREE_RE = re.compile(r"/\.agux/worktrees/([^/\s\"']+)", re.IGNORECASE)
+_CLI_PATH_FLAGS = frozenset({"--settings", "--add-dir", "--cwd", "-C"})
 
-def _is_wrap_instance_alive(wrap_pid: int, started_at_ms: Any = None) -> bool:
-    """检查托管 wrap 进程是否存活；若为真实生产环境且记录有 `started_at_ms`，额外核对内核启动时间以防重启后 PID 复用。"""
+
+def _extract_cli_flag_paths(args_s: str) -> tuple[list[str], list[str]]:
+    """按 shlex 分词严格提取真实 CLI 路径类 flag 值，绝不误匹配引号内用户提示词文本。"""
+    raw = str(args_s or "").strip()
+    if not raw:
+        return [], []
+    try:
+        toks = shlex.split(raw)
+    except ValueError:
+        toks = raw.split()
+    flag_vals: list[str] = []
+    i = 1
+    while i < len(toks):
+        t = toks[i]
+        if t == "--":
+            break
+        if t in _CLI_PATH_FLAGS:
+            if i + 1 < len(toks):
+                flag_vals.append(toks[i + 1])
+                i += 2
+                continue
+        elif "=" in t:
+            k, v = t.split("=", 1)
+            if k in _CLI_PATH_FLAGS and v:
+                flag_vals.append(v)
+        i += 1
+    return toks, flag_vals
+
+
+def _is_system_temp_path(canon_path: str) -> bool:
+    return bool(canon_path) and canon_path.startswith(_SYSTEM_TEMP_PREFIXES)
+
+
+def get_kernel_proc_start_ms(pid: int) -> int:
+    """零 fork 读取单个 PID 的内核启动时间（毫秒）；不可用时返回 0。"""
+    if pid <= 1:
+        return 0
+    try:
+        from . import _darwin_proc
+
+        if _darwin_proc.DARWIN_FAST_PROC_AVAILABLE:
+            binfo = _darwin_proc.read_pid_bsdinfo(pid)
+            if binfo is not None and int(binfo[4]) > 0:
+                return int(binfo[4]) * 1000
+    except Exception:
+        pass
+    return 0
+
+
+def is_cmdline_shellkeep_wrap(cmdline: str) -> bool:
+    """严格校验进程命令行是否为真正的 ShellKeep `*-wrap` 托管脚本入口（绝不做宽泛子串匹配）。"""
+    raw = str(cmdline or "").strip()
+    if not raw:
+        return False
+    try:
+        toks = shlex.split(raw)
+    except ValueError:
+        toks = raw.split()
+    if not toks:
+        return False
+    first_base = os.path.basename(toks[0]).lower()
+    if first_base in _WRAP_SCRIPT_NAMES and first_base != "agy_keep.py":
+        return True
+    if first_base.startswith("python"):
+        idx = 1
+        # 兼容 exec_path 与 argv[0] 重复出现的情形（例如 `Python /.../python3 ...`）
+        if idx < len(toks) and os.path.basename(toks[idx]).lower().startswith("python"):
+            idx += 1
+        while idx < len(toks) and toks[idx].startswith("-"):
+            if toks[idx] in ("-c", "-m"):
+                return False
+            idx += 1
+        if idx < len(toks):
+            script_base = os.path.basename(toks[idx]).lower()
+            if script_base in _WRAP_SCRIPT_NAMES:
+                # 排除 `agy_keep.py ui / mcp / list / memory` 等非 wrap 入口
+                if script_base == "agy_keep.py":
+                    return len(toks) > idx + 1 and toks[idx + 1] in ("wrap", "--wrap")
+                return True
+    return False
+
+
+def is_live_shellkeep_wrap_pid(pid: int, expected_child_pid: int = 0) -> bool:
+    """零 TCC 严格核验给定 PID 当前是否为存活的 ShellKeep `*-wrap` 托管进程（仅凭真实命令行入口判定）。"""
+    _ = expected_child_pid
+    if pid <= 1 or not is_pid_alive(pid):
+        return False
+    return is_cmdline_shellkeep_wrap(_proc_cmdline_for(pid))
+
+
+def classify_cli_process_scope(
+    args: str = "",
+    cwd: str = "",
+    *,
+    pid: int = 0,
+    proc_graph: dict[int, tuple[int, str, int]] | None = None,
+    managed: bool = False,
+) -> tuple[str, str]:
+    """零 TCC 进程来源分类器，返回 `(scope, member_id)`：
+    - `internal_probe`：Magpie / ShellKeep 自身额度或套餐探针（严格按隔离工作目录或非交互探针标志判定，绝不误伤用户提示词）；
+    - `agux_test`：Agux 自动化测试工作树/沙箱进程（`/.agux-test/`）；
+    - `agux_member`：Agux 编排成员进程（`--settings .../agux/members/<id>` 或 `/.agux/worktrees/<wt>`）；
+    - `user`：常规用户终端。
+    """
+    _ = managed
+    args_s = str(args or "")
+    cwd_s = _canon_path_str(cwd) if cwd else ""
+    state_tmp = _canon_path_str(str(STATE_ROOT / "tmp"))
+
+    if cwd_s and (
+        cwd_s == state_tmp
+        or cwd_s.startswith(state_tmp + os.sep)
+        or (_is_system_temp_path(cwd_s) and bool(_INTERNAL_PROBE_PATH_RE.search(cwd_s)))
+    ):
+        return "internal_probe", ""
+
+    toks, flag_vals = _extract_cli_flag_paths(args_s)
+    is_magpie_probe_cmd = bool(
+        (len(toks) >= 2 and toks[1] in ("usage", "quota"))
+        or ("--print" in toks[1:])
+    )
+    if proc_graph and pid > 1 and is_magpie_probe_cmd:
+        cur = pid
+        visited: set[int] = set()
+        while cur > 1 and cur not in visited and len(visited) < 16:
+            visited.add(cur)
+            node = proc_graph.get(cur)
+            if not node:
+                break
+            ppid_n = int(node[0] or 0)
+            comm_l = os.path.basename(str(node[1] or "")).lower()
+            if cur != pid and comm_l == "magpie":
+                return "internal_probe", ""
+            cur = ppid_n
+
+    if (
+        (cwd_s and ("/.agux-test/" in cwd_s or cwd_s.endswith("/.agux-test")))
+        or any("/.agux-test/" in fv or fv.endswith("/.agux-test") for fv in flag_vals)
+    ):
+        return "agux_test", ""
+
+    for fv in flag_vals:
+        m_mem = _AGUX_MEMBER_PATH_RE.search(fv)
+        if m_mem:
+            return "agux_member", m_mem.group(1)
+    m_wt = _AGUX_WORKTREE_RE.search(cwd_s)
+    if m_wt:
+        return "agux_member", m_wt.group(1)
+
+    return "user", ""
+
+
+def filter_switch_blocking_processes(
+    remaining: list[dict[str, Any]],
+    instances: list[dict[str, Any]] | None = None,
+    agent: str = "agy",
+) -> list[dict[str, Any]]:
+    """切号 Step 2b 归零校验过滤器：与 Step 1 口径完全一致，排除内部探针与 Agux 隔离测试/成员进程；
+    任何仍在退出的已知受管子进程绝不跳过，必须等待其真正退出后再切号。"""
+    ag = normalize_agent_id(agent)
+    managed_pids: set[int] = set()
+    for inst in (instances or []):
+        for k in ("wrap_pid", "child_pid"):
+            val = inst.get(k)
+            if isinstance(val, int) and val > 1:
+                managed_pids.add(val)
+    out: list[dict[str, Any]] = []
+    graph = _LAST_PROC_GRAPH or None
+    for proc in remaining:
+        pid_i = int(proc.get("pid") or 0)
+        if pid_i in managed_pids:
+            out.append(proc)
+            continue
+        args_s = str(proc.get("args") or "")
+        cwd_s = _detect_pid_cwd_cached(pid_i) if (pid_i > 1 and subprocess.run is _DEFAULT_SUBPROCESS_RUN) else ""
+        scope, _ = classify_cli_process_scope(args_s, cwd_s, pid=pid_i, proc_graph=graph, managed=False)
+        if scope == "internal_probe":
+            continue
+        if scope == "agux_test":
+            continue
+        if scope == "agux_member" and ag in ("claude", "codex"):
+            continue
+        out.append(proc)
+    return out
+
+
+def _is_wrap_instance_alive(wrap_pid: int, started_at_ms: Any = None, child_pid: Any = None) -> bool:
+    """三层安全核验托管 wrap 进程是否存活，彻底杜绝热重载/启动延迟误杀活实例：
+    1) 先检查 PID 存活；
+    2) PID 复用只可能发生在内核进程启动时间明显「晚于」登记时间（sys_ms > inst_ms + 5000）；
+    3) 即使时间存在偏差，也通过命令行/子进程父子关系二次复核是否为真实 ShellKeep `*-wrap`，确认是真 wrap 一律判活。
+    """
     if not is_pid_alive(wrap_pid):
         return False
     if "unittest" in sys.modules and wrap_pid == os.getpid():
@@ -1499,16 +1730,18 @@ def _is_wrap_instance_alive(wrap_pid: int, started_at_ms: Any = None) -> bool:
         inst_ms = int(started_at_ms or 0)
     except (TypeError, ValueError):
         inst_ms = 0
-    if inst_ms > 0 and is_pid_alive is _DEFAULT_IS_PID_ALIVE and subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+    try:
+        cpid_i = int(child_pid or 0)
+    except (TypeError, ValueError):
+        cpid_i = 0
+    if inst_ms > 0:
         try:
-            from . import _darwin_proc
-
-            if _darwin_proc.DARWIN_FAST_PROC_AVAILABLE:
-                binfo = _darwin_proc.read_pid_bsdinfo(wrap_pid)
-                if binfo is not None:
-                    sys_ms = int(binfo[4]) * 1000
-                    if sys_ms > 0 and abs(sys_ms - inst_ms) > 5000:
-                        return False
+            sys_ms = get_kernel_proc_start_ms(wrap_pid)
+            # 只有内核启动时间明显晚于登记时间才可能是重启后 PID 被新进程复用（热重载 os.execv 会早于登记时间，绝非复用）
+            if sys_ms > 0 and (sys_ms - inst_ms) > 5000:
+                if is_live_shellkeep_wrap_pid(wrap_pid, expected_child_pid=cpid_i):
+                    return True
+                return False
         except Exception:
             pass
     return True
@@ -1646,8 +1879,17 @@ def load_live_instances(
             continue
         for file_path in files:
             data = read_json(file_path)
+            if not data:
+                # 若文件刚刚被写入/损坏读空（< 2 秒），绝不当成死进程误删
+                try:
+                    if (time.time() - file_path.stat().st_mtime) < 2.0:
+                        continue
+                except OSError:
+                    continue
+                if file_path.stem.isdigit() and is_pid_alive(int(file_path.stem)):
+                    continue
             wrap_pid = int(data.get("wrap_pid") or 0)
-            if not _is_wrap_instance_alive(wrap_pid, data.get("started_at_ms")):
+            if not _is_wrap_instance_alive(wrap_pid, data.get("started_at_ms"), child_pid=data.get("child_pid")):
                 dead_records.append((file_path, data, is_member_dir))
                 _TERMINAL_APP_CACHE.pop(wrap_pid, None)
                 _PID_CID_CACHE.pop(wrap_pid, None)
@@ -1657,6 +1899,12 @@ def load_live_instances(
             seen_pids.add(wrap_pid)
             inst_agent = normalize_agent_id(data.get("agent") or "agy")
             data["agent"] = inst_agent
+            if data.get("project_key"):
+                data["project_key"] = canonicalize_project_key(
+                    data.get("project_key"),
+                    data.get("main_root") or data.get("project_root") or data.get("cwd") or "",
+                    data.get("project_display") or "",
+                )
             if is_member_dir:
                 data["state_root"] = str(inst_dir.parent)
             prev_cid = str(data.get("last_conversation_id") or "").strip()
@@ -1838,43 +2086,88 @@ def get_unmanaged_processes(
     # 先执行一次进程扫描（内部已同步刷新 _LAST_PROC_GRAPH），直接复用内存父子图，省去第二次全表 ps fork！
     live_procs = list_live_processes(agent=agent)
     ppid_map: dict[int, int] = {}
-    if managed_tree_pids:
-        if list_live_processes is _DEFAULT_LIST_LIVE_PROCESSES and _LAST_PROC_GRAPH:
-            ppid_map = {k: v[0] for k, v in _LAST_PROC_GRAPH.items()}
-        else:
-            try:
-                ps_tree = subprocess.run(
-                    ["ps", "-ww", "-axo", "pid=,ppid="],
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                    env=_clean_ps_env(),
-                    stdin=subprocess.DEVNULL,
-                    check=False,
-                )
-                for ln in ps_tree.stdout.splitlines():
-                    toks = ln.split()
-                    if len(toks) == 2 and toks[0].isdigit() and toks[1].isdigit():
-                        ppid_map[int(toks[0])] = int(toks[1])
-            except (OSError, subprocess.SubprocessError):
-                pass
+    if list_live_processes is _DEFAULT_LIST_LIVE_PROCESSES and _LAST_PROC_GRAPH:
+        ppid_map = {k: v[0] for k, v in _LAST_PROC_GRAPH.items()}
+    elif managed_tree_pids:
+        try:
+            ps_tree = subprocess.run(
+                ["ps", "-ww", "-axo", "pid=,ppid="],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                env=_clean_ps_env(),
+                stdin=subprocess.DEVNULL,
+                check=False,
+            )
+            for ln in ps_tree.stdout.splitlines():
+                toks = ln.split()
+                if len(toks) == 2 and toks[0].isdigit() and toks[1].isdigit():
+                    ppid_map[int(toks[0])] = int(toks[1])
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    live_graph_now = _LAST_PROC_GRAPH or None
+    anc_wrap_cache: dict[int, bool] = {}
+
+    def _is_wrap_ancestor(anc_pid: int) -> bool:
+        if anc_pid <= 1:
+            return False
+        hit = anc_wrap_cache.get(anc_pid)
+        if hit is not None:
+            return hit
+        # 进程图节点为 (ppid, comm, start_ms) 3 元组：仅用 comm 零 syscall 排除明确非 python/wrap 宿主（如 zsh/iGhostVT/login），
+        # 对疑似 python / *-wrap 祖先必须调用零 fork sysctl 实查命令行，绝不误判为 False！
+        if is_live_shellkeep_wrap_pid is _DEFAULT_IS_LIVE_SHELLKEEP_WRAP_PID and live_graph_now and anc_pid in live_graph_now:
+            comm_l = os.path.basename(str(live_graph_now[anc_pid][1] or "")).lower()
+            if comm_l and not (
+                comm_l.startswith("python")
+                or comm_l.startswith("shellkeep")
+                or comm_l in _WRAP_SCRIPT_NAMES
+                or comm_l.endswith("-wrap")
+            ):
+                anc_wrap_cache[anc_pid] = False
+                return False
+        ok = is_live_shellkeep_wrap_pid(anc_pid)
+        anc_wrap_cache[anc_pid] = ok
+        return ok
 
     def _in_managed_tree(pid_val: int, ppid_val: int) -> bool:
         if pid_val in managed_tree_pids or ppid_val in managed_tree_pids:
             return True
+        if _is_wrap_ancestor(ppid_val):
+            return True
         cur = ppid_val
-        for _ in range(6):
-            if cur <= 1:
-                return False
+        visited: set[int] = {pid_val}
+        while cur > 1 and cur not in visited and len(visited) < 32:
+            visited.add(cur)
             nxt = ppid_map.get(cur, 0)
-            if nxt in managed_tree_pids:
+            if nxt in managed_tree_pids or _is_wrap_ancestor(nxt):
                 return True
             if nxt == cur or nxt <= 1:
-                return False
+                break
             cur = nxt
         return False
 
-    wild_procs = [p for p in live_procs if not _in_managed_tree(int(p["pid"]), int(p.get("ppid") or 0))]
+    # 预筛：剔除受管进程树（含实例文件缺失但祖先仍是活 wrap 的兜底保护）+ 命令行明确命中的内部探针与 Agux 自动化测试/成员进程
+    wild_procs: list[dict[str, Any]] = []
+    for p in live_procs:
+        pid_i = int(p["pid"])
+        ppid_i = int(p.get("ppid") or 0)
+        if _in_managed_tree(pid_i, ppid_i):
+            continue
+        p_ag = normalize_agent_id(p.get("agent") or agent or "agy")
+        pre_scope, _ = classify_cli_process_scope(
+            str(p.get("args") or ""),
+            "",
+            pid=pid_i,
+            proc_graph=live_graph_now,
+            managed=False,
+        )
+        if pre_scope in ("internal_probe", "agux_test"):
+            continue
+        if pre_scope == "agux_member" and p_ag in ("claude", "codex"):
+            continue
+        wild_procs.append(p)
     if not wild_procs:
         return []
 
@@ -1914,6 +2207,17 @@ def get_unmanaged_processes(
             cwd = pre_w[0]
         else:
             cwd = _detect_pid_cwd_cached(pid_i)
+        post_scope, _ = classify_cli_process_scope(
+            raw_args_str,
+            cwd,
+            pid=pid_i,
+            proc_graph=live_graph_now,
+            managed=False,
+        )
+        if post_scope in ("internal_probe", "agux_test", "ephemeral_wild_tmp"):
+            continue
+        if post_scope == "agux_member" and ag in ("claude", "codex"):
+            continue
         if use_default_cid and pre_w is not None:
             cid = _detect_cid_cached(pid_i, extra_args, agent=ag, cwd=cwd, prefetched_lsof=pre_w[1])
         else:
@@ -1939,30 +2243,8 @@ def get_unmanaged_processes(
             minimal = adapter.rebuild_resume_argv([], cid) if ag != "agy" else rebuild_resume_argv([], cid)
             adopt_cmd = " ".join([adapter.wrap_cmd, *(shlex.quote(a) for a in minimal)])
         item["adopt_command"] = adopt_cmd
-        if cid and cwd and subprocess.run is _DEFAULT_SUBPROCESS_RUN:
-            now_w = time.time()
-            w_key = (ag, cid.lower())
-            last_w = _WILD_MEM_SYNC_CACHE.get(w_key, 0.0)
-            if (now_w - last_w) >= 300.0:
-                _lru_put(_WILD_MEM_SYNC_CACHE, w_key, now_w)
-                try:
-                    from . import session_memory as _sm
-
-                    _sm.upsert_session_memory(
-                        agent=ag,
-                        conversation_id=cid,
-                        cwd=cwd,
-                        argv=compact_extra,
-                        managed=False,
-                        origin="wild",
-                        app=str(item.get("app") or ""),
-                        tty=str(item.get("tty") or ""),
-                        lifecycle="active",
-                        end_reason="running",
-                        allow_fs=False,
-                    )
-                except Exception:
-                    pass
+        item["full_adopt_command"] = f"cd {shlex.quote(cwd)} && {adopt_cmd}" if cwd else adopt_cmd
+        # 未纳管野生进程只做实时展示与一键纳管，不再自动污染「项目会话记忆」（纳管或受管运行后自动进入项目记忆）
         unmanaged.append(item)
     return unmanaged
 
@@ -2349,18 +2631,24 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
     project_name = Path(cwd).name or cwd
     tty_name = os.ttyname(sys.stdin.fileno()) if sys.stdin.isatty() else "none"
     terminal_app = detect_terminal_app(wrap_pid)
-    # 稳定身份：热重载（os.execv）后 PID 不变、环境变量保留，沿用同一 started_at_ms 与 #K 短号
+    # 稳定身份：优先取内核进程启动时间（与 _is_wrap_instance_alive / ai_gateway 完全同源），
+    # 仅在 SHELLKEEP_WRAP_ID 的 PID 与当前 wrap_pid 一致（真正 os.execv 热重载）或同 PID 实例文件已存在时继承原 #K 短号，
+    # 防止在受管终端里嵌套新开 wrap 时与父终端撞号。
     prev_wrap_id = str(os.environ.get("SHELLKEEP_WRAP_ID") or "")
-    started_at_ms = 0
-    if prev_wrap_id.startswith(f"{wrap_pid}:"):
+    same_pid_reload = prev_wrap_id.startswith(f"{wrap_pid}:")
+    prev_keep_id = str(os.environ.get("SHELLKEEP_KEEP_ID") or "").strip() if same_pid_reload else ""
+    if not prev_keep_id and instance_file.is_file():
+        prev_keep_id = str(read_json(instance_file, {}).get("keep_id") or "").strip()
+    started_at_ms = get_kernel_proc_start_ms(wrap_pid)
+    if started_at_ms <= 0 and same_pid_reload:
         tail_ms = prev_wrap_id.split(":", 1)[1]
         started_at_ms = int(tail_ms) if tail_ms.isdigit() else 0
     if started_at_ms <= 0:
         started_at_ms = int(time.time() * 1000)
     try:
-        keep_id = allocate_keep_id(wrap_pid, started_at_ms)
+        keep_id = allocate_keep_id(wrap_pid, started_at_ms, preferred_keep_id=prev_keep_id)
     except (OSError, ValueError):
-        keep_id = ""
+        keep_id = prev_keep_id or ""
     native_terminal_id, outer_app = detect_native_terminal_id(terminal_app)
     try:
         project_info = normalize_project_identity(cwd)
@@ -2368,6 +2656,8 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
         project_info = _unknown_project(cwd)
     wrap_id_str = f"{wrap_pid}:{started_at_ms}"
     os.environ["SHELLKEEP_WRAP_ID"] = wrap_id_str
+    if keep_id:
+        os.environ["SHELLKEEP_KEEP_ID"] = keep_id
     base_child_env.update(
         {
             "SHELLKEEP_WRAP_ID": wrap_id_str,
@@ -2461,6 +2751,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                 "project_key": project_info.get("project_key"),
                 "project_display": project_info.get("project_display"),
                 "project_root": project_info.get("project_root"),
+                "main_root": project_info.get("main_root") or project_info.get("project_root"),
                 "worktree_branch": project_info.get("worktree_branch"),
                 "is_worktree": bool(project_info.get("is_worktree")),
                 "argv": current_argv,
@@ -2483,7 +2774,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                 cwd=cwd,
                 project_key=str(project_info.get("project_key") or ""),
                 project_display=str(project_info.get("project_display") or ""),
-                project_root=str(project_info.get("project_root") or ""),
+                project_root=str(project_info.get("main_root") or project_info.get("project_root") or ""),
                 worktree_branch=str(project_info.get("worktree_branch") or ""),
                 is_worktree=bool(project_info.get("is_worktree")),
                 argv=current_argv,
@@ -2737,6 +3028,8 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
             try:
                 while True:
                     if terminate_requested:
+                        exit_lifecycle = "unexpected_exit"
+                        exit_end_reason = "closed_while_paused" if sighup_received else _classify_exit_reason(0)[1]
                         return 0
                     cur_sw = read_switch_state(adapter.agent_id)
                     cur_gen = int(cur_sw.get("generation") or 0)
@@ -2846,7 +3139,8 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     sys.stderr.flush()
                     os.execv(sys.executable, [sys.executable, str(entry_path), *current_argv])
             except OSError:
-                pass
+                # 若 execv 失败，重建事件多路复用器以保持后续信号与退出响应能力
+                mux = _WrapEventMux()
     finally:
         mux.unwatch_dir(session_dir_fd)
         mux.close()
@@ -2869,3 +3163,4 @@ _DEFAULT_SUBPROCESS_RUN = subprocess.run
 _DEFAULT_DETECT_PID_CWD_CACHED = _detect_pid_cwd_cached
 _DEFAULT_DETECT_CID_CACHED = _detect_cid_cached
 _DEFAULT_DETECT_TERMINAL_APP = detect_terminal_app
+_DEFAULT_IS_LIVE_SHELLKEEP_WRAP_PID = is_live_shellkeep_wrap_pid

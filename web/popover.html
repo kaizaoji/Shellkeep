@@ -113,7 +113,7 @@
     input::placeholder, textarea::placeholder { color: var(--muted); }
     button { cursor: pointer; border: 1px solid var(--line); background: var(--fog); border-radius: 12px; }
     button:disabled { cursor: default; opacity: .5; }
-    button:active:not(:disabled) { transform: scale(.965); }
+    button:active:not(:disabled):not(.term-proj-hdr):not(.pop-mem-toggle):not(.cmd-copy-btn) { transform: scale(.965); }
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .window-shell, .app {
       background: var(--glass);
@@ -403,6 +403,30 @@
     color: var(--text-2); padding: 4px 7px; border-radius: 7px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
   }
+  .cmd-line-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    background: var(--code-bg); border: 1px solid transparent; border-radius: 8px;
+    padding: 3px 4px 3px 7px; min-width: 0;
+    transition: border-color .14s var(--ease), background-color .14s var(--ease);
+  }
+  .cmd-line-row:hover { border-color: var(--line); }
+  .cmd-line-text {
+    font-family: "SF Mono", Menlo, monospace; font-size: 10.5px; color: var(--text-2);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1;
+    -webkit-user-select: text; user-select: text; cursor: text;
+  }
+  .cmd-copy-btn {
+    flex: none; padding: 1.5px 7px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--fog); color: var(--secondary); font-size: 10px; font-weight: 500;
+    cursor: pointer; white-space: nowrap;
+  }
+  .cmd-copy-btn:hover { color: var(--ink); border-color: var(--rim); background: var(--active); }
+  .cmd-copy-btn.is-copied {
+    color: var(--green);
+    border-color: color-mix(in srgb, var(--green) 42%, var(--line));
+    background: color-mix(in srgb, var(--green) 14%, var(--fog));
+  }
+  .cmd-copy-btn.is-failed { color: var(--red); border-color: var(--red); background: var(--red-soft); }
 
   .best-btn {
     width: 100%; border-radius: 13px; padding: 8px 12px; cursor: pointer;
@@ -1038,6 +1062,9 @@
         bars.map(height => `<i style="height:${active ? height : 3}px"></i>`).join("")
       }</span>`;
     }
+  let popPointerActive = false;
+  let pendingPopRender = false;
+
   function render(forceDom = false) {
     syncEyeBtn();
     const d = statusData;
@@ -1049,6 +1076,15 @@
       body.innerHTML = '<div style="text-align:center;padding:30px;color:var(--muted);font-size:12px;">正在连接本机 ShellKeep 引擎…</div>';
       return;
     }
+    if (!forceDom && body) {
+      const sel = window.getSelection ? window.getSelection() : null;
+      const hasSel = Boolean(sel && !sel.isCollapsed && sel.anchorNode && body.contains(sel.anchorNode));
+      if (popPointerActive || hasSel) {
+        pendingPopRender = true;
+        return;
+      }
+    }
+    pendingPopRender = false;
     document.body.classList.toggle('remote-client', d.client_is_local === false);
     showTermPrivacy = localStorage.getItem('agy_keep_show_term_privacy') === '1';
     const memSum = (d && d.session_memory) || {};
@@ -1424,11 +1460,13 @@
             const flashCls = (popFlashPid && popFlashPid === String(inst.wrap_pid)) ? ' ai-flash' : '';
             const ag = inst.agent || 'agy';
             const agLbl = inst.agent_label || ag.toUpperCase();
+            const pidStr = String(inst.wrap_pid || '');
             const locBtn = canFocusLocal
-              ? `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-focus-inst="${idx}" title="切换到该终端窗口">定位</button>`
+              ? `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-focus-inst="${esc(pidStr)}" title="切换到该终端窗口">定位</button>`
               : '';
-            const copyLocBtn = `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-copy-inst-loc="${idx}" title="复制终端位置与编号（发给 AI 精准识别窗口）">复制位置</button>`;
+            const copyLocBtn = `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-copy-inst-loc="${esc(pidStr)}" title="复制终端位置与编号（发给 AI 精准识别窗口）">复制位置</button>`;
             const projSpan = (showGroupHdr && grp.isReal) ? '' : `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(maskPopProj(inst.project))}</span>`;
+            const copyCmd = inst.full_resume_command || inst.resume_command || '';
             const shownCmd = maskPopCmd(inst.resume_command);
             return `<div class="term-card${flashCls}">
               <div class="term-top">
@@ -1436,7 +1474,7 @@
                 <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">${locBtn}${copyLocBtn}</div>
               </div>
               <div class="term-env" title="${esc(inst.tty || '')}">${esc(formatPopTermNative(inst))} · ${esc(String(inst.tty || '').replace(/^\/dev\//, ''))}${inst.note ? `<small>${esc(inst.note)}</small>` : ''}</div>
-              <div class="cmd-line" data-copy="${esc(inst.resume_command)}" title="点击复制恢复命令">${esc(shownCmd)}</div>
+              <div class="cmd-line-row"><code class="cmd-line-text">${esc(shownCmd)}</code><button type="button" class="cmd-copy-btn" data-copy="${esc(copyCmd)}" title="复制完整恢复命令（含 cd 目录）">复制</button></div>
             </div>`;
           }).join('');
           return hdrHtml + cardsHtml;
@@ -1487,7 +1525,7 @@
                     <div style="flex-shrink:0;">${cta}</div>
                   </div>
                   <div class="term-env">${lastEnv ? `<span>上次: ${esc(lastEnv)}</span>` : ''}${it.note ? `<small>${esc(it.note)}</small>` : ''}</div>
-                  <div class="cmd-line" data-copy="${esc(fullCmd)}" title="点击复制完整恢复命令">${esc(maskPopCmd(fullCmd))}</div>
+                  <div class="cmd-line-row"><code class="cmd-line-text">${esc(maskPopCmd(fullCmd))}</code><button type="button" class="cmd-copy-btn" data-copy="${esc(fullCmd)}" title="复制完整恢复命令">复制</button></div>
                 </div>`;
               }).join('');
               return `<div class="pop-mem-proj-hdr"><span style="display:inline-flex;align-items:center;gap:4px;"><svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>${esc(pDisp)} (${p.items.length})</span>${batchBtn}</div>${rows}`;
@@ -1659,11 +1697,75 @@
     return `${tag} ${parts.join(' · ')}\n${formatPopSemanticAddress(term)}`;
   }
 
-  function copyStr(text, toastMsg = '已复制到剪贴板') {
-    if (!postNative('copy', { text })) {
-      navigator.clipboard && navigator.clipboard.writeText(text).catch(() => {});
+  function flashPopCopyBtn(btn, ok) {
+    if (!btn || !btn.classList || !btn.classList.contains('cmd-copy-btn')) return;
+    if (!btn.dataset.origText) btn.dataset.origText = btn.textContent || '复制';
+    clearTimeout(btn.__copyTimer);
+    btn.classList.remove('is-copied', 'is-failed');
+    btn.classList.add(ok ? 'is-copied' : 'is-failed');
+    btn.textContent = ok ? '✓ 已复制' : '失败';
+    btn.__copyTimer = setTimeout(() => {
+      if (!document.contains(btn)) return;
+      btn.classList.remove('is-copied', 'is-failed');
+      btn.textContent = btn.dataset.origText || '复制';
+    }, 1500);
+  }
+
+  function syncExecCopyPop(str) {
+    if (!str) return false;
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;opacity:0;pointer-events:none;font-size:16px;-webkit-user-select:text;user-select:text;';
+    document.body.appendChild(ta);
+    let ok = false;
+    try {
+      ta.focus({ preventScroll: true });
+      ta.select();
+      ta.setSelectionRange(0, str.length);
+      ok = document.execCommand('copy') === true;
+    } catch (_) {
+      ok = false;
+    } finally {
+      document.body.removeChild(ta);
     }
-    showToast(toastMsg || '已复制到剪贴板');
+    return ok;
+  }
+
+  async function copyStr(text, toastMsg = '已复制到剪贴板', triggerBtn = null) {
+    const str = String(text == null ? '' : text);
+    if (!str.trim()) {
+      flashPopCopyBtn(triggerBtn, false);
+      showToast('当前没有可复制的内容');
+      return false;
+    }
+    const finish = (ok) => {
+      flashPopCopyBtn(triggerBtn, ok);
+      showToast(ok ? (toastMsg || '已复制到剪贴板') : '复制失败，请直接选中命令按 ⌘C');
+      return ok;
+    };
+    const handlers = window.webkit && window.webkit.messageHandlers;
+    if (handlers && handlers.agyKeepCopy && typeof handlers.agyKeepCopy.postMessage === 'function') {
+      try {
+        const reply = await handlers.agyKeepCopy.postMessage({ text: str });
+        if (reply && reply.ok === true) return finish(true);
+      } catch (_) {}
+    }
+    if (handlers && handlers.agyKeep && !(handlers.agyKeepCopy)) {
+      try {
+        handlers.agyKeep.postMessage({ action: 'copy', text: str });
+        return finish(true);
+      } catch (_) {}
+    }
+    if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(str);
+        return finish(true);
+      } catch (_) {
+        return finish(syncExecCopyPop(str));
+      }
+    }
+    return finish(syncExecCopyPop(str));
   }
 
   let postBusy = false;
@@ -1725,6 +1827,12 @@
         adoptBtn.disabled = true;
         try {
           const res = await api('/api/unmanaged/adopt', 'POST', { pids });
+          if (!res.ok || res.can_continue_switch === false) {
+            showToast(res.message || '部分窗口未能自动纳管，请手动退出后重试');
+            adoptBtn.disabled = false;
+            await load(false, true);
+            return;
+          }
           hideSwitchBlock();
           showToast(res.message || '已一键纳管，可重新切号');
           await load(false, true);
@@ -1936,6 +2044,30 @@
     render();
   });
 
+  // 菜单栏弹窗按压 / 划选命令文本期间延迟后台轮询重绘，防止吞点击或打断划选
+  const __popBodyGuardEl = document.getElementById('mainBody');
+  if (__popBodyGuardEl) {
+    __popBodyGuardEl.addEventListener('pointerdown', () => { popPointerActive = true; }, true);
+    const releasePopPointer = () => {
+      if (!popPointerActive) return;
+      popPointerActive = false;
+      if (pendingPopRender) {
+        setTimeout(() => {
+          if (!popPointerActive && pendingPopRender) render(false);
+        }, 80);
+      }
+    };
+    window.addEventListener('pointerup', releasePopPointer, true);
+    window.addEventListener('pointercancel', releasePopPointer, true);
+    window.addEventListener('blur', releasePopPointer);
+    document.addEventListener('selectionchange', () => {
+      if (!pendingPopRender || popPointerActive) return;
+      const sel = window.getSelection ? window.getSelection() : null;
+      const stillSel = Boolean(sel && !sel.isCollapsed && sel.anchorNode && __popBodyGuardEl.contains(sel.anchorNode));
+      if (!stillSel) render(false);
+    });
+  }
+
   document.getElementById('mainBody').addEventListener('click', async e => {
     const picker = e.target.closest('[data-quota-pool]');
     if (picker) {
@@ -2065,15 +2197,19 @@
     }
     const focInst = e.target.closest('[data-focus-inst]');
     if (focInst) {
-      const idx = Number(focInst.dataset.focusInst);
-      const inst = statusData && Array.isArray(statusData.instances) ? statusData.instances[idx] : null;
+      const pid = String(focInst.dataset.focusInst || '');
+      const inst = statusData && Array.isArray(statusData.instances)
+        ? statusData.instances.find(i => String(i.wrap_pid) === pid)
+        : null;
       if (inst) focusBlocker(inst);
       return;
     }
     const copyInstLoc = e.target.closest('[data-copy-inst-loc]');
     if (copyInstLoc) {
-      const idx = Number(copyInstLoc.dataset.copyInstLoc);
-      const inst = statusData && Array.isArray(statusData.instances) ? statusData.instances[idx] : null;
+      const pid = String(copyInstLoc.dataset.copyInstLoc || '');
+      const inst = statusData && Array.isArray(statusData.instances)
+        ? statusData.instances.find(i => String(i.wrap_pid) === pid)
+        : null;
       if (inst) {
         copyStr(formatPopTermLocation(inst, false), `已复制终端位置：${formatKeepId(inst) ? formatKeepId(inst) + ' · ' : ''}${formatPopTermNative(inst)}${inst.tty ? ` · ${inst.tty}` : ''}`);
       }
@@ -2096,7 +2232,7 @@
       return;
     }
     const cp = e.target.closest('[data-copy]');
-    if (cp) { copyStr(cp.dataset.copy); return; }
+    if (cp) { copyStr(cp.dataset.copy, '已复制到剪贴板', cp); return; }
     if (e.target.closest('[data-flip-email]')) {
       showEmails = !showEmails;
       localStorage.setItem('agy_keep_show_emails', showEmails ? '1' : '0');
