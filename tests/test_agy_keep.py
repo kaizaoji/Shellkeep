@@ -22,13 +22,42 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # 兜底隔离：在导入 core 之前把状态目录指向临时目录，任何忘了自行重定向的测试都不会写坏
-# 真实的 ~/.local/state/agy-switch（2026-12-15 曾被测试覆盖 run_logs.json）。
+# 真实的 ~/.local/state/shellkeep 或 agy-switch（2026-12-15 曾被测试覆盖 run_logs.json）。
+# 新旧两个变量必须同时覆盖：只设旧变量时，宿主机里的 SHELLKEEP_STATE_DIR 优先级更高，会把测试引到真实目录。
 import atexit
 import shutil
 
 _TEST_STATE_DIR = tempfile.mkdtemp(prefix="agy-keep-test-state-")
-os.environ["AGY_KEEP_STATE_DIR"] = _TEST_STATE_DIR
-os.environ.pop("AGY_SWITCH_STATE_DIR", None)
+
+
+def _state_env(state_dir) -> dict[str, str]:
+    """子进程状态目录隔离：新旧变量一起给。"""
+    return {"SHELLKEEP_STATE_DIR": str(state_dir), "AGY_KEEP_STATE_DIR": str(state_dir)}
+
+
+def _isolate_state_env(state_dir):
+    """把当前进程的新旧状态目录变量都指向 state_dir，返回还原函数。"""
+    names = ("SHELLKEEP_STATE_DIR", "AGY_KEEP_STATE_DIR")
+    saved = {name: os.environ.get(name) for name in names}
+    os.environ.update(_state_env(state_dir))
+
+    def _restore() -> None:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    return _restore
+
+
+os.environ.update(_state_env(_TEST_STATE_DIR))
+for _leaked in (
+    "AGY_SWITCH_STATE_DIR", "SHELLKEEP_BIN_DIR", "AGY_KEEP_BIN_DIR", "AGY_SWITCH_BIN_DIR",
+    "SHELLKEEP_WRAPPED", "AGY_KEEP_WRAPPED", "SHELLKEEP_NO_WRAP", "AGY_KEEP_NO_WRAP",
+    "SHELLKEEP_WRAP_BIN", "AGY_KEEP_WRAP_BIN",
+):
+    os.environ.pop(_leaked, None)
 atexit.register(shutil.rmtree, _TEST_STATE_DIR, True)
 
 from core import config as ui_config, engine, server
@@ -466,7 +495,7 @@ handle.close()
             os.chmod(fake_agy, 0o755)
 
             env = os.environ.copy()
-            env["AGY_KEEP_STATE_DIR"] = str(state_dir)
+            env.update(_state_env(state_dir))
             env["AGY_REAL_BIN"] = str(fake_agy)
 
             cli = str(PROJECT_ROOT / "agy_keep.py")
@@ -968,11 +997,15 @@ class TestMultiCliAdaptersAndIsolation(unittest.TestCase):
             self.assertIn("无法读取", msg)
         # shell-init 输出合法的 POSIX/zsh 包装片段，包含防递归与非交互放行
         script = agy_keep.render_shell_init()
-        self.assertIn("AGY_KEEP_WRAPPED", script)
-        self.assertIn("AGY_KEEP_NO_WRAP", script)
+        for flag in ("SHELLKEEP_WRAPPED", "AGY_KEEP_WRAPPED", "SHELLKEEP_NO_WRAP", "AGY_KEEP_NO_WRAP"):
+            self.assertIn(f'"${{{flag}:-}}"', script)
         self.assertIn("codex-wrap", script)
         self.assertIn("claude-wrap", script)
-        self.assertIn("AGY_KEEP_WRAP_BIN=codex-magpie", script)
+        self.assertIn("SHELLKEEP_WRAP_BIN=codex-magpie AGY_KEEP_WRAP_BIN=codex-magpie", script)
+        # 单下划线函数会被 Claude Code 的 shell 快照丢弃，导致包装函数报 command not found
+        self.assertNotRegex(script, r"(?m)^\s*_(?!_)[\w-]*\s*\(\)")
+        self.assertIn("__shellkeep_should_wrap() {", script)
+        self.assertNotIn("__agy_keep_should_wrap", script)
 
     def test_matches_process_filters_probes_and_non_interactive(self) -> None:
         from core.adapters import get_adapter
@@ -1109,7 +1142,7 @@ while not stop:
             os.chmod(fake_codex, 0o755)
 
             env = os.environ.copy()
-            env["AGY_KEEP_STATE_DIR"] = str(state_dir)
+            env.update(_state_env(state_dir))
             env["CODEX_BIN"] = str(fake_codex)
             cli = str(PROJECT_ROOT / "agy_keep.py")
 
@@ -1218,8 +1251,10 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
         engine.SWITCH_STATE_FILE = engine.STATE_ROOT / "switch.state.json"
         engine.SNAPSHOT_FILE = engine.STATE_ROOT / "last_snapshot.txt"
         engine.ensure_state_dirs()
+        restore_env = _isolate_state_env(engine.STATE_ROOT)
 
         def _restore():
+            restore_env()
             engine.STATE_ROOT = old_state
             engine.INSTANCES_DIR = old_inst
             engine.SWITCH_STATE_FILE = old_sw
@@ -1250,7 +1285,7 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
             os.chmod(fake_cli, 0o755)
 
             env = os.environ.copy()
-            env["AGY_KEEP_STATE_DIR"] = str(engine.STATE_ROOT)
+            env.update(_state_env(engine.STATE_ROOT))
             env["AGY_REAL_BIN"] = str(fake_cli)
             wrap_link = Path(tmp) / "agy-wrap"
             wrap_link.symlink_to(PROJECT_ROOT / "agy_keep.py")
@@ -5284,8 +5319,10 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         engine.SWITCH_STATE_FILE = engine.STATE_ROOT / "switch.state.json"
         engine.SNAPSHOT_FILE = engine.STATE_ROOT / "last_snapshot.txt"
         engine.ensure_state_dirs()
+        self._restore_env = _isolate_state_env(engine.STATE_ROOT)
 
     def tearDown(self) -> None:
+        self._restore_env()
         engine.STATE_ROOT, engine.INSTANCES_DIR, engine.SWITCH_STATE_FILE, engine.SNAPSHOT_FILE = self._old
         self._tmp.cleanup()
 
@@ -6089,7 +6126,7 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         wrapper.chmod(0o755)
         env = {
             **os.environ,
-            "AGY_KEEP_STATE_DIR": str(engine.STATE_ROOT),
+            **_state_env(engine.STATE_ROOT),
             "AGY_REAL_BIN": str(wrapper),
             "TERM_PROGRAM": "iTerm.app",
             "ITERM_SESSION_ID": "w1t2p0:ABC",
@@ -7042,7 +7079,7 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=15,
-            env={**os.environ, "AGY_KEEP_STATE_DIR": str(engine.STATE_ROOT)},
+            env={**os.environ, **_state_env(engine.STATE_ROOT)},
         )
         self.assertEqual(r_e2e.returncode, 0, r_e2e.stderr)
         init_reply = json.loads(r_e2e.stdout.strip().splitlines()[0])
@@ -7290,7 +7327,7 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         )
         env_sub = {
             **os.environ,
-            "AGY_KEEP_STATE_DIR": str(engine.STATE_ROOT),
+            **_state_env(engine.STATE_ROOT),
             "CLAUDE_BIN": str(dummy_cli),
         }
         proc = subprocess.Popen(
@@ -7983,6 +8020,504 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         self.assertIn('name: "agyKeepCopy"', swift_src)
         self.assertIn("pb.string(forType: .string) == text", swift_src)
         self.assertIn('if let text = body["text"] as? String, !text.isEmpty', swift_src)
+
+
+class TestShellKeepUnification(unittest.TestCase):
+    """「外统一、内兼容」：状态目录解析、软链兼容、新旧环境变量混用、shell-init 与安装链接、切流脚本。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+        names = ("STATE_ROOT", "INSTANCES_DIR", "SWITCH_STATE_FILE", "SNAPSHOT_FILE", "NEW_DEFAULT_STATE_ROOT", "LEGACY_DEFAULT_STATE_ROOT")
+        saved = {name: getattr(engine, name) for name in names}
+        self.addCleanup(lambda: [setattr(engine, name, value) for name, value in saved.items()])
+        self._use_state(self.tmp / "isolated-state")
+        self.addCleanup(_isolate_state_env(engine.STATE_ROOT))
+
+    # ---------- 公共工具 ----------
+    def _use_state(self, root: Path) -> None:
+        engine.STATE_ROOT = root
+        engine.INSTANCES_DIR = root / "instances"
+        engine.SWITCH_STATE_FILE = root / "switch.state.json"
+        engine.SNAPSHOT_FILE = root / "last_snapshot.txt"
+
+    @staticmethod
+    def _migrate_module():
+        scripts_dir = str(PROJECT_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import migrate_to_shellkeep
+
+        return migrate_to_shellkeep
+
+    @staticmethod
+    def _plain_env(home: Path, **extra: str) -> dict[str, str]:
+        """去掉所有 ShellKeep 变量的子进程环境，HOME 指到临时目录。"""
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("SHELLKEEP_", "AGY_KEEP_", "AGY_SWITCH_"))}
+        return {**env, "HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1", **extra}
+
+    def _wait(self, condition, message: str) -> None:
+        deadline = time.time() + E2E_WAIT_SEC
+        while time.time() < deadline:
+            if condition():
+                return
+            time.sleep(0.05)
+        self.fail(message)
+
+    @staticmethod
+    def _make_state(home: Path, layout: str) -> tuple[Path, Path]:
+        """layout 形如 "new:old"，每项取 none / empty / config / instances；old 还可取 link（指向 new）。"""
+        new_dir, old_dir = home / ".local/state/shellkeep", home / ".local/state/agy-switch"
+        new_dir.parent.mkdir(parents=True)
+        for path, kind in zip((new_dir, old_dir), layout.split(":")):
+            if kind == "link":
+                path.symlink_to(new_dir.name)
+            elif kind != "none":
+                path.mkdir()
+                if kind == "config":
+                    (path / "ui_config.json").write_text("{}", encoding="utf-8")
+                elif kind == "instances":
+                    (path / "instances").mkdir()
+        return new_dir, old_dir
+
+    # ---------- 1. 状态目录解析 ----------
+    # (目录布局, 应选哪个, 是否应告警)
+    STATE_MATRIX = (
+        ("none:none", "new", False),
+        ("empty:none", "new", False),
+        ("none:empty", "old", False),
+        ("none:config", "old", False),
+        ("empty:config", "old", False),
+        ("empty:instances", "old", False),
+        ("config:none", "new", False),
+        ("instances:empty", "new", False),
+        ("config:config", "new", True),
+        ("instances:config", "new", True),
+        ("config:link", "new", False),
+        ("instances:link", "new", False),
+    )
+
+    def test_state_root_matrix_and_env_priority(self) -> None:
+        for index, (layout, winner, warns) in enumerate(self.STATE_MATRIX):
+            with self.subTest(layout=layout):
+                home = self.tmp / f"home{index}"
+                new_dir, old_dir = self._make_state(home, layout)
+                chosen, warning = engine.resolve_default_state_root(home, {})
+                self.assertEqual(chosen, new_dir if winner == "new" else old_dir)
+                self.assertEqual(bool(warning), warns)
+                if warns:
+                    self.assertIn(str(old_dir), warning)
+
+        home = self.tmp / "home-env"
+        self._make_state(home, "config:config")
+        cases = (
+            ({"SHELLKEEP_STATE_DIR": "/s", "AGY_KEEP_STATE_DIR": "/a", "AGY_SWITCH_STATE_DIR": "/w"}, "/s"),
+            ({"SHELLKEEP_STATE_DIR": "  ", "AGY_KEEP_STATE_DIR": " /a "}, "/a"),
+            ({"AGY_SWITCH_STATE_DIR": "/w"}, "/w"),
+        )
+        for env, expected in cases:
+            self.assertEqual(engine.resolve_default_state_root(home, env), (Path(expected), ""))
+
+    def test_state_root_engine_and_mcp_agree_and_warn_once(self) -> None:
+        probe = (
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from core import mcp_server\n"
+            "print(mcp_server._state_root())\n"
+            "assert 'core.engine' not in sys.modules\n"
+            "from core import engine\n"
+            "print(engine.STATE_ROOT)\n"
+            "engine.warn_state_root_conflict_once(); engine.warn_state_root_conflict_once()\n"
+        )
+        for layout, winner, warns in (("empty:config", "agy-switch", 0), ("config:config", "shellkeep", 1), ("config:link", "shellkeep", 0)):
+            with self.subTest(layout=layout):
+                home = self.tmp / f"agree-{layout.replace(':', '-')}"
+                self._make_state(home, layout)
+                proc = subprocess.run(
+                    [sys.executable, "-c", probe, str(PROJECT_ROOT)], env=self._plain_env(home), cwd=self.tmp,
+                    capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.split(), [str(home / ".local/state" / winner)] * 2)
+                self.assertEqual(proc.stderr.count("警告"), warns)
+
+    @unittest.skipUnless(shutil.which("swiftc"), "需要 swiftc")
+    def test_state_root_swift_matches_python(self) -> None:
+        source = (PROJECT_ROOT / "macos-menubar/AgyKeepMenuBar.swift").read_text(encoding="utf-8")
+        body = source.split("// BEGIN ShellKeepStatePaths", 1)[1].split("\n", 1)[1].split("// END ShellKeepStatePaths", 1)[0]
+        main_swift = self.tmp / "main.swift"
+        main_swift.write_text(
+            "import Foundation\n" + body + "\n"
+            "let input = FileHandle.standardInput.readDataToEndOfFile()\n"
+            "let cases = try! JSONSerialization.jsonObject(with: input) as! [[String: Any]]\n"
+            "let output = cases.map { item -> [String] in\n"
+            "    let result = ShellKeepStatePaths.resolve(home: item[\"home\"] as! String, env: item[\"env\"] as! [String: String])\n"
+            "    return [result.path, result.warning]\n"
+            "}\n"
+            "FileHandle.standardOutput.write(try! JSONSerialization.data(withJSONObject: output))\n",
+            encoding="utf-8",
+        )
+        binary = self.tmp / "state-paths"
+        build = subprocess.run(["swiftc", str(main_swift), "-o", str(binary)], capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
+        self.assertEqual(build.returncode, 0, build.stderr)
+
+        cases: list[dict] = []
+        for index, (layout, _, _) in enumerate(self.STATE_MATRIX):
+            home = self.tmp / f"swift{index}"
+            self._make_state(home, layout)
+            cases.append({"home": str(home), "env": {}})
+        cases.append({"home": str(self.tmp), "env": {"SHELLKEEP_STATE_DIR": " ", "AGY_KEEP_STATE_DIR": " /a "}})
+        cases.append({"home": str(self.tmp), "env": {"SHELLKEEP_STATE_DIR": "/s", "AGY_KEEP_STATE_DIR": "/a"}})
+        cases.append({"home": str(self.tmp), "env": {"AGY_SWITCH_STATE_DIR": "/w"}})
+        proc = subprocess.run([str(binary)], input=json.dumps(cases), capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        expected = []
+        for case in cases:
+            path, warning = engine.resolve_default_state_root(case["home"], case["env"])
+            expected.append([str(path), warning])
+        self.assertEqual(json.loads(proc.stdout), expected)
+
+    def test_unittest_guard_blocks_real_state_dirs(self) -> None:
+        from core import session_memory as sm
+
+        new_dir, old_dir = self.tmp / "real/shellkeep", self.tmp / "real/agy-switch"
+        for path in (new_dir, old_dir):
+            path.mkdir(parents=True)
+        engine.NEW_DEFAULT_STATE_ROOT, engine.LEGACY_DEFAULT_STATE_ROOT = new_dir, old_dir
+        aliases = []
+        for index, target in enumerate((new_dir, old_dir)):
+            alias = self.tmp / f"alias{index}"
+            alias.symlink_to(target)
+            aliases.append(alias)
+        file_alias = self.tmp / "file-alias"
+        file_alias.mkdir()
+        (file_alias / "session_memory.json").symlink_to(old_dir / "session_memory.json")
+
+        calls: list[str] = []
+
+        def mutate(_doc) -> bool:
+            calls.append("called")
+            return True
+
+        for root in (new_dir, old_dir, *aliases, file_alias):
+            with self.subTest(root=root.name):
+                self.assertFalse(sm.update_session_memory_atomic(mutate, root=root)[0])
+                self._use_state(root)
+                self.assertFalse(sm.update_session_memory_atomic(mutate)[0])
+        self.assertEqual(calls, [])
+        self.assertEqual([*new_dir.iterdir(), *old_dir.iterdir()], [])
+        # 护栏不能误伤正常的临时目录
+        self.assertTrue(sm.update_session_memory_atomic(mutate, root=self.tmp / "ok")[0])
+
+    # ---------- 2. 父目录是软链 ----------
+    def test_symlinked_state_parent_instances_flock_and_memory(self) -> None:
+        import fcntl
+        from core import session_memory as sm
+
+        real = self.tmp / "shellkeep"
+        real.mkdir()
+        legacy = self.tmp / "agy-switch"
+        legacy.symlink_to("shellkeep")
+
+        self._use_state(legacy)
+        engine.ensure_state_dirs()
+        self.assertTrue(legacy.is_symlink())
+        pid = os.getpid()
+        engine.write_private_json(engine.INSTANCES_DIR / f"{pid}.json", {
+            "agent": "agy", "wrap_pid": pid, "child_pid": pid, "state": "paused", "cwd": str(self.tmp), "argv": [],
+        })
+        for root in (legacy, real):
+            self._use_state(root)
+            self.assertEqual([i["wrap_pid"] for i in engine.load_live_instances(cleanup_stale=True)], [pid])
+        engine.write_switch_state("draining", 5)
+        self._use_state(legacy)
+        self.assertEqual(engine.read_switch_state()["generation"], 5)
+
+        # 新旧路径拿到的必须是同一把锁，否则会出现两个控制台服务
+        holder = server._try_acquire_ui_server_singleton_lock()
+        self.assertIsNotNone(holder)
+        self._use_state(real)
+        self.assertIsNone(server._try_acquire_ui_server_singleton_lock())
+        holder.close()
+
+        cid = "12121212-3434-4567-8888-999999999999"
+        self.assertTrue(sm.upsert_session_memory(agent="claude", conversation_id=cid, cwd=str(self.tmp / "proj"), root=legacy))
+        self.assertFalse((real / "session_memory.json").is_symlink())
+        saved = json.loads((real / "session_memory.json").read_text(encoding="utf-8"))
+        self.assertIn(f"claude:{cid}", {key for p in saved["projects"].values() for key in p["sessions"]})
+        with open(real / ".session_memory.lock", "a", encoding="utf-8") as blocker:
+            fcntl.flock(blocker, fcntl.LOCK_EX)
+            self.assertFalse(sm.update_session_memory_atomic(lambda _d: True, root=legacy, timeout_sec=0.1)[0])
+        self.assertTrue(sm.update_session_memory_atomic(lambda _d: True, root=legacy)[0])
+
+    # ---------- 3. 新旧环境变量混用、热重载 ----------
+    def test_wrap_env_exports_both_and_clears_both_overrides(self) -> None:
+        home = self.tmp / "home"
+        home.mkdir()
+
+        def fake_cli(name: str) -> Path:
+            script = self.tmp / name
+            script.write_text(
+                f"#!{sys.executable}\nimport json, os\n"
+                f"open({str(self.tmp / 'env.json')!r}, 'w').write(json.dumps({{'cli': {name!r}, 'env': dict(os.environ)}}))\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            return script
+
+        new_bin, old_bin, default_bin = fake_cli("cli-new"), fake_cli("cli-old"), fake_cli("cli-default")
+        cases = (
+            ({"SHELLKEEP_WRAP_BIN": str(new_bin), "AGY_KEEP_WRAP_BIN": str(old_bin)}, "cli-new"),
+            ({"AGY_KEEP_WRAP_BIN": str(old_bin)}, "cli-old"),
+            ({"SHELLKEEP_WRAP_BIN": " ", "AGY_KEEP_WRAP_BIN": str(old_bin)}, "cli-old"),
+            ({}, "cli-default"),
+        )
+        for overrides, expected in cases:
+            with self.subTest(expected=expected, keys=sorted(overrides)):
+                env = self._plain_env(home, CODEX_BIN=str(default_bin), **_state_env(engine.STATE_ROOT), **overrides)
+                proc = subprocess.run(
+                    [sys.executable, str(PROJECT_ROOT / "agy_keep.py"), "codex-wrap"], env=env, cwd=home,
+                    capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                seen = json.loads((self.tmp / "env.json").read_text(encoding="utf-8"))
+                self.assertEqual(seen["cli"], expected)
+                self.assertEqual((seen["env"].get("SHELLKEEP_WRAPPED"), seen["env"].get("AGY_KEEP_WRAPPED")), ("1", "1"))
+                self.assertNotIn("SHELLKEEP_WRAP_BIN", seen["env"])
+                self.assertNotIn("AGY_KEEP_WRAP_BIN", seen["env"])
+
+    def test_legacy_env_wrap_survives_migration_and_hot_reloads(self) -> None:
+        """只带旧环境变量启动的终端：运行中目录被切流，暂停后热重载到新代码，再次暂停 / 恢复仍正常。"""
+        migrate = self._migrate_module()
+        old_project, new_project = self.tmp / "Projects/agy-keep", self.tmp / "Projects/shellkeep"
+        old_state, new_state = self.tmp / "agy-switch", self.tmp / "shellkeep"
+        old_project.mkdir(parents=True)
+        shutil.copy2(PROJECT_ROOT / "agy_keep.py", old_project / "agy_keep.py")
+        shutil.copytree(PROJECT_ROOT / "core", old_project / "core", ignore=shutil.ignore_patterns("__pycache__"))
+        import agy_keep
+
+        bin_dir = self.tmp / "bin"
+        agy_keep.install_symlinks(bin_dir, old_project / "agy_keep.py")
+        runs_log = self.tmp / "runs.log"
+        fake_agy = self.tmp / "fake_agy"
+        fake_agy.write_text(
+            f"#!{sys.executable}\nimport os, time\nopen({str(runs_log)!r}, 'a').write(os.getcwd() + '\\n')\nwhile True:\n    time.sleep(0.2)\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+        home = self.tmp / "home"
+        home.mkdir()
+        env = self._plain_env(home, AGY_KEEP_STATE_DIR=str(old_state), AGY_REAL_BIN=str(fake_agy))
+        cid = "45454545-1111-4222-8333-444444444444"
+        stderr_file = self.tmp / "wrap.err"
+
+        def runs() -> int:
+            return len(runs_log.read_text(encoding="utf-8").splitlines()) if runs_log.exists() else 0
+
+        with open(stderr_file, "wb") as err:
+            proc = subprocess.Popen(
+                [sys.executable, str(bin_dir / "agy-wrap"), "--conversation", cid],
+                cwd=old_project, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
+            )
+
+        def state_is(root: Path, name: str) -> bool:
+            return engine.read_json(root / "instances" / f"{proc.pid}.json").get("state") == name
+
+        def pause_and_resume(generation: int, expected_runs: int) -> None:
+            engine.write_private_json(new_state / "switch.state.json", {"state": "draining", "generation": generation})
+            os.kill(proc.pid, signal.SIGUSR1)
+            self._wait(lambda: state_is(new_state, "paused"), "未进入暂停状态")
+            engine.write_private_json(new_state / "switch.state.json", {"state": "idle", "generation": generation + 1})
+            os.kill(proc.pid, signal.SIGUSR2)
+            self._wait(lambda: runs() >= expected_runs and state_is(new_state, "running"), "未恢复运行")
+
+        try:
+            self._wait(lambda: runs() >= 1 and state_is(old_state, "running"), "wrap 未启动")
+            migrate.swap_to_new_name(old_state, new_state)
+            migrate.swap_to_new_name(old_project, new_project)
+            agy_keep.install_symlinks(bin_dir, new_project / "agy_keep.py")
+            os.utime(new_project / "core/engine.py", (1, 1))
+
+            pause_and_resume(0, 2)
+            self.assertIn("原地热重载", stderr_file.read_text(encoding="utf-8"))
+            pause_and_resume(1, 3)
+            self.assertIsNone(proc.poll())
+            self.assertEqual(engine.read_json(new_state / "instances" / f"{proc.pid}.json")["last_conversation_id"], cid)
+            self.assertTrue(old_state.is_symlink() and old_project.is_symlink())
+            self.assertFalse(os.path.lexists(new_state / "agy-switch") or os.path.lexists(new_state / "shellkeep"))
+            self.assertEqual(os.path.realpath(runs_log.read_text(encoding="utf-8").splitlines()[-1]), str(new_project))
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    # ---------- 4. shell-init 与安装链接 ----------
+    def _shells(self) -> list[tuple[str, list[str], str]]:
+        shells = [("zsh", ["-f"], ""), ("bash", ["--norc", "--noprofile"], "shopt -s expand_aliases\n")]
+        return [(shutil.which(name), flags, prelude) for name, flags, prelude in shells if shutil.which(name)]
+
+    def _stub_bin(self, names: tuple[str, ...]) -> Path:
+        bin_dir = Path(tempfile.mkdtemp(dir=self.tmp))
+        for name in names:
+            stub = bin_dir / name
+            stub.write_text(f'#!/bin/sh\necho "{name} $*"\n', encoding="utf-8")
+            stub.chmod(0o755)
+        return bin_dir
+
+    def _run_shell(self, shell: str, flags: list[str], script: str, bin_dir: Path, **kwargs):
+        script_file = bin_dir / "script.sh"
+        script_file.write_text(script, encoding="utf-8")
+        env = self._plain_env(self.tmp, PATH=f"{bin_dir}:/usr/bin:/bin", **kwargs.pop("extra_env", {}))
+        return subprocess.run([shell, *flags, str(script_file)], env=env, cwd=self.tmp, timeout=30, **kwargs)
+
+    def test_shell_init_with_existing_aliases(self) -> None:
+        import agy_keep
+
+        snippet = self.tmp / "snippet.sh"
+        snippet.write_text(agy_keep.render_shell_init(), encoding="utf-8")
+        commands = ("agy", "codex", "codex-magpie", "claude")
+        wraps = ("agy-wrap", "codex-wrap", "claude-wrap")
+        self.assertTrue(self._shells(), "至少需要一种 shell")
+        for shell, flags, prelude in self._shells():
+            with self.subTest(shell=shell):
+                aliases = "".join(f"alias {name}='{name} --old-flag'\n" for name in commands)
+                script = (
+                    f"{prelude}{aliases}eval \"$(cat '{snippet}')\"\n"
+                    + "".join(f"{name} hi\n" for name in commands)
+                    + "".join(f"alias {name} >/dev/null 2>&1 && echo leftover-{name}\n" for name in commands)
+                    + "true\n"
+                )
+                proc = self._run_shell(shell, flags, script, self._stub_bin(commands + wraps), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+                self.assertEqual(proc.stdout.splitlines(), [f"{name} hi" for name in commands])
+
+                # 只有别名、没有真实命令时不接管，别名保留
+                proc = self._run_shell(
+                    shell, flags, f"{prelude}alias agy='echo from-alias'\neval \"$(cat '{snippet}')\"\nagy hi\n",
+                    self._stub_bin(wraps), capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                )
+                self.assertEqual((proc.returncode, proc.stdout.strip(), proc.stderr), (0, "from-alias hi", ""))
+
+    def test_shell_init_respects_new_and_old_flags_on_tty(self) -> None:
+        import agy_keep
+        import pty
+
+        snippet = agy_keep.render_shell_init()
+        cases = (
+            ({}, True), ({"SHELLKEEP_WRAPPED": "1"}, False), ({"AGY_KEEP_WRAPPED": "1"}, False),
+            ({"SHELLKEEP_NO_WRAP": "1"}, False), ({"AGY_KEEP_NO_WRAP": "1"}, False),
+        )
+        result = self.tmp / "result.txt"
+        for shell, flags, _ in self._shells():
+            for extra_env, expected in cases:
+                with self.subTest(shell=shell, env=extra_env):
+                    # 只重定向 echo，判断本身仍在真实伪终端里进行
+                    script = f"{snippet}\nif __shellkeep_should_wrap; then echo yes > '{result}'; else echo no > '{result}'; fi\n"
+                    master, slave = pty.openpty()
+                    try:
+                        proc = self._run_shell(shell, flags, script, self._stub_bin(()), stdin=slave, stdout=slave, stderr=slave, extra_env=extra_env)
+                    finally:
+                        os.close(slave)
+                        os.close(master)
+                    self.assertEqual(proc.returncode, 0)
+                    self.assertEqual(result.read_text(encoding="utf-8").strip(), "yes" if expected else "no")
+
+    def test_install_symlinks_replaces_legacy_raw_target_atomically(self) -> None:
+        import agy_keep
+        from unittest import mock
+
+        real = self.tmp / "Projects/shellkeep"
+        real.mkdir(parents=True)
+        (real / "agy_keep.py").write_text("", encoding="utf-8")
+        (self.tmp / "Projects/agy-keep").symlink_to("shellkeep")
+        legacy_target, target = self.tmp / "Projects/agy-keep/agy_keep.py", real / "agy_keep.py"
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        for name in agy_keep.COMMAND_NAMES:
+            (bin_dir / name).symlink_to(legacy_target)
+            self.assertEqual((bin_dir / name).resolve(), target, "前提：旧链接经兼容软链会落到同一个文件")
+
+        with mock.patch.object(agy_keep.os, "replace", wraps=os.replace) as replaced, \
+             mock.patch.object(Path, "unlink", side_effect=AssertionError("不允许先删后建")):
+            results = agy_keep.install_symlinks(bin_dir, target)
+        self.assertEqual(replaced.call_count, 6)
+        self.assertEqual([(path.name, changed) for path, changed in results], [(name, True) for name in agy_keep.COMMAND_NAMES])
+        self.assertEqual({os.readlink(path) for path in bin_dir.iterdir()}, {str(target)})
+        self.assertEqual(sorted(path.name for path in bin_dir.iterdir()), sorted(agy_keep.COMMAND_NAMES))
+        self.assertFalse(any(changed for _, changed in agy_keep.install_symlinks(bin_dir, target)))
+
+    def test_install_sh_prefers_new_bin_dir_env(self) -> None:
+        home, new_bin, old_bin = self.tmp / "home", self.tmp / "new-bin", self.tmp / "old-bin"
+        home.mkdir()
+        env = self._plain_env(home, SHELLKEEP_BIN_DIR=str(new_bin), AGY_KEEP_BIN_DIR=str(old_bin))
+        # install.sh 会给入口文件补执行权限，在副本上跑以免改动源码
+        copy_root = self.tmp / "copy"
+        copy_root.mkdir()
+        for name in ("agy_keep.py", "install.sh"):
+            shutil.copy2(PROJECT_ROOT / name, copy_root / name)
+        shutil.copytree(PROJECT_ROOT / "core", copy_root / "core", ignore=shutil.ignore_patterns("__pycache__"))
+        for expected in (new_bin, old_bin):
+            proc = subprocess.run(["bash", str(copy_root / "install.sh")], env=env, cwd=home, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(len(list(expected.iterdir())), 6)
+            self.assertEqual({os.readlink(path) for path in expected.iterdir()}, {str(copy_root / "agy_keep.py")})
+            if expected == new_bin:
+                self.assertFalse(old_bin.exists())
+                del env["SHELLKEEP_BIN_DIR"]
+
+    # ---------- 5. 切流脚本 ----------
+    @unittest.skipUnless(sys.platform == "darwin", "依赖 macOS renamex_np")
+    def test_migration_script_selftest(self) -> None:
+        base = self.tmp / "selftest-base"
+        base.mkdir()
+        proc = subprocess.run(
+            [sys.executable, str(PROJECT_ROOT / "scripts/migrate_to_shellkeep.py"), "--selftest", "--tmp-base", str(base)],
+            cwd=self.tmp, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout[-4000:] + proc.stderr[-2000:])
+        self.assertIn("自测全部通过", proc.stdout)
+        self.assertEqual(list(base.iterdir()), [], "自测结束应清理临时目录")
+
+    def test_migration_config_transforms_are_additive(self) -> None:
+        import tomllib
+
+        migrate = self._migrate_module()
+        old, new = Path("/U/me/Projects/agy-keep"), Path("/U/me/Projects/shellkeep")
+        self.assertEqual(migrate.remap_path(f"{old}/core", old, new), f"{new}/core")
+        self.assertIsNone(migrate.remap_path(f"{old}-notes", old, new))
+
+        text = json.dumps({"projects": {str(old): {"a": 1}, f"{old}/sub": {"b": 2}, f"{old}-notes": {}}, "githubRepoPaths": {"o/r": [str(old), "/x"]}})
+        out = json.loads(migrate.transform_claude_json(text, old, new))
+        self.assertEqual(set(out["projects"]), {str(old), f"{old}/sub", f"{old}-notes", str(new), f"{new}/sub"})
+        self.assertEqual(out["githubRepoPaths"]["o/r"], [str(old), str(new), "/x"])
+        again = migrate.transform_claude_json(text, old, new)
+        self.assertEqual(migrate.transform_claude_json(again, old, new), again, "重复执行不应再次改动")
+
+        toml = f"# 注释保留\n[projects.'{old}']\ntrust_level = \"trusted\"\n[mcp_servers.x]\ncommand = \"{old}/run\"\n"
+        updated = migrate.transform_codex_toml(toml, old, new)
+        self.assertTrue(updated.startswith(toml))
+        self.assertEqual(tomllib.loads(updated)["projects"][str(new)], {"trust_level": "trusted"})
+        with self.assertRaises(migrate.MigrationError):
+            migrate.transform_codex_toml(f'projects = {{ "{old}" = {{ trust_level = "trusted" }} }}\n', old, new)
+
+        settings = json.dumps({"trustedWorkspaces": [str(old)], "mcp": {"args": [str(old)]}, "allow": [f"read({old})", str(old)], "otherPaths": [str(old)]})
+        out = json.loads(migrate.transform_gemini_settings(settings, old, new))
+        self.assertEqual(out, {"trustedWorkspaces": [str(old), str(new)], "mcp": {"args": [str(old)]}, "allow": [f"read({old})", str(old)], "otherPaths": [str(old)]})
+        self.assertEqual(migrate.transform_zshrc('eval "$(agy-keep shell-init)"\nmy-agy-keep shell-init\n'), 'eval "$(shellkeep shell-init)"\nmy-agy-keep shell-init\n')
+
+    def test_migration_refuses_to_run_inside_project(self) -> None:
+        from unittest import mock
+
+        migrate = self._migrate_module()
+        layout = migrate.Layout(home=self.tmp / "home")
+        layout.old_project.mkdir(parents=True)
+        with mock.patch.object(migrate.os, "getcwd", return_value=str(layout.old_project)):
+            self.assertIn("当前目录", migrate._check_location(layout))
+        with mock.patch.object(migrate, "__file__", str(layout.old_project / "scripts/migrate_to_shellkeep.py")):
+            self.assertIn("脚本自身", migrate._check_location(layout))
 
 
 if __name__ == "__main__":

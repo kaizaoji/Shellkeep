@@ -6404,7 +6404,7 @@
           </div>
           <div class="about-info-row">
             <span class="about-info-key">状态目录</span>
-            <span class="about-info-val" id="aboutStateDirVal" style="font-family:var(--font-mono); cursor:pointer;" data-copy-cmd="~/.local/state/agy-switch" title="点击复制状态目录路径">~/.local/state/agy-switch</span>
+            <span class="about-info-val" id="aboutStateDirVal" style="font-family:var(--font-mono); cursor:pointer;" data-copy-cmd="~/.local/state/shellkeep" title="点击复制状态目录路径">~/.local/state/shellkeep</span>
           </div>
         </div>
       </div>
@@ -6941,7 +6941,7 @@
         <button type="button" class="icon-btn" id="closeSnapshotModal" aria-label="关闭"><svg class="ui-icon md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>
       </div>
       <div style="font-size:11.5px; color:var(--text-secondary); margin-bottom:8px;">
-        路径：<code id="snapshotPathLabel">~/.local/state/agy-switch/last_snapshot.txt</code> · 仅保存会话 UUID、工作目录与恢复命令
+        路径：<code id="snapshotPathLabel">~/.local/state/shellkeep/last_snapshot.txt</code> · 仅保存会话 UUID、工作目录与恢复命令
       </div>
       <pre class="snapshot-pre glass-scroll" id="snapshotContentPre"></pre>
       <div class="modal-foot">
@@ -7646,7 +7646,7 @@
       instances: [],
       unmanaged: [],
       switchState: { state: "idle", generation: 0 },
-      snapshotPath: "~/.local/state/agy-switch/last_snapshot.txt",
+      snapshotPath: "~/.local/state/shellkeep/last_snapshot.txt",
       lastSnapshotContent: "",
       defaultPresetId: "preserve-original",
       switchPolicy: {
@@ -11328,6 +11328,12 @@
         syncAgentSwitcherUI();
         state.switchState = data.switch_state || state.switchState;
         state.snapshotPath = data.snapshot_path || state.snapshotPath;
+        // 状态目录可能是新默认、旧兼容或环境变量指定的位置，以服务端实际使用的为准
+        const stateDirEl = document.getElementById("aboutStateDirVal");
+        if (stateDirEl && data.state_dir) {
+          stateDirEl.textContent = data.state_dir;
+          stateDirEl.dataset.copyCmd = data.state_dir;
+        }
         if (data.config) {
           if (data.config.theme) applyTheme(data.config.theme, false);
           state.providerMode = data.config.provider_mode || "auto";

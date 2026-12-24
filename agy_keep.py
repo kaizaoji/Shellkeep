@@ -143,8 +143,41 @@ def wait_for_gui_account_change(provider: Any, before_active: str | None) -> str
                     pass
 
 
+COMMAND_NAMES = ("shellkeep", "agy-wrap", "codex-wrap", "claude-wrap", "agy-keep", "agy-switch")
+
+
+def replace_symlink_atomic(target: Path | str, link_path: Path) -> None:
+    """同目录临时软链 + os.replace：任何时刻命令都可用，不会出现「先删后建」的空窗。"""
+    tmp_link = link_path.with_name(f".{link_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    os.symlink(str(target), tmp_link)
+    try:
+        os.replace(tmp_link, link_path)
+    except OSError:
+        tmp_link.unlink(missing_ok=True)
+        raise
+
+
+def install_symlinks(bin_dir: Path, target: Path) -> list[tuple[Path, bool]]:
+    """把 6 个命令链接指向 target，返回 [(链接路径, 是否有改动)]。
+
+    必须比较 readlink 原文：旧链接经兼容软链也会落到同一文件，只看 resolve() 会误判为「已正确」而永远留在旧路径。
+    若目标路径已是用户自建的普通文件（非软链），一律拒绝静默覆盖。
+    """
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    results: list[tuple[Path, bool]] = []
+    for name in COMMAND_NAMES:
+        link_path = bin_dir / name
+        if os.path.lexists(link_path) and not link_path.is_symlink():
+            raise OSError(f"目标路径不是软链接，拒绝覆盖普通文件：{link_path}")
+        if link_path.is_symlink() and os.readlink(link_path) == str(target):
+            results.append((link_path, False))
+            continue
+        replace_symlink_atomic(target, link_path)
+        results.append((link_path, True))
+    return results
+
+
 def install_commands() -> int:
-    engine.BIN_DIR.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).resolve()
     # 若从已签名的 ShellKeep.app 包内执行安装，绝不修改包内文件权限元数据，确保 Sealed Resources 完整
     if ".app/Contents/" not in str(source):
@@ -152,15 +185,8 @@ def install_commands() -> int:
             os.chmod(source, 0o755)
         except OSError:
             pass
-    for name in ("shellkeep", "agy-wrap", "codex-wrap", "claude-wrap", "agy-keep", "agy-switch"):
-        link_path = engine.BIN_DIR / name
-        if link_path.is_symlink() or link_path.exists():
-            if link_path.is_symlink() and link_path.resolve() == source:
-                print(f"已存在正确软链接：{link_path} -> {source}")
-                continue
-            link_path.unlink()
-        link_path.symlink_to(source)
-        print(f"已安装：{link_path} -> {source}")
+    for link_path, changed in install_symlinks(engine.BIN_DIR, source):
+        print(f"{'已安装' if changed else '已存在正确软链接'}：{link_path} -> {source}")
     print("\n安装完成！请确认 ~/.local/bin 已在 PATH 中。")
     print("日常启动：agy-wrap / codex-wrap / claude-wrap")
     print("控制台：shellkeep ui（或直接打开 ~/Applications/ShellKeep.app）")
@@ -169,7 +195,7 @@ def install_commands() -> int:
 
 def uninstall_commands() -> int:
     source = Path(__file__).resolve()
-    for name in ("shellkeep", "agy-wrap", "codex-wrap", "claude-wrap", "agy-keep", "agy-switch"):
+    for name in COMMAND_NAMES:
         link_path = engine.BIN_DIR / name
         if link_path.is_symlink():
             if link_path.resolve() == source:
@@ -407,6 +433,9 @@ def run_memory_cli(argv: list[str]) -> int:
 
 
 def run_keep(argv: list[str]) -> int:
+    # shell-init 每开一个终端都会跑，只输出片段；目录冲突提示留给真正使用状态目录的命令
+    if not (argv and argv[0] in ("shell-init", "--shell-init")):
+        engine.warn_state_root_conflict_once()
     engine.ensure_state_dirs()
 
     if any(arg in ("-h", "--help") for arg in argv):
@@ -550,10 +579,16 @@ def run_keep(argv: list[str]) -> int:
 
 def render_shell_init() -> str:
     """输出可写入 ~/.zshrc 或 ~/.bashrc 的交互式自动纳管函数（推荐 eval "$(shellkeep shell-init)"，agy-keep 同样可用）。"""
+    # 辅助函数必须用双下划线开头：Claude Code 的 shell 快照会丢弃单下划线函数（视为补全函数），
+    # 只留下 agy/claude/codex 包装函数，调用时就会报 command not found。
+    # 用户可能已有 alias claude=...：zsh 的 eval 先整段解析再执行，仅靠前面的 unalias 来不及阻止别名展开，
+    # 所以同时使用 `function 名字()` 写法（function 之后的单词不展开别名），unalias 则保证之后调用的是函数而不是别名。
+    # 是否真有可执行文件在子 shell 里去掉别名后再判断，避免只有别名、没有命令的用户被抹掉别名。
     return r'''# >>> shellkeep auto-wrap (eval "$(shellkeep shell-init)"; 旧写法 agy-keep shell-init 仍兼容) >>>
-_agy_keep_should_wrap() {
+__shellkeep_should_wrap() {
   [ -t 0 ] && [ -t 1 ] || return 1
-  [ -z "${AGY_KEEP_WRAPPED:-}" ] && [ -z "${AGY_KEEP_NO_WRAP:-}" ] || return 1
+  [ -z "${SHELLKEEP_WRAPPED:-}" ] && [ -z "${AGY_KEEP_WRAPPED:-}" ] || return 1
+  [ -z "${SHELLKEEP_NO_WRAP:-}" ] && [ -z "${AGY_KEEP_NO_WRAP:-}" ] || return 1
   local prev_val_flag=0 arg first_pos=""
   for arg in "$@"; do
     if [ "$prev_val_flag" -eq 1 ]; then
@@ -582,9 +617,10 @@ _agy_keep_should_wrap() {
   return 0
 }
 
-if command -v agy-wrap >/dev/null 2>&1 && command -v agy >/dev/null 2>&1; then
-  agy() {
-    if _agy_keep_should_wrap "$@"; then
+if command -v agy-wrap >/dev/null 2>&1 && ( unalias agy 2>/dev/null || true; unset -f agy 2>/dev/null || true; command -v agy >/dev/null 2>&1 ); then
+  unalias agy 2>/dev/null || true
+  function agy() {
+    if __shellkeep_should_wrap "$@"; then
       command agy-wrap "$@"
     else
       command agy "$@"
@@ -592,9 +628,10 @@ if command -v agy-wrap >/dev/null 2>&1 && command -v agy >/dev/null 2>&1; then
   }
 fi
 
-if command -v codex-wrap >/dev/null 2>&1 && command -v codex >/dev/null 2>&1; then
-  codex() {
-    if _agy_keep_should_wrap "$@"; then
+if command -v codex-wrap >/dev/null 2>&1 && ( unalias codex 2>/dev/null || true; unset -f codex 2>/dev/null || true; command -v codex >/dev/null 2>&1 ); then
+  unalias codex 2>/dev/null || true
+  function codex() {
+    if __shellkeep_should_wrap "$@"; then
       command codex-wrap "$@"
     else
       command codex "$@"
@@ -602,19 +639,21 @@ if command -v codex-wrap >/dev/null 2>&1 && command -v codex >/dev/null 2>&1; th
   }
 fi
 
-if command -v codex-wrap >/dev/null 2>&1 && command -v codex-magpie >/dev/null 2>&1; then
-  codex-magpie() {
-    if _agy_keep_should_wrap "$@"; then
-      AGY_KEEP_WRAP_BIN=codex-magpie command codex-wrap "$@"
+if command -v codex-wrap >/dev/null 2>&1 && ( unalias codex-magpie 2>/dev/null || true; unset -f codex-magpie 2>/dev/null || true; command -v codex-magpie >/dev/null 2>&1 ); then
+  unalias codex-magpie 2>/dev/null || true
+  function codex-magpie() {
+    if __shellkeep_should_wrap "$@"; then
+      SHELLKEEP_WRAP_BIN=codex-magpie AGY_KEEP_WRAP_BIN=codex-magpie command codex-wrap "$@"
     else
       command codex-magpie "$@"
     fi
   }
 fi
 
-if command -v claude-wrap >/dev/null 2>&1 && command -v claude >/dev/null 2>&1; then
-  claude() {
-    if _agy_keep_should_wrap "$@"; then
+if command -v claude-wrap >/dev/null 2>&1 && ( unalias claude 2>/dev/null || true; unset -f claude 2>/dev/null || true; command -v claude >/dev/null 2>&1 ); then
+  unalias claude 2>/dev/null || true
+  function claude() {
+    if __shellkeep_should_wrap "$@"; then
       command claude-wrap "$@"
     else
       command claude "$@"

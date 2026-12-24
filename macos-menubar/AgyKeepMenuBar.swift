@@ -66,8 +66,59 @@ final class CopyPasteboardReplyHandler: NSObject, WKScriptMessageHandlerWithRepl
     }
 }
 
+// BEGIN ShellKeepStatePaths（单元测试会单独编译这一段，与 core/state_paths.py 逐例比对）
+/// 状态目录解析：与 Python 端 core/state_paths.py 的 resolve_default_state_root 规则完全一致，改动必须两边同步
+enum ShellKeepStatePaths {
+    static let envKeys = ["SHELLKEEP_STATE_DIR", "AGY_KEEP_STATE_DIR", "AGY_SWITCH_STATE_DIR"]
+
+    private static func isDirectory(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    private static func isPopulated(_ path: String) -> Bool {
+        guard isDirectory(path) else { return false }
+        var isDir: ObjCBool = false
+        let hasConfig = FileManager.default.fileExists(atPath: path + "/ui_config.json", isDirectory: &isDir) && !isDir.boolValue
+        return hasConfig || isDirectory(path + "/instances")
+    }
+
+    /// 按设备号 + inode 判断是否同一物理目录（兼容软链 agy-switch -> shellkeep 时不算冲突）
+    private static func samePhysical(_ first: String, _ second: String) -> Bool {
+        var firstStat = stat()
+        var secondStat = stat()
+        guard stat(first, &firstStat) == 0, stat(second, &secondStat) == 0 else { return false }
+        return firstStat.st_dev == secondStat.st_dev && firstStat.st_ino == secondStat.st_ino
+    }
+
+    static func resolve(home: String, env: [String: String]) -> (path: String, warning: String) {
+        for key in envKeys {
+            let value = (env[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty {
+                return ((value as NSString).expandingTildeInPath, "")
+            }
+        }
+        let newDir = home + "/.local/state/shellkeep"
+        let oldDir = home + "/.local/state/agy-switch"
+        if isPopulated(newDir) {
+            if isPopulated(oldDir) && !samePhysical(newDir, oldDir) {
+                return (newDir, "检测到新旧两个状态目录都有数据，当前使用 \(newDir)；旧目录 \(oldDir) 里的数据未合并也未删除，请核对后手动处理。")
+            }
+            return (newDir, "")
+        }
+        // 新目录不存在或只是误建的空目录：旧目录还在就继续用旧的，避免空目录遮蔽已有状态
+        if FileManager.default.fileExists(atPath: oldDir) {
+            return (oldDir, "")
+        }
+        return (newDir, "")
+    }
+}
+// END ShellKeepStatePaths
+
 final class AgyKeepBridge {
     private let configPath: URL
+    private let resolvedStateDir: String
+    private let hasExplicitStateDirEnv: Bool
     private var managedServerProcess: Process?
     private let serverLock = NSLock()
     private let cfgLock = NSLock()
@@ -91,10 +142,19 @@ final class AgyKeepBridge {
     }
 
     init() {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let stateDir = ProcessInfo.processInfo.environment["AGY_KEEP_STATE_DIR"]
-            ?? home.appendingPathComponent(".local/state/agy-switch").path
-        self.configPath = URL(fileURLWithPath: stateDir).appendingPathComponent("ui_config.json")
+        let env = ProcessInfo.processInfo.environment
+        let resolved = ShellKeepStatePaths.resolve(
+            home: FileManager.default.homeDirectoryForCurrentUser.path,
+            env: env
+        )
+        if !resolved.warning.isEmpty {
+            NSLog("[ShellKeep] 警告：%@", resolved.warning)
+        }
+        let absStateURL = URL(fileURLWithPath: resolved.path).standardizedFileURL
+        self.resolvedStateDir = absStateURL.path
+        self.hasExplicitStateDirEnv = ["SHELLKEEP_STATE_DIR", "AGY_KEEP_STATE_DIR", "AGY_SWITCH_STATE_DIR"]
+            .contains { !(env[$0]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+        self.configPath = absStateURL.appendingPathComponent("ui_config.json")
     }
 
     func loadConfig() -> WebAccessConfig {
@@ -172,7 +232,10 @@ final class AgyKeepBridge {
         // 2) 位于 /Applications/ShellKeep.app 内，彻底避开 macOS 更新换签名后访问 ~/Desktop 触发 TCC 权限冻结导致黑屏！
         if let bundled = bundledRuntimeEntry() {
             let home = FileManager.default.homeDirectoryForCurrentUser.path
-            if !FileManager.default.isExecutableFile(atPath: "\(home)/.local/bin/shellkeep") {
+            // 仅用 lstat 判断 ~/.local/bin/shellkeep 目录项是否存在（绝不跟随软链访问 ~/Desktop 触发 TCC 弹窗或误覆写开发链接）
+            var st = stat()
+            let cmdEntryExists = lstat("\(home)/.local/bin/shellkeep", &st) == 0
+            if !cmdEntryExists {
                 let pyBin = resolvePython311Binary()
                 let installProc = Process()
                 installProc.executableURL = URL(fileURLWithPath: pyBin)
@@ -180,6 +243,9 @@ final class AgyKeepBridge {
                 installProc.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
                 var instEnv = ProcessInfo.processInfo.environment
                 instEnv["PYTHONDONTWRITEBYTECODE"] = "1"
+                if hasExplicitStateDirEnv {
+                    instEnv["SHELLKEEP_STATE_DIR"] = resolvedStateDir
+                }
                 installProc.environment = instEnv
                 installProc.standardOutput = FileHandle.nullDevice
                 installProc.standardError = FileHandle.nullDevice
@@ -240,6 +306,10 @@ final class AgyKeepBridge {
         proc.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         var env = ProcessInfo.processInfo.environment
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if hasExplicitStateDirEnv {
+            // 将相对状态目录统一解析为绝对路径传入子进程，避免切换到 NSTemporaryDirectory 后路径偏移
+            env["SHELLKEEP_STATE_DIR"] = resolvedStateDir
+        }
         let extraPath = "\(home.path)/.local/bin:/Library/Frameworks/Python.framework/Versions/3.13/bin:/Library/Frameworks/Python.framework/Versions/3.12/bin:/Library/Frameworks/Python.framework/Versions/3.11/bin:/opt/homebrew/bin:/usr/local/bin"
         env["PATH"] = "\(extraPath):\(env["PATH"] ?? "/usr/bin:/bin")"
         proc.environment = env

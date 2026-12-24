@@ -1,18 +1,21 @@
-# agy-keep 项目规范
+# ShellKeep 项目规范（原名 agy-keep）
 
 > 本文件是项目规范唯一来源；`CLAUDE.md` 只含一行 `@AGENTS.md`。全局规范见 `~/.ai-rules/AGENTS.md`。
 
 ## 项目定位
-Antigravity CLI（`agy`）跨终端会话托管与无缝切号工具：多个 `agy` 终端一键暂停 → 切号 / 升级 → 各自原位恢复对话。
-- 版本：`core/__init__.py` 的 `__version__`（当前 0.1.0）
+AI CLI（`agy` / `codex` / `claude`）跨终端会话托管与无缝切号工具：多个终端一键暂停 → 切号 / 升级 → 各自原位恢复对话。
+- 版本：以 `core/__init__.py` 的 `__version__` 为准
 - 依赖：仅 Python 3.11+ 标准库；菜单栏 App 仅用系统框架（AppKit / WebKit）。不引入第三方依赖。
-- 不是 git 仓库（未经用户批准不要 `git init` / 提交）。
+- 已是 GitHub 仓库（`kaizaoji/Shellkeep`）；未经用户批准不要擅自提交或推送。
+- 命名原则「外统一、内兼容」：对外一律叫 ShellKeep / `shellkeep`；旧命令、旧状态目录、旧环境变量继续可用；Keychain 槽位 `agy-keep.*.slot.*` 原样保留，不得改名（改名会丢失已存账号）。
 
 ## 目录结构
 | 路径 | 职责 |
 |---|---|
 | `agy_keep.py` | 入口，按调用名分发：`agy-wrap`（托管 agy）、`agy-keep` / `agy-switch`（切号、list、snapshot、resume、ui、install） |
 | `core/engine.py` | 托管引擎：SIGUSR1 暂停、SIGUSR2 恢复；`lsof` 读 `presence/<uuid>.lock` 取对话 ID；`switch.state.json` 版本号协调 |
+| `core/state_paths.py` | 状态目录与 `SHELLKEEP_*` / `AGY_KEEP_*` 环境变量的唯一解析规则；Swift 端 `ShellKeepStatePaths` 是它的镜像，改动必须两边同步 |
+| `scripts/migrate_to_shellkeep.py` | 一次性切流脚本：状态目录、项目目录、命令链接、各 CLI 配置原子迁到 shellkeep 命名，支持演练与回滚 |
 | `core/config.py` | `ui_config.json`：恢复预设、切号策略、账号备注、单终端覆写、Web 访问设置、配置导入导出（不含凭据） |
 | `core/server.py` | 本地 Web 控制台 / HTTP API（默认 `127.0.0.1:19527`，请求头 `X-AgyKeep-Token` 鉴权） |
 | `core/providers/` | 账号后端：`magpie.py`（多账号 + 额度 + 直切）、`native.py`（官方 `agy usage`，切号走暂停后手动重登） |
@@ -25,18 +28,23 @@ Antigravity CLI（`agy`）跨终端会话托管与无缝切号工具：多个 `a
 ## 常用命令
 ```bash
 python3 -m unittest discover -s tests -v   # 运行测试（改代码后必须通过）
-./install.sh                               # 软链接 agy-wrap / agy-keep / agy-switch 到 ~/.local/bin
-agy-keep ui --no-open                      # 启动本地控制台
+./install.sh                               # 把 shellkeep、agy-wrap、codex-wrap、claude-wrap、agy-keep、agy-switch 6 个命令链接到 ~/.local/bin
+shellkeep ui --no-open                     # 启动本地控制台（旧命令 agy-keep 等价）
+python3 scripts/migrate_to_shellkeep.py --selftest   # 在临时目录演练切流与回滚，不碰真实数据
+python3 scripts/migrate_to_shellkeep.py --dry-run    # 只核验和列计划；--execute / --rollback 须用户明确批准
 bash macos-menubar/build_app.sh            # 构建菜单栏 App（会先删除旧的 AgyKeep.app 包）
 python3 brand/build_brand.py               # 重新生成全套品牌图标（覆盖固定文件名，不堆积副本）
 ```
 项目未配置 lint / 类型检查工具，不自行新增。
 
 ## 运行时路径
-- 状态目录：`~/.local/state/agy-switch/`（可用 `AGY_KEEP_STATE_DIR` 覆盖），目录 0700、文件 0600，只存会话 ID 与恢复命令，不存凭据和聊天内容。
+- 状态目录：默认 `~/.local/state/shellkeep/`，自动兼容旧的 `~/.local/state/agy-switch/`；目录 0700、文件 0600，只存会话 ID 与恢复命令，不存凭据和聊天内容。
+  - 选择顺序：环境变量 → 有数据的新目录 → 已存在的旧目录 → 新目录。误建的空 `shellkeep/` 不会遮蔽旧数据；两处都有数据时用新目录并告警一次。
+- 环境变量：新名 `SHELLKEEP_*` 优先，旧名 `AGY_KEEP_*` 兜底，适用于 `STATE_DIR`、`BIN_DIR`、`NO_WRAP`、`WRAPPED`、`WRAP_BIN`。
 - 状态目录下的 `runtime_port`：控制台服务启动后记录实际监听端口和 PID（0600，单个文件，退出时只删自己写的那份），供 `shellkeep mcp` 自动发现临时 `--port`。
-- 命令安装位置：`~/.local/bin`（可用 `AGY_KEEP_BIN_DIR` 覆盖）。
-- 测试必须把 `engine.STATE_ROOT` 等指向临时目录，不得读写真实状态目录。
+- 命令安装位置：`~/.local/bin`（可用 `SHELLKEEP_BIN_DIR` 覆盖）。
+- 切流备份：`~/.local/state/shellkeep-migration-backup-<时间>/`，最多 4 份，达到上限时脚本停止新增并提示人工清理。
+- 测试必须把 `engine.STATE_ROOT` 等指向临时目录，并同时覆盖 `SHELLKEEP_STATE_DIR` 与 `AGY_KEEP_STATE_DIR`，不得读写真实状态目录。
 
 ## 品牌图标约定
 - 改图只改 `brand/build_brand.py` 或 `brand/` 下手绘的像素 SVG，然后重跑脚本；不要手工修改生成出的 PNG/ICO/ICNS。

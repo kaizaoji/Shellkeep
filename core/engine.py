@@ -21,25 +21,38 @@ import time
 from typing import Any
 
 from .adapters import AGENT_ORDER, get_adapter, list_adapters, normalize_agent_id
+from .state_paths import (
+    BIN_DIR_ENV_KEYS,
+    LEGACY_STATE_RELPATH,
+    NEW_STATE_RELPATH,
+    STATE_DIR_ENV_KEYS,
+    first_env,
+    resolve_default_state_root,
+)
 
 
 HOME = Path.home()
-# 默认沿用 ~/.local/state/agy-switch 以便与已有运行中的 agy-wrap 终端 100% 无缝衔接，
-# 同时支持通过 AGY_KEEP_STATE_DIR 覆盖。
-DEFAULT_STATE_ROOT = HOME / ".local/state/agy-switch"
-STATE_ROOT = Path(
-    os.environ.get("AGY_KEEP_STATE_DIR")
-    or os.environ.get("AGY_SWITCH_STATE_DIR")
-    or str(DEFAULT_STATE_ROOT)
-)
+NEW_DEFAULT_STATE_ROOT = HOME / NEW_STATE_RELPATH
+LEGACY_DEFAULT_STATE_ROOT = HOME / LEGACY_STATE_RELPATH
+DEFAULT_STATE_ROOT = NEW_DEFAULT_STATE_ROOT
+# 环境变量 > 有数据的新目录 > 已存在的旧目录 > 新目录；规则见 core/state_paths.py
+STATE_ROOT, STATE_ROOT_WARNING = resolve_default_state_root(HOME)
 INSTANCES_DIR = STATE_ROOT / "instances"
 SWITCH_STATE_FILE = STATE_ROOT / "switch.state.json"
 SNAPSHOT_FILE = STATE_ROOT / "last_snapshot.txt"
-BIN_DIR = Path(
-    os.environ.get("AGY_KEEP_BIN_DIR")
-    or os.environ.get("AGY_SWITCH_BIN_DIR")
-    or str(HOME / ".local/bin")
-)
+BIN_DIR = Path(first_env(BIN_DIR_ENV_KEYS) or str(HOME / ".local/bin")).expanduser()
+
+_STATE_ROOT_WARNED = False
+
+
+def warn_state_root_conflict_once() -> str:
+    """新旧状态目录并存时，每个进程只在 stderr 提示一次；返回告警文本供服务写入运行日志。"""
+    global _STATE_ROOT_WARNED
+    if STATE_ROOT_WARNING and not _STATE_ROOT_WARNED:
+        _STATE_ROOT_WARNED = True
+        sys.stderr.write(f"[ShellKeep] 警告：{STATE_ROOT_WARNING}\n")
+        sys.stderr.flush()
+    return STATE_ROOT_WARNING
 
 
 def pin_paths_to_absolute() -> None:
@@ -50,8 +63,8 @@ def pin_paths_to_absolute() -> None:
     SWITCH_STATE_FILE = SWITCH_STATE_FILE.expanduser().resolve()
     SNAPSHOT_FILE = SNAPSHOT_FILE.expanduser().resolve()
     BIN_DIR = BIN_DIR.expanduser().resolve()
-    for env_key in ("AGY_REAL_BIN", "AGY_BIN", "CODEX_BIN", "CLAUDE_BIN", "MAGPIE_BIN", "AGY_KEEP_STATE_DIR", "AGY_SWITCH_STATE_DIR"):
-        raw_val = os.environ.get(env_key)
+    for env_key in ("AGY_REAL_BIN", "AGY_BIN", "CODEX_BIN", "CLAUDE_BIN", "MAGPIE_BIN", *STATE_DIR_ENV_KEYS):
+        raw_val = (os.environ.get(env_key) or "").strip()
         if raw_val:
             try:
                 os.environ[env_key] = str(Path(raw_val).expanduser().resolve())
@@ -2614,16 +2627,20 @@ class _WrapEventMux:
 
 def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
     """多 CLI 通用主循环（agy-wrap / codex-wrap / claude-wrap）：前台托管子进程，支持按 CLI 分池暂停与原位自动恢复。"""
+    warn_state_root_conflict_once()
     ensure_state_dirs()
     adapter = get_adapter(agent)
-    override_bin = (os.environ.get("AGY_KEEP_WRAP_BIN") or "").strip()
+    override_bin = first_env(("SHELLKEEP_WRAP_BIN", "AGY_KEEP_WRAP_BIN"))
     if override_bin:
         resolved_override = shutil.which(override_bin) or override_bin
         cli_bin = resolved_override
     else:
         cli_bin = resolve_agy_binary() if adapter.agent_id == "agy" else adapter.resolve_binary()
     base_child_env = os.environ.copy()
+    # 新旧变量同时导出 / 同时清理：子进程里可能跑着旧版 shell-init 片段，只处理一套会重复套娃托管或误用 codex-magpie
+    base_child_env["SHELLKEEP_WRAPPED"] = "1"
     base_child_env["AGY_KEEP_WRAPPED"] = "1"
+    base_child_env.pop("SHELLKEEP_WRAP_BIN", None)
     base_child_env.pop("AGY_KEEP_WRAP_BIN", None)
     wrap_pid = os.getpid()
     instance_file = INSTANCES_DIR / f"{wrap_pid}.json"

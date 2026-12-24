@@ -7118,6 +7118,10 @@ def serve_ui(
         service._rebind_callback = _trigger_rebind
         # 仅在端口成功绑定后启动后台预热与孤儿探针清理（幂等），避免端口冲突回退时启动两套后台探测线程
         service.start_background_tasks()
+        if first_start:
+            state_warning = engine.warn_state_root_conflict_once()
+            if state_warning:
+                service._add_log("config", "warn", "发现两个状态目录", state_warning)
 
         actual_port = server.server_address[1]
         _write_runtime_port(actual_port)

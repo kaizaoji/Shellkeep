@@ -17,6 +17,7 @@ import sys
 from typing import Any, BinaryIO, Callable
 
 from . import __version__
+from .state_paths import resolve_default_state_root
 
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 RESOURCE_URI = "shellkeep://project/current/terminals"
@@ -123,10 +124,7 @@ def _state_root() -> Path:
         return Path(eng.STATE_ROOT)
     if _PINNED_STATE_ROOT is not None:
         return _PINNED_STATE_ROOT
-    override = os.environ.get("AGY_KEEP_STATE_DIR") or os.environ.get("AGY_SWITCH_STATE_DIR")
-    if override:
-        return Path(override).expanduser().resolve()
-    return (Path.home() / ".local" / "state" / "agy-switch").resolve()
+    return resolve_default_state_root()[0].resolve()
 
 
 def _config_file() -> Path:
@@ -533,8 +531,12 @@ def run_stdio_server() -> int:
     eng = sys.modules.get("core.engine")
     if eng is not None and hasattr(eng, "pin_paths_to_absolute"):
         eng.pin_paths_to_absolute()
+        eng.warn_state_root_conflict_once()
     else:
         _PINNED_STATE_ROOT = _state_root()
+        state_warning = resolve_default_state_root()[1]
+        if state_warning:
+            _log(f"警告：{state_warning}")
     _log(f"ShellKeep MCP v{__version__} 已启动（守护进程端口 {_daemon_port()}）")
     try:
         return serve(sys.stdin.buffer, sys.stdout.buffer)

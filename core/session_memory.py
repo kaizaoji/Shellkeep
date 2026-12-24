@@ -27,6 +27,7 @@ from typing import Any, Callable
 
 from . import config as ui_config, engine
 from .adapters import AGENT_ORDER, get_adapter, normalize_agent_id
+from .state_paths import same_physical
 
 
 SCHEMA_VERSION = "shellkeep.session_memory.v1"
@@ -578,11 +579,25 @@ def _prune_doc(doc: dict[str, Any], now: float | None = None, retention_days: in
             projects.pop(pk, None)
 
 
+def _is_real_host_memory_file(mem_file: Path) -> bool:
+    """判断目标是否就是宿主机真实记忆文件（新旧默认目录均算，含经软链指向的情况）。"""
+    target = mem_file.resolve(strict=False)
+    for state_root in (engine.NEW_DEFAULT_STATE_ROOT, engine.LEGACY_DEFAULT_STATE_ROOT):
+        real_file = state_root / "session_memory.json"
+        if mem_file == real_file or target == real_file.resolve(strict=False):
+            return True
+        # 大小写不敏感文件系统上字符串可能不同，再按 inode 核对父目录
+        if same_physical(mem_file.parent, state_root):
+            return True
+    return False
+
+
 def update_session_memory_atomic(
     mutator: Callable[[dict[str, Any]], bool | None],
     *,
     root: Path | None = None,
     timeout_sec: float = 1.5,
+    prune: bool = True,
 ) -> tuple[bool, dict[str, Any]]:
     """跨进程 `fcntl.flock` + 线程锁 + 脏检查原子更新 `session_memory.json`。
     `mutator(doc)` 返回 `False` 时表示无实质变更，直接跳过落盘（0 磁盘写）。
@@ -590,8 +605,8 @@ def update_session_memory_atomic(
     """
     global _MEM_CACHE_STAMP, _MEM_CACHE_DOC
     mem_file = get_session_memory_file(root)
-    # 单测默认安全护栏：若测试未将 STATE_ROOT 重定向到临时目录，绝不触碰宿主机真实 ~/.local/state/agy-switch
-    if "unittest" in sys.modules and root is None and mem_file == (engine.DEFAULT_STATE_ROOT / "session_memory.json"):
+    # 单测安全护栏：无论 root 是否显式传入、是否经软链绕行，绝不写宿主机真实的新旧状态目录
+    if "unittest" in sys.modules and _is_real_host_memory_file(mem_file):
         return False, _empty_doc()
     lock_file = get_session_memory_lock_file(root)
     lock_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -640,7 +655,8 @@ def update_session_memory_atomic(
                 return False, doc
 
             now = time.time()
-            _prune_doc(doc, now=now)
+            if prune:
+                _prune_doc(doc, now=now)
             doc["version"] = int(doc.get("version") or 1) + 1
             doc["updated_at"] = now
             _write_compact_private_json(mem_file, doc)
