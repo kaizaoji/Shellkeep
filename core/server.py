@@ -2370,6 +2370,7 @@ class AgyKeepStateService:
         all_presets, preset_idx = ui_config.build_preset_index(cfg)
         enriched_instances: list[dict[str, Any]] = []
         any_skip_perms = False
+        shell_init_on = _detect_shell_init_enabled()
         for inst in instances:
             ag = normalize_agent_id(inst.get("agent") or "agy")
             adapter = get_adapter(ag)
@@ -2379,8 +2380,11 @@ class AgyKeepStateService:
             preset, is_override = ui_config.resolve_effective_preset(cfg, cid, cwd, preset_index=preset_idx)
             eff_argv = engine.apply_preset_to_argv(inst.get("argv") or [], cid, preset, agent=ag)
             eff_cmd = adapter.format_resume_command(eff_argv)
-            wrap_resume_cmd = " ".join([adapter.wrap_cmd, *(shlex.quote(str(a)) for a in eff_argv)]).strip()
-            full_resume_cmd = f"cd {shlex.quote(cwd)} && {wrap_resume_cmd}" if cwd else wrap_resume_cmd
+            wrap_entry = "shellkeep pi-wrap" if ag == "pi" else adapter.wrap_cmd
+            wrap_tail = " ".join(shlex.quote(str(a)) for a in eff_argv)
+            wrap_resume_cmd = f"{wrap_entry} {wrap_tail}".strip() if wrap_tail else wrap_entry
+            copy_cmd_base = eff_cmd if shell_init_on else wrap_resume_cmd
+            full_resume_cmd = f"cd {shlex.quote(cwd)} && {copy_cmd_base}" if cwd else copy_cmd_base
             if (
                 "--dangerously-skip-permissions" in eff_argv
                 or "--dangerously-bypass-approvals-and-sandbox" in eff_argv
@@ -2403,7 +2407,17 @@ class AgyKeepStateService:
             enriched_instances.append(enriched)
 
         # 双编号与项目归属：#K 稳定短号 + 宿主原生编号（iGhostVT #SID / iTerm2 W1:T2 / tmux 窗格…），全程零 AppleScript
-        enriched_unmanaged: list[dict[str, Any]] = [dict(u_item) for u_item in (unmanaged or [])]
+        enriched_unmanaged: list[dict[str, Any]] = []
+        for u_raw in (unmanaged or []):
+            u_copy = dict(u_raw)
+            u_cwd = str(u_copy.get("cwd") or "")
+            u_cli = str(u_copy.get("cli_adopt_command") or u_copy.get("adopt_command") or "").strip()
+            u_wrap = str(u_copy.get("wrap_adopt_command") or u_cli).strip()
+            chosen_adopt = u_cli if shell_init_on else (u_wrap or u_cli)
+            if chosen_adopt:
+                u_copy["adopt_command"] = chosen_adopt
+                u_copy["full_adopt_command"] = f"cd {shlex.quote(u_cwd)} && {chosen_adopt}" if u_cwd else chosen_adopt
+            enriched_unmanaged.append(u_copy)
         ai_gateway.enrich_terminal_identities(enriched_instances + enriched_unmanaged)
         live_graph = engine._LAST_PROC_GRAPH or None
         ai_cfg = ui_config.normalize_ai_access(cfg.get("ai_access"))
@@ -2479,7 +2493,7 @@ class AgyKeepStateService:
             "version": __version__,
             "repo_url": REPO_URL,
             "state_dir": str(engine.STATE_ROOT),
-            "shell_init_enabled": _detect_shell_init_enabled(),
+            "shell_init_enabled": shell_init_on,
             "agy_version": self._agy_version,
             "active_agent": req_agent,
             "agents": agents_summary,
@@ -3809,6 +3823,7 @@ class AgyKeepStateService:
             agent_filter=safe_ag,
             include_agux_members=include_agux_members,
             limit=safe_limit,
+            shell_init_enabled=_detect_shell_init_enabled(),
         )
         view["client_is_local"] = client_is_local
         raw_bytes = json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -4584,7 +4599,7 @@ class AgyKeepStateService:
                 failed.append({"pid": pid, "reason": "进程已退出或不再位于未纳管列表中"})
                 continue
 
-            adopt_cmd = str(info.get("adopt_command") or "").strip()
+            adopt_cmd = str(info.get("wrap_adopt_command") or info.get("adopt_command") or "").strip()
             cwd_str = str(info.get("cwd") or str(Path.home())).strip()
             cwd_norm = os.path.normpath(os.path.expanduser(cwd_str)) if cwd_str else str(Path.home())
             if not os.path.isabs(cwd_norm):

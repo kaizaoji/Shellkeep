@@ -763,7 +763,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, WKNaviga
         if #available(macOS 11.0, *) {
             config.userContentController.addScriptMessageHandler(CopyPasteboardReplyHandler(), contentWorld: .page, name: "agyKeepCopy")
         }
-        config.applicationNameForUserAgent = "ShellKeepDesktop/0.3.4"
+        config.applicationNameForUserAgent = "ShellKeepDesktop/0.3.5"
         let container = NSView(frame: window?.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1120, height: 780))
         container.autoresizingMask = [.width, .height]
 

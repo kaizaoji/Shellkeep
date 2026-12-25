@@ -8760,6 +8760,75 @@ class AguxAndPiAdaptationTests(unittest.TestCase):
         )
         self.assertEqual(recorded_cmds[2][0], ["open", "-a", str(app_bundle)])
 
+    def test_codex_thread_writer_lock_and_no_wrap_display_commands(self) -> None:
+        from unittest import mock
+        import agy_keep
+        from core import server, session_memory as sm
+        from core.adapters import get_adapter
+
+        codex_ad = get_adapter("codex")
+        cid = "01a2ab51-ece4-7942-83f2-e8720699ff7a"
+        self.assertEqual(
+            codex_ad.parse_cid_from_lsof(f"n/Users/u/.codex/thread-writer-locks/{cid}.lock\n"),
+            cid,
+        )
+
+        # 未纳管命令展示与复制在开启 shell-init 时应为无 -wrap 原生命令，底层保留 wrap_adopt_command 供一键纳管拉起
+        fake_procs = [
+            {
+                "pid": 75579,
+                "ppid": 1,
+                "tty": "ttys047",
+                "comm": "codex",
+                "args": "/opt/homebrew/bin/codex --disable computer_use --enable hooks --dangerously-bypass-hook-trust -c notice.hide_rate_limit_model_nudge=true",
+                "agent": "codex",
+            },
+            {
+                "pid": 49837,
+                "ppid": 1,
+                "tty": "ttys013",
+                "comm": "pi",
+                "args": "pi",
+                "agent": "pi",
+            },
+        ]
+        with mock.patch.object(engine, "load_live_instances", return_value=[]), \
+             mock.patch.object(engine, "list_live_processes", return_value=fake_procs), \
+             mock.patch.object(engine, "_LAST_PROC_GRAPH", {}), \
+             mock.patch.object(engine, "_detect_pid_cwd_cached", side_effect=lambda p: "/private/tmp/Agux-946" if p == 75579 else "/Users/u/Projects"), \
+             mock.patch.object(engine, "_detect_cid_cached", side_effect=lambda p, *a, **kw: cid if p == 75579 else None), \
+             mock.patch.object(engine, "detect_terminal_app", return_value="agux"):
+            wild = engine.get_unmanaged_processes(agent=None)
+
+        by_pid = {int(x["pid"]): x for x in wild}
+        self.assertEqual(by_pid[75579]["adopt_command"], f"codex resume {cid}")
+        self.assertEqual(by_pid[75579]["full_adopt_command"], f"cd /private/tmp/Agux-946 && codex resume {cid}")
+        self.assertEqual(by_pid[75579]["wrap_adopt_command"], f"codex-wrap resume {cid}")
+        self.assertEqual(by_pid[49837]["adopt_command"], "pi")
+        self.assertEqual(by_pid[49837]["full_adopt_command"], "cd /Users/u/Projects && pi")
+        self.assertEqual(by_pid[49837]["wrap_adopt_command"], "shellkeep pi-wrap")
+
+        # 断开会话记忆在 shell_init_enabled=True 时 full_resume_command 亦为无 -wrap 原生命令
+        sm.upsert_session_memory(
+            agent="codex",
+            conversation_id=cid,
+            cwd="/private/tmp/Agux-946",
+            argv=[],
+            lifecycle="ended",
+            end_reason="user_exit",
+            root=engine.STATE_ROOT,
+        )
+        view_on = sm.build_memory_view(root=engine.STATE_ROOT, shell_init_enabled=True)
+        it_on = view_on["projects"][0]["items"][0]
+        self.assertEqual(it_on["cli_resume_command"], f"codex resume {cid}")
+        self.assertEqual(it_on["full_resume_command"], f"cd /private/tmp/Agux-946 && codex resume {cid}")
+        self.assertEqual(it_on["wrap_resume_command"], f"codex-wrap resume {cid}")
+
+        # shell-init 中即使未安装 pi-wrap 软链，只要有 shellkeep 即可直接敲 pi 自动委托给 shellkeep pi-wrap
+        script = agy_keep.render_shell_init()
+        self.assertIn("command shellkeep pi-wrap", script)
+        _ = server
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,11 +2,11 @@
 
 > 对接背景：用户在 Agux（含 `Agux.app` 与 `Agux Test.app`）「指挥台 → 独立终端」中运行 `Claude`、`Codex`、`Pi`、`AGY` 时，希望在 **ShellKeep** 中像 `iGhostVT #69` 一样看到**一致的 Agux 原生终端短编号（如 `Agux #12`）**、支持**一键精准跳转定位到对应 Agux 终端标签页**，并避免父进程环境变量污染阻断会话托管。
 >
-> **ShellKeep 侧已完成预接入**（零轮询开销、基于文件 mtime 缓存与 `0600` 权限校验），Agux 侧只需按本规格落地以下 **3 项轻量改动** 即可全自动打通。
+> **ShellKeep 侧已完成预接入**（零轮询开销、基于文件 mtime 缓存与 `0600` 权限校验），Agux 侧只需按本规格落地以下 **4 项改动** 即可全自动打通。
 
 ---
 
-## 一、Agux 侧需配合的 3 项改动
+## 一、Agux 侧需配合的 4 项改动
 
 ### 1. 导出终端短编号与 TTY 只读映射表：`terminal-surfaces.json`（核心）
 
@@ -89,7 +89,31 @@
   ITERM_SESSION_ID
   TERM_SESSION_ID
   ```
-- **可选进阶（原生受管切号支持）**：对于非团队隔离沙箱的「独立终端」，当用户本机已安装 `~/.local/bin/{claude-wrap,codex-wrap,agy-wrap}`（且用户未显式禁用）时，`agux-claude-wrapper` / `agux-codex-wrapper` / `Resources/bin/agy` 可选支持委托对应 `*-wrap` 启动（或提供设置项），使 Agux 独立终端直接获得 ShellKeep 一键暂停、无缝切号与原位恢复能力。
+
+---
+
+### 4. 「独立终端」交互式会话默认委托 `shellkeep <agent>-wrap` 托管启动（必做，实现与受管终端完全一致体验）
+
+- **现状根因**：Agux「独立终端」通过 `zsh -lc` 非交互登录 Shell 直接调用内置 `agux-codex-wrapper` / `agux-claude-wrapper` / `agux-pi-wrapper` / `Resources/bin/agy`，绕过了用户 `~/.zshrc` 中的 `eval "$(shellkeep shell-init)"`，导致 Agux 内打开的 `Codex`、`Claude`、`Pi`、`AGY` 全部落入 ShellKeep 底部的「未纳管窗口」（无法分配 `#K` 托管编号、无法暂停/原位恢复，且在切号时会作为野生进程触发拦截）。
+- **对接协议（ShellKeep 已原生支持 `SHELLKEEP_WRAP_BIN` 透传）**：
+  在 `agux-codex-wrapper`、`agux-claude-wrapper`、`agux-pi-wrapper`、`Resources/bin/agy` 最终 `exec "$REAL_<CLI>" ...` 之前，当满足以下全部条件时，委托 `shellkeep` 托管启动：
+  1. 当前为交互式独立终端（`[ -t 0 ] && [ -t 1 ]`）；
+  2. **非**团队编排成员 / 隔离沙箱 / 无头单次调用（即无 `agux_claude_managed_role`、无 `AGUX_MANAGED_SANDBOX_PROFILE`、`AGUX_CLAUDE_HEADLESS != 1`，且参数不含 `-p` / `--print` / `exec` / `app-server`）；
+  3. 用户未显式禁用（`[ -z "${SHELLKEEP_NO_WRAP:-}" ] && [ -z "${AGY_KEEP_NO_WRAP:-}" ]`），且本机存在可执行的 `shellkeep`（优先 `"$HOME/.local/bin/shellkeep"` 或 `command -v shellkeep`）。
+- **标准调用示例（以 `agux-codex-wrapper` 为例，`claude-wrap` / `pi-wrap` / `agy-wrap` 同理）**：
+  ```bash
+  _sk_bin="${HOME}/.local/bin/shellkeep"
+  [[ -x "$_sk_bin" ]] || _sk_bin="$(command -v shellkeep 2>/dev/null || true)"
+  if [[ -n "$_sk_bin" && -t 0 && -t 1 && -z "${SHELLKEEP_NO_WRAP:-}" && -z "${AGY_KEEP_NO_WRAP:-}" && -z "${SHELLKEEP_WRAPPED:-}" ]]; then
+      SHELLKEEP_WRAP_BIN="$REAL_CODEX" exec "$_sk_bin" codex-wrap \
+          "${agux_codex_native_computer_use_args[@]}" \
+          "${agux_codex_computer_use_args[@]}" \
+          "${agux_codex_notice_args[@]}" \
+          "${agux_codex_session_args[@]}"
+  fi
+  ```
+  - ShellKeep 的 `run_wrap_loop` 会读取 `SHELLKEEP_WRAP_BIN` 直接拉起 Agux 解析好的真实二进制，自动在子进程环境中剔除 `SHELLKEEP_WRAP_BIN`，并 100% 透传 Agux 注入的 `--settings`、Computer Use MCP、Hooks 与 Pi Extension 参数。
+  - 落地后，Agux 独立终端打开即自动进入 ShellKeep 顶部「**受管终端**」分组（获得 `#K` 编号 + `Agux #12` 标签定位 + 闲置/思考波形 + 一键切号无损暂停与原位恢复）。
 
 ---
 

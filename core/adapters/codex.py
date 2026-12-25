@@ -110,6 +110,7 @@ class CodexAdapter(AgentAdapter):
 
     def parse_cid_from_lsof(self, lsof_output: str) -> str | None:
         found: list[str] = []
+        lock_found: list[str] = []
         for line in lsof_output.splitlines():
             if not line.startswith("n"):
                 continue
@@ -118,7 +119,13 @@ class CodexAdapter(AgentAdapter):
                 m = UUID_RE.search(Path(path_str).name)
                 if m:
                     found.append(m.group(0))
-        return found[-1] if found else None
+            elif "/.codex/thread-writer-locks/" in path_str and path_str.endswith(".lock"):
+                m = UUID_RE.search(Path(path_str).name)
+                if m:
+                    lock_found.append(m.group(0))
+        if found:
+            return found[-1]
+        return lock_found[-1] if lock_found else None
 
     @staticmethod
     def _recent_session_files(sessions_root: Path, max_files: int = 30) -> list[Path]:

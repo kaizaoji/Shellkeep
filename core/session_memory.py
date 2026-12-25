@@ -1227,6 +1227,7 @@ def build_memory_view(
     include_agux_members: bool = False,
     limit: int = 200,
     root: Path | None = None,
+    shell_init_enabled: bool = True,
 ) -> dict[str, Any]:
     """构建实时去重后的按项目分组视图与轻量摘要（0 磁盘写、0 外部子进程调用）。
 
@@ -1294,7 +1295,8 @@ def build_memory_view(
                 for f in final_argv_v
             )
             eff_risk = "danger" if (eff_preset.get("risk") == "danger" or has_danger_flag) else str(eff_preset.get("risk") or "safe")
-            full_cmd = f"cd {shlex.quote(eff_cwd)} && {wrap_cmd}" if eff_cwd else wrap_cmd
+            copy_cmd_base = cli_cmd if shell_init_enabled else wrap_cmd
+            full_cmd = f"cd {shlex.quote(eff_cwd)} && {copy_cmd_base}" if eff_cwd else copy_cmd_base
 
             ov_item = ov_map.get(cid) if isinstance(ov_map, dict) else None
             live_note = (

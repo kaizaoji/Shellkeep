@@ -667,11 +667,15 @@ if command -v claude-wrap >/dev/null 2>&1 && ( unalias claude 2>/dev/null || tru
   }
 fi
 
-if command -v pi-wrap >/dev/null 2>&1 && ( unalias pi 2>/dev/null || true; unset -f pi 2>/dev/null || true; command -v pi >/dev/null 2>&1 ); then
+if ( command -v shellkeep >/dev/null 2>&1 || command -v pi-wrap >/dev/null 2>&1 ) && ( unalias pi 2>/dev/null || true; unset -f pi 2>/dev/null || true; command -v pi >/dev/null 2>&1 ); then
   unalias pi 2>/dev/null || true
   function pi() {
     if __shellkeep_should_wrap "$@"; then
-      command pi-wrap "$@"
+      if command -v pi-wrap >/dev/null 2>&1; then
+        command pi-wrap "$@"
+      else
+        command shellkeep pi-wrap "$@"
+      fi
     else
       command pi "$@"
     fi

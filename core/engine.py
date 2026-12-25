@@ -1645,6 +1645,7 @@ def _batch_prefetch_lsof(
                     "/presence/" in val
                     or "/conversations/" in val
                     or "/.codex/sessions/" in val
+                    or "/.codex/thread-writer-locks/" in val
                     or "/.claude/projects/" in val
                 ):
                     nlines_map[cur_pid].append("n" + val)
@@ -2290,24 +2291,39 @@ _ADOPT_STRIP_FLAGS = frozenset({
     "--system-prompt-file",
     "--settings",
     "--setting-sources",
+    "--mcp-config",
+})
+_ADOPT_STRIP_BOOL_FLAGS = frozenset({
+    "--dangerously-bypass-hook-trust",
 })
 
 
 def _compact_adopt_argv(argv: list[str]) -> list[str]:
-    """剥离冗长的宿主注入参数（如几 KB 的 system prompt 或网关 config），保留干净可复用的接管参数。"""
+    """剥离冗长的宿主注入参数（如几 KB 的 system prompt、网关/CUA MCP 或钩子注入配置），保留干净可复用的恢复参数。"""
     cleaned: list[str] = []
     idx = 0
     while idx < len(argv):
         arg = argv[idx]
+        if arg in _ADOPT_STRIP_BOOL_FLAGS:
+            idx += 1
+            continue
         if arg in _ADOPT_STRIP_FLAGS:
             idx += 2
             continue
         if any(arg.startswith(f"{f}=") for f in _ADOPT_STRIP_FLAGS):
             idx += 1
             continue
-        if arg == "-c" and idx + 1 < len(argv) and len(argv[idx + 1]) > 120:
+        if arg in ("--disable", "--enable") and idx + 1 < len(argv) and argv[idx + 1] in ("computer_use", "hooks"):
             idx += 2
             continue
+        if arg in ("-e", "--extension") and idx + 1 < len(argv) and "/.agux" in argv[idx + 1]:
+            idx += 2
+            continue
+        if arg == "-c" and idx + 1 < len(argv):
+            cval = argv[idx + 1]
+            if len(cval) > 120 or cval.startswith(("mcp_servers.agux-cua.", "hooks.", "notice.hide_rate_limit_model_nudge")):
+                idx += 2
+                continue
         if len(arg) > 200:
             idx += 1
             continue
@@ -2482,12 +2498,18 @@ def get_unmanaged_processes(
             if ag == "agy"
             else adapter.rebuild_resume_argv(compact_extra, cid)
         )
-        adopt_cmd = " ".join([adapter.wrap_cmd, *(shlex.quote(a) for a in rebuilt)])
-        if len(adopt_cmd) > 260:
-            minimal = adapter.rebuild_resume_argv([], cid) if ag != "agy" else rebuild_resume_argv([], cid)
-            adopt_cmd = " ".join([adapter.wrap_cmd, *(shlex.quote(a) for a in minimal)])
-        item["adopt_command"] = adopt_cmd
-        item["full_adopt_command"] = f"cd {shlex.quote(cwd)} && {adopt_cmd}" if cwd else adopt_cmd
+        cli_cmd = adapter.format_resume_command(rebuilt)
+        used_argv = rebuilt
+        if len(cli_cmd) > 260:
+            used_argv = adapter.rebuild_resume_argv([], cid) if ag != "agy" else rebuild_resume_argv([], cid)
+            cli_cmd = adapter.format_resume_command(used_argv)
+        wrap_entry = "shellkeep pi-wrap" if ag == "pi" else adapter.wrap_cmd
+        wrap_tail = " ".join(shlex.quote(a) for a in used_argv)
+        wrap_adopt_cmd = f"{wrap_entry} {wrap_tail}".strip() if wrap_tail else wrap_entry
+        item["cli_adopt_command"] = cli_cmd
+        item["wrap_adopt_command"] = wrap_adopt_cmd
+        item["adopt_command"] = cli_cmd
+        item["full_adopt_command"] = f"cd {shlex.quote(cwd)} && {cli_cmd}" if cwd else cli_cmd
         # 未纳管野生进程只做实时展示与一键纳管，不再自动污染「项目会话记忆」（纳管或受管运行后自动进入项目记忆）
         unmanaged.append(item)
     return unmanaged

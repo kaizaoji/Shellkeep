@@ -9961,8 +9961,9 @@
         const rawProj = mem.project_display || "workspace";
         const shownProj = memShown ? rawProj : maskProjectName(rawProj);
         const shownSid = memShown ? mem.conversation_id : maskConversationId(mem.conversation_id);
-        const fullCmd = mem.full_resume_command || mem.wrap_resume_command || "";
-        const shownCmd = displayTermCommand(fullCmd, memKey);
+        const fullCmd = mem.full_resume_command || mem.cli_resume_command || mem.wrap_resume_command || "";
+        const dispBaseCmd = mem.cli_resume_command || fullCmd;
+        const shownCmd = displayTermCommand(dispBaseCmd, memKey);
         const reasonLbl = formatMemReasonLabel(mem.end_reason);
         const agoTxt = formatMemAgo(mem.ended_at || mem.last_seen_at);
         const isRestoring = state.restoringMemoryIds && state.restoringMemoryIds.has(mem.memory_id);
@@ -10183,7 +10184,9 @@
             const uShown = isTermPrivacyShown(wildKey);
             const rawProj = u.project || "workspace";
             const shownProj = uShown ? rawProj : maskProjectName(rawProj);
-            const adoptCmd = u.adopt_command || `${curWrapCmd}${u.conversation_id ? ` --resume ${u.conversation_id}` : ""}`;
+            const curCliBin = { agy: "agy", codex: "codex", claude: "claude", copilot: "gh", kimi: "kimi", deepseek: "deepseek", pi: "pi" }[uAg] || uAg;
+            const fallbackBase = state.shellInitEnabled ? curCliBin : curWrapCmd;
+            const adoptCmd = u.cli_adopt_command || u.adopt_command || `${fallbackBase}${u.conversation_id ? ` --resume ${u.conversation_id}` : ""}`;
             const copyAdoptCmd = u.full_adopt_command || adoptCmd;
             const shownAdoptCmd = displayTermCommand(adoptCmd, wildKey);
             return `
@@ -13365,8 +13368,11 @@
       updateWildBatchBar(filtered);
       host.innerHTML = filtered.map(w => {
         const wAg = w.agent || "agy";
-        const wAgLbl = w.agent_label || (wAg === "codex" ? "Codex" : (wAg === "claude" ? "Claude" : "AGY"));
-        const adoptCmd = w.adopt_command || (wAg === "codex" ? "codex-wrap" : (wAg === "claude" ? "claude-wrap" : "agy-wrap"));
+        const wAgLbl = w.agent_label || ({ agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek", pi: "Pi" }[wAg] || wAg.toUpperCase());
+        const fallbackW = state.shellInitEnabled
+          ? (wAg === "codex" ? "codex" : (wAg === "claude" ? "claude" : (wAg === "pi" ? "pi" : "agy")))
+          : (wAg === "codex" ? "codex-wrap" : (wAg === "claude" ? "claude-wrap" : (wAg === "pi" ? "shellkeep pi-wrap" : "agy-wrap")));
+        const adoptCmd = w.cli_adopt_command || w.adopt_command || fallbackW;
         const projectName = w.project || (w.cwd ? w.cwd.split("/").filter(Boolean).pop() : "") || "未知项目";
         const appName = formatTerminalAppLabel(w);
         const shortPath = w.cwd ? w.cwd.replace(/^\/Users\/[^/]+/, "~") : "";
