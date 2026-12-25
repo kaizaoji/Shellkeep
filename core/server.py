@@ -666,12 +666,68 @@ def _app_seems_running(app_name: str) -> bool | None:
     return False
 
 
+def _extract_app_bundle_path(exec_path: str) -> str:
+    raw = str(exec_path or "").strip()
+    if not raw:
+        return ""
+    idx = raw.find(".app/")
+    if idx > 0:
+        cand = raw[: idx + 4]
+        if Path(cand).is_dir():
+            return cand
+    if raw.endswith(".app") and Path(raw).is_dir():
+        return raw
+    return ""
+
+
+def _find_running_app_bundle_path(hints: tuple[str, ...]) -> str:
+    """从当前运行进程的可执行路径（零 fork KERN_PROCARGS2）反查真实 `.app` 包路径，
+    解决诸如 `Agux Test.app/Contents/MacOS/Agux DEV` 进程名与 `.app` 包名不一致导致 `open -a` 找不到的问题。"""
+    graph = engine._snapshot_proc_graph()
+    if not graph:
+        return ""
+    hint_set = {h.lower() for h in hints if h}
+    matched_pids: list[int] = []
+    for pid, entry in graph.items():
+        raw = str(entry[1] or "")
+        bundle_from_graph = _extract_app_bundle_path(raw)
+        if bundle_from_graph:
+            bname = Path(bundle_from_graph).stem.lower()
+            comm_b = os.path.basename(raw).lower()
+            if bname in hint_set or comm_b in hint_set:
+                return bundle_from_graph
+        comm = os.path.basename(raw).lower()
+        if comm in hint_set:
+            matched_pids.append(int(pid))
+    if matched_pids and subprocess.run is engine._DEFAULT_SUBPROCESS_RUN:
+        try:
+            from . import _darwin_proc
+
+            if _darwin_proc.DARWIN_FAST_PROC_AVAILABLE:
+                for pid in matched_pids[:8]:
+                    cmdline = _darwin_proc.read_pid_cmdline_fast(pid)
+                    if cmdline and cmdline[0]:
+                        found = _extract_app_bundle_path(cmdline[0])
+                        if found:
+                            return found
+        except Exception:
+            pass
+    return ""
+
+
 def _fallback_open_app(candidates: list[str], app_label: str, *, only_running: bool = False, project: str = "") -> tuple[bool, str]:
     """open -a 前置应用；用于 AppleScript 被拒（-1743）或宿主本身无标签页 API 的情况。"""
     for name in candidates:
-        if only_running and _app_seems_running(name) is False:
+        running = _app_seems_running(name)
+        if only_running and running is False:
             continue
         r_open = subprocess.run(["open", "-a", name], capture_output=True, text=True, timeout=4, check=False)
+        if r_open.returncode != 0 and running:
+            bundle_path = _find_running_app_bundle_path(_FOCUS_APP_PROC_HINTS.get(name, (name.lower(),)))
+            if bundle_path:
+                r_open = subprocess.run(["open", "-a", bundle_path], capture_output=True, text=True, timeout=4, check=False)
+                if r_open.returncode == 0:
+                    name = Path(bundle_path).stem
         if r_open.returncode == 0:
             if only_running:
                 return True, f"已前置 {name}（{project}）" if project else f"已前置 {name}"
@@ -3102,7 +3158,7 @@ class AgyKeepStateService:
                             return 502, {"ok": False, "error": f"实时复核 {adapter.short_label} 备选账号额度失败或无可用余量，已安全中止智能切号。"}
                         return 400, {"ok": False, "error": f"未找到可切换的其他 {adapter.short_label} 启用账号。"}
                     picked_acc = next((a for a in enriched_accounts if a.get("user") == cand), None)
-                    if not picked_acc or ag in ("kimi", "deepseek"):
+                    if not picked_acc or ag in ("kimi", "deepseek", "pi"):
                         verified_target = cand
                         break
                     picked_is_native = picked_acc.get("source") == "native"
@@ -5349,6 +5405,94 @@ class AgyKeepStateService:
             if not focused:
                 focused = _activate_ighostvt()
                 detail = f"已前置 iGhostVT（{project or safe_tty}）" if focused else f"未找到运行中的 iGhostVT（{project or safe_tty}）"
+        elif app.lower() == "agux":
+            surf_map = engine.resolve_agux_surface_map(ttl_sec=0.0)
+            req_tid = str(body.get("terminal_id") or "").strip().lstrip("#")
+            if req_tid and not engine.is_short_agux_terminal_id(req_tid):
+                req_tid = ""
+            surf = surf_map.get(safe_tty) if safe_tty else None
+            if surf is None and req_tid:
+                surf = next((v for v in surf_map.values() if v.get("short_id") == req_tid), None)
+            if surf and surf.get("short_id"):
+                matched_sid = str(surf["short_id"])
+            elif req_tid:
+                matched_sid = req_tid
+
+            tab_focused = False
+            if surf:
+                cap_path_s = str(surf.get("cap_file") or "").strip()
+                cli_path_s = str(surf.get("cli_path") or "").strip()
+                sock_path_s = str(surf.get("socket_path") or "").strip()
+                ws_ref = str(surf.get("workspace_ref") or surf.get("workspace_id") or "").strip()
+                sf_ref = str(surf.get("surface_ref") or surf.get("pane_ref") or surf.get("surface_id") or "").strip()
+                if cap_path_s and cli_path_s and sock_path_s and ws_ref and re.fullmatch(r"[A-Za-z0-9:._-]+", ws_ref):
+                    cap_loaded = engine._read_private_owner_file(Path(cap_path_s), max_bytes=4096)
+                    cli_p = Path(cli_path_s)
+                    if cap_loaded is not None and cli_p.is_file() and os.access(str(cli_p), os.X_OK) and Path(sock_path_s).exists():
+                        cap_token = cap_loaded[1].strip().splitlines()[0].strip() if cap_loaded[1].strip() else ""
+                        if cap_token:
+                            agux_env = {
+                                "PATH": os.environ.get("PATH") or "/usr/bin:/bin",
+                                "HOME": str(Path.home()),
+                                "AGUX_SOCKET_PATH": sock_path_s,
+                                "AGUX_SOCKET_CAPABILITY": cap_token,
+                            }
+                            r_ws = subprocess.run(
+                                [str(cli_p), "select-workspace", "--workspace", ws_ref],
+                                capture_output=True,
+                                text=True,
+                                timeout=3,
+                                env=agux_env,
+                                check=False,
+                            )
+                            if r_ws.returncode == 0:
+                                tab_focused = True
+                                if sf_ref and re.fullmatch(r"[A-Za-z0-9:._-]+", sf_ref):
+                                    subprocess.run(
+                                        [str(cli_p), "focus-panel", "--panel", sf_ref, "--workspace", ws_ref],
+                                        capture_output=True,
+                                        text=True,
+                                        timeout=3,
+                                        env=agux_env,
+                                        check=False,
+                                    )
+                if not tab_focused and surf.get("supports_focus_url"):
+                    scheme = str(surf.get("focus_url_scheme") or "agux").strip()
+                    ws_id = str(surf.get("workspace_id") or ws_ref).strip()
+                    sf_id = str(surf.get("surface_id") or sf_ref).strip()
+                    if re.fullmatch(r"agux(?:-[a-z0-9]{1,12})?", scheme) and re.fullmatch(r"[A-Za-z0-9:._-]*", ws_id) and re.fullmatch(r"[A-Za-z0-9:._-]*", sf_id):
+                        r_url = subprocess.run(
+                            ["open", f"{scheme}://focus?workspace={ws_id}&surface={sf_id}"],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                            check=False,
+                        )
+                        tab_focused = r_url.returncode == 0
+
+            agux_bundle = _extract_app_bundle_path(str((surf or {}).get("app_path") or ""))
+            if not agux_bundle:
+                agux_bundle = _find_running_app_bundle_path(("agux dev", "agux", "agux test"))
+            win_activated = False
+            activated_name = "Agux"
+            if agux_bundle:
+                r_act = subprocess.run(["open", "-a", agux_bundle], capture_output=True, text=True, timeout=4, check=False)
+                if r_act.returncode == 0:
+                    win_activated = True
+                    activated_name = Path(agux_bundle).stem
+            if not win_activated:
+                win_activated, fb_detail = _fallback_open_app(
+                    _FOCUS_APP_NAMES["agux"], "Agux", only_running=True, project=project or safe_tty
+                )
+            focused = tab_focused or win_activated
+            if tab_focused and matched_sid:
+                detail = f"已切到 Agux #{matched_sid}（{project or safe_tty}）"
+            elif tab_focused:
+                detail = f"已切到 {activated_name} 终端（{project or safe_tty}）"
+            elif win_activated:
+                detail = f"已前置 {activated_name} #{matched_sid}（{project or safe_tty}）" if matched_sid else f"已前置 {activated_name}（{project or safe_tty}）"
+            else:
+                detail = f"未找到运行中的 Agux（{project or safe_tty}）"
         else:
             # Ghostty / Warp / Cursor / VS Code / Agux 等：仅白名单应用名，优先 open -a 前置已运行的应用（零 AppleScript）
             app_candidates = _FOCUS_APP_NAMES.get(app, [])
@@ -5640,7 +5784,7 @@ class AgyKeepStateService:
                 "ok": False,
                 "error": "GitHub Copilot 无需拉起后台 PTY 浏览器会话：请直接点击「录入本机已登录 GitHub 号」、在「API Key / Token」导入令牌，或通过 Magpie 联动授权。",
             }
-        if ag in ("kimi", "deepseek"):
+        if ag in ("kimi", "deepseek", "pi"):
             return 400, {"ok": False, "error": f"{ag.upper()} 仅支持 API Key 认证，请切换到「API Key / Token」标签页添加。"}
 
         # 启动新登录会话前：不仅要终止旧登录进程，若上一轮（如 Codex/Claude）曾暂存清空了原号且尚未保存，必须一并无损还原原号！
@@ -5970,7 +6114,7 @@ class AgyKeepStateService:
         每次仅刷 1 个账号，账号间随机间隔 3~6 秒，边刷边更新缓存。
         """
         ag = normalize_agent_id(body.get("agent") or "agy")
-        if ag in ("kimi", "deepseek"):
+        if ag in ("kimi", "deepseek", "pi"):
             return 400, {"ok": False, "error": f"{ag.upper()} 为纯 API Key 平台，无订阅窗口配额"}
         cfg = ui_config.load_ui_config()
         provider = self._resolve_provider(cfg)
@@ -6328,7 +6472,7 @@ class AgyKeepStateService:
         """单个账号的「刷新额度」（支持 AGY / Codex / Claude Code / GitHub Copilot 的激活与非激活本地槽位及 Magpie 账号）。"""
         user = str(body.get("user") or "").strip()
         ag = normalize_agent_id(body.get("agent") or "agy")
-        if ag in ("kimi", "deepseek"):
+        if ag in ("kimi", "deepseek", "pi"):
             return 400, {"ok": False, "error": f"{ag.upper()} 为纯 API Key 平台，无订阅窗口配额"}
         cfg = ui_config.load_ui_config()
         provider = self._resolve_provider(cfg)

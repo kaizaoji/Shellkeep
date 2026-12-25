@@ -8520,5 +8520,246 @@ class TestShellKeepUnification(unittest.TestCase):
             self.assertIn("脚本自身", migrate._check_location(layout))
 
 
+class AguxAndPiAdaptationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self._orig_state_root = engine.STATE_ROOT
+        self._orig_env = {
+            k: os.environ.get(k)
+            for k in ("SHELLKEEP_STATE_DIR", "AGY_KEEP_STATE_DIR", "AGUX_TERMINAL_SURFACES_FILE")
+        }
+        state_dir = self.tmp / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["SHELLKEEP_STATE_DIR"] = str(state_dir)
+        os.environ["AGY_KEEP_STATE_DIR"] = str(state_dir)
+        engine.STATE_ROOT = state_dir
+        engine._TERMINAL_APP_CACHE.clear()
+        with engine._AGUX_SURFACES_LOCK:
+            engine._AGUX_SURFACES_AT = 0.0
+            engine._AGUX_SURFACES_BY_FILE.clear()
+            engine._AGUX_SURFACES_MAP.clear()
+
+    def tearDown(self) -> None:
+        engine.STATE_ROOT = self._orig_state_root
+        engine._TERMINAL_APP_CACHE.clear()
+        with engine._AGUX_SURFACES_LOCK:
+            engine._AGUX_SURFACES_AT = 0.0
+            engine._AGUX_SURFACES_BY_FILE.clear()
+            engine._AGUX_SURFACES_MAP.clear()
+        for k, v in self._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmp.cleanup()
+
+    def test_detect_terminal_app_crosses_root_login_to_agux(self) -> None:
+        from unittest import mock
+        from core import _darwin_proc
+
+        ps_queried: list[str] = []
+
+        def fake_bsdinfo(pid: int):
+            table = {
+                75579: (75275, "codex", 2, 0, 100),
+                75275: (75270, "zsh", 2, 0, 100),
+                # 75270 是 euid=0 的 /usr/bin/login，非 root libproc 返回 None
+            }
+            return table.get(pid)
+
+        def fake_ps_run(cmd, *args, **kwargs):
+            p_arg = cmd[-1]
+            ps_queried.append(p_arg)
+            out = {
+                "75270": "47953 /usr/bin/login\n",
+                "47953": "1 /Applications/Agux Test.app/Contents/MacOS/Agux DEV\n",
+            }.get(p_arg, "")
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        with mock.patch.object(_darwin_proc, "DARWIN_FAST_PROC_AVAILABLE", True), \
+             mock.patch.object(_darwin_proc, "read_pid_bsdinfo", side_effect=fake_bsdinfo), \
+             mock.patch.object(engine, "_DEFAULT_SUBPROCESS_RUN", fake_ps_run), \
+             mock.patch.object(engine.subprocess, "run", fake_ps_run):
+            detected = engine.detect_terminal_app(75579, proc_graph={})
+        self.assertEqual(detected, "agux")
+        self.assertEqual(ps_queried, ["75270", "47953"], "应直接从 libproc 断链的 login PID 接力回溯")
+
+    def test_classify_env_prefers_agux_over_inherited_ighostvt(self) -> None:
+        env = {
+            "AGUX_SURFACE_ID": "05DED399-BDF3-4A95-911C-4F8387725941",
+            "__CFBundleIdentifier": "com.agux.app.test",
+            "LC_TERMINAL": "iGhostVT",
+            "TERM_PROGRAM": "iGhostVT",
+        }
+        self.assertEqual(engine._classify_terminal_from_env_map(env), "agux")
+
+    def test_classify_cli_process_scope_allows_agux_test_client_configs(self) -> None:
+        scope_claude, _ = engine.classify_cli_process_scope(
+            "/Users/u/.local/bin/claude --settings /Users/u/.agux-test/term/claude-settings/hash.json --resume 15514b32-965d-4465-b4be-e406a4ae0a69",
+            "/private/tmp/Agux-946",
+        )
+        self.assertEqual(scope_claude, "user")
+
+        scope_hooks, _ = engine.classify_cli_process_scope(
+            "codex --settings /Users/u/.agux-test/hooks/agux-codex-hook.sh",
+            "/Users/u/Projects/demo",
+        )
+        self.assertEqual(scope_hooks, "user")
+
+        scope_sandbox, _ = engine.classify_cli_process_scope(
+            "/Users/u/.local/bin/claude --settings /Users/u/.agux-test/term/claude-settings/hash.json",
+            "/Users/u/.agux-test/2fa-totp-web",
+        )
+        self.assertEqual(scope_sandbox, "agux_test")
+
+    def test_pi_adapter_process_matching(self) -> None:
+        from core.adapters import AGENT_ORDER, get_adapter, parse_strict_agent_id
+
+        self.assertIn("pi", AGENT_ORDER)
+        self.assertEqual(parse_strict_agent_id("pi"), "pi")
+        ad = get_adapter("pi")
+        self.assertTrue(ad.matches_process("pi", "pi"))
+        self.assertTrue(ad.matches_process("node", "/opt/homebrew/bin/node /opt/homebrew/bin/pi --model gemini-4"))
+        self.assertFalse(ad.matches_process("pi-wrap", "pi-wrap"))
+        self.assertFalse(ad.matches_process("pi", "pi -p summarize"))
+        self.assertFalse(ad.matches_process("pi", "pi --print summarize"))
+        self.assertFalse(ad.matches_process("pi", "pi --no-session"))
+        self.assertFalse(ad.matches_process("pi", "pi --mode json"))
+        self.assertFalse(ad.matches_process("pi", "pi --mode=rpc"))
+        self.assertFalse(ad.matches_process("pi", "pi mcp"))
+        self.assertFalse(ad.matches_process("pi", "pi list"))
+
+    def test_shell_init_cross_tty_rewrap_and_pi_support(self) -> None:
+        import agy_keep
+
+        fake_bin = self.tmp / "fake-bin"
+        fake_bin.mkdir()
+        tty_file = self.tmp / "cur_tty"
+        tty_script = fake_bin / "tty"
+        tty_script.write_text(f"#!/bin/sh\ncat '{tty_file}'\n", encoding="utf-8")
+        tty_script.chmod(0o755)
+
+        snippet = self.tmp / "init.sh"
+        snippet.write_text(agy_keep.render_shell_init(), encoding="utf-8")
+
+        def run_check(args_str: str, extra_env: dict[str, str]) -> int:
+            # 用 python pty 打开真实 tty fd，使 `[ -t 0 ] && [ -t 1 ]` 成立
+            code = (
+                "import os, pty, subprocess, sys\n"
+                "m, s = pty.openpty()\n"
+                f"p = subprocess.run(['/bin/zsh', '-c', 'source {snippet}; __shellkeep_should_wrap {args_str}'], "
+                "stdin=s, stdout=s, stderr=s)\n"
+                "os.close(s); os.close(m)\n"
+                "sys.exit(p.returncode)\n"
+            )
+            env = dict(os.environ)
+            env.pop("SHELLKEEP_WRAPPED", None)
+            env.pop("AGY_KEEP_WRAPPED", None)
+            env.pop("SHELLKEEP_NO_WRAP", None)
+            env.pop("AGY_KEEP_NO_WRAP", None)
+            env.pop("SHELLKEEP_TTY", None)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+            env.update(extra_env)
+            return subprocess.run([sys.executable, "-c", code], env=env, check=False).returncode
+
+        tty_file.write_text("/dev/ttys019\n", encoding="utf-8")
+        self.assertEqual(run_check("", {"SHELLKEEP_WRAPPED": "1", "SHELLKEEP_TTY": "/dev/ttys019"}), 1)
+        self.assertEqual(run_check("", {"SHELLKEEP_WRAPPED": "1"}), 1)
+
+        tty_file.write_text("/dev/ttys047\n", encoding="utf-8")
+        self.assertEqual(run_check("", {"SHELLKEEP_WRAPPED": "1", "SHELLKEEP_TTY": "/dev/ttys019"}), 0)
+        self.assertEqual(run_check("--model gemini-4", {}), 0)
+        self.assertEqual(run_check("-p hello", {}), 1)
+        self.assertEqual(run_check("--no-session", {}), 1)
+        self.assertEqual(run_check("install foo", {}), 1)
+
+    def test_agux_surface_map_short_id_and_tab_focus(self) -> None:
+        from unittest import mock
+        from core import ai_gateway, server
+
+        surf_file = self.tmp / "terminal-surfaces.json"
+        cap_file = self.tmp / "shellkeep-focus.cap"
+        sock_file = self.tmp / "agux.sock"
+        cli_file = self.tmp / "agux"
+        app_bundle = self.tmp / "Agux Test.app"
+        app_bundle.mkdir()
+        sock_file.write_text("", encoding="utf-8")
+        cap_file.write_text("v1.test-focus-cap-token\n", encoding="utf-8")
+        cap_file.chmod(0o600)
+        cli_file.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        cli_file.chmod(0o755)
+
+        payload = {
+            "schema": "agux.terminal_surfaces.v1",
+            "updated_at": time.time(),
+            "app_pid": os.getpid(),
+            "bundle_id": "com.agux.app.test",
+            "app_path": str(app_bundle),
+            "cli_path": str(cli_file),
+            "socket_path": str(sock_file),
+            "cap_file": str(cap_file),
+            "surfaces": [
+                {
+                    "short_id": "12",
+                    "tty": "/dev/ttys047",
+                    "title": "Codex · 946",
+                    "cwd": "/private/tmp/Agux-946",
+                    "workspace_id": "4AB5B856-CB09-4C92-93FC-541286C1C4C3",
+                    "workspace_ref": "workspace:1008210028",
+                    "surface_id": "C94D9186-3AE0-488D-A235-97090D9FCB59",
+                    "surface_ref": "surface:1008210029",
+                }
+            ],
+        }
+        surf_file.write_text(json.dumps(payload), encoding="utf-8")
+        os.environ["AGUX_TERMINAL_SURFACES_FILE"] = str(surf_file)
+
+        # 权限过宽（0644）时必须拒绝读取
+        surf_file.chmod(0o644)
+        self.assertEqual(engine.resolve_agux_surface_map(ttl_sec=0.0), {})
+
+        # 0600 私有权限时正常读取并补全 Agux #12，同时过滤掉未映射终端的 36 位长 UUID
+        surf_file.chmod(0o600)
+        items = [
+            {"pid": 75579, "agent": "codex", "app": "agux", "tty": "ttys047", "cwd": "/private/tmp/Agux-946"},
+            {
+                "pid": 48860,
+                "agent": "claude",
+                "app": "agux",
+                "tty": "ttys099",
+                "native_terminal_id": "05DED399-BDF3-4A95-911C-4F8387725941",
+                "cwd": "/private/tmp/Agux-944",
+            },
+        ]
+        ai_gateway.enrich_terminal_identities(items, readonly=True)
+        self.assertEqual(items[0]["terminal_id"], "12")
+        self.assertEqual(items[0]["terminal_label"], "Agux #12")
+        self.assertEqual(items[0]["capabilities"]["focus"], "tab")
+        self.assertEqual(items[1]["terminal_id"], "", "长 UUID 绝不能作为展示短号暴露在卡片上")
+        self.assertEqual(items[1]["terminal_label"], "Agux")
+
+        recorded_cmds: list[tuple[list[str], dict[str, str] | None]] = []
+
+        def fake_focus_run(cmd, *args, **kwargs):
+            recorded_cmds.append((list(cmd), kwargs.get("env")))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        svc = server.AgyKeepStateService()
+        with mock.patch.object(server.subprocess, "run", side_effect=fake_focus_run):
+            code, res = svc.focus_terminal({"app": "agux", "tty": "/dev/ttys047", "project": "Agux-946"})
+        self.assertEqual(code, 200)
+        self.assertTrue(res["focused"])
+        self.assertEqual(res["terminal_id"], "12")
+        self.assertIn("Agux #12", res["message"])
+        self.assertEqual(recorded_cmds[0][0], [str(cli_file), "select-workspace", "--workspace", "workspace:1008210028"])
+        self.assertEqual((recorded_cmds[0][1] or {}).get("AGUX_SOCKET_CAPABILITY"), "v1.test-focus-cap-token")
+        self.assertEqual(
+            recorded_cmds[1][0],
+            [str(cli_file), "focus-panel", "--panel", "surface:1008210029", "--workspace", "workspace:1008210028"],
+        )
+        self.assertEqual(recorded_cmds[2][0], ["open", "-a", str(app_bundle)])
+
+
 if __name__ == "__main__":
     unittest.main()

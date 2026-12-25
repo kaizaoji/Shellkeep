@@ -14,11 +14,11 @@ from typing import Any, Callable
 
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
-AGENT_ORDER: tuple[str, ...] = ("agy", "codex", "claude", "copilot", "kimi", "deepseek")
+AGENT_ORDER: tuple[str, ...] = ("agy", "codex", "claude", "copilot", "kimi", "deepseek", "pi")
 
 
 def normalize_agent_id(raw: str | None) -> str:
-    """将各种别名统一归一化为 agy / codex / claude / copilot / kimi / deepseek。"""
+    """将各种别名统一归一化为 agy / codex / claude / copilot / kimi / deepseek / pi。"""
     val = str(raw or "agy").strip().lower()
     if val in ("agy", "agy-cli", "antigravity", "agy-native"):
         return "agy"
@@ -32,6 +32,8 @@ def normalize_agent_id(raw: str | None) -> str:
         return "kimi"
     if val in ("deepseek", "deepseek-cli"):
         return "deepseek"
+    if val in ("pi", "pi-cli", "pi-coding-agent"):
+        return "pi"
     return "agy"
 
 
@@ -43,6 +45,7 @@ _STRICT_AGENT_ALIASES: dict[str, str] = {
     "copilot": "copilot", "github": "copilot", "github-copilot": "copilot", "gh-copilot": "copilot",
     "kimi": "kimi", "moonshot": "kimi", "kimi-cli": "kimi",
     "deepseek": "deepseek", "deepseek-cli": "deepseek",
+    "pi": "pi", "pi-cli": "pi", "pi-coding-agent": "pi",
 }
 
 
@@ -260,11 +263,13 @@ def _instantiate_adapter(ag: str) -> AgentAdapter:
     if ag == "claude":
         from .claude import ClaudeAdapter
         return ClaudeAdapter()
-    from .extra import CopilotAdapter, DeepSeekAdapter, KimiAdapter
+    from .extra import CopilotAdapter, DeepSeekAdapter, KimiAdapter, PiAdapter
     if ag == "copilot":
         return CopilotAdapter()
     if ag == "kimi":
         return KimiAdapter()
+    if ag == "pi":
+        return PiAdapter()
     return DeepSeekAdapter()
 
 
@@ -309,7 +314,7 @@ class _LazyAdaptersDict(dict[str, AgentAdapter]):
         if not isinstance(key, str) or key.strip().lower() not in AGENT_ORDER and normalize_agent_id(key) != key.strip().lower():
             # 若传入未知键且 normalize 回落到默认 agy，先校验是否真属于已知别名
             raw = str(key or "").strip().lower()
-            if raw not in ("agy", "agy-cli", "antigravity", "agy-native", "codex", "codex-cli", "openai-codex", "claude", "claude-code", "anthropic", "copilot", "github", "github-copilot", "gh-copilot", "kimi", "moonshot", "kimi-cli", "deepseek", "deepseek-cli"):
+            if raw not in _STRICT_AGENT_ALIASES:
                 return default
         try:
             return self[key]
@@ -330,7 +335,7 @@ def __getattr__(name: str) -> Any:
     if name == "ClaudeAdapter":
         from .claude import ClaudeAdapter
         return ClaudeAdapter
-    if name in ("CopilotAdapter", "KimiAdapter", "DeepSeekAdapter"):
+    if name in ("CopilotAdapter", "KimiAdapter", "DeepSeekAdapter", "PiAdapter"):
         from . import extra
         return getattr(extra, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

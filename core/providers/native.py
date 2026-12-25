@@ -3575,7 +3575,7 @@ class NativeProvider(AccountProvider):
                 captured_secret = raw_api_key
                 # 混合池（Magpie 存在）下添加首个本地 Copilot 槽位时绝不写入 agy-keep.live.copilot，避免覆盖 Magpie 当前选号！
                 if (
-                    ag in ("kimi", "deepseek")
+                    ag in ("kimi", "deepseek", "pi")
                     or (ag == "copilot" and not use_magpie_mode)
                 ) and not any(
                     normalize_agent_id(s.get("cli_agent") or "agy") == ag

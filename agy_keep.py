@@ -587,7 +587,13 @@ def render_shell_init() -> str:
     return r'''# >>> shellkeep auto-wrap (eval "$(shellkeep shell-init)"; 旧写法 agy-keep shell-init 仍兼容) >>>
 __shellkeep_should_wrap() {
   [ -t 0 ] && [ -t 1 ] || return 1
-  [ -z "${SHELLKEEP_WRAPPED:-}" ] && [ -z "${AGY_KEEP_WRAPPED:-}" ] || return 1
+  if [ -n "${SHELLKEEP_WRAPPED:-}" ] || [ -n "${AGY_KEEP_WRAPPED:-}" ]; then
+    local _sk_cur_tty=""
+    _sk_cur_tty="$(tty 2>/dev/null || true)"
+    if [ -z "${SHELLKEEP_TTY:-}" ] || [ -z "$_sk_cur_tty" ] || [ "$_sk_cur_tty" = "${SHELLKEEP_TTY}" ]; then
+      return 1
+    fi
+  fi
   [ -z "${SHELLKEEP_NO_WRAP:-}" ] && [ -z "${AGY_KEEP_NO_WRAP:-}" ] || return 1
   local prev_val_flag=0 arg first_pos=""
   for arg in "$@"; do
@@ -596,9 +602,9 @@ __shellkeep_should_wrap() {
       continue
     fi
     case "$arg" in
-      -h|--help|-V|-v|--version|-p|--print|--no-session-persistence|--gateway-check|--gateway-models|--agux-app-server)
+      -h|--help|-V|-v|--version|-p|--print|--no-session|--no-session-persistence|--gateway-check|--gateway-models|--agux-app-server)
         return 1 ;;
-      -m|--model|-c|--config|--profile|-s|--sandbox|-a|--ask-for-approval|-C|--cd|--add-dir|--mode|--effort|--conversation|--resume|-r|--session-id|--permission-mode|--output-format|--input-format)
+      -m|--model|-c|--config|--profile|-s|--sandbox|-a|--ask-for-approval|-C|--cd|--add-dir|--mode|--effort|--conversation|--resume|-r|--session-id|--permission-mode|--output-format|--input-format|--provider|--thinking|--session|--fork|--session-dir|--agent-dir|-t|--tools|-xt|--exclude-tools|-e|--extension|-n|--name|--models)
         prev_val_flag=1 ;;
       --)
         break ;;
@@ -611,7 +617,7 @@ __shellkeep_should_wrap() {
     esac
   done
   case "$first_pos" in
-    help|usage|acp|exec|login|logout|auth|app|app-server|daemon|mcp|mcp-server|plugin|config|status|doctor|completion|cloud|apply|update|upgrade)
+    help|usage|acp|exec|login|logout|auth|app|app-server|daemon|mcp|mcp-server|plugin|config|status|doctor|completion|cloud|apply|update|upgrade|install|remove|uninstall|list)
       return 1 ;;
   esac
   return 0
@@ -660,7 +666,21 @@ if command -v claude-wrap >/dev/null 2>&1 && ( unalias claude 2>/dev/null || tru
     fi
   }
 fi
+
+if command -v pi-wrap >/dev/null 2>&1 && ( unalias pi 2>/dev/null || true; unset -f pi 2>/dev/null || true; command -v pi >/dev/null 2>&1 ); then
+  unalias pi 2>/dev/null || true
+  function pi() {
+    if __shellkeep_should_wrap "$@"; then
+      command pi-wrap "$@"
+    else
+      command pi "$@"
+    fi
+  }
+fi
 # <<< shellkeep auto-wrap <<<'''
+
+
+_WRAP_ENTRY_NAMES = ("agy-wrap", "codex-wrap", "claude-wrap", "copilot-wrap", "kimi-wrap", "deepseek-wrap", "pi-wrap")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -668,19 +688,21 @@ def main(argv: list[str] | None = None) -> int:
     prog = Path(raw_argv[0]).name
     args = list(raw_argv[1:])
 
-    if prog in ("agy-wrap", "codex-wrap", "claude-wrap"):
+    if prog in _WRAP_ENTRY_NAMES:
         ag = prog.split("-", 1)[0]
         if args and args[0] == "--wrap-help":
-            print(f"用法：{prog} [原 {ag} 的所有参数]\n说明：前台托管 {ag}，配合 agy-keep 实现按 CLI 分池无损暂停与原位恢复。")
+            print(f"用法：{prog} [原 {ag} 的所有参数]\n说明：前台托管 {ag}，配合 shellkeep 实现按 CLI 分池无损暂停与原位恢复。")
             return 0
         return engine.run_wrap_loop(args, agent=ag)
 
-    if prog in ("agy-keep", "agy-switch"):
+    if prog in ("shellkeep", "agy-keep", "agy-switch"):
+        if args and args[0] in _WRAP_ENTRY_NAMES:
+            return engine.run_wrap_loop(args[1:], agent=args[0].split("-", 1)[0])
         return run_keep(args)
 
     if args and args[0] in ("wrap", "run"):
         return engine.run_wrap_loop(args[1:])
-    if args and args[0] in ("agy-wrap", "codex-wrap", "claude-wrap"):
+    if args and args[0] in _WRAP_ENTRY_NAMES:
         return engine.run_wrap_loop(args[1:], agent=args[0].split("-", 1)[0])
     return run_keep(args)
 

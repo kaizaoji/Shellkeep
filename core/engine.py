@@ -13,6 +13,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import termios
@@ -20,7 +21,7 @@ import threading
 import time
 from typing import Any
 
-from .adapters import AGENT_ORDER, get_adapter, list_adapters, normalize_agent_id
+from .adapters import AGENT_ORDER, UUID_RE, get_adapter, list_adapters, normalize_agent_id
 from .state_paths import (
     BIN_DIR_ENV_KEYS,
     LEGACY_STATE_RELPATH,
@@ -372,10 +373,19 @@ def _classify_terminal_from_env_map(env: dict[str, str], *, ignore_tmux: bool = 
     """仅凭环境变量（零 fork、零 AppleScript）识别终端宿主；ignore_tmux=True 时用于推断 tmux 的外层终端。"""
     if not ignore_tmux and env.get("TMUX"):
         return "tmux"
-    if env.get("AGUX_TERMINAL_ID") or env.get("AGUX_SESSION_ID") or env.get("AGUX_TAB_ID"):
-        return "agux"
     tp = (env.get("TERM_PROGRAM") or "").strip().lower()
     bundle = (env.get("__CFBundleIdentifier") or "").strip().lower()
+    if (
+        env.get("AGUX_TERMINAL_ID")
+        or env.get("AGUX_SESSION_ID")
+        or env.get("AGUX_TAB_ID")
+        or env.get("AGUX_SURFACE_ID")
+        or env.get("AGUX_PANEL_ID")
+        or env.get("AGUX_WORKSPACE_ID")
+        or env.get("AGUX_BUNDLE_ID")
+        or "agux" in bundle
+    ):
+        return "agux"
     if ignore_tmux and tp == "tmux":
         # tmux 会改写 TERM_PROGRAM，外层终端改看 LC_TERMINAL / 会话变量 / Bundle ID
         tp = (env.get("LC_TERMINAL") or "").strip().lower()
@@ -484,13 +494,20 @@ _TERMINAL_APP_DISPLAY = {
 
 
 def format_terminal_label(app: str | None, native_id: str | None = "", outer_app: str | None = "") -> str:
-    """拼人看得懂的原生位置：iGhostVT #80 / iTerm2 W1:T2 / tmux main:1.0（外层 iTerm2）；不展示 UUID 类长串。"""
+    """拼人看得懂的原生位置：iGhostVT #80 / Agux #12 / iTerm2 W1:T2 / tmux main:1.0（外层 iTerm2）；不展示 UUID 类长串。"""
     app_s = str(app or "")
-    disp = _TERMINAL_APP_DISPLAY.get(app_s) or _TERMINAL_APP_DISPLAY.get(app_s.lower() if app_s.lower() == "ighostvt" else "", "") or app_s or "终端"
+    app_low = app_s.lower()
+    disp = (
+        _TERMINAL_APP_DISPLAY.get(app_s)
+        or _TERMINAL_APP_DISPLAY.get(app_low if app_low in ("ighostvt", "agux") else "", "")
+        or app_s
+        or "终端"
+    )
     nid = str(native_id or "").strip()
+    nid_num = nid[1:] if nid.startswith("#") else nid
     label = disp
-    if app_s.lower() == "ighostvt" and nid.isdigit():
-        label = f"{disp} #{nid}"
+    if app_low in ("ighostvt", "agux") and nid_num.isdigit():
+        label = f"{disp} #{nid_num}"
     elif app_s == "iTerm2" and nid:
         # 只显示窗口与标签页（P 仅在分屏时有意义，P1 省略）
         parts = nid.split(":")
@@ -503,6 +520,172 @@ def format_terminal_label(app: str | None, native_id: str | None = "", outer_app
     if outer_s and app_s == "tmux":
         label = f"{label}（外层 {_TERMINAL_APP_DISPLAY.get(outer_s, outer_s)}）"
     return label
+
+
+_AGUX_SURFACES_LOCK = threading.Lock()
+_AGUX_SURFACES_AT: float = 0.0
+_AGUX_SURFACES_BY_FILE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+_AGUX_SURFACES_MAP: dict[str, dict[str, Any]] = {}
+
+
+def _iter_agux_surface_files() -> list[Path]:
+    override = str(os.environ.get("AGUX_TERMINAL_SURFACES_FILE") or "").strip()
+    if override:
+        return [Path(override).expanduser()]
+    home = Path.home()
+    return [
+        home / ".agux" / "term" / "terminal-surfaces.json",
+        home / ".agux-test" / "term" / "terminal-surfaces.json",
+    ]
+
+
+def _read_private_owner_file(path: Path, max_bytes: int = 524288) -> tuple[os.stat_result, str] | None:
+    """零跟随软链读取当前 UID 私有文件（拒绝软链、非当前 UID 或 group/other 可读写权限）。"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        return None
+    if st.st_uid != os.getuid():
+        return None
+    if (st.st_mode & 0o077) != 0:
+        return None
+    if st.st_size <= 0 or st.st_size > max_bytes:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if fst.st_ino != st.st_ino or fst.st_uid != os.getuid() or (fst.st_mode & 0o077) != 0:
+            return None
+        raw = os.read(fd, max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        return fst, raw.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def is_short_agux_terminal_id(raw: str | None) -> bool:
+    """校验 Agux 短编号（如 '12' 或 'T12'），显式排除 36 位 UUID 类长标识。"""
+    val = str(raw or "").strip()
+    if val.startswith("#"):
+        val = val[1:].strip()
+    if not val or len(val) > 12:
+        return False
+    if UUID_RE.fullmatch(val):
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9._-]+", val))
+
+
+def resolve_agux_surface_map(ttl_sec: float = 5.0) -> dict[str, dict[str, Any]]:
+    """零 fork、零 TCC 读取 Agux 导出的 `~/.agux(-test)/term/terminal-surfaces.json`（按 lstat mtime_ns/ctime_ns/size 缓存）。
+    文件未变时仅需 2 次微秒级 `lstat`、零文件打开与零 JSON 解析；Agux 原子更新文件后即刻 0 延迟生效。"""
+    global _AGUX_SURFACES_AT, _AGUX_SURFACES_MAP
+    _ = ttl_sec
+    now = time.monotonic()
+
+    merged: dict[str, tuple[float, dict[str, Any]]] = {}
+    seen_keys: set[str] = set()
+    for path in _iter_agux_surface_files():
+        pkey = str(path)
+        seen_keys.add(pkey)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            with _AGUX_SURFACES_LOCK:
+                _AGUX_SURFACES_BY_FILE.pop(pkey, None)
+            continue
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+            with _AGUX_SURFACES_LOCK:
+                _AGUX_SURFACES_BY_FILE.pop(pkey, None)
+            continue
+        doc: dict[str, Any] | None = None
+        stat_sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        with _AGUX_SURFACES_LOCK:
+            cached_entry = _AGUX_SURFACES_BY_FILE.get(pkey)
+            if cached_entry is not None and cached_entry[0] == stat_sig:
+                doc = cached_entry[1]
+        if doc is None:
+            loaded = _read_private_owner_file(path)
+            if loaded is None:
+                continue
+            fst, text = loaded
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            doc = parsed
+            with _AGUX_SURFACES_LOCK:
+                _AGUX_SURFACES_BY_FILE[pkey] = ((fst.st_mtime_ns, fst.st_ctime_ns, fst.st_size), doc)
+
+        app_pid = int(doc.get("app_pid") or 0) if str(doc.get("app_pid") or "").isdigit() else 0
+        if app_pid > 1 and not is_pid_alive(app_pid):
+            continue
+        updated_at = float(doc.get("updated_at") or 0.0) if isinstance(doc.get("updated_at"), (int, float)) else float(st.st_mtime)
+        meta = {
+            "app_pid": app_pid,
+            "bundle_id": str(doc.get("bundle_id") or "").strip(),
+            "app_path": str(doc.get("app_path") or "").strip(),
+            "cli_path": str(doc.get("cli_path") or "").strip(),
+            "socket_path": str(doc.get("socket_path") or "").strip(),
+            "cap_file": str(doc.get("cap_file") or "").strip(),
+            "focus_url_scheme": str(doc.get("focus_url_scheme") or "").strip(),
+            "supports_focus_url": bool(doc.get("supports_focus_url")),
+        }
+        surfaces = doc.get("surfaces")
+        if not isinstance(surfaces, list):
+            continue
+        for surf in surfaces:
+            if not isinstance(surf, dict):
+                continue
+            raw_tty = str(surf.get("tty") or "").strip()
+            m_tty = re.match(r"^(?:/dev/)?(tty[A-Za-z0-9]{1,16})$", raw_tty)
+            if not m_tty:
+                continue
+            norm_tty = f"/dev/{m_tty.group(1)}"
+            raw_sid = str(surf.get("short_id") or "").strip()
+            if raw_sid.startswith("#"):
+                raw_sid = raw_sid[1:].strip()
+            short_id = raw_sid if is_short_agux_terminal_id(raw_sid) else ""
+            entry = {
+                **meta,
+                "tty": norm_tty,
+                "short_id": short_id,
+                "title": str(surf.get("title") or "").strip(),
+                "surface_title": str(surf.get("surface_title") or "").strip(),
+                "cwd": str(surf.get("cwd") or "").strip(),
+                "workspace_id": str(surf.get("workspace_id") or "").strip(),
+                "workspace_ref": str(surf.get("workspace_ref") or "").strip(),
+                "pane_ref": str(surf.get("pane_ref") or "").strip(),
+                "surface_id": str(surf.get("surface_id") or "").strip(),
+                "surface_ref": str(surf.get("surface_ref") or "").strip(),
+                "window_ref": str(surf.get("window_ref") or "").strip(),
+                "standalone": bool(surf.get("standalone", True)),
+            }
+            prev = merged.get(norm_tty)
+            if prev is None or updated_at >= prev[0]:
+                merged[norm_tty] = (updated_at, entry)
+
+    final_map = {k: v[1] for k, v in merged.items()}
+    with _AGUX_SURFACES_LOCK:
+        for stale_k in list(_AGUX_SURFACES_BY_FILE.keys()):
+            if stale_k not in seen_keys:
+                _AGUX_SURFACES_BY_FILE.pop(stale_k, None)
+        _AGUX_SURFACES_AT = now
+        _AGUX_SURFACES_MAP = final_map
+        return {k: dict(v) for k, v in final_map.items()}
 
 
 _TMUX_MAP_LOCK = threading.Lock()
@@ -1216,6 +1399,9 @@ def detect_terminal_app(
             cur = ppid_v
 
     # macOS 原生 libproc 零 fork 父进程链回溯（仅在未被测试 mock subprocess.run 时启用）
+    # 注意：遇到 /usr/bin/login（euid=0）时非 root 进程的 read_pid_bsdinfo(login_pid) 会返回 None；
+    # 此时绝不能在 cur > 1 半途直接判成 "Terminal"，必须从当前断链的 cur 继续走下方 ps 跨 UID 回溯到宿主（如 Agux DEV）。
+    walk_cur = pid
     if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
         from . import _darwin_proc
 
@@ -1223,12 +1409,15 @@ def detect_terminal_app(
             cur = pid
             visited_fast: set[int] = set()
             found_any = False
+            reached_root = False
             for _ in range(10):
                 if cur <= 1 or cur in visited_fast:
+                    reached_root = True
                     break
                 visited_fast.add(cur)
                 binfo = _darwin_proc.read_pid_bsdinfo(cur)
                 if binfo is None:
+                    walk_cur = cur
                     break
                 found_any = True
                 ppid_f, comm_f, _, _, _ = binfo
@@ -1237,11 +1426,15 @@ def detect_terminal_app(
                     _lru_put(_TERMINAL_APP_CACHE, pid, hit_f)
                     return hit_f
                 cur = ppid_f
-            if found_any:
+                walk_cur = cur
+                if cur <= 1 or cur in visited_fast:
+                    reached_root = True
+                    break
+            if found_any and reached_root:
                 _lru_put(_TERMINAL_APP_CACHE, pid, "Terminal")
                 return "Terminal"
 
-    cur = pid
+    cur = walk_cur
     detected = "Terminal"
     for _ in range(10):
         try:
@@ -1532,8 +1725,29 @@ def _find_instance_file(wrap_pid: int) -> Path | None:
 
 
 _WRAP_SCRIPT_NAMES = frozenset({
-    "agy-wrap", "codex-wrap", "claude-wrap", "copilot-wrap", "kimi-wrap", "deepseek-wrap", "agy_keep.py",
+    "agy-wrap", "codex-wrap", "claude-wrap", "copilot-wrap", "kimi-wrap", "deepseek-wrap", "pi-wrap", "agy_keep.py",
 })
+_AGUX_TEST_CLIENT_SUBDIRS = frozenset({
+    "term", "hooks", "office", "models", "config-backups", "ssh", "local-tmux",
+})
+
+
+def _is_agux_test_sandbox_path(raw_path: str) -> bool:
+    """区分 Agux Test.app 客户端运行配置目录（~/.agux-test/term 等）与自动化测试沙箱工作树（~/.agux-test/<sandbox>）。"""
+    p = str(raw_path or "").strip()
+    if not p:
+        return False
+    marker = "/.agux-test/"
+    if p.endswith("/.agux-test"):
+        return True
+    idx = p.find(marker)
+    if idx < 0:
+        return False
+    rest = p[idx + len(marker) :].lstrip("/")
+    if not rest:
+        return True
+    first_seg = rest.split("/", 1)[0].strip().lower()
+    return first_seg not in _AGUX_TEST_CLIENT_SUBDIRS
 _INTERNAL_PROBE_PATH_RE = re.compile(
     r"(?:^|/)(?:claude|codex|agy)-work-\d+(?:/|$)|(?:^|/)magpie-claude-[^/]+(?:/|$)|(?:^|/)shellkeep-(?:probe|runtime|tier-ws|agy-fast|agy-usage|agy-login)-",
     re.IGNORECASE,
@@ -1678,9 +1892,26 @@ def classify_cli_process_scope(
                 return "internal_probe", ""
             cur = ppid_n
 
+    if proc_graph and pid > 1 and toks and os.path.basename(toks[0]).lower() in ("pi", "node"):
+        # pi-worker skill 通过 bash pi-task.sh -> perl 超时守护 -> pi -p 运行非交互子任务（Node 会把 process.title 改写成 "pi"）
+        cur_p = pid
+        visited_p: set[int] = set()
+        while cur_p > 1 and cur_p not in visited_p and len(visited_p) < 10:
+            visited_p.add(cur_p)
+            node_p = proc_graph.get(cur_p)
+            if not node_p:
+                break
+            ppid_p = int(node_p[0] or 0)
+            comm_p = os.path.basename(str(node_p[1] or "")).lower()
+            if cur_p != pid and comm_p == "perl":
+                anc_cmd = _proc_cmdline_for(ppid_p) if ppid_p > 1 else ""
+                if "pi-task.sh" in anc_cmd:
+                    return "internal_probe", ""
+            cur_p = ppid_p
+
     if (
-        (cwd_s and ("/.agux-test/" in cwd_s or cwd_s.endswith("/.agux-test")))
-        or any("/.agux-test/" in fv or fv.endswith("/.agux-test") for fv in flag_vals)
+        (cwd_s and _is_agux_test_sandbox_path(cwd_s))
+        or any(_is_agux_test_sandbox_path(fv) for fv in flag_vals)
     ):
         return "agux_test", ""
 

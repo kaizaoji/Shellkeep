@@ -1220,6 +1220,7 @@ def enrich_terminal_identities(
     *,
     sid_map: dict[str, str] | None = None,
     tmux_map: dict[str, dict[str, str]] | None = None,
+    agux_map: dict[str, dict[str, Any]] | None = None,
     readonly: bool = False,
 ) -> None:
     """就地补齐 keep_id / started_at_ms / project_key / terminal_id / terminal_label / capabilities。
@@ -1264,6 +1265,12 @@ def enrich_terminal_identities(
     need_tmux = tmux_map is None and any(str(i.get("app") or "") == "tmux" for i in items)
     if need_tmux:
         tmux_map = engine.resolve_tmux_pane_map(ttl_sec=8.0)
+    need_agux = agux_map is None and any(str(i.get("app") or "").lower() == "agux" for i in items)
+    if need_agux:
+        try:
+            agux_map = engine.resolve_agux_surface_map(ttl_sec=5.0)
+        except Exception:
+            agux_map = {}
     for inst in items:
         is_managed = bool(inst.get("wrap_pid"))
         if is_managed and not inst.get("started_at_ms"):
@@ -1284,11 +1291,24 @@ def enrich_terminal_identities(
             inst["project_display"] = Path(cwd).name if cwd else ""
         app = str(inst.get("app") or "")
         native = str(inst.get("native_terminal_id") or "")
+        agux_can_tab_focus = False
         if app.lower() == "ighostvt":
             tty = engine_tty(str(inst.get("tty") or ""))
             if sid_map and tty in sid_map:
                 inst["terminal_id"] = sid_map[tty]
             native = str(inst.get("terminal_id") or "")
+        elif app.lower() == "agux":
+            tty = engine_tty(str(inst.get("tty") or ""))
+            surf = (agux_map or {}).get(tty) if tty else None
+            sid = str((surf or {}).get("short_id") or "").strip()
+            if not sid:
+                cand_tid = str(inst.get("terminal_id") or native or "").strip()
+                if engine.is_short_agux_terminal_id(cand_tid):
+                    sid = cand_tid[1:].strip() if cand_tid.startswith("#") else cand_tid
+            inst["terminal_id"] = sid
+            native = sid
+            if surf and (surf.get("cap_file") or surf.get("supports_focus_url")):
+                agux_can_tab_focus = True
         elif app == "tmux" and native and tmux_map:
             pane = tmux_map.get(native)
             # 窗格编号可能被复用：只有窗格的 TTY 与实例 TTY 一致才认
@@ -1298,7 +1318,10 @@ def enrich_terminal_identities(
             inst["terminal_id"] = native
         label_id = inst.get("tmux_target") or native if app == "tmux" else native
         inst["terminal_label"] = engine.format_terminal_label(app, label_id, inst.get("outer_app"))
-        inst["capabilities"] = engine.get_terminal_capabilities(app)
+        caps = engine.get_terminal_capabilities(app)
+        if agux_can_tab_focus:
+            caps["focus"] = "tab"
+        inst["capabilities"] = caps
 
 
 def attach_activity(inst: dict[str, Any], proc_graph: dict[int, tuple[int, str, int]] | None = None) -> None:

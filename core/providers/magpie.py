@@ -789,7 +789,7 @@ class MagpieProvider(AccountProvider):
 
     def list_accounts(self, agent: str = "agy", *, passive: bool = False) -> list[dict[str, Any]]:
         ag = normalize_agent_id(agent)
-        if ag in ("kimi", "deepseek"):
+        if ag in ("kimi", "deepseek", "pi"):
             from .native import NativeProvider
             return NativeProvider().list_accounts(ag, query_usage=False)
         magpie_bin = resolve_magpie_binary()
@@ -908,7 +908,7 @@ class MagpieProvider(AccountProvider):
     def refresh_quota(self, agent: str = "agy", user: str | None = None) -> tuple[bool, str]:
         """让 Magpie 立即重新读额度（magpie quota refresh）。"""
         ag = normalize_agent_id(agent)
-        if ag in ("kimi", "deepseek"):
+        if ag in ("kimi", "deepseek", "pi"):
             return True, "已同步本地 Keychain 槽位"
         magpie_bin = resolve_magpie_binary()
         if not magpie_bin:
@@ -991,7 +991,7 @@ class MagpieProvider(AccountProvider):
 
     def switch_account(self, target: str, agent: str = "agy") -> tuple[bool, str]:
         ag = normalize_agent_id(agent)
-        if ag in ("kimi", "deepseek"):
+        if ag in ("kimi", "deepseek", "pi"):
             from .native import NativeProvider
             return NativeProvider().switch_account(target, agent=ag)
         magpie_bin = resolve_magpie_binary()

@@ -1551,6 +1551,7 @@
     .cli-badge.agy { background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent); }
     .cli-badge.codex { background: color-mix(in srgb, var(--green) 13%, transparent); color: var(--green); }
     .cli-badge.claude { background: color-mix(in srgb, var(--gold) 13%, transparent); color: var(--gold); }
+    .cli-badge.pi { background: color-mix(in srgb, #8b5cf6 14%, transparent); color: #8b5cf6; }
 
     @keyframes menuPop {
       from { opacity: 0; transform: translateY(-4px) scale(0.98); }
@@ -9458,8 +9459,8 @@
 
       // 受管终端计数与顶栏状态胶囊（默认联动当前选中工具 Antigravity / Codex / Claude）
       const dashAg = state.activeAgent || "agy";
-      const curAgShort = { agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek" }[dashAg] || "AGY";
-      const curWrapCmd = { agy: "agy-wrap", codex: "codex-wrap", claude: "claude-wrap", copilot: "copilot-wrap", kimi: "kimi-wrap", deepseek: "deepseek-wrap" }[dashAg] || "agy-wrap";
+      const curAgShort = { agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek", pi: "Pi" }[dashAg] || "AGY";
+      const curWrapCmd = { agy: "agy-wrap", codex: "codex-wrap", claude: "claude-wrap", copilot: "copilot-wrap", kimi: "kimi-wrap", deepseek: "deepseek-wrap", pi: "pi-wrap" }[dashAg] || "agy-wrap";
       const curAgInstances = state.instances.filter(i => (i.agent || "agy") === dashAg);
       const curAgUnmanaged = state.unmanaged.filter(u => (u.agent || "agy") === dashAg);
       const curAgUnmanagedCount = curAgUnmanaged.length;
@@ -9468,7 +9469,8 @@
         termFilterVal = "current";
         state.termFilter = "current";
       }
-      let scopeInstances = termFilterVal === "all" ? state.instances : curAgInstances;
+      const isCrossAgentTermFilter = termFilterVal === "all" || termFilterVal.startsWith("app:");
+      let scopeInstances = isCrossAgentTermFilter ? state.instances : curAgInstances;
       const runningCount = scopeInstances.filter(i => i.state === "running").length;
       const overrideCount = curAgInstances.filter(i => Boolean(i.is_override)).length;
 
@@ -9575,7 +9577,7 @@
           const cid = String(it.conversation_id || "").trim().toLowerCase();
           if (!cid || liveCidSet.has(`${ag}:${cid}`)) return;
           if (termFilterVal !== "all" && !termFilterVal.startsWith("app:") && ag !== dashAg) return;
-          if (termFilterVal.startsWith("app:") && (it.last_app || "Terminal") !== termFilterVal.slice(4)) return;
+          if (termFilterVal.startsWith("app:") && (it.last_app || "Terminal").toLowerCase() !== termFilterVal.slice(4).toLowerCase()) return;
           scopeMemoryItems.push(Object.assign({}, it, {
             project_key: it.project_key || p.project_key || "",
             project_display: it.project_display || p.project_display || "",
@@ -9764,7 +9766,7 @@
         document.body.classList.contains("remote-client"),
         (state.presets || []).map(p => [p.id, p.name, p.risk]),
         scopeInstances.map(i => [i.wrap_pid, i.child_pid, i.agent, i.state, i.activity, i.cwd, i.tty, i.app, i.terminal_id, i.note, i.effective_preset_id, i.is_override, i.resume_command, i.full_resume_command, i.last_conversation_id, i.keep_id, i.terminal_label, i.project_key, i.project_root, i.project_display, i.worktree_branch, i.is_worktree, activityIdleBucket(i)]),
-        (termFilterVal === "all" ? state.unmanaged : curAgUnmanaged).map(u => [u.pid, u.agent, u.cwd, u.tty, u.app, u.terminal_id, u.adopt_command, u.full_adopt_command, u.keep_id, u.terminal_label, u.activity]),
+        (isCrossAgentTermFilter ? state.unmanaged : curAgUnmanaged).map(u => [u.pid, u.agent, u.cwd, u.tty, u.app, u.terminal_id, u.adopt_command, u.full_adopt_command, u.keep_id, u.terminal_label, u.activity]),
         scopeMemoryItems.map(m => [m.memory_id, m.project_key, m.project_pinned, m.agent, m.conversation_id, m.end_reason, m.ended_at, m.pinned, m.note, m.full_resume_command]),
         getAiFlashWrapPid(),
       ]);
@@ -9780,13 +9782,18 @@
       const termSearchVal = (state.termSearch || "").trim().toLowerCase();
 
       if (filterPillsEl) {
-        const aguxCnt = scopeInstances.filter(i => (i.app || "") === "agux").length;
+        const aguxCnt = state.instances.filter(i => (i.app || "").toLowerCase() === "agux").length
+          + state.unmanaged.filter(u => (u.app || "").toLowerCase() === "agux").length;
         const pills = [{ key: "current", label: `${curAgShort} (${curAgInstances.length})` }];
         const totalAnyMem = rawMemProjects.reduce((s, p) => s + ((p.items || []).length), 0);
-        if (state.instances.length > curAgInstances.length || totalAnyMem > scopeMemoryItems.length) {
+        if (
+          state.instances.length > curAgInstances.length
+          || state.unmanaged.length > curAgUnmanaged.length
+          || totalAnyMem > scopeMemoryItems.length
+        ) {
           pills.push({ key: "all", label: `全部 (${state.instances.length})` });
         }
-        if (aguxCnt > 0) pills.push({ key: "app:agux", label: `agux (${aguxCnt})` });
+        if (aguxCnt > 0) pills.push({ key: "app:agux", label: `Agux (${aguxCnt})` });
         const pillsHtml = pills.map(p =>
           `<button type="button" class="filter-pill ${termFilterVal === p.key ? "active" : ""}" data-term-filter="${escapeHtml(p.key)}" style="padding:2.5px 9px; font-size:11px;">${escapeHtml(p.label)}</button>`
         ).join("");
@@ -9799,7 +9806,7 @@
       const visibleInstances = scopeInstances.filter(inst => {
         if (!matchesActivity(inst)) return false;
         if (termFilterVal === "paused" && inst.state !== "paused") return false;
-        if (termFilterVal.startsWith("app:") && (inst.app || "Terminal") !== termFilterVal.slice(4)) return false;
+        if (termFilterVal.startsWith("app:") && (inst.app || "Terminal").toLowerCase() !== termFilterVal.slice(4).toLowerCase()) return false;
         const pHash = termProjHashOf(inst);
         if (selProjHash && pHash !== selProjHash) return false;
         if (termSearchVal) {
@@ -9830,13 +9837,13 @@
         document.getElementById("terminalCountTitle").innerHTML = `<span class="cli-badge ${escapeHtml(dashAg)}" style="margin-right:5px; vertical-align:1px;">${escapeHtml(curAgShort)}</span>受管终端 (${visRun}/${visibleInstances.length} · 共 ${scopeInstances.length})`;
       }
 
-      // 当前工具的未纳管窗口也直接展示在终端列表（带「未纳管」灰标签、隐私打码、一键定位与复制接管命令）
+      // 当前工具（或「全部」/「Agux」跨工具视图）的未纳管窗口直接展示在终端列表（带「未纳管」灰标签、隐私打码、一键定位与复制接管命令）
       const showUnmanagedHere = termFilterVal !== "paused" && activity !== "memory";
-      const unmanagedScope = termFilterVal === "all" ? state.unmanaged : curAgUnmanaged;
+      const unmanagedScope = isCrossAgentTermFilter ? state.unmanaged : curAgUnmanaged;
       const visibleUnmanaged = showUnmanagedHere
         ? unmanagedScope.filter(u => {
             if (!matchesActivity(u)) return false;
-            if (termFilterVal.startsWith("app:") && (u.app || "Terminal") !== termFilterVal.slice(4)) return false;
+            if (termFilterVal.startsWith("app:") && (u.app || "Terminal").toLowerCase() !== termFilterVal.slice(4).toLowerCase()) return false;
             if (selProjHash && termProjHashOf(u) !== selProjHash) return false;
             if (termSearchVal) {
               const hay = [formatKeepId(u), u.keep_id, u.terminal_label, u.agent, u.project, u.app, u.terminal_id ? `#${u.terminal_id}` : "", u.terminal_id, u.tty, u.cwd, u.conversation_id, u.pid].join(" ").toLowerCase();
@@ -9895,7 +9902,7 @@
         const flashCls = (getAiFlashWrapPid() && getAiFlashWrapPid() === pidStr) ? "ai-flash" : "";
 
         const termAg = inst.agent || "agy";
-        const termAgLbl = inst.agent_label || (termAg === "codex" ? "Codex" : (termAg === "claude" ? "Claude" : "AGY"));
+        const termAgLbl = inst.agent_label || ({ agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek", pi: "Pi" }[termAg] || termAg.toUpperCase());
         const termShown = isTermPrivacyShown(pidStr);
         const shownProj = displayTermProject(inst);
         const shownCmd = displayTermCommand(cmd, pidStr);
@@ -9949,7 +9956,7 @@
       function renderOneMemoryCard(mem, hideProjectLabel) {
         const memKey = `mem:${mem.memory_id}`;
         const memAg = mem.agent || "agy";
-        const memAgLbl = { agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek" }[memAg] || memAg.toUpperCase();
+        const memAgLbl = { agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek", pi: "Pi" }[memAg] || memAg.toUpperCase();
         const memShown = isTermPrivacyShown(memKey);
         const rawProj = mem.project_display || "workspace";
         const shownProj = memShown ? rawProj : maskProjectName(rawProj);
@@ -10172,7 +10179,7 @@
           visibleUnmanaged.map(u => {
             const wildKey = `wild:${u.pid}`;
             const uAg = u.agent || dashAg || "agy";
-            const uAgLbl = { agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek" }[uAg] || uAg.toUpperCase();
+            const uAgLbl = { agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek", pi: "Pi" }[uAg] || uAg.toUpperCase();
             const uShown = isTermPrivacyShown(wildKey);
             const rawProj = u.project || "workspace";
             const shownProj = uShown ? rawProj : maskProjectName(rawProj);
@@ -12502,7 +12509,7 @@
     }
 
     // ===== AI 接入（MCP）：确认横幅 + 设置区块 =====
-    const AI_AGENT_LABELS = { agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek" };
+    const AI_AGENT_LABELS = { agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek", pi: "Pi" };
     function formatAiPartyLabel(party) {
       const p = party || {};
       // 与终端列表同一隐私口径：没打开「显示全部项目名」时项目名打码
@@ -13479,14 +13486,15 @@
     function formatTerminalAppLabel(term) {
       const rawApp = String((term && term.app) || "Terminal").trim();
       const tid = String((term && term.terminal_id) || "").trim();
-      const dispApp = rawApp.toLowerCase() === "ighostvt" ? "iGhostVT" : rawApp;
+      const lowApp = rawApp.toLowerCase();
+      const dispApp = lowApp === "ighostvt" ? "iGhostVT" : (lowApp === "agux" ? "Agux" : rawApp);
       return tid ? `${dispApp} #${tid}` : dispApp;
     }
 
     function formatTerminalLocation(term, isUnmanaged = false) {
       if (!term) return "";
       const ag = String(term.agent || "agy").toLowerCase();
-      const agLbl = term.agent_label || ({ agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek" }[ag] || ag.toUpperCase());
+      const agLbl = term.agent_label || ({ agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek", pi: "Pi" }[ag] || ag.toUpperCase());
       const project = String(term.project || (term.cwd ? String(term.cwd).split("/").filter(Boolean).pop() : "") || "workspace").trim();
       const note = String(term.note || "").trim();
       const projHead = note ? `${project}（${note}）` : project;

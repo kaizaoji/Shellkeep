@@ -232,6 +232,7 @@
   .cli-tag { font-size:11px; padding:2px 6px; font-weight:600; border-radius:12px; color:var(--accent); background:var(--active); }
   .cli-tag.codex { color:var(--green); background:var(--green-soft); }
   .cli-tag.claude { color:var(--gold); background:var(--amber-soft); }
+  .cli-tag.pi { color:#8b5cf6; background:color-mix(in srgb, #8b5cf6 13%, transparent); }
   .banner {
     display: none; padding: 7px 10px; border-radius: 11px; font-size: 11.5px;
     align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
@@ -1459,7 +1460,7 @@
             const actChip = actLbl ? `${activityWave(!paused && ["generating", "thinking", "running_tool"].includes(inst.activity), inst.activity === "thinking")}<span class="act-badge ${esc(activityBadgeClass(inst))}">${esc(actLbl)}</span>` : '';
             const flashCls = (popFlashPid && popFlashPid === String(inst.wrap_pid)) ? ' ai-flash' : '';
             const ag = inst.agent || 'agy';
-            const agLbl = inst.agent_label || ag.toUpperCase();
+            const agLbl = inst.agent_label || POP_AG_LABELS[ag] || ag.toUpperCase();
             const pidStr = String(inst.wrap_pid || '');
             const locBtn = canFocusLocal
               ? `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-focus-inst="${esc(pidStr)}" title="切换到该终端窗口">定位</button>`
@@ -1518,7 +1519,7 @@
                   <div class="term-top">
                     <div class="term-name" style="min-width:0;">
                       <span class="dot memory ${it.is_unexpected ? 'unexpected' : ''}"></span>
-                      <span class="cli-tag ${esc(ag)}">${esc(ag.toUpperCase())}</span>
+                      <span class="cli-tag ${esc(ag)}">${esc(POP_AG_LABELS[ag] || ag.toUpperCase())}</span>
                       <span class="pop-mem-reason ${it.is_unexpected ? 'unexpected' : ''}">${esc(rLbl)}</span>
                       ${ago ? `<span style="font-size:10.5px;color:var(--muted);">${esc(ago)}</span>` : ''}
                     </div>
@@ -1534,10 +1535,35 @@
         memHtml = alertHtml + secHdr + projsHtml;
       }
 
-      if (!d.instances.length && !totalMemItems) {
+      let wildHtml = '';
+      if (Array.isArray(d.unmanaged) && d.unmanaged.length > 0) {
+        const wildCards = d.unmanaged.map(u => {
+          const uAg = u.agent || 'agy';
+          const uAgLbl = u.agent_label || POP_AG_LABELS[uAg] || uAg.toUpperCase();
+          const uPid = String(u.pid || '');
+          const uProj = maskPopProj(u.project || (u.cwd ? String(u.cwd).split('/').filter(Boolean).pop() : '') || 'workspace');
+          const uAdopt = u.full_adopt_command || u.adopt_command || '';
+          const uShownCmd = maskPopCmd(u.adopt_command || uAdopt);
+          const uLocBtn = canFocusLocal
+            ? `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-focus-wild="${esc(uPid)}" title="切换到该终端窗口">定位</button>`
+            : '';
+          const uCopyLocBtn = `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-copy-wild-loc="${esc(uPid)}" title="复制终端位置与编号">复制位置</button>`;
+          return `<div class="term-card">
+            <div class="term-top">
+              <div class="term-name" style="min-width:0;"><span class="dot paused" title="未纳管"></span><span class="cli-tag ${esc(uAg)}">${esc(uAgLbl)}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(uProj)}</span><span style="font-size:10px;color:var(--muted);flex-shrink:0;">未纳管</span></div>
+              <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">${uLocBtn}${uCopyLocBtn}</div>
+            </div>
+            <div class="term-env" title="${esc(u.tty || '')}">${esc(formatPopTermNative(u))} · ${esc(String(u.tty || '').replace(/^\/dev\//, ''))} · PID ${esc(uPid)}</div>
+            ${uAdopt ? `<div class="cmd-line-row"><code class="cmd-line-text">${esc(uShownCmd)}</code><button type="button" class="cmd-copy-btn" data-copy="${esc(uAdopt)}" title="复制接管命令">复制</button></div>` : ''}
+          </div>`;
+        }).join('');
+        wildHtml = `<div class="pop-mem-section-hdr" style="margin-top:8px;"><span style="font-size:11px;font-weight:600;color:var(--secondary);">未纳管窗口 (${d.unmanaged.length})</span></div>${wildCards}`;
+      }
+
+      if (!d.instances.length && !wildHtml && !totalMemItems) {
         body.innerHTML = '<div style="text-align:center;padding:30px;color:var(--muted);font-size:12px;">当前无受管终端（agy-wrap / codex-wrap / claude-wrap）</div>';
       } else {
-        body.innerHTML = liveHtml + memHtml;
+        body.innerHTML = liveHtml + wildHtml + memHtml;
       }
     } else {
       document.getElementById('cliBar').style.display = 'none';
@@ -1617,7 +1643,7 @@
     setTimeout(() => { popFlashSeenId = id; }, 0);
     return String(f.wrap_pid);
   }
-  const POP_AG_LABELS = { agy: 'AGY', codex: 'Codex', claude: 'Claude', copilot: 'Copilot', kimi: 'Kimi', deepseek: 'DeepSeek' };
+  const POP_AG_LABELS = { agy: 'AGY', codex: 'Codex', claude: 'Claude', copilot: 'Copilot', kimi: 'Kimi', deepseek: 'DeepSeek', pi: 'Pi' };
   function formatPopAiParty(p) {
     p = p || {};
     const ag = String(p.agent || '').toLowerCase();
@@ -1673,14 +1699,15 @@
   function formatPopTermApp(term) {
     const rawApp = String((term && term.app) || 'Terminal').trim();
     const tid = String((term && term.terminal_id) || '').trim();
-    const dispApp = rawApp.toLowerCase() === 'ighostvt' ? 'iGhostVT' : rawApp;
+    const lowApp = rawApp.toLowerCase();
+    const dispApp = lowApp === 'ighostvt' ? 'iGhostVT' : (lowApp === 'agux' ? 'Agux' : rawApp);
     return tid ? `${dispApp} #${tid}` : dispApp;
   }
 
   function formatPopTermLocation(term, isUnmanaged = false) {
     if (!term) return '';
     const ag = String(term.agent || 'agy').toLowerCase();
-    const agLbl = term.agent_label || ({ agy: 'AGY', codex: 'Codex', claude: 'Claude', copilot: 'Copilot', kimi: 'Kimi', deepseek: 'DeepSeek' }[ag] || ag.toUpperCase());
+    const agLbl = term.agent_label || (POP_AG_LABELS[ag] || ag.toUpperCase());
     const project = String(term.project || (term.cwd ? String(term.cwd).split('/').filter(Boolean).pop() : '') || 'workspace').trim();
     const note = String(term.note || '').trim();
     const projHead = note ? `${project}（${note}）` : project;
@@ -2212,6 +2239,26 @@
         : null;
       if (inst) {
         copyStr(formatPopTermLocation(inst, false), `已复制终端位置：${formatKeepId(inst) ? formatKeepId(inst) + ' · ' : ''}${formatPopTermNative(inst)}${inst.tty ? ` · ${inst.tty}` : ''}`);
+      }
+      return;
+    }
+    const focWild = e.target.closest('[data-focus-wild]');
+    if (focWild) {
+      const pid = String(focWild.dataset.focusWild || '');
+      const u = statusData && Array.isArray(statusData.unmanaged)
+        ? statusData.unmanaged.find(x => String(x.pid) === pid)
+        : null;
+      if (u) focusBlocker(u);
+      return;
+    }
+    const copyWildLoc = e.target.closest('[data-copy-wild-loc]');
+    if (copyWildLoc) {
+      const pid = String(copyWildLoc.dataset.copyWildLoc || '');
+      const u = statusData && Array.isArray(statusData.unmanaged)
+        ? statusData.unmanaged.find(x => String(x.pid) === pid)
+        : null;
+      if (u) {
+        copyStr(formatPopTermLocation(u, true), `已复制终端位置：${formatPopTermNative(u)}${u.tty ? ` · ${u.tty}` : ''}`);
       }
       return;
     }
