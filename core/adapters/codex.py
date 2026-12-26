@@ -79,7 +79,12 @@ class CodexAdapter(AgentAdapter):
 
         is_codex_exe = False
         arg_start = 1
-        if comm_name == "codex" or first_name == "codex":
+        if (
+            comm_name == "codex"
+            or first_name == "codex"
+            or comm_name.startswith(("codex-aarch64", "codex-x86_64"))
+            or first_name.startswith(("codex-aarch64", "codex-x86_64"))
+        ):
             is_codex_exe = True
             arg_start = 1
         elif comm_name in ("node", "nodejs") and len(parts) > 1:

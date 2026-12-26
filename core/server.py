@@ -32,7 +32,7 @@ import time
 from typing import Any
 import webbrowser
 
-from . import APP_NAME, REPO_URL, __version__, ai_gateway, config as ui_config, engine, session_memory
+from . import APP_NAME, REPO_URL, __version__, ai_bus, ai_gateway, config as ui_config, engine, pty_bus, session_memory
 from .adapters import AGENT_ORDER, get_adapter, normalize_agent_id
 from .providers import get_provider
 from .providers import magpie as magpie_provider_mod
@@ -137,6 +137,8 @@ LOCAL_ONLY_PATHS = frozenset(
         "/api/accounts/standalone/delete",
         "/api/ai/confirm",
         "/api/ai/mcp-config",
+        "/api/ai/rotate-token",
+        "/api/ai/thread-stop",
         "/api/session-memory/restore",
         "/api/session-memory/restore-project",
         "/api/session-memory/patch",
@@ -147,20 +149,74 @@ LOCAL_ONLY_PATHS = frozenset(
     }
 )
 # AI 网关接口：只允许本机回环访问，并且只认独立的 X-ShellKeep-AI-Token（与管理端 Key 严格分离）
-AI_TOKEN_PATHS = frozenset({"/api/ai/whoami", "/api/ai/terminals", "/api/ai/resolve", "/api/ai/send"})
+AI_TOKEN_PATHS = frozenset(
+    {
+        "/api/ai/whoami",
+        "/api/ai/terminals",
+        "/api/ai/resolve",
+        "/api/ai/send",
+        "/api/ai/ask",
+        "/api/ai/read",
+        "/api/ai/reply",
+        "/api/ai/wait",
+    }
+)
+# Agux 双向联邦接口：只允许本机回环访问，接受 `agux-bus.cap`（v1b.*）或 `X-ShellKeep-AI-Token`
+AI_BUS_FEDERATION_PATHS = frozenset(
+    {
+        "/api/ai/bus/list",
+        "/api/ai/bus/send",
+        "/api/ai/bus/reply",
+        "/api/ai/bus/status",
+    }
+)
 # MCP 薄客户端可转发的调用方环境变量白名单（其余一律丢弃）
 AI_CALLER_ENV_KEYS = frozenset(
-    {"SHELLKEEP_WRAP_ID", "SHELLKEEP_KEEP_ID", "SHELLKEEP_AGENT", "SHELLKEEP_PROJECT", "SHELLKEEP_TTY", "SHELLKEEP_TERMINAL_APP"}
+    {
+        "SHELLKEEP_WRAP_ID",
+        "SHELLKEEP_KEEP_ID",
+        "SHELLKEEP_AGENT",
+        "SHELLKEEP_PROJECT",
+        "SHELLKEEP_TTY",
+        "SHELLKEEP_OUTER_TTY",
+        "SHELLKEEP_TERMINAL_APP",
+        "AGUX_SURFACE_ID",
+        "AGUX_TERMINAL_ID",
+    }
 )
-# 各 AI 接口的参数类型表：字符串字段必须是 str，布尔字段必须是 bool；必填字段缺失同样拒绝
-_AI_PARAM_SPECS: dict[str, tuple[dict[str, type], tuple[str, ...]]] = {
+# 各 AI 接口的参数类型表：字符串字段必须是 str，布尔字段必须是 bool，数值字段必须是 int/float（严禁 null 冒充布尔/数值）
+_AI_PARAM_SPECS: dict[str, tuple[dict[str, Any], tuple[str, ...]]] = {
     "/api/ai/whoami": ({}, ()),
     "/api/ai/terminals": ({"scope": str, "project": str, "agent": str}, ()),
-    "/api/ai/resolve": ({"project": str, "agent": str, "note_contains": str}, ("project", "agent")),
+    "/api/ai/resolve": (
+        {"project": str, "agent": str, "note_contains": str, "locator": str, "endpoint_id": str},
+        (),
+    ),
     "/api/ai/send": (
         {"target_ref": str, "expected_project": str, "expected_agent": str, "text": str, "reason": str, "dry_run": bool},
         ("target_ref", "expected_project", "expected_agent", "text"),
     ),
+    "/api/ai/ask": (
+        {
+            "target": str,
+            "target_ref": str,
+            "project": str,
+            "agent": str,
+            "note_contains": str,
+            "expected_project": str,
+            "expected_agent": str,
+            "text": str,
+            "reason": str,
+            "expect_reply": bool,
+            "wait_sec": (int, float),
+            "dry_run": bool,
+            "idempotency_key": str,
+        },
+        ("text",),
+    ),
+    "/api/ai/read": ({"msg_id": str}, ("msg_id",)),
+    "/api/ai/reply": ({"msg_id": str, "text": str, "final": bool}, ("msg_id", "text")),
+    "/api/ai/wait": ({"msg_id": str, "wait_sec": (int, float)}, ("msg_id",)),
 }
 
 
@@ -170,11 +226,21 @@ def _validate_ai_body(path: str, body: Any) -> str:
         return "请求体必须是 JSON 对象。"
     spec, required = _AI_PARAM_SPECS.get(path, ({}, ()))
     for key in required:
-        if key not in body:
+        if key not in body or body[key] is None:
             return f"缺少必填参数 {key}。"
     for key, typ in spec.items():
-        if key in body and body[key] is not None and not (type(body[key]) is typ):
-            return f"参数 {key} 类型不对，应为{'布尔值' if typ is bool else '字符串'}。"
+        if key not in body:
+            continue
+        val = body[key]
+        if typ is bool:
+            if not (type(val) is bool):
+                return f"参数 {key} 类型不对，应为布尔值。"
+        elif typ == (int, float):
+            if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+                return f"参数 {key} 类型不对，应为数字。"
+        elif typ is str:
+            if val is not None and not (type(val) is str):
+                return f"参数 {key} 类型不对，应为字符串。"
     if "caller_env" in body and not isinstance(body["caller_env"], dict):
         return "参数 caller_env 必须是对象。"
     return ""
@@ -2315,6 +2381,7 @@ class AgyKeepStateService:
         force_procs: bool = False,
         agent: str = "agy",
         include_logs: bool = True,
+        client_is_local: bool = True,
     ) -> dict[str, Any]:
         req_agent = normalize_agent_id(agent)
         cfg = ui_config.load_ui_config(readonly=(not force_accounts))
@@ -2421,16 +2488,29 @@ class AgyKeepStateService:
         ai_gateway.enrich_terminal_identities(enriched_instances + enriched_unmanaged)
         live_graph = engine._LAST_PROC_GRAPH or None
         ai_cfg = ui_config.normalize_ai_access(cfg.get("ai_access"))
+        bus_halted_now = self.ai_gateway.bus.is_halted()
+        blocked_projs = {str(x).strip().lower() for x in (ai_cfg.get("blocked_projects") or []) if str(x).strip()}
         for item in enriched_instances:
             ai_gateway.attach_activity(item, proc_graph=live_graph)
             item["project"] = item.get("project_display") or item.get("project") or "workspace"
-            # 与 AI 网关同一口径：宿主支持受保护发送、正在运行、模式允许、且该工具有可识别的空闲提示符
+            has_drv = pty_bus.has_live_send_driver(item, engine.STATE_ROOT) or (item.get("capabilities") or {}).get("send") == "guarded"
+            pk_l = str(item.get("project_key") or "").lower()
+            pd_l = str(item.get("project_display") or "").lower()
+            proj_blocked = bool(blocked_projs and (pk_l in blocked_projs or pd_l in blocked_projs))
+            item["project_blocked"] = proj_blocked
+            # 与 AI 网关同一口径：具备实时发送驱动、正在运行、模式允许、未急停、项目未屏蔽且有空闲提示符
             item["can_send"] = bool(
-                (item.get("capabilities") or {}).get("send") == "guarded"
+                not bus_halted_now
+                and not proj_blocked
+                and has_drv
                 and item.get("state") == "running"
-                and ai_cfg["mode"] == "same_project_send"
+                and ai_cfg["mode"] in ("same_project_send", "all_agent_bus")
                 and self.ai_gateway._agent_has_idle_prompts(item.get("agent") or "agy")
             )
+        try:
+            self.ai_gateway.bus.export_shellkeep_endpoints(enriched_instances, bound_port=self.bound_port)
+        except Exception:
+            pass
         unmanaged = enriched_unmanaged
 
         agents_summary: dict[str, Any] = {}
@@ -2536,17 +2616,28 @@ class AgyKeepStateService:
                 or (wa["mode"] == "lan" and self.bound_host == "127.0.0.1")
                 or (wa["mode"] == "local" and self.bound_host == "0.0.0.0"),
             },
-            "logs": list(reversed(self._logs)) if include_logs else [],
+            "logs": (
+                [
+                    ({**lg, "summary": "（本机 AI 通信记录，局域网已隐藏内容摘要）"} if lg.get("category") == "ai" else lg)
+                    for lg in reversed(self._logs)
+                ]
+                if not client_is_local
+                else list(reversed(self._logs))
+            ) if include_logs else [],
             "session_memory": session_memory.build_memory_summary(
                 live_instances=enriched_instances,
                 unmanaged_procs=unmanaged,
             ),
             "ai_access": ui_config.public_ai_access(cfg),
+            "ai_bus": self.ai_gateway.bus.ui_summary(
+                include_bodies=bool(client_is_local),
+                limit=(8 if not include_logs else 40),
+            ),
             "pending_ai_confirms": self.ai_gateway.pending_confirms_public(),
             "last_ai_send_flash": dict(self.ai_gateway.last_flash) if self.ai_gateway.last_flash else None,
         }
 
-    def _get_disk_stamps_fast(self) -> tuple[Any, Any, str, Any]:
+    def _get_disk_stamps_fast(self) -> tuple[Any, Any, str, Any, Any]:
         """将跨进程外部磁盘修改探测合并在 250ms 窗口内（进程内一切变更通过 _bump_state_rev 0ms 即刻清空缓存）。"""
         mono = time.monotonic()
         cached = getattr(self, "_disk_stamp_cache", None)
@@ -2557,6 +2648,7 @@ class AgyKeepStateService:
             _switch_states_stamp(),
             web_ui_version(),
             session_memory._file_stamp(session_memory.get_session_memory_file()),
+            session_memory._file_stamp(ai_bus.halt_file_path(engine.STATE_ROOT)),
         )
         self._disk_stamp_cache = (mono, val)
         return val
@@ -2566,7 +2658,7 @@ class AgyKeepStateService:
         mr_active = bool(mr.get("active"))
         mr_fin = float(mr.get("finished_at") or 0.0)
         mr_retained = mr_active or (mr_fin > 0.0 and (time.time() - mr_fin) < 8.0)
-        cfg_stamp, sw_stamp, ui_ver, mem_stamp = self._get_disk_stamps_fast()
+        cfg_stamp, sw_stamp, ui_ver, mem_stamp, halt_stamp = self._get_disk_stamps_fast()
         def_cur = (getattr(self, "_deferred_auto_switch", None) or {}).get(req_agent)
         def_sig = (int(def_cur.get("busy_terminals") or 0), str(def_cur.get("target") or "")) if isinstance(def_cur, dict) else None
         base = (
@@ -2586,6 +2678,7 @@ class AgyKeepStateService:
             cfg_stamp,
             sw_stamp,
             mem_stamp,
+            halt_stamp,
             getattr(getattr(self, "ai_gateway", None), "rev", 0),
         )
         if for_badge:
@@ -2640,7 +2733,13 @@ class AgyKeepStateService:
                 return 200, etag, gz_bytes, True
             return 200, etag, raw_bytes, False
 
-        payload = self.get_status(force_accounts=False, force_procs=False, agent=ag_norm, include_logs=(not lite))
+        payload = self.get_status(
+            force_accounts=False,
+            force_procs=False,
+            agent=ag_norm,
+            include_logs=(not lite),
+            client_is_local=client_is_local,
+        )
         payload["client_is_local"] = client_is_local
         payload["ui_version"] = web_ui_version()
         raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -2852,14 +2951,41 @@ class AgyKeepStateService:
             if isinstance(body.get("ai_access"), dict):
                 patch_ai = body["ai_access"]
                 cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
-                mode_labels = {"off": "关闭", "read_only": "只读观测", "same_project_send": "同项目受保护发送"}
-                if str(patch_ai.get("mode") or "") in ui_config.AI_ACCESS_MODES:
-                    cur_ai["mode"] = str(patch_ai["mode"])
+                mode_labels = {
+                    "off": "关闭",
+                    "read_only": "只读观测",
+                    "same_project_send": "同项目受保护发送",
+                    "all_agent_bus": "跨项目全互通",
+                }
+                req_mode = str(patch_ai.get("mode") or "")
+                if req_mode in ("cross_project_send", "all_projects", "all"):
+                    req_mode = "all_agent_bus"
+                if req_mode in ui_config.AI_ACCESS_MODES:
+                    cur_ai["mode"] = req_mode
                     changes.append(f"AI 接入 → {mode_labels[cur_ai['mode']]}")
+                    if req_mode in ("off", "read_only"):
+                        with self.ai_gateway._lock:
+                            self.ai_gateway._target_refs.clear()
+                            self.ai_gateway._pending.clear()
+                            self.ai_gateway._confirmed_pairs.clear()
                 for flag_key, flag_label in (("require_first_send_confirm", "首次发送确认"), ("flash_on_send", "发送闪烁提示")):
                     if flag_key in patch_ai:
                         cur_ai[flag_key] = bool(patch_ai[flag_key])
                         changes.append(f"{flag_label} → {'开' if cur_ai[flag_key] else '关'}")
+                if "blocked_projects" in patch_ai and isinstance(patch_ai["blocked_projects"], list):
+                    cleaned_bp: list[str] = []
+                    for bp_it in patch_ai["blocked_projects"]:
+                        bp_s = str(bp_it or "").strip()
+                        if bp_s and bp_s not in cleaned_bp and len(cleaned_bp) < 128:
+                            cleaned_bp.append(bp_s[:120])
+                    cur_ai["blocked_projects"] = cleaned_bp
+                    changes.append(f"AI 通信屏蔽项目（{len(cleaned_bp)} 个）")
+                if "max_hops" in patch_ai and not isinstance(patch_ai["max_hops"], bool):
+                    try:
+                        cur_ai["max_hops"] = max(1, min(12, int(patch_ai["max_hops"])))
+                        changes.append(f"AI 连续对话上限 → {cur_ai['max_hops']} 跳")
+                    except (TypeError, ValueError):
+                        pass
                 # ai_token 只能由服务端生成，不接受页面传入
                 cfg["ai_access"] = cur_ai
 
@@ -3790,7 +3916,7 @@ class AgyKeepStateService:
         safe_limit = max(1, min(200, int(limit or 200)))
         safe_proj = str(project_key or "").strip()[:200]
         safe_ag = normalize_agent_id(agent) if str(agent or "").strip() else ""
-        cfg_stamp, _, _, mem_stamp = self._get_disk_stamps_fast()
+        cfg_stamp, _, _, mem_stamp, _ = self._get_disk_stamps_fast()
         ver_tuple = (
             getattr(self, "_state_rev", 0),
             getattr(self, "_procs_gen", 0),
@@ -5236,6 +5362,8 @@ class AgyKeepStateService:
                 str(body.get("note_contains") or ""),
                 caller=caller,
                 instances=insts,
+                locator=str(body.get("locator") or ""),
+                endpoint_id=str(body.get("endpoint_id") or ""),
             )
         if path == "/api/ai/send":
             return 200, gw.send_to_terminal(
@@ -5248,7 +5376,55 @@ class AgyKeepStateService:
                 caller=caller,
                 instances=insts,
             )
+        if path == "/api/ai/ask":
+            return 200, gw.ask_terminal(
+                target=str(body.get("target") or ""),
+                target_ref=str(body.get("target_ref") or ""),
+                project=str(body.get("project") or ""),
+                agent=str(body.get("agent") or ""),
+                note_contains=str(body.get("note_contains") or ""),
+                expected_project=str(body.get("expected_project") or ""),
+                expected_agent=str(body.get("expected_agent") or ""),
+                text=str(body.get("text") or ""),
+                reason=str(body.get("reason") or ""),
+                expect_reply=bool(body.get("expect_reply", True)),
+                wait_sec=float(body.get("wait_sec") if body.get("wait_sec") is not None else 15.0),
+                dry_run=body.get("dry_run") is True,
+                idempotency_key=str(body.get("idempotency_key") or ""),
+                caller=caller,
+                instances=insts,
+            )
+        if path == "/api/ai/read":
+            return 200, gw.read_message(str(body.get("msg_id") or ""), caller=caller)
+        if path == "/api/ai/reply":
+            return 200, gw.reply_terminal(
+                str(body.get("msg_id") or ""),
+                str(body.get("text") or ""),
+                final=bool(body.get("final", True)),
+                caller=caller,
+            )
+        if path == "/api/ai/wait":
+            return 200, gw.wait_for_reply(
+                str(body.get("msg_id") or ""),
+                wait_sec=float(body.get("wait_sec") if body.get("wait_sec") is not None else 15.0),
+                caller=caller,
+            )
         return 404, {"ok": False, "error": "接口不存在"}
+
+    def rotate_ai_token(self) -> tuple[int, dict[str, Any]]:
+        def _mut_ai_tok(cfg: dict[str, Any]) -> None:
+            cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
+            cur_ai["ai_token"] = secrets.token_urlsafe(32)
+            cfg["ai_access"] = cur_ai
+
+        ui_config.update_ui_config_atomic(_mut_ai_tok)
+        with self.ai_gateway._lock:
+            self.ai_gateway._target_refs.clear()
+            self.ai_gateway._pending.clear()
+            self.ai_gateway._confirmed_pairs.clear()
+        self._bump_state_rev()
+        self._add_log("config", "ok", "已轮换本机 AI 访问令牌", "旧 AI 令牌与在途引用已立即作废，MCP 客户端将在下次请求时自动读取新令牌。")
+        return 200, {"ok": True, "message": "已生成新的本机 AI 访问令牌，旧引用已全部作废。"}
 
     def handle_mcp_config(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         client = str(body.get("client") or "")
@@ -6863,6 +7039,7 @@ def create_http_server(
                     force_procs=force_procs,
                     agent=ag_param,
                     include_logs=(not lite_mode),
+                    client_is_local=client_local,
                 )
                 # 页面据此隐藏局域网访问时用不了的按钮（打开终端、升级 agy），不用点了才报错
                 status_payload["client_is_local"] = client_local
@@ -6941,6 +7118,26 @@ def create_http_server(
             path = self.path.split("?", 1)[0]
             if not path.startswith("/api/"):
                 self._send_json(404, {"ok": False, "error": "接口不存在"})
+                return
+            if path in AI_BUS_FEDERATION_PATHS:
+                if not is_loopback_client(str(self.client_address[0])):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "code": "LOCAL_ONLY", "error": "联邦总线只允许本机回环访问。"})
+                    return
+                auth_hdr = self.headers.get("Authorization", "")
+                bearer_cap = auth_hdr[7:].strip() if auth_hdr.startswith("Bearer ") else ""
+                cap_hdr = self.headers.get("X-ShellKeep-Bus-Cap", "").strip() or bearer_cap
+                # 联邦入口严格只接受独立的 v1b.* agux-bus.cap 凭据，绝不接受普通 X-ShellKeep-AI-Token 越权冒充联邦端
+                if not service.ai_gateway.bus.verify_agux_bus_cap(cap_hdr):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "code": "UNAUTHORIZED", "error": "无效的联邦总线 v1b.* 凭据。"})
+                    return
+                try:
+                    fed_body = self._read_json_body()
+                except ValueError:
+                    self._send_json(400, {"ok": False, "code": "INVALID_PARAMS", "error": "请求体不是合法 JSON。"})
+                    return
+                action_name = path.rsplit("/", 1)[-1]
+                res_fed = service.ai_gateway.handle_federated_bus_request(action_name, fed_body if isinstance(fed_body, dict) else {})
+                self._send_json(200, res_fed)
                 return
             if path in AI_TOKEN_PATHS:
                 if not is_loopback_client(str(self.client_address[0])):
@@ -7071,6 +7268,23 @@ def create_http_server(
             if path == "/api/ai/confirm":
                 res = service.ai_gateway.confirm(str(body.get("confirm_id") or ""), str(body.get("decision") or ""))
                 self._send_json(200 if res.get("ok") else 404, res)
+                return
+            if path == "/api/ai/halt":
+                want_halt = bool(body.get("halted", True))
+                # 暂停（急停）允许局域网紧急触发；恢复通信仅限本机操作
+                if not want_halt and not is_loopback_client(str(self.client_address[0])):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "code": "LOCAL_ONLY", "error": "恢复 AI 通信只能在这台电脑本机操作。"})
+                    return
+                res_h = service.ai_gateway.bus.set_halted(want_halt, reason=str(body.get("reason") or ""))
+                self._send_json(200, res_h)
+                return
+            if path == "/api/ai/thread-stop":
+                res_th = service.ai_gateway.bus.stop_thread(str(body.get("thread_id") or ""), halted=bool(body.get("halted", True)))
+                self._send_json(200 if res_th.get("ok") else 404, res_th)
+                return
+            if path == "/api/ai/rotate-token":
+                code_rt, res_rt = service.rotate_ai_token()
+                self._send_json(code_rt, res_rt)
                 return
             if path == "/api/ai/mcp-config":
                 code, res = service.handle_mcp_config(body)

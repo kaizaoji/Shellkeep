@@ -6,11 +6,11 @@
 
 **Switch accounts, never lose your terminal context.**
 
-*A zero-dependency macOS session manager & native account switcher for **Antigravity (`agy` / Gemini)**, **Codex**, and **Claude Code**.*
+*A zero-dependency macOS session manager, native account switcher & cross-project AI-to-AI terminal bus (`ai_bus.v1`) for **Antigravity (`agy` / Gemini)**, **Codex**, **Claude Code**, and **Pi**.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/kaizaoji/Shellkeep?color=3f6ee8&label=Release)](https://github.com/kaizaoji/Shellkeep/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-79%20Passed-2e9549.svg)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-109%20Passed-2e9549.svg)](#development--testing)
 [![macOS](https://img.shields.io/badge/macOS-13%2B-111827.svg)](#installation)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20Stdlib%20Only-3776AB.svg)](#installation)
 [![Website](https://img.shields.io/badge/Website-shellkeep.kaizaoji.com-2563eb.svg)](https://shellkeep.kaizaoji.com)
@@ -26,7 +26,7 @@
 ### 30-Second Quick Start
 
 ```bash
-# Option A: Download ShellKeep-v0.3.5-macOS.dmg from Releases & drag to Applications
+# Option A: Download ShellKeep-v0.3.6-macOS.dmg from Releases & drag to Applications
 # Option B: Run directly from source (Web console only, no DMG needed)
 git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
@@ -57,6 +57,7 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 | **Antigravity (`agy` / Gemini)** | `agy` | Native (`presence/*.lock` + `-i` resume) | Yes (Gemini + Claude/GPT) | Yes | Yes | Yes |
 | **Codex** | `codex` | Native (`codex resume <id>`) | Yes | Yes | Yes | Yes |
 | **Claude Code** | `claude` | Native (`claude --resume <id>`) | Yes | Yes | Yes | Yes |
+| **Pi Coding Agent** | `pi` | Native (`pi --session <id>`) | — | — | — | — |
 | **GitHub Copilot** | — | — | Yes | Yes | Yes | — |
 | **Kimi** | — | — | — | — | API Key (Keychain) | — |
 | **DeepSeek** | — | — | — | — | API Key (Keychain) | — |
@@ -65,15 +66,17 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 
 ## Visual Tour
 
-### AI Integration (MCP) & One-Click Terminal Locate
-Built-in zero-dependency Stdio MCP server (`shellkeep mcp`) with a dedicated bottom-right **AI Access** button & modal. Let **Antigravity (`agy`)**, **Claude Code**, and **Codex** query live project terminals (dual IDs `#K1` + `iGhostVT #80` / `iTerm2 W1:T2` / `tmux S:W.P`, task notes, and accurate `idle / thinking / running_tool` states) with default current-project isolation, optional same-project guarded forwarding (fail-closed idle check, first-send confirmation, zero access to switching/login/screens), and one-click **Locate Window** + **Copy Terminal Location** across all major macOS terminals.
+### AI Integration (MCP), Cross-Project AI-to-AI Bus (`ai_bus.v1`) & One-Click Terminal Locate
+Built-in zero-dependency Stdio MCP server (`shellkeep mcp`) and transparent inner-PTY bus (`WrapPtyBus`) with a topbar **AI Access + One-Click Pause** pill & 2×2 configuration modal. Let **Antigravity (`agy`)**, **Claude Code**, **Codex**, and **Pi** communicate directly across projects and across any macOS terminal (**Terminal.app, iTerm2, iGhostVT, Ghostty, tmux, WezTerm, Agux**):
+- **4 Permission Tiers + Project Shield Blacklist**: Choose **Off**, **Read-Only**, **Same-Project Only**, or **Cross-Project All-Agent Bus (`all_agent_bus`)** with one-click bidirectional project shield chips and optional hold-and-auto-deliver first-send confirmation.
+- **Short Doorbell + `0600` Mailbox + Dual-Insurance Reply Loopback**: Multiline Markdown & code blocks (≤ 8 KB) are stored in a local `0600` mailbox while only a single-line zero-shell-metacharacter doorbell is delivered via two-phase Enter submit; replies return cleanly via `reply_terminal` or cursor-anchored JSONL reply extraction (halting immediately on human interjection).
+- **Kernel-Level Safety & Anti-Loop Breakers**: `libproc` foreground process-group verification (`pbi_pgid == e_tpgid`) 100% blocks bare `bash/zsh/fish` and interactive `vim/ssh/sudo` (`NOT_AGENT_FOREGROUND`) as well as unsubmitted drafts (`USER_TYPING`); server-enforced hop budget (`max_hops ≤ 6`, `max_total_msgs ≤ 10`), `active_chain` cycle deadlock detection (`CYCLE_DETECTED`), persistent **One-Click Emergency Halt** (`BUS_HALTED`), and symmetric `v1b.*` bidirectional federation with **Agux**.
 
 ![ShellKeep AI Access (MCP)](docs/screenshots/ai-mcp.png)
 
-> **Tip — Teaching AI agents to use ShellKeep MCP automatically:**
-> 1. Click **AI Access** in the bottom-right footer, choose **Read-Only** or **Same-Project Send**, click **Write Config** for Antigravity / Claude Code / Codex, and restart the CLI.
-> 2. In chat, simply say *"Use shellkeep to list terminals in this project and see which one is idle"* or *"Use shellkeep to send a message to Claude (note T4) in this project"*.
-> 3. For automatic protection across all repos, click **Copy Rule** in the AI Access modal and paste it into your global `AGENTS.md` / `CLAUDE.md`.
+> **Tip — Cross-Project AI-to-AI Collaboration in One Sentence:**
+> 1. Click **AI Access** in the top bar or footer, select **Cross-Project Bus**, click **Write Config** for Antigravity / Claude Code / Codex, and restart the CLI (or use `shellkeep msg ask/read/reply/wait` directly from any terminal including Pi).
+> 2. Simply tell your agent: *"Use shellkeep to ask #K32 (or project api-core) about the auth schema and wait for its reply"*.
 
 ### Web Console & Hybrid Account Pool
 Both the native macOS desktop window and browser Web console (`http://127.0.0.1:19527`) share the same glassmorphic UI. Manage Magpie accounts and local Keychain slots in one unified Hybrid Pool with official decimal quota precision, live per-account batch refresh progress, independent **Auto Refresh** switches (auto-pausing `0%` / near-zero accounts until reset), low-quota auto-switching (`≤5% / ≤10% / ≤20%`), and inline plan calibration.
@@ -87,8 +90,8 @@ Always one click away in your menu bar — showing live managed terminal counts,
   <img src="docs/screenshots/popover.png" alt="ShellKeep Menubar Popover" width="420" />
 </p>
 
-### Persistent Run Logs & One-Click Session Recovery
-Every switch, pause, resume, snapshot, and adoption event is persisted locally (`run_logs.json`, `0600`) with project names, conversation IDs, and one-click `cd <dir> && <resume_cmd>` recovery buttons — so even after an unexpected reboot, every conversation is recoverable in seconds.
+### Persistent Run Logs, Live AI Conversation Stream & One-Click Session Recovery
+Every switch, pause, resume, snapshot, adoption event, and cross-project AI-to-AI bus conversation (with hop badges, delivery channel receipts, replies, and per-thread stop controls) is persisted locally (`run_logs.json` & `bus_mailbox.json`, `0600`) — so every multi-agent collaboration and every interrupted conversation is traceable and recoverable in seconds.
 
 ![ShellKeep Persistent Run Logs](docs/screenshots/logs.png)
 
@@ -109,11 +112,11 @@ Every switch, pause, resume, snapshot, and adoption event is persisted locally (
   - Works completely standalone without Magpie across all 4 quota platforms (**Antigravity**, **Codex**, **Claude Code**, **GitHub Copilot**) via isolated macOS Keychain slots, non-destructive background quota refresh for inactive slots, and API Key slots for Kimi / DeepSeek.
   - When **Magpie** is installed, ShellKeep merges Magpie accounts and local slots into one unified Hybrid Pool with clear source badges (`Magpie` / `Local`) and automatic routing.
   - Supports official decimal quota precision, persisted last-refresh timestamps, per-account **Auto Refresh** switches, automatic `0%` backup exclusion & reset hibernation (auto-rechecks once when reset arrives), and ultra-low-CPU ETag/304 status caching.
-- **AI Integration (`shellkeep mcp`) & All-Terminal Dual IDs / One-Click Locate**
-  - Built-in zero-dependency Stdio MCP server (`shellkeep mcp`) and CLI (`shellkeep terminals --json`): exposes `whoami`, `list_terminals` (defaulting to current project isolation), `resolve_target` (60s single-use ref), and `send_to_terminal` (same-project only, fail-closed idle whitelist, blocks `/` & `!` prefixes, first-send confirmation, summary+SHA-256 audit, never exposes switching/login/screens).
-  - Dedicated bottom-right **AI Access** status pill & modal with one-click MCP config merge for **Antigravity**, **Claude Code**, and **Codex** (never overwrites existing MCP servers).
-  - Universal dual terminal numbering (`#K1/#K2...` persistent IDs + native `iGhostVT #80` / `iTerm2 W1:T2` / `tmux S:W.P`) across **iGhostVT, Ghostty, iTerm2, Terminal, tmux, Agux, Warp, Cursor, and VS Code** with zero-TCC background detection, one-click **Locate Window/Tab/Pane**, and one-click **Copy Terminal Location** (with semantic address for AI).
-  - Multi-signal activity state machine (`idle / thinking / generating / running_tool / paused / stop_failed`) combining 4KB tail-seek session parsing and active tool subprocess detection.
+- **Cross-Project AI-to-AI Bus (`ai_bus.v1`), `shellkeep mcp` & All-Terminal Dual IDs**
+  - Built-in zero-dependency Stdio MCP server (`shellkeep mcp`) and CLI (`shellkeep terminals --all`, `shellkeep msg <ask|read|reply|wait>`): exposes `ask_terminal`, `read_message`, `reply_terminal`, `wait_for_reply`, `whoami`, `list_terminals`, `resolve_target`, and `send_to_terminal`.
+  - Transparent `WrapPtyBus` inner PTY (`0600` `/tmp/sk-<uid>/w_<pid>.sock`, automatically skipped inside Agux native PTYs) delivers zero-focus-steal, zero-TCC two-phase doorbells across **Terminal.app, iTerm2, iGhostVT, Ghostty, tmux, WezTerm, Cursor, and VS Code**, while symmetrically federating `0600` `ai-endpoints.json` + `v1b.*` capabilities with **Agux** (`agux_terminal`, `agux_project_space`, `agux_free_chat`).
+  - Kernel foreground agent verification (`NOT_AGENT_FOREGROUND` on bare shells / `vim` / `ssh`), draft protection (`USER_TYPING`), server-enforced hop & budget breakers (`HOP_LIMIT_EXCEEDED`, `CYCLE_DETECTED`), bidirectional project shield blacklist, and topbar/menubar **One-Click Pause All AI Comms** (`BUS_HALTED`).
+  - Universal dual terminal numbering (`#K1/#K2...` persistent IDs + native `iGhostVT #80` / `Agux #12` / `iTerm2 W1:T2` / `tmux S:W.P`) with one-click **Locate Window/Tab/Pane** and **Copy Terminal Location** (clean wrap-free resume commands displayed & copied).
 - **One-Click In-App Auto-Update**
   - Checks GitHub Releases from the About page, downloads the latest `.dmg`, silently replaces `/Applications/ShellKeep.app`, cleans up duplicate copies, and relaunches automatically.
 
@@ -142,7 +145,7 @@ Every switch, pause, resume, snapshot, and adoption event is persisted locally (
 
 ### Option 1: macOS DMG App (Recommended)
 
-1. Download **`ShellKeep-v0.3.5-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
+1. Download **`ShellKeep-v0.3.6-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
 2. Open the DMG and drag `ShellKeep.app` into `Applications`.
 3. **First-launch Gatekeeper note:** Because this open-source build is not Apple-notarized, right-click `ShellKeep.app` → **Open** on first launch (or run `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`).
 4. `ShellKeep.app` bundles ShellKeep's Python source runtime (calling your local `python3`), automatically installs `~/.local/bin/shellkeep`, and starts the local Web server (`127.0.0.1:19527`) powering both the desktop app and browser Web console.
@@ -162,7 +165,7 @@ shellkeep ui                     # Opens http://127.0.0.1:19527 in your browser
 ```bash
 bash macos-menubar/build_app.sh            # Build local .app
 bash macos-menubar/build_app.sh --install  # Install to /Applications/ShellKeep.app
-bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.3.5-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.3.6-macOS.dmg
 ```
 
 ---
@@ -173,9 +176,11 @@ bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.3.5-macOS.d
 |---|---|
 | `shellkeep ui` | Start local Web console & open in browser (`--no-open` headless, `--lan` LAN mode) |
 | `shellkeep list` | List all managed terminal instances, conversation IDs, and states |
+| `shellkeep terminals [--all]` | List live managed & federated Agux AI sessions with `#K` / `Agux #` IDs and idle states |
+| `shellkeep msg <ask\|read\|reply\|wait>` | Cross-project, cross-terminal AI-to-AI messaging & mailbox reply CLI |
 | `shellkeep memory` | List, pin, edit notes, or restore project-grouped disconnected sessions (`list`, `restore`, `restore-project`, `pin`, `note`, `delete`, `prune`) |
 | `shellkeep snapshot` | Write & print recovery commands for all managed terminals |
-| `shellkeep shell-init` | Output zsh/bash auto-wrap functions (`agy`, `codex`, `claude`) |
+| `shellkeep shell-init` | Output zsh/bash auto-wrap functions (`agy`, `codex`, `claude`, `pi`) |
 | `agy-wrap` / `codex-wrap` / `claude-wrap` | Explicitly launch a managed CLI session (optional once `shell-init` is enabled) |
 | `python3 agy_keep.py uninstall` | Remove symlinks from `~/.local/bin` (preserves config & logs) |
 
@@ -187,7 +192,7 @@ bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.3.5-macOS.d
 - Does **not** modify, patch, or inject code into `agy`, `codex`, or `claude` binaries.
 - Does **not** upload credentials, chat history, or telemetry to any external server.
 - Does **not** switch Keychain credentials while an unmanaged process of the same CLI is still running (strict `block` policy prevents credential corruption).
-- State files in `~/.local/state/agy-switch/` (`0700` dir, `0600` files) store only session IDs, resume commands, and UI preferences; all secrets stay in macOS Keychain.
+- State files in `~/.local/state/shellkeep/` (auto-compatible with legacy `~/.local/state/agy-switch/`, `0700` dir, `0600` files) store only session IDs, resume commands, UI preferences, and local `0600` AI bus mailbox messages (24h TTL); all account credentials stay in macOS Keychain.
 
 ---
 
@@ -208,7 +213,7 @@ bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.3.5-macOS.d
 python3 -m unittest discover -s tests -v
 ```
 
-All 79 unit & end-to-end tests run against isolated temporary state directories (`STATE_ROOT`) with `DummyProvider` and never touch real credentials or live terminal sessions. PRs and issue reports are welcome!
+All 109 unit & end-to-end tests run against isolated temporary state directories (`STATE_ROOT`) with `DummyProvider` and never touch real credentials or live terminal sessions. PRs and issue reports are welcome!
 
 ---
 

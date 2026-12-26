@@ -607,6 +607,14 @@
     .pop-mem-reason { font-size:10px; font-weight:600; padding:1px 6px; border-radius:999px; background:var(--fog); color:var(--secondary); border:1px solid var(--line); }
     .pop-mem-reason.unexpected { background:var(--amber-soft); color:var(--gold); border-color:color-mix(in srgb, var(--gold) 30%, transparent); }
     .pop-restore-btn { background:var(--active); color:var(--accent); border:1px solid color-mix(in srgb, var(--accent) 35%, transparent); }
+    .pop-ai-bus-bar { display:none; align-items:center; justify-content:space-between; gap:8px; padding:6px 10px; border-radius:11px; border:1px solid var(--line); background:var(--fog); font-size:11.5px; color:var(--secondary); }
+    .pop-ai-bus-bar.show { display:flex; }
+    .pop-ai-bus-bar.is-halted { background:var(--red-soft); border-color:color-mix(in srgb, var(--red) 40%, var(--line)); color:var(--red); }
+    .pop-ai-bus-dot { width:6.5px; height:6.5px; border-radius:50%; background:var(--green); flex:none; }
+    .pop-ai-bus-bar.is-halted .pop-ai-bus-dot { background:var(--red); }
+    .pop-ai-bus-list { display:flex; flex-direction:column; gap:5px; margin-top:7px; }
+    .pop-ai-bus-item { padding:7px 9px; border-radius:11px; border:1px solid var(--line); background:var(--fog); font-size:11px; color:var(--secondary); display:flex; flex-direction:column; gap:3px; }
+    .pop-ai-bus-item strong { color:var(--ink); font-size:11.5px; }
 </style>
 </head>
 <body>
@@ -648,6 +656,7 @@
   <section class="feedback" aria-live="polite">
     <div class="pop-progress" role="status"></div>
     <div class="block-alert" id="switchBlockAlert" role="alert" hidden></div>
+    <div class="pop-ai-bus-bar" id="popAiBusBar" role="status"></div>
     <div class="ai-confirm-wrap" id="aiConfirmWrap" role="alert"></div>
     <div class="banner info" id="toastBanner"></div>
     <div class="banner warn" id="wildBanner"></div>
@@ -1151,6 +1160,7 @@
       }
     }
     renderPopAiConfirm(d);
+    renderPopAiBusBar(d);
     const sigSlice = activeTab === 'accounts'
       ? JSON.stringify([(d.agents && d.agents[activeAgent]) || [d.accounts, d.best_account], d.provider, d.config?.switch_policy || d.switch_policy, d.busy, showEmails, Array.from(expandedAccs), Array.from(collapsedAccs), Array.from(refreshingUsers), mpNow.run_id, mpNow.done, mpNow.current_user, mpNow.active, (d.unmanaged || []).length, (d.instances || []).length])
       : (activeTab === 'terminals'
@@ -1168,7 +1178,7 @@
               Array.from(popRestoringIds),
               Array.from(popDangerConfirmIds)
             ])
-          : JSON.stringify([d.busy, d.instances.map(term => term.state), d.presets, d.config?.default_preset_id]));
+          : JSON.stringify([d.busy, d.instances.map(term => term.state), d.presets, d.config?.default_preset_id, d.ai_access, d.ai_bus, d.client_is_local]));
     const nextSig = `${activeTab}|${activeAgent}|${quotaPoolIndex}|${fastHash(sigSlice)}|${fastHash(JSON.stringify(d.unmanaged || []))}`;
     if (!forceDom && nextSig === lastRenderSig) {
       return;
@@ -1579,7 +1589,8 @@
         <button class="action-tile" id="actSnap"><strong><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" aria-hidden="true"><path d="M9 8h11v13H9zM15 5V3H4v13h2"/></svg>复制恢复快照</strong><span>复制全部终端恢复命令兜底</span></button>
         <button class="action-tile local-only" id="actUpgrade"><strong><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" aria-hidden="true"><path d="M12 17V3m-6 6 6-6 6 6M4 16v5h16v-5"/></svg>无损升级 agy</strong><span>暂停、升级、原位恢复</span></button>
       </div>
-      <div class="control-line"><span>默认预设</span><strong>${esc(preset?.name || '服务端未提供预设')}</strong></div>`;
+      <div class="control-line"><span>默认预设</span><strong>${esc(preset?.name || '服务端未提供预设')}</strong></div>
+      ${renderPopControlAiBus(d)}`;
       document.getElementById('actPause').onclick = () => runPost('/api/pause');
       document.getElementById('actResume').onclick = () => runPost('/api/resume');
       document.getElementById('actUpgrade').onclick = () => runPost('/api/upgrade');
@@ -1654,6 +1665,60 @@
     const proj = String(p.project || '').trim() || '未知项目';
     return `${proj}${agLbl ? '/' + agLbl : ''}${keep ? ' ' + keep : ''}`;
   }
+  function renderPopAiBusBar(d) {
+    const bar = document.getElementById('popAiBusBar');
+    if (!bar) return;
+    const ai = (d && d.ai_access) || {};
+    const bus = (d && d.ai_bus) || {};
+    const halted = Boolean(bus.halted);
+    const mode = String(ai.mode || 'off');
+    const isSendMode = mode === 'same_project_send' || mode === 'all_agent_bus';
+    const isLocal = !(d && d.client_is_local === false);
+    const waitCnt = Number(bus.waiting_reply || 0);
+    const show = halted || (isSendMode && waitCnt > 0);
+    const sig = JSON.stringify([show, halted, mode, waitCnt, isLocal]);
+    if (bar.dataset.sig === sig) return;
+    bar.dataset.sig = sig;
+    bar.classList.toggle('show', show);
+    bar.classList.toggle('is-halted', halted);
+    if (!show) { bar.innerHTML = ''; return; }
+    const txt = halted
+      ? 'AI 通信已暂停（新消息已阻断）'
+      : `AI 总线互通中 · ${waitCnt} 条对话等待回复`;
+    const btn = (!halted || isLocal)
+      ? `<button type="button" class="pill-btn ${halted ? 'primary' : 'neutral'}" style="padding:2px 8px;font-size:10.5px;flex-shrink:0;" data-pop-ai-halt="${halted ? '0' : '1'}">${halted ? '恢复通信' : '暂停通信'}</button>`
+      : '';
+    bar.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px;min-width:0;"><span class="pop-ai-bus-dot"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(txt)}</span></span>${btn}`;
+  }
+
+  function renderPopControlAiBus(d) {
+    const ai = (d && d.ai_access) || {};
+    const bus = (d && d.ai_bus) || {};
+    const halted = Boolean(bus.halted);
+    const mode = String(ai.mode || 'off');
+    const modeMap = { off: '已关闭', read_only: '只读观测', same_project_send: '仅同项目', all_agent_bus: '跨项目全互通' };
+    const isLocal = !(d && d.client_is_local === false);
+    const msgs = Array.isArray(bus.messages) ? bus.messages.slice(0, 3) : [];
+    const haltBtn = (mode === 'same_project_send' || mode === 'all_agent_bus' || halted) && (!halted || isLocal)
+      ? `<button type="button" class="pill-btn ${halted ? 'primary' : 'neutral'}" style="padding:2px 9px;font-size:10.5px;" data-pop-ai-halt="${halted ? '0' : '1'}">${halted ? '恢复通信' : '暂停全部通信'}</button>`
+      : '';
+    const listHtml = msgs.length
+      ? `<div class="pop-ai-bus-list">${msgs.map(m => {
+          const s = m.sender || {};
+          const t = m.target || {};
+          const stMap = { replied: '✓ 已回复', processing: '处理中', delivered: '已送达', failed: '× 未送达', held_confirm: '待确认', interrupted: '已中断' };
+          return `<div class="pop-ai-bus-item">
+            <div style="display:flex;justify-content:space-between;gap:6px;">
+              <strong>${esc(formatPopAiParty(s))} → ${esc(formatPopAiParty(t))}</strong>
+              <span style="flex-shrink:0;">${esc(stMap[m.status] || m.status || '')}</span>
+            </div>
+            ${m.summary ? `<div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(maskEmailsInText(m.summary))}</div>` : ''}
+          </div>`;
+        }).join('')}</div>`
+      : '';
+    return `<div class="control-line" style="margin-top:6px;"><span>AI 直连总线</span><span style="display:inline-flex;align-items:center;gap:6px;"><strong>${esc(halted ? '已急停' : (modeMap[mode] || '已关闭'))}</strong>${haltBtn}</span></div>${listHtml}`;
+  }
+
   function renderPopAiConfirm(d) {
     const wrap = document.getElementById('aiConfirmWrap');
     if (!wrap) return;
@@ -1676,6 +1741,25 @@
     </div>`).join('') + (list.length > 2 ? `<div class="ai-confirm-more">共 ${list.length} 条待确认，可上下滚动查看</div>` : '');
   }
   document.addEventListener('click', async e => {
+    const haltBtn = e.target.closest('[data-pop-ai-halt]');
+    if (haltBtn) {
+      const wantHalt = haltBtn.dataset.popAiHalt === '1';
+      haltBtn.disabled = true;
+      try {
+        const res = await api('/api/ai/halt', 'POST', { halted: wantHalt });
+        if (res && res.ok === false) throw new Error(res.error || '操作失败');
+        showToast(wantHalt ? '已暂停全部跨终端 AI 通信' : '已恢复跨终端 AI 通信');
+      } catch (err) {
+        showToast(err.message || '切换通信状态失败');
+      } finally {
+        haltBtn.disabled = false;
+        const barEl = document.getElementById('popAiBusBar');
+        if (barEl) barEl.dataset.sig = '';
+      }
+      lastStatusEtag = '';
+      load(false);
+      return;
+    }
     const btn = e.target.closest('[data-ai-confirm]');
     if (!btn) return;
     const decision = btn.dataset.aiDecision === 'allow' ? 'allow' : 'deny';

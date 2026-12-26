@@ -135,10 +135,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ai_token": "",
         "require_first_send_confirm": True,
         "flash_on_send": True,
+        "blocked_projects": [],
+        "max_hops": 6,
     },
 }
 
-AI_ACCESS_MODES = ("off", "read_only", "same_project_send")
+AI_ACCESS_MODES = ("off", "read_only", "same_project_send", "all_agent_bus")
 
 
 _AI_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{24,128}$")
@@ -152,13 +154,29 @@ def is_valid_ai_token(tok: Any) -> bool:
 def normalize_ai_access(raw: Any) -> dict[str, Any]:
     src = raw if isinstance(raw, dict) else {}
     mode = str(src.get("mode") or "off")
+    if mode in ("cross_project_send", "all_projects", "all"):
+        mode = "all_agent_bus"
     tok = src.get("ai_token")
+    raw_blocked = src.get("blocked_projects")
+    blocked: list[str] = []
+    if isinstance(raw_blocked, list):
+        for item in raw_blocked:
+            s = str(item or "").strip()
+            if s and s not in blocked and len(blocked) < 128:
+                blocked.append(s[:120])
+    raw_hops = src.get("max_hops", 6)
+    try:
+        max_hops = max(1, min(12, int(raw_hops))) if not isinstance(raw_hops, bool) else 6
+    except (TypeError, ValueError):
+        max_hops = 6
     return {
         "mode": mode if mode in AI_ACCESS_MODES else "off",
         # 令牌被改坏（非 ASCII、长度不对）时置空，由 load/save 重新生成
         "ai_token": tok if is_valid_ai_token(tok) else "",
         "require_first_send_confirm": bool(src.get("require_first_send_confirm", True)),
         "flash_on_send": bool(src.get("flash_on_send", True)),
+        "blocked_projects": blocked,
+        "max_hops": max_hops,
     }
 
 
@@ -410,6 +428,8 @@ def public_ai_access(cfg: dict[str, Any]) -> dict[str, Any]:
         "mode": aa["mode"],
         "require_first_send_confirm": aa["require_first_send_confirm"],
         "flash_on_send": aa["flash_on_send"],
+        "blocked_projects": list(aa.get("blocked_projects") or []),
+        "max_hops": int(aa.get("max_hops") or 6),
         "token_configured": bool(aa["ai_token"]),
         "mcp_command": "shellkeep mcp",
     }

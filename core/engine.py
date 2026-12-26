@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import errno
+import fcntl
 import gc
 import json
 import os
@@ -1308,10 +1309,25 @@ def _scan_ighostvt_sids() -> dict[str, Any]:
     attached_sorted = [r for r in rows_sorted if r[3] == "attached"]
     one_to_one = rows_sorted if len(children) == len(rows_sorted) else (attached_sorted if len(children) == len(attached_sorted) else None)
     if one_to_one is not None:
+        child_cwd_freq: dict[str, int] = {}
+        for ch in children:
+            mc = cwd_by_pid.get(ch[1], "")
+            if mc:
+                child_cwd_freq[mc] = child_cwd_freq.get(mc, 0) + 1
+        row_cwd_freq: dict[str, int] = {}
+        for r in one_to_one:
+            rc = _ighostvt_row_cwd(r[2])
+            if rc:
+                row_cwd_freq[rc] = row_cwd_freq.get(rc, 0) + 1
         for idx, ch in enumerate(children):
             row = one_to_one[idx]
             measured = cwd_by_pid.get(ch[1], "")
-            _put(ch, row, bool(measured) and measured == _ighostvt_row_cwd(row[2]), "one_to_one")
+            row_cwd_val = _ighostvt_row_cwd(row[2])
+            is_unique_pair = bool(measured) and measured == row_cwd_val and (
+                len(one_to_one) == 1
+                or (child_cwd_freq.get(measured, 0) == 1 and row_cwd_freq.get(row_cwd_val, 0) == 1)
+            )
+            _put(ch, row, is_unique_pair, "one_to_one" if is_unique_pair else "same_cwd_order")
         return {"rows": rows, "details": details}
     # 数量对不上：按目录分组，只在同目录内做对齐
     ch_by_cwd: dict[str, list[tuple[int, int, str]]] = {}
@@ -1647,6 +1663,7 @@ def _batch_prefetch_lsof(
                     or "/.codex/sessions/" in val
                     or "/.codex/thread-writer-locks/" in val
                     or "/.claude/projects/" in val
+                    or "/.pi/agent/sessions/" in val
                 ):
                     nlines_map[cur_pid].append("n" + val)
         now = time.time()
@@ -2979,11 +2996,20 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
         sighup_received = True
         terminate_requested = True
 
+    current_pty_bus: list[Any] = [None]
+
+    def on_sigwinch(_signum: int, _frame: Any) -> None:
+        pb = current_pty_bus[0]
+        if pb is not None:
+            pb.sync_winsize()
+
     signal.signal(signal.SIGUSR1, on_sigusr1)
     signal.signal(signal.SIGUSR2, on_sigusr2)
     signal.signal(signal.SIGTERM, on_sigterm)
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, on_sighup)
+    if hasattr(signal, "SIGWINCH"):
+        signal.signal(signal.SIGWINCH, on_sigwinch)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
     current_argv = list(argv)
@@ -2999,7 +3025,14 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
         else adapter.extract_cid_from_argv(current_argv)
     )
 
-    def update_instance(state: str, child_pid: int | None, conv_id: str | None) -> None:
+    def update_instance(
+        state: str,
+        child_pid: int | None,
+        conv_id: str | None,
+        *,
+        inner_tty: str = "",
+        pty_bus_socket: str = "",
+    ) -> None:
         rebuilt = (
             rebuild_resume_argv(current_argv, conv_id)
             if adapter.agent_id == "agy"
@@ -3013,6 +3046,8 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                 "child_pid": child_pid,
                 "cwd": cwd,
                 "tty": tty_name,
+                "inner_tty": inner_tty,
+                "pty_bus_socket": pty_bus_socket,
                 "app": terminal_app,
                 "started_at_ms": started_at_ms,
                 "keep_id": keep_id,
@@ -3135,8 +3170,53 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                                 f"[ShellKeep] 读取或校验本地 Copilot 槽位「{sa_cop}」令牌失败（{safe_reason}），已中止启动以防身份漂移。\n"
                             )
                             return 1
-            child = subprocess.Popen([cli_bin, *launch_argv], cwd=cwd, env=iter_env)
-            update_instance("running", child.pid, last_conversation_id)
+            from . import pty_bus as _pty_bus
+
+            active_pty_session: _pty_bus.WrapPtySession | None = None
+            cur_inner_tty = ""
+            cur_bus_sock = ""
+            if _pty_bus.should_use_inner_pty(terminal_app, iter_env):
+                try:
+                    pty_sess = _pty_bus.WrapPtySession(
+                        wrap_pid=wrap_pid,
+                        started_at_ms=started_at_ms,
+                        agent=adapter.agent_id,
+                        state_root=STATE_ROOT,
+                    )
+                    slave_fd, cur_inner_tty, cur_bus_sock = pty_sess.open_for_child(saved_tty_attrs)
+                    iter_env["SHELLKEEP_OUTER_TTY"] = tty_name
+                    iter_env["SHELLKEEP_TTY"] = cur_inner_tty
+                    active_pty_session = pty_sess
+                    current_pty_bus[0] = pty_sess
+
+                    def _child_setsid_ctty() -> None:
+                        try:
+                            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+                        except OSError:
+                            pass
+
+                    child = subprocess.Popen(
+                        [cli_bin, *launch_argv],
+                        cwd=cwd,
+                        env=iter_env,
+                        stdin=slave_fd,
+                        stdout=slave_fd,
+                        stderr=slave_fd,
+                        start_new_session=True,
+                        preexec_fn=_child_setsid_ctty,
+                    )
+                    pty_sess.attach_child(child.pid)
+                except Exception:
+                    if active_pty_session is not None:
+                        active_pty_session.stop_and_restore()
+                    active_pty_session = None
+                    current_pty_bus[0] = None
+                    cur_inner_tty = ""
+                    cur_bus_sock = ""
+                    child = subprocess.Popen([cli_bin, *launch_argv], cwd=cwd, env=iter_env)
+            else:
+                child = subprocess.Popen([cli_bin, *launch_argv], cwd=cwd, env=iter_env)
+            update_instance("running", child.pid, last_conversation_id, inner_tty=cur_inner_tty, pty_bus_socket=cur_bus_sock)
             if last_conversation_id:
                 _sync_wrap_memory(last_conversation_id, lifecycle="active", end_reason="running")
             watching_child = mux.watch_proc_exit(child.pid)
@@ -3175,10 +3255,16 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                         child.wait(timeout=8)
                     except subprocess.TimeoutExpired:
                         force_stop_child(child)
+                    if active_pty_session is not None:
+                        current_pty_bus[0] = None
+                        active_pty_session.stop_and_restore()
+                        active_pty_session = None
                     exit_rc = child.returncode
                     exit_lifecycle, exit_end_reason = _classify_exit_reason(exit_rc)
                     return 0
                 if pause_requested:
+                    if active_pty_session is not None:
+                        active_pty_session.paused = True
                     mux.unwatch_proc_exit(child.pid)
                     # 在暂停开始瞬间记录当前代数，防止切号先完成导致漏唤醒竞态
                     paused_gen = int(read_switch_state(adapter.agent_id).get("generation") or 0)
@@ -3231,6 +3317,8 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                         )
                         sys.stderr.flush()
                         # 子进程仍存活时绝不跳出循环去拉起第二个并发子进程；复位 pause_requested 并等待其自然退出或下次信号
+                        if active_pty_session is not None:
+                            active_pty_session.paused = False
                         pause_requested = False
                         resume_signaled = False
                         watching_child = mux.watch_proc_exit(child.pid)
@@ -3260,7 +3348,13 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     if detected_live and detected_live != last_conversation_id:
                         last_conversation_id = detected_live
                         probe_deadlines.clear()
-                        update_instance("running", child.pid, last_conversation_id)
+                        update_instance(
+                            "running",
+                            child.pid,
+                            last_conversation_id,
+                            inner_tty=cur_inner_tty,
+                            pty_bus_socket=cur_bus_sock,
+                        )
                         _sync_wrap_memory(last_conversation_id, lifecycle="active", end_reason="running")
 
                 # 内核 kqueue 事件驱动：运行期间稳态 0 次/秒空转唤醒（3600s 超低频自检兜底）
@@ -3270,6 +3364,10 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     wait_sec = 0.2
                 mux.wait(wait_sec)
 
+            if active_pty_session is not None:
+                current_pty_bus[0] = None
+                active_pty_session.stop_and_restore()
+                active_pty_session = None
             restore_terminal_attrs(saved_tty_attrs)
 
             if not pause_requested:
@@ -3401,6 +3499,10 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     and entry_path.exists()
                     and entry_path.name.endswith("-wrap")
                 ):
+                    if active_pty_session is not None:
+                        current_pty_bus[0] = None
+                        active_pty_session.stop_and_restore()
+                        active_pty_session = None
                     restore_terminal_attrs(saved_tty_attrs)
                     mux.unwatch_dir(session_dir_fd)
                     session_dir_fd = None
@@ -3412,6 +3514,13 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                 # 若 execv 失败，重建事件多路复用器以保持后续信号与退出响应能力
                 mux = _WrapEventMux()
     finally:
+        pb_fin = current_pty_bus[0]
+        current_pty_bus[0] = None
+        if pb_fin is not None:
+            try:
+                pb_fin.stop_and_restore()
+            except Exception:
+                pass
         mux.unwatch_dir(session_dir_fd)
         mux.close()
         restore_terminal_attrs(saved_tty_attrs)

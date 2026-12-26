@@ -222,8 +222,10 @@ def print_help() -> None:
         "  shellkeep list            查看当前受管终端与未受管的野生进程\n"
         "  shellkeep memory [list|restore|restore-project|pin|note|delete|prune]\n"
         "                            查看与一键恢复按项目保存的意外断开/历史终端会话记忆\n"
-        "  shellkeep terminals [--json] [--project 名称] [--agent agy|claude|codex] [--all]\n"
+        "  shellkeep terminals [--json] [--project 名称] [--agent agy|claude|codex|pi] [--all]\n"
         "                            经 AI 网关列出终端（默认只列当前项目，需在设置里开启 AI 接入）\n"
+        "  shellkeep msg <read|reply|ask|wait> ...\n"
+        "                            无 MCP 终端直接读取【AI总线来信】、回传答复或向其他终端提问\n"
         "  shellkeep mcp             启动 Stdio MCP 服务（供 Antigravity / Claude Code / Codex 接入）\n"
         "  shellkeep shell-init      输出自动纳管片段：eval \"$(shellkeep shell-init)\"\n"
         "  shellkeep snapshot        刷新并打印恢复命令快照（不暂停、不切号）\n"
@@ -264,14 +266,100 @@ def print_ai_terminals(argv: list[str]) -> int:
     for t in rows:
         note = f" · 备注 {t['note']}" if t.get("note") else ""
         branch = f" ⎇ {t['worktree_branch']}" if t.get("worktree_branch") else ""
+        id_lbl = f"#{t['keep_id']}" if t.get("keep_id") else (f"Agux#{t.get('short_id') or '?'}" if t.get("owner_bus") == "agux" else "#?")
         print(
-            f"  #{t.get('keep_id') or '?'} {tag_label.get(t.get('tag'), '')} {t.get('agent')} · {t.get('project')}{branch}"
+            f"  {id_lbl} {tag_label.get(t.get('tag'), '')} {t.get('agent')} · {t.get('project')}{branch}"
             f" · {t.get('terminal')} · {act_label.get(t.get('activity'), '状态未知')}{note}"
         )
     other = int(res.get("other_projects_count") or 0)
     if other and res.get("scope") != "all":
         print(f"另有 {other} 个其他项目的终端未显示（加 --all 查看）。")
     return 0
+
+
+def run_msg_cli(argv: list[str]) -> int:
+    """shellkeep msg：供未配置 MCP 的终端（如 Pi）直接读取 0600 信箱来信、回复提问或跨终端发消息。"""
+    from core import mcp_server
+
+    as_json = "--json" in argv
+    args_clean = [a for a in argv if a != "--json"]
+    sub = args_clean[0] if args_clean else "help"
+    rest = args_clean[1:]
+
+    if sub == "read" and rest:
+        res = mcp_server.run_tool("read_message", {"msg_id": rest[0]})
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        if not res.get("ok"):
+            print(f"读取失败：{res.get('error') or res.get('code')}", file=sys.stderr)
+            return 1
+        snd = res.get("sender") or {}
+        print(f"【AI总线来信 #{res.get('msg_id')}｜来自 {snd.get('project')}/{snd.get('agent')} #{snd.get('short_id')}｜第 {res.get('hop')}/{res.get('max_hops')} 跳】")
+        print(res.get("text") or "")
+        if res.get("reply_instruction"):
+            print(f"\n--- {res['reply_instruction']}")
+        return 0
+
+    if sub == "reply" and len(rest) >= 2:
+        mid = rest[0]
+        reply_txt = sys.stdin.read() if rest[1] == "-" else " ".join(rest[1:])
+        res = mcp_server.run_tool("reply_terminal", {"msg_id": mid, "text": reply_txt, "final": True})
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        if not res.get("ok"):
+            print(f"回复失败：{res.get('error') or res.get('code')}", file=sys.stderr)
+            return 1
+        print(res.get("message") or f"已回传 #{mid} 的回复。")
+        return 0
+
+    if sub == "ask" and len(rest) >= 2:
+        no_wait = "--no-wait" in rest
+        pos = [x for x in rest if x != "--no-wait"]
+        if len(pos) < 2:
+            print("用法：shellkeep msg ask <目标如 #K32> <消息正文> [--no-wait] [--json]", file=sys.stderr)
+            return 1
+        target_s = pos[0]
+        body_s = sys.stdin.read() if pos[1] == "-" else " ".join(pos[1:])
+        res = mcp_server.run_tool(
+            "ask_terminal",
+            {"target": target_s, "text": body_s, "expect_reply": True, "wait_sec": 0 if no_wait else 15},
+        )
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        if not res.get("ok"):
+            print(f"提问失败（{res.get('code')}）：{res.get('error')}", file=sys.stderr)
+            return 1
+        if res.get("replied"):
+            print(f"【来自 #{res['msg_id']} 的回复】\n{res.get('reply_text')}")
+        else:
+            print(f"已送达（#{res.get('msg_id')} · 状态 {res.get('status')}）。可运行 shellkeep msg wait {res.get('msg_id')} 获取回复。")
+        return 0
+
+    if sub == "wait" and rest:
+        res = mcp_server.run_tool("wait_for_reply", {"msg_id": rest[0], "wait_sec": 15})
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        if not res.get("ok"):
+            print(f"等待失败（{res.get('code')}）：{res.get('error')}", file=sys.stderr)
+            return 1
+        if res.get("replied"):
+            print(res.get("reply_text") or "")
+        else:
+            print(res.get("hint") or f"仍在处理中（状态：{res.get('status')}）")
+        return 0
+
+    print(
+        "用法：\n"
+        "  shellkeep msg read <msg_id> [--json]              读取信箱来信全文\n"
+        "  shellkeep msg reply <msg_id> <回复正文|-> [--json] 回传答复给提问方\n"
+        "  shellkeep msg ask <#K编号> <提问正文|-> [--no-wait] [--json]\n"
+        "  shellkeep msg wait <msg_id> [--json]              继续等待对方回复"
+    )
+    return 0 if sub in ("help", "-h", "--help") else 1
 
 
 def run_memory_cli(argv: list[str]) -> int:
@@ -463,6 +551,8 @@ def run_keep(argv: list[str]) -> int:
         return run_stdio_server()
     if cmd == "terminals":
         return print_ai_terminals(argv[1:])
+    if cmd in ("msg", "bus"):
+        return run_msg_cli(argv[1:])
     if cmd in ("snapshot", "--snapshot"):
         instances = engine.load_live_instances(cleanup_stale=True, refresh_cid=True)
         path = engine.write_snapshot(instances)
@@ -590,7 +680,7 @@ __shellkeep_should_wrap() {
   if [ -n "${SHELLKEEP_WRAPPED:-}" ] || [ -n "${AGY_KEEP_WRAPPED:-}" ]; then
     local _sk_cur_tty=""
     _sk_cur_tty="$(tty 2>/dev/null || true)"
-    if [ -z "${SHELLKEEP_TTY:-}" ] || [ -z "$_sk_cur_tty" ] || [ "$_sk_cur_tty" = "${SHELLKEEP_TTY}" ]; then
+    if [ -z "${SHELLKEEP_TTY:-}" ] || [ -z "$_sk_cur_tty" ] || [ "$_sk_cur_tty" = "${SHELLKEEP_TTY}" ] || [ "$_sk_cur_tty" = "${SHELLKEEP_OUTER_TTY:-}" ]; then
       return 1
     fi
   fi

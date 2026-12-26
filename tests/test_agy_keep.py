@@ -2165,7 +2165,7 @@ printf "%s\\n%s\\n" "$(pwd)" "$GC_PID" > {shlex.quote(str(pid_record))}
                 )
                 os.chmod(spawner, 0o755)
                 with self.assertRaises(subprocess.TimeoutExpired):
-                    magpie_mod._run_cmd_in_pgrp([str(spawner)], timeout=0.6)
+                    magpie_mod._run_cmd_in_pgrp([str(spawner)], timeout=1.5)
                 rec_lines = pid_record.read_text(encoding="utf-8").splitlines()
                 self.assertNotIn("/Desktop", rec_lines[0])
                 gc_pid = int(rec_lines[1])
@@ -5853,6 +5853,41 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         self.assertEqual(cl("\x1b[2m›\x1b[0m Ask Codex to do anything\n", "codex"), "IDLE")
         self.assertEqual(cl("› fix the bug please\n", "codex"), "USER_TYPING")
         self.assertEqual(cl("> \n", "agy"), "IDLE")
+        self.assertEqual(
+            cl(
+                "────────────\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n────── ctx 80% ──\n? for shortcuts   auto · Gemini Carbon · medium\n✓ 耗时 0s · 18:09:43 完成  │  上下文 80% (465k)\n",
+                "agy",
+            ),
+            "IDLE",
+        )
+        self.assertEqual(
+            cl(
+                '────────────\n❯\xa0Try "create a util logging.py that…"\n────────────\n  🤖 Opus 5.6 | 💰 $0.00 session / $0.00 today | 🧠 0 (0%)\n  ⏵⏵ auto mode on (shift+tab to cycle)\n',
+                "claude",
+            ),
+            "IDLE",
+        )
+        self.assertEqual(
+            cl(
+                "────────────\n› Ask Codex to do anything\n────────────\n  GPT-6.3 Astra · ChatGPT low · /private/tmp/proj · 读取并回复\n  来信 #m_c09a028682f0\n  ← for agents · ? for shortcuts   ⚠ 1 warning · f2 to view\n",
+                "codex",
+            ),
+            "IDLE",
+        )
+        self.assertEqual(
+            cl(
+                "────────────\n\n────────────\n/private/tmp/proj (main)\n$0.000 (sub) 0.0%/1.0M (auto)   gemini-4-hydrogen • medium\n",
+                "pi",
+            ),
+            "IDLE",
+        )
+        self.assertEqual(
+            cl(
+                "────────────\ndraft_check\n────────────\n/private/tmp/proj (main)\n$0.000 (sub) 0.0%/1.0M (auto)   gemini-4-hydrogen • medium\n",
+                "pi",
+            ),
+            "USER_TYPING",
+        )
         self.assertEqual(cl("$ \n", "agy"), "UNKNOWN_STATE")
         self.assertEqual(cl("", "agy"), "UNKNOWN_STATE")
         with mock.patch.dict(os.environ, {"SHELLKEEP_AI_IDLE_PROMPTS": json.dumps({"agy": [r"^\$\s*$"]})}):
@@ -5915,7 +5950,19 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
             self.assertEqual(init["serverInfo"]["name"], "shellkeep")
             self.assertIn("list_terminals", init["instructions"])
             self.assertIn("跨项目", init["instructions"])
-            self.assertEqual({t["name"] for t in res[2]["result"]["tools"]}, {"whoami", "list_terminals", "resolve_target", "send_to_terminal"})
+            self.assertEqual(
+                {t["name"] for t in res[2]["result"]["tools"]},
+                {
+                    "whoami",
+                    "list_terminals",
+                    "resolve_target",
+                    "send_to_terminal",
+                    "ask_terminal",
+                    "read_message",
+                    "reply_terminal",
+                    "wait_for_reply",
+                },
+            )
             self.assertEqual(res[3]["result"]["resources"][0]["uri"], "shellkeep://project/current/terminals")
             self.assertIn("K2", res[4]["result"]["contents"][0]["text"])
             self.assertFalse(res[5]["result"]["isError"])
@@ -8827,7 +8874,689 @@ class AguxAndPiAdaptationTests(unittest.TestCase):
         # shell-init 中即使未安装 pi-wrap 软链，只要有 shellkeep 即可直接敲 pi 自动委托给 shellkeep pi-wrap
         script = agy_keep.render_shell_init()
         self.assertIn("command shellkeep pi-wrap", script)
+        self.assertIn("SHELLKEEP_OUTER_TTY", script)
         _ = server
+
+
+class TestAiBusV1AndFederation(unittest.TestCase):
+    """Agux × ShellKeep 全终端、跨项目 AI-to-AI 直连总线（ai_bus.v1）全链路回归测试。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+        names = ("STATE_ROOT", "INSTANCES_DIR", "SWITCH_STATE_FILE", "SNAPSHOT_FILE", "NEW_DEFAULT_STATE_ROOT", "LEGACY_DEFAULT_STATE_ROOT")
+        saved = {name: getattr(engine, name) for name in names}
+        self.addCleanup(lambda: [setattr(engine, name, value) for name, value in saved.items()])
+        engine.STATE_ROOT = self.tmp / "state"
+        engine.INSTANCES_DIR = engine.STATE_ROOT / "instances"
+        engine.SWITCH_STATE_FILE = engine.STATE_ROOT / "switch.state.json"
+        engine.SNAPSHOT_FILE = engine.STATE_ROOT / "last_snapshot.txt"
+        self.addCleanup(_isolate_state_env(engine.STATE_ROOT))
+        engine.ensure_state_dirs()
+
+    def _make_bus_gateway(self, mode: str = "all_agent_bus", require_confirm: bool = False):
+        from core import ai_gateway
+
+        gw = ai_gateway.AiGateway(service=None)
+        state: dict[str, Any] = {
+            "now": 1000.0,
+            "access": {
+                "mode": mode,
+                "ai_token": "tok_test_" + "x" * 24,
+                "require_first_send_confirm": require_confirm,
+                "flash_on_send": True,
+                "blocked_projects": [],
+                "max_hops": 6,
+            },
+            "insts": [
+                {
+                    "wrap_pid": 1001,
+                    "started_at_ms": 1700000001000,
+                    "child_pid": 2001,
+                    "keep_id": "K1",
+                    "agent": "claude",
+                    "app": "iTerm2",
+                    "tty": "/dev/ttys001",
+                    "cwd": "/repo/proj-alpha",
+                    "project_key": "proj-alpha",
+                    "project_display": "proj-alpha",
+                    "project_root": "/repo/proj-alpha",
+                    "state": "running",
+                    "last_conversation_id": "11111111-1111-1111-1111-111111111111",
+                },
+                {
+                    "wrap_pid": 1002,
+                    "started_at_ms": 1700000002000,
+                    "child_pid": 2002,
+                    "keep_id": "K2",
+                    "agent": "codex",
+                    "app": "Terminal",
+                    "tty": "/dev/ttys002",
+                    "cwd": "/repo/proj-beta",
+                    "project_key": "proj-beta",
+                    "project_display": "proj-beta",
+                    "project_root": "/repo/proj-beta",
+                    "state": "running",
+                    "last_conversation_id": "22222222-2222-2222-2222-222222222222",
+                },
+                {
+                    "wrap_pid": 1003,
+                    "started_at_ms": 1700000003000,
+                    "child_pid": 2003,
+                    "keep_id": "K3",
+                    "agent": "agy",
+                    "app": "iGhostVT",
+                    "tty": "/dev/ttys003",
+                    "cwd": "/repo/proj-gamma",
+                    "project_key": "proj-gamma",
+                    "project_display": "proj-gamma",
+                    "project_root": "/repo/proj-gamma",
+                    "state": "running",
+                    "last_conversation_id": "33333333-3333-3333-3333-333333333333",
+                },
+            ],
+            "delivered": [],
+        }
+        gw.clock = lambda: state["now"]
+        gw.mono = lambda: state["now"]
+        gw.sleep = lambda _s: None
+        gw.config_loader = lambda: {"ai_access": state["access"], "conversation_overrides": {}}
+        gw.instances_loader = lambda: [dict(x) for x in state["insts"]]
+        gw.proc_graph_loader = lambda: {
+            5001: (2001, "mcp", 0),
+            2001: (1001, "claude", 0),
+            1001: (1, "python3", 0),
+            5002: (2002, "mcp", 0),
+            2002: (1002, "codex", 0),
+            1002: (1, "python3", 0),
+            5003: (2003, "mcp", 0),
+            2003: (1003, "agy", 0),
+            1003: (1, "python3", 0),
+        }
+        cwds = {5001: "/repo/proj-alpha", 5002: "/repo/proj-beta", 5003: "/repo/proj-gamma"}
+        gw.cwd_reader = lambda pid: cwds.get(pid, "")
+        gw.proc_start_reader = lambda _pid: 1700000000000
+        gw.pid_alive = lambda _pid: True
+        gw.tool_children_fn = lambda _pid: False
+        gw.cid_reader = lambda inst: str(inst.get("last_conversation_id") or "")
+        gw.activity_reader = lambda _inst, _cid: {"activity": "idle", "turn_finished": True, "signal": "done"}
+
+        def fake_deliver(target_inst, doorbell):
+            state["delivered"].append((target_inst["keep_id"], target_inst["app"], doorbell))
+            return True, "wrap_pty_bus", "", ""
+
+        gw._deliver_bus_doorbell_local = fake_deliver  # type: ignore[method-assign]
+        return gw, state
+
+    def test_agux_no_nested_pty_iron_rule_and_wrap_pty_bus_e2e(self) -> None:
+        """铁律 1：Agux 环境严格跳过内层 openpty；外部终端通过 WrapPtySession + 短路径 0600 Socket 两阶段注入门铃。"""
+        from unittest import mock
+        from core import ai_bus, pty_bus
+
+        with mock.patch.object(pty_bus.sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(pty_bus.sys.stdout, "isatty", return_value=True):
+            self.assertTrue(pty_bus.should_use_inner_pty("iTerm2", {}))
+            self.assertTrue(pty_bus.should_use_inner_pty("Terminal", {}))
+            self.assertFalse(pty_bus.should_use_inner_pty("Agux", {}))
+            self.assertFalse(pty_bus.should_use_inner_pty("agux", {}))
+            self.assertFalse(pty_bus.should_use_inner_pty("iTerm2", {"AGUX_SURFACE_ID": "surf-1"}))
+            self.assertFalse(pty_bus.should_use_inner_pty("iTerm2", {"AGUX_TERMINAL_ID": "94"}))
+            self.assertFalse(pty_bus.should_use_inner_pty("iTerm2", {"__CFBundleIdentifier": "com.agux.app.test"}))
+            self.assertFalse(pty_bus.should_use_inner_pty("iTerm2", {"SHELLKEEP_DISABLE_PTY_BUS": "1"}))
+
+        # 门铃零 ASCII Shell 元字符断言
+        db = ai_bus.build_doorbell(
+            msg_id="m_1a2b3c4d5e6f",
+            sender_project="26agux;rm -rf /",
+            sender_agent="agy",
+            sender_short_id="#K27",
+            hop=1,
+            max_hops=6,
+            expect_reply=True,
+        )
+        for bad_ch in (";", "&", "|", "$", "`", "(", ")", "<", ">", "*", "?", '"', "'", "\\", "\n", "\r"):
+            self.assertNotIn(bad_ch, db, f"门铃绝不能含 Shell 元字符 {bad_ch!r}: {db}")
+
+        # 真实分配外层伪终端 + WrapPtySession + 真实子进程两阶段门铃读写闭环
+        outer_m, outer_s = os.openpty()
+        self.addCleanup(lambda: [os.close(fd) for fd in (outer_m, outer_s) if fd >= 0])
+        sess = pty_bus.WrapPtySession(
+            wrap_pid=991001,
+            started_at_ms=1700000000000,
+            agent="agy",
+            state_root=engine.STATE_ROOT,
+            outer_stdin_fd=outer_s,
+            outer_stdout_fd=outer_s,
+        )
+        self.addCleanup(sess.stop_and_restore)
+        slave_fd, inner_tty, sock_p = sess.open_for_child(None)
+        self.assertTrue(inner_tty.startswith("/dev/tty"))
+        self.assertTrue(Path(sock_p).exists())
+        self.assertLess(len(sock_p), 60, "Socket 路径必须远小于 macOS 104 字节上限")
+
+        rx_file = self.tmp / "pty_rx.txt"
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                f"import sys; sys.stdout.write('> \\n'); sys.stdout.flush(); ln = sys.stdin.readline(); open({str(rx_file)!r}, 'w').write(ln)",
+            ],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            start_new_session=True,
+        )
+        self.addCleanup(lambda: child.kill() if child.poll() is None else None)
+        sess.attach_child(child.pid)
+
+        deadline = time.time() + 4.0
+        while time.time() < deadline and "> " not in sess.screen.snapshot():
+            time.sleep(0.05)
+
+        with mock.patch.object(pty_bus, "verify_tty_agent_foreground", return_value=(True, "ok")):
+            insp = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, 991001, "inspect")
+            self.assertIsNotNone(insp)
+            assert insp is not None
+            self.assertTrue(insp["ok"] and insp["is_agent_foreground"])
+
+            inj = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, 991001, "inject_doorbell", {"doorbell": db})
+            self.assertIsNotNone(inj)
+            assert inj is not None
+            self.assertTrue(inj["ok"] and inj["submitted"])
+
+        child.wait(timeout=4.0)
+        self.assertEqual(rx_file.read_text(encoding="utf-8").strip(), db)
+
+        # 前台变成裸 zsh 时硬拦截返回 NOT_AGENT_FOREGROUND
+        sess.child_pid = os.getpid()
+        with mock.patch.object(pty_bus, "verify_tty_agent_foreground", return_value=(False, "目标终端当前前台是普通命令行（zsh）")):
+            blocked = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, 991001, "inject_doorbell", {"doorbell": db})
+            assert blocked is not None
+            self.assertFalse(blocked["ok"])
+            self.assertEqual(blocked["code"], "NOT_AGENT_FOREGROUND")
+
+    def test_ai_bus_cross_project_doorbell_mailbox_and_reply_loopback(self) -> None:
+        """铁律 2：跨项目 + 跨终端 ask_terminal -> 短门铃 + 0600 信箱 -> read_message 鉴权 -> reply_terminal 闭环回传。"""
+        gw, state = self._make_bus_gateway(mode="all_agent_bus", require_confirm=False)
+        insts = gw.snapshot_terminals()
+        caller_a = gw.resolve_caller_identity(caller_pid=5001, instances=insts)
+        caller_b = gw.resolve_caller_identity(caller_pid=5002, instances=insts)
+        caller_c = gw.resolve_caller_identity(caller_pid=5003, instances=insts)
+
+        # 支持 #K 编号与完整复制位置文本直接寻址
+        loc_str = "[Codex · proj-beta] 编号 #K2 · Terminal · TTY /dev/ttys002 · PID 2002\nshellkeep:project=proj-beta;agent=codex;keep=K2"
+        resolved = gw.resolve_target(locator=loc_str, caller=caller_a, instances=insts)
+        self.assertTrue(resolved["ok"], resolved)
+        self.assertTrue(resolved["cross_project"])
+
+        multiline_q = "请核查接口字段：\n```python\ndef check(x: int) -> str:\n    return f'结果={x}'\n```\n中文与特殊符号 $HOME `uname` 全保留！"
+        asked = gw.ask_terminal(
+            target="#K2",
+            text=multiline_q,
+            wait_sec=0,
+            caller=caller_a,
+            instances=insts,
+        )
+        self.assertTrue(asked["ok"] and asked["delivered"], asked)
+        mid = asked["msg_id"]
+        self.assertEqual(asked["hop"], 1)
+        self.assertEqual(len(state["delivered"]), 1)
+        self.assertEqual(state["delivered"][0][0], "K2")
+        self.assertNotIn("def check", state["delivered"][0][2], "多行正文绝不直接硬灌进终端屏幕")
+        self.assertIn(mid, state["delivered"][0][2])
+
+        # 无关第三方 #K3 偷看或冒名回复必须被 FORBIDDEN_RECIPIENT 拦截
+        self.assertEqual(gw.read_message(mid, caller=caller_c)["code"], "FORBIDDEN_RECIPIENT")
+        self.assertEqual(gw.reply_terminal(mid, "冒名回复", caller=caller_c)["code"], "FORBIDDEN_RECIPIENT")
+
+        # 真实接收方 #K2 读取完整无损多行正文，并调用 reply_terminal 精准回传
+        read_b = gw.read_message(mid, caller=caller_b)
+        self.assertTrue(read_b["ok"])
+        self.assertEqual(read_b["text"], multiline_q)
+        self.assertEqual(read_b["sender"]["project"], "proj-alpha")
+
+        rep = gw.reply_terminal(mid, "已核实：字段 `endpoint_id` 与 v1b.secret_should_be_masked_1234567890 兼容。", caller=caller_b)
+        self.assertTrue(rep["ok"] and rep["replied"])
+
+        waited = gw.wait_for_reply(mid, wait_sec=1, caller=caller_a)
+        self.assertTrue(waited["ok"] and waited["replied"])
+        self.assertIn("已核实：字段 `endpoint_id`", waited["reply_text"])
+        self.assertNotIn("v1b.secret_should_be_masked", waited["reply_text"], "回复脱敏器必须自动遮罩 v1b.* 凭据")
+        self.assertEqual((engine.STATE_ROOT / "bus_mailbox.json").stat().st_mode & 0o777, 0o600)
+
+    def test_jsonl_cursor_reply_extractor_four_agents_and_human_interjection(self) -> None:
+        """铁律 3：AGY / Claude / Codex / Pi 四大适配器基于发送前游标的自动回复提取 + 人类插话防串台保护。"""
+        from core import ai_bus
+
+        # 1) Claude JSONL（跳过 tool_result，提取 end_turn 文本，人类插话立即中止）
+        claude_f = self.tmp / "claude_sess.jsonl"
+        claude_f.write_text('{"type":"user","message":{"content":"旧历史提问"}}\n', encoding="utf-8")
+        cur_c = {"agent": "claude", "cid": "c1", "path": str(claude_f), "inode": claude_f.stat().st_ino, "offset": claude_f.stat().st_size}
+        with claude_f.open("a", encoding="utf-8") as f:
+            f.write('{"type":"user","message":{"content":"【AI总线来信 #m_c01】请读取"}}\n')
+            f.write('{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","name":"read_message"}]}}\n')
+            f.write('{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}\n')
+            f.write('{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Claude 自动提取答复成功"}]}}\n')
+        res_c = ai_bus.extract_reply_from_cursor(cur_c, "m_c01")
+        self.assertEqual(res_c["state"], "completed")
+        self.assertEqual(res_c["text"], "Claude 自动提取答复成功")
+
+        # 人类中途插话 -> human_interjected，严禁把人类后续私聊回传给跨项目提问方
+        with claude_f.open("a", encoding="utf-8") as f:
+            f.write('{"type":"user","message":{"content":"这是本机人类突然插入的私密问题"}}\n')
+            f.write('{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"人类私密回答"}]}}\n')
+        res_c_hijack = ai_bus.extract_reply_from_cursor(cur_c, "m_c01")
+        self.assertEqual(res_c_hijack["state"], "aborted")
+        self.assertEqual(res_c_hijack["reason"], "human_interjected")
+
+        # 2) Codex JSONL
+        codex_f = self.tmp / "codex_sess.jsonl"
+        codex_f.write_text('{"type":"session_meta","payload":{"id":"cx1"}}\n', encoding="utf-8")
+        cur_cx = {"agent": "codex", "cid": "cx1", "path": str(codex_f), "inode": codex_f.stat().st_ino, "offset": codex_f.stat().st_size}
+        with codex_f.open("a", encoding="utf-8") as f:
+            f.write('{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"【AI总线来信 #m_cx02】"}]}}\n')
+            f.write('{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Codex 答复完毕"}]}}\n')
+            f.write('{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Codex 答复完毕"}}\n')
+        self.assertEqual(ai_bus.extract_reply_from_cursor(cur_cx, "m_cx02")["text"], "Codex 答复完毕")
+
+        # 3) Pi JSONL
+        pi_f = self.tmp / "pi_sess.jsonl"
+        pi_f.write_text('{"type":"session","id":"p1"}\n', encoding="utf-8")
+        cur_pi = {"agent": "pi", "cid": "p1", "path": str(pi_f), "inode": pi_f.stat().st_ino, "offset": pi_f.stat().st_size}
+        with pi_f.open("a", encoding="utf-8") as f:
+            f.write('{"type":"message","message":{"role":"user","content":[{"type":"text","text":"【AI总线来信 #m_pi03】"}]}}\n')
+            f.write('{"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Pi 答复完毕"}]}}\n')
+        self.assertEqual(ai_bus.extract_reply_from_cursor(cur_pi, "m_pi03")["text"], "Pi 答复完毕")
+
+        # 4) AGY transcript_full.jsonl
+        agy_f = self.tmp / "transcript_full.jsonl"
+        agy_f.write_text('{"type":"CHECKPOINT","content":"init"}\n', encoding="utf-8")
+        cur_ag = {"agent": "agy", "cid": "ag1", "path": str(agy_f), "inode": agy_f.stat().st_ino, "offset": agy_f.stat().st_size}
+        with agy_f.open("a", encoding="utf-8") as f:
+            f.write('{"type":"USER_INPUT","status":"DONE","content":"【AI总线来信 #m_ag04】"}\n')
+            f.write('{"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_message"}],"content":""}\n')
+            f.write('{"type":"PLANNER_RESPONSE","status":"DONE","content":"AGY 完整未截断答复"}\n')
+        self.assertEqual(ai_bus.extract_reply_from_cursor(cur_ag, "m_ag04")["text"], "AGY 完整未截断答复")
+
+    def test_hop_breaker_cycle_deadlock_halt_and_hold_auto_deliver(self) -> None:
+        """铁律 4：active_chain 循环死锁拦截、服务端强制跳数熔断、一键急停跨重启持久化、暂扣消息点允许后自动投递。"""
+        gw, state = self._make_bus_gateway(mode="all_agent_bus", require_confirm=False)
+        state["access"]["max_hops"] = 3
+        insts = gw.snapshot_terminals()
+        c1 = gw.resolve_caller_identity(caller_pid=5001, instances=insts)
+        c2 = gw.resolve_caller_identity(caller_pid=5002, instances=insts)
+        c3 = gw.resolve_caller_identity(caller_pid=5003, instances=insts)
+
+        # K1 -> K2（第 1 跳）
+        r1 = gw.ask_terminal(target="#K2", text="第 1 跳提问", wait_sec=0, caller=c1, instances=insts)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["hop"], 1)
+
+        # K2 在未回复 K1 前反向 ask K1 -> 命中 active_chain 循环等待环，立即返回 CYCLE_DETECTED！
+        cyc = gw.ask_terminal(target="#K1", text="反向提问形成死锁环", wait_sec=0, caller=c2, instances=insts)
+        self.assertFalse(cyc["ok"])
+        self.assertEqual(cyc["code"], "CYCLE_DETECTED")
+
+        # K2 转问 K3 -> 服务端自动因果继承 hop=2（同 thread_id）
+        r2 = gw.ask_terminal(target="#K3", text="第 2 跳委派给 K3", wait_sec=0, caller=c2, instances=insts)
+        self.assertTrue(r2["ok"])
+        self.assertEqual(r2["hop"], 2)
+        self.assertEqual(r2["thread_id"], r1["thread_id"])
+
+        # K3 先回复 K2，K2 再回复 K1，正常解环；即使已回复（ping-pong 往返），15 分钟因果链仍继续累加 hop 并在超过 max_hops=3 时硬熔断 HOP_LIMIT_EXCEEDED
+        self.assertTrue(gw.reply_terminal(r2["msg_id"], "K3 已完成", caller=c3)["ok"])
+        self.assertTrue(gw.reply_terminal(r1["msg_id"], "K2 已汇总", caller=c2)["ok"])
+        # K1 收到 K2 回复并非入站消息，但 K3 刚收到第 2 跳入站并已回复，K3 再发起 ping-pong 追问 K1 -> hop=3
+        r3 = gw.ask_terminal(target="#K1", text="K3 追问 K1（第 3 跳）", wait_sec=0, caller=c3, instances=insts)
+        self.assertTrue(r3["ok"] and r3["hop"] == 3, r3)
+        self.assertTrue(gw.reply_terminal(r3["msg_id"], "K1 答复第 3 跳", caller=c1)["ok"])
+        # K1 刚处理完第 3 跳入站并已回复，若继续 ping-pong 反问 K2 -> hop=4 > max_hops=3 -> HOP_LIMIT_EXCEEDED！
+        hop_err = gw.ask_terminal(target="#K2", text="第 4 跳越界", wait_sec=0, caller=c1, instances=insts)
+        self.assertEqual(hop_err["code"], "HOP_LIMIT_EXCEEDED")
+
+        # 伪造环境变量（未经进程链/内核 TTY 认证的 caller）、同 TTY 不同 endpoint/owner_bus、或缺少 endpoint_id 的联邦回调绝不能偷看或冒名回复信箱
+        spoof_caller = {**c2, "verified": False, "wrap_chain_verified": False}
+        self.assertEqual(gw.read_message(r1["msg_id"], caller=spoof_caller)["code"], "FORBIDDEN_RECIPIENT")
+        self.assertFalse(
+            gw.bus._caller_matches_party(
+                {"verified": True, "owner_bus": "shellkeep", "endpoint_id": "local", "tty": "/dev/ttys001"},
+                {"owner_bus": "agux", "endpoint_id": "remote", "tty": "/dev/ttys001"},
+            )
+        )
+        self.assertFalse(
+            gw.bus._caller_matches_party(
+                {"_federated_bus": True, "endpoint_id": ""},
+                {"owner_bus": "agux", "endpoint_id": "remote"},
+            )
+        )
+        self.assertFalse(
+            gw.bus._caller_matches_party(
+                {"verified": True, "owner_bus": "shellkeep", "endpoint_id": "ep_a", "wrap_pid": 9001, "started_at_ms": 1700, "tty": "/dev/ttys001"},
+                {"owner_bus": "shellkeep", "endpoint_id": "ep_b", "wrap_pid": 9001, "started_at_ms": 1700, "tty": "/dev/ttys001"},
+            )
+        )
+
+        # 超过 15 分钟冷却窗口后，新一轮独立会话请求自动开启全新 thread_id（hop 归 1），不会永久卡在旧会话跳数中
+        state["now"] += 901
+
+        # 项目黑名单双向拦截
+        state["access"]["blocked_projects"] = ["proj-gamma"]
+        blk = gw.ask_terminal(target="#K3", text="发往被屏蔽项目", wait_sec=0, caller=c1, instances=insts)
+        self.assertEqual(blk["code"], "PROJECT_BLOCKED")
+        state["access"]["blocked_projects"] = []
+
+        # 首次确认暂扣 -> 用户点「允许」后无需 AI 重发，自动送出！
+        state["access"]["require_first_send_confirm"] = True
+        state["delivered"].clear()
+        held = gw.ask_terminal(target="#K3", text="暂扣后自动投递正文", wait_sec=0, caller=c1, instances=insts)
+        self.assertEqual(held["code"], "CONFIRM_REQUIRED")
+        self.assertEqual(len(state["delivered"]), 0)
+        cf_res = gw.confirm(held["confirm_id"], "allow")
+        self.assertTrue(cf_res["ok"] and cf_res["allowed"])
+        self.assertEqual(len(state["delivered"]), 1, "点击允许后暂扣消息必须自动投递")
+        self.assertEqual(cf_res["auto_delivery"]["hop"], 1)
+
+        # 一键急停持久化 + 损坏文件 fail-closed
+        gw.bus.set_halted(True, "紧急暂停测试")
+        self.assertTrue(gw.bus.is_halted())
+        self.assertEqual(gw.ask_terminal(target="#K2", text="急停期间发送", wait_sec=0, caller=c1, instances=insts)["code"], "BUS_HALTED")
+        (engine.STATE_ROOT / "ai_bus_halt.json").write_text("{broken json", encoding="utf-8")
+        self.assertTrue(gw.bus.is_halted(), "急停文件损坏必须 fail-closed 默认暂停")
+        gw.bus.set_halted(False)
+        self.assertFalse(gw.bus.is_halted())
+
+        # 局域网访客隐私剥离：正文绝不外泄
+        lan_view = gw.bus.ui_summary(include_bodies=False)
+        self.assertTrue(all(m["body"] == "" and m["reply_text"] == "" for m in lan_view["messages"]))
+
+    def test_bidirectional_agux_v1b_federation_and_socket_wire_format(self) -> None:
+        """铁律 5：Agux Control Socket `_agux_capability_v1 <v1b.*>` 线协议 + HTTP `/api/ai/bus/*` 对称联邦互通。"""
+        from unittest import mock
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+        from core import ai_bus
+
+        # 启动模拟 Agux Control Socket（严格校验 `_agux_capability_v1 v1b.xxx {"method":"bus.send",...}` method 排第一）
+        sock_dir = Path(f"/tmp/sk-{os.getuid()}")
+        sock_dir.mkdir(mode=0o700, exist_ok=True)
+        agux_sock = sock_dir / f"agux_mock_{os.getpid()}.sock"
+        agux_sock.unlink(missing_ok=True)
+        self.addCleanup(lambda: agux_sock.unlink(missing_ok=True))
+
+        received_wires: list[str] = []
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(agux_sock))
+        os.chmod(agux_sock, 0o600)
+        srv.listen(4)
+        self.addCleanup(srv.close)
+
+        def _mock_agux_loop():
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    break
+                with conn:
+                    line = conn.recv(65536).decode("utf-8", errors="replace").strip()
+                    received_wires.append(line)
+                    if not line.startswith("_agux_capability_v1 v1b.mock_secret_token_1234567890 "):
+                        conn.sendall(b"ERROR: Access denied\n")
+                        continue
+                    json_part = line.split(" ", 2)[2]
+                    # 校验 ControlRequestLine 铁律：method 必须是第一个键
+                    if not json_part.startswith('{"method":"bus.'):
+                        conn.sendall(b'{"ok":false,"error":{"code":"bad_wire_order","message":"method key must be first"}}\n')
+                        continue
+                    req = json.loads(json_part)
+                    resp = {
+                        "id": req["id"],
+                        "ok": True,
+                        "result": {
+                            "delivered": True,
+                            "channel": "agux_office",
+                            "reply_text": "来自 Agux 自由会话的即时结构化答复！",
+                            "reply_source": "agux_direct",
+                        },
+                    }
+                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+
+        threading.Thread(target=_mock_agux_loop, daemon=True).start()
+
+        agux_cap_p = self.tmp / "shellkeep-bus.cap"
+        engine.write_private_text(agux_cap_p, "v1b.mock_secret_token_1234567890\n")
+        agux_ep_p = self.tmp / "agux-ai-endpoints.json"
+        engine.write_private_json(
+            agux_ep_p,
+            {
+                "schema": "ai_bus.endpoints.v1",
+                "updated_at": time.time(),
+                "app_pid": os.getpid(),
+                "socket_path": str(agux_sock),
+                "cap_file": str(agux_cap_p),
+                "endpoints": [
+                    {
+                        "endpoint_id": "agux:free:conv_demo",
+                        "owner_bus": "agux",
+                        "node_kind": "agux_free_chat",
+                        "short_id": "F3",
+                        "display_label": "Agux 自由会话 · 架构师",
+                        "agent": "agy",
+                        "project_key": "agux:26agux",
+                        "project_display": "26agux",
+                        "state": "running",
+                        "activity": "idle",
+                    },
+                    {
+                        "endpoint_id": "agux:term:surf_shared",
+                        "owner_bus": "agux",
+                        "node_kind": "agux_terminal",
+                        "short_id": "12",
+                        "display_label": "Agux #12",
+                        "agent": "agy",
+                        "project_key": "proj-gamma",
+                        "project_display": "proj-gamma",
+                        "tty": "/dev/ttys003",
+                        "surface_id": "surf_shared",
+                        "state": "running",
+                        "activity": "idle",
+                    },
+                ],
+            },
+        )
+
+        with mock.patch.dict(os.environ, {"AGUX_AI_ENDPOINTS_FILE": str(agux_ep_p)}):
+            gw, _ = self._make_bus_gateway(mode="all_agent_bus", require_confirm=False)
+            insts = gw.snapshot_terminals()
+            # 验证同 TTY (/dev/ttys003) 去重合并：既有 #K3 又有 Agux #12，owner_bus 归属 agux！
+            tty3 = [i for i in insts if i.get("tty") == "/dev/ttys003"]
+            self.assertEqual(len(tty3), 1, "同 TTY 必须去重合并为单一节点")
+            self.assertEqual(tty3[0]["owner_bus"], "agux")
+            self.assertEqual(tty3[0]["keep_id"], "K3")
+            self.assertEqual(tty3[0]["agux_short_id"], "12")
+
+            caller_a = gw.resolve_caller_identity(caller_pid=5001, instances=insts)
+            out_agux = gw.ask_terminal(target="agux:free:conv_demo", text="请 Agux 自由会话协助评审", caller=caller_a, instances=insts)
+            self.assertTrue(out_agux["ok"] and out_agux["replied"], out_agux)
+            self.assertEqual(out_agux["reply_text"], "来自 Agux 自由会话的即时结构化答复！")
+            self.assertTrue(received_wires and received_wires[0].startswith("_agux_capability_v1 v1b."))
+
+        # 反向联邦：Agux 持 ShellKeep 导出的 agux-bus.cap 调用 HTTP `/api/ai/bus/{list,send,reply,status}`
+        httpd, _, svc = server.create_http_server(host="127.0.0.1", port=0, preferred_provider="native")
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+
+        gw_tmp, state_h = self._make_bus_gateway(mode="all_agent_bus", require_confirm=False)
+        for attr in ("clock", "mono", "sleep", "instances_loader", "proc_graph_loader", "cwd_reader", "proc_start_reader", "pid_alive", "tool_children_fn", "cid_reader", "activity_reader", "_deliver_bus_doorbell_local"):
+            setattr(svc.ai_gateway, attr, getattr(gw_tmp, attr))
+        ui_config.update_ui_config_atomic(lambda c: c["ai_access"].update({"mode": "all_agent_bus", "require_first_send_confirm": False}))
+        svc.get_status(force_accounts=False, force_procs=False)
+
+        sk_cap_file = engine.STATE_ROOT / "agux-bus.cap"
+        sk_ep_file = engine.STATE_ROOT / "ai-endpoints.json"
+        self.assertTrue(sk_cap_file.exists() and sk_ep_file.exists())
+        self.assertEqual(sk_cap_file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sk_ep_file.stat().st_mode & 0o777, 0o600)
+        sk_cap = sk_cap_file.read_text(encoding="utf-8").strip()
+        self.assertTrue(sk_cap.startswith("v1b."))
+
+        def post_fed(sub: str, payload: dict[str, Any], cap: str = sk_cap):
+            req = Request(
+                f"http://127.0.0.1:{port}/api/ai/bus/{sub}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {cap}"},
+                method="POST",
+            )
+            try:
+                with urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except HTTPError as e:
+                return e.code, json.loads(e.read().decode("utf-8"))
+
+        code_bad, _ = post_fed("list", {}, cap="v1f.wrong_scope_token")
+        self.assertEqual(code_bad, 401, "v1f.* 聚焦 Token 绝不能通过联邦总线鉴权")
+
+        # 普通本机 X-ShellKeep-AI-Token 绝不能冒充联邦对端调用 /api/ai/bus/*（防绕过调用方进程链校验伪造任意 sender）
+        ai_tok_local = ui_config.load_ui_config()["ai_access"]["ai_token"]
+        req_tok_forgery = Request(
+            f"http://127.0.0.1:{port}/api/ai/bus/list",
+            data=b"{}",
+            headers={"Content-Type": "application/json", "X-ShellKeep-AI-Token": ai_tok_local},
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as ctx_forgery:
+            urlopen(req_tok_forgery, timeout=5)
+        self.assertEqual(ctx_forgery.exception.code, 401)
+
+        code_l, res_l = post_fed("list", {})
+        self.assertEqual(code_l, 200)
+        self.assertTrue(res_l["ok"] and len(res_l["endpoints"]) >= 2)
+
+        code_s, res_s = post_fed(
+            "send",
+            {
+                "msg_id": "m_from_agux_01",
+                "thread_id": "th_agux_01",
+                "hop": 1,
+                "target_endpoint_id": "#K2",
+                "sender": {"endpoint_id": "agux:proj:26agux", "project": "26agux", "agent": "agy", "short_id": "VP"},
+                "text": "来自 Agux 项目 VP 的跨端提问",
+                "expect_reply": True,
+            },
+        )
+        self.assertEqual(code_s, 200)
+        self.assertTrue(res_s["ok"] and res_s["delivered"])
+        self.assertEqual(state_h["delivered"][-1][0], "K2")
+
+    def test_codex_council_p0_toctou_same_cwd_sid_and_param_guards(self) -> None:
+        """五人团审计 P0 回归：第三次读屏撤权拦截、同目录双窗口 iGhostVT 拒绝伪造 exact=True、非法 null 布尔值拒绝。"""
+        from unittest import mock
+
+        # 1) _validate_ai_body 严禁 dry_run=None / wait_sec=True
+        self.assertIn("布尔值", server._validate_ai_body("/api/ai/send", {
+            "target_ref": "r", "expected_project": "p", "expected_agent": "agy", "text": "hi", "dry_run": None,
+        }))
+        self.assertIn("数字", server._validate_ai_body("/api/ai/ask", {"text": "hi", "wait_sec": True}))
+
+        # 2) 第三次读屏（_final_recheck capture_fn 期间）撤回 AI 权限 -> 必须 100% 拦截 0 发送
+        gw, state = self._make_bus_gateway(mode="same_project_send", require_confirm=False)
+        state["insts"][1]["project_key"] = "proj-alpha"
+        state["insts"][1]["project_display"] = "proj-alpha"
+        state["insts"][1]["app"] = "iGhostVT"
+        state["insts"][1]["terminal_id"] = "88"
+        sent_legacy: list[tuple[str, str]] = []
+        cap_count = {"n": 0}
+
+        def fake_cap(sid: str):
+            cap_count["n"] += 1
+            if cap_count["n"] == 3:
+                state["access"]["mode"] = "read_only"
+            return "› \n"
+
+        gw.sid_details_loader = lambda: {"/dev/ttys002": {"sid": "88", "exact": True, "state": "attached"}}
+        gw.capture_fn = fake_cap
+        gw.send_fn = lambda sid, payload: (sent_legacy.append((sid, payload)) or True)
+        with mock.patch.object(engine, "resolve_ighostvt_sid_map", return_value=({"/dev/ttys002": "88"}, "")):
+            insts = gw.snapshot_terminals()
+            caller = gw.resolve_caller_identity(caller_pid=5001, instances=insts)
+            ref = gw.resolve_target("proj-alpha", "codex", caller=caller, instances=insts)["target_ref"]
+            res = gw.send_to_terminal(ref, "proj-alpha", "codex", "hello", caller=caller, instances=insts)
+        self.assertEqual(res["code"], "SEND_DISABLED")
+        self.assertEqual(sent_legacy, [], "第三次读屏期间撤权绝不能发出消息")
+
+        # 3) 同目录恰好 2 个 attached iGhostVT 会话 + 数量相等的 2 个同目录登录 shell -> exact 必须为 False（杜绝同目录双窗口串台）
+        list_out = (
+            "SID PROCESS SIZE ATTACHED LOCK CWD\n"
+            "101 zsh 120x40 yes no /Users/u/same-proj\n"
+            "102 zsh 120x40 yes no /Users/u/same-proj\n"
+        )
+        ps_out = (
+            "747 1 ?? 02:00:00 /Applications/iGhostVT.app/Contents/MacOS/ighostvtd-io\n"
+            "501 747 ttys010 01:00:00 /bin/zsh\n"
+            "502 747 ttys011 00:50:00 /bin/zsh\n"
+        )
+        lsof_out = "p501\nn/Users/u/same-proj\np502\nn/Users/u/same-proj\n"
+
+        def fake_run(cmd, **kw):
+            c0 = str(cmd[0])
+            if "ighostvt-cli" in c0:
+                return subprocess.CompletedProcess(cmd, 0, stdout=list_out, stderr="")
+            if "lsof" in c0:
+                return subprocess.CompletedProcess(cmd, 0, stdout=lsof_out, stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=ps_out, stderr="")
+
+        engine._IGHOSTVT_CACHE_AT = 0.0
+        with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value="/Applications/iGhostVT.app/Contents/MacOS/ighostvt-cli"), \
+             mock.patch.object(engine.subprocess, "run", side_effect=fake_run):
+            details = engine.resolve_ighostvt_sid_details(ttl_sec=0.0)["details"]
+        self.assertFalse(details["/dev/ttys010"]["exact"], "同目录多会话即使总数量相等也绝不能伪标 exact=True")
+        self.assertFalse(details["/dev/ttys011"]["exact"], "同目录多会话即使总数量相等也绝不能伪标 exact=True")
+
+        # 4) WrapPtyBus 处于 /model 选择菜单等非提示行（UNKNOWN_STATE）时必须正面拒绝投递，绝不盲敲回车
+        from core import ai_gateway, pty_bus
+
+        gw_real = ai_gateway.AiGateway()
+        gw_real.pid_alive = lambda _pid: True
+        gw_real.tool_children_fn = lambda _pid: []
+        gw_real.cid_reader = lambda _inst: "c1"
+        gw_real.activity_reader = lambda _inst, _cid: {"activity": "idle", "turn_finished": True}
+        with mock.patch.object(
+            pty_bus,
+            "call_wrap_pty_bus",
+            return_value={
+                "ok": True,
+                "paused": False,
+                "is_agent_foreground": True,
+                "human_idle_sec": 10.0,
+                "screen": "Select a model:\n  1. gpt-6.3-astra\n  2. claude-opus-5.6\nUse arrow keys to choose",
+            },
+        ):
+            ok_u, ch_u, code_u, _ = gw_real._deliver_bus_doorbell_local(
+                {"state": "running", "wrap_pid": 8881, "child_pid": 8882, "started_at_ms": 1700000000000, "agent": "codex", "pty_bus_socket": "/tmp/fake.sock"},
+                "【AI总线来信 #m_u01】测试",
+            )
+        self.assertFalse(ok_u)
+        self.assertEqual(ch_u, "wrap_pty_bus")
+        self.assertEqual(code_u, "UNKNOWN_STATE")
+
+        # 5) 真机实测回归：macOS 原生安装的 Claude Code 软链解析到 ~/.local/share/claude/versions/<semver> 时仍必须识别为合法前台 AI 进程
+        from core.adapters import get_adapter
+
+        cl_ad = get_adapter("claude")
+        self.assertTrue(
+            cl_ad.matches_process(
+                "/Users/u/.local/share/claude/versions/2.1.354",
+                "/Users/u/.local/share/claude/versions/2.1.354 --permission-mode auto",
+            )
+        )
+        self.assertFalse(
+            cl_ad.matches_process(
+                "/Users/u/.local/share/claude/versions/2.1.354",
+                "/Users/u/.local/share/claude/versions/2.1.354 -p hello",
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ import tomllib
 from typing import Any, Callable
 import unicodedata
 
-from . import config as ui_config, engine
+from . import ai_bus, config as ui_config, engine, pty_bus
 from .adapters import get_adapter, normalize_agent_id, parse_strict_agent_id
 
 
@@ -56,6 +56,7 @@ _BARE_LOCATOR_RE = re.compile(r"^(?:#?\d{1,8}|#?K\d{1,9}|(?:/dev/)?tty[A-Za-z0-9
 DEFAULT_IDLE_PROMPTS: dict[str, tuple[str, ...]] = {
     "agy": (
         r"^[│┃|]?\s*[>❯›]\s*[│┃|]?$",
+        r"^[│┃|]?\s*[>❯›]\s*(?:Auto|Plan|Default|Ask)\s+mode:.*\bshift\s*\+\s*tab\s+to\s+cycle\b.*[│┃|]?$",
     ),
     "claude": (
         r"^[│┃|]?\s*[>❯]\s*[│┃|]?$",
@@ -63,29 +64,45 @@ DEFAULT_IDLE_PROMPTS: dict[str, tuple[str, ...]] = {
     ),
     "codex": (
         r"^[›>]\s*$",
-        r"^›\s*(?:Ask Codex to do anything|Explain this codebase|Summarize recent commits|"
+        r"^›\s*(?:Ask Codex|Explain this codebase|Summarize recent commits|"
         r"Implement \{feature\}|Find and fix a bug in @filename|Write tests for @filename|"
         r"Improve documentation in @filename|Run /review on my current changes|"
-        r"Use /skills to list available skills)\s*$",
+        r"Use /skills to list available skills)[^\n]{0,80}$",
+    ),
+    "pi": (
+        r"^[│┃|]?\s*[>❯›]\s*[│┃|]?$",
+        r"^[│┃|]?\s*[>❯›]\s*(?:Type a message|Ask Pi)[^\n│┃|]{0,120}\s*[│┃|]?$",
     ),
 }
 # 「这一行是输入提示行」的通用形状（用于在没匹配白名单时判断是不是用户正在输入）
 _PROMPT_LINE_RE = re.compile(r"^[│┃|]?\s*[>❯›]\s?(?P<rest>.*?)\s*[│┃|]?$")
 _BORDER_CHARS = set("─━═-╭╮╰╯┌┐└┘│┃|▔▁ ")
+_CTX_BORDER_RE = re.compile(r"^[─━═-]{4,}\s*ctx\s+\d{1,3}%\s*[─━═-]{2,}$", re.IGNORECASE)
+_CODEX_STATUS_HEAD_RE = re.compile(r"^(?:GPT-|o[134]-|codex-|claude-|gemini-)[^\n]{1,64}\s+·\s+[^\n]{1,48}\s+·\s+(?:~|/)", re.IGNORECASE)
+_PI_COST_FOOTER_RE = re.compile(r"\$\d+\.\d+.*\b\d+(?:\.\d+)?%/\d+(?:\.\d+)?[KMG]\b", re.IGNORECASE)
+_PI_CWD_FOOTER_RE = re.compile(r"^(?:~|/)[/\w.@+-][^\n]{0,200}$")
 # 明确识别的底部状态栏 / 快捷键提示行：只有这些（以及空行、纯边框线）允许在向上找提示行时跳过
 _FOOTER_LINE_RES: tuple[re.Pattern[str], ...] = tuple(
     re.compile(p, re.IGNORECASE)
     for p in (
-        r"^\?\s*for shortcuts\b",
+        r"\?\s*for shortcuts\b",
         r"\bshift\s*\+\s*tab\b.*\bto cycle\b",
-        r"^(?:⏵⏵|⏸|⇢)?\s*(?:auto-accept edits|accept edits|bypass permissions|plan mode)\s+on\b",
+        r"^(?:⏵⏵|⏸|⇢)?\s*(?:auto(?:\s+mode|-accept edits)?|accept edits|bypass permissions|plan mode)\s+on\b",
         r"^\d{1,3}%\s+context left\b",
         r"\b\d{1,3}%\s+context left\s*$",
         r"^⏎\s+send\b",
         r"^(?:ctrl|⌃)\s*\+?\s*[a-z]\s+(?:newline|transcript|quit|exit)\b",
         r"^context left until auto-compact:\s*\d{1,3}%$",
+        r"\$\d+\.\d+\s+session\b.*\|",
+        r"耗时\s+\d+(?:\.\d+)?s?\s*·.*(?:\||│)\s*(?:上下文|ctx)\s+\d{1,3}%",
+        r"^(?:GPT-|o[134]-|codex-|claude-|gemini-)[^\n]{1,64}\s+·\s+[^\n]{1,48}\s+·\s+(?:~|/)[^\n]+$",
+        r"\$\d+\.\d+.*\b\d+(?:\.\d+)?%/\d+(?:\.\d+)?[KMG]\b",
     )
 )
+
+
+def _is_border_line(stripped: str) -> bool:
+    return bool(stripped) and (set(stripped) <= _BORDER_CHARS or bool(_CTX_BORDER_RE.fullmatch(stripped)))
 
 
 def _is_footer_line(stripped: str) -> bool:
@@ -95,9 +112,52 @@ def _is_footer_line(stripped: str) -> bool:
 
 _APPROVAL_MARKERS = (
     "do you want to", "do you want me to", "would you like to run", "allow this", "allow once",
-    "always allow", "approve", "(y/n)", "[y/n]", "y/n", "yes, and don't ask again",
-    "press enter to confirm", "permission required", "允许", "是否继续", "确认执行",
+    "always allow", "(y/n)", "[y/n]", "y/n", "yes, and don't ask again",
+    "press enter to confirm", "permission required", "允许此", "允许执行", "是否允许", "是否继续执行", "确认执行",
 )
+
+
+def parse_terminal_locator(raw: str) -> dict[str, str]:
+    """解析多格式终端定位串：
+    - 结构化串：`shellkeep:project=26agux;agent=agy;keep=K44`
+    - 控制台复制位置全文：`[AGY · 26agux] 编号 #K44 · iGhostVT #78 · TTY /dev/ttys019 ...`
+    - 简写定位符：`#K32`、`K32`、`Agux #12`、`F3`、`/dev/ttys011`、`agux:free:conv_xxx`。"""
+    s = str(raw or "").strip()
+    if not s:
+        return {}
+    out: dict[str, str] = {}
+    m_struct = re.search(r"shellkeep:([^\s]+)", s)
+    if m_struct:
+        for kv in m_struct.group(1).split(";"):
+            k, _, v = kv.partition("=")
+            k_c, v_c = k.strip().lower(), v.strip()
+            if k_c in ("project", "agent", "keep", "keep_id", "tty", "endpoint_id", "agux"):
+                out["keep_id" if k_c == "keep" else k_c] = v_c
+    if s.startswith(("agux:", "shellkeep:wrap:")):
+        out["endpoint_id"] = s
+        return out
+    m_keep = re.search(r"(?:^|[\s#])(K\d{1,9})(?:\b|$)", s, re.IGNORECASE)
+    if m_keep:
+        out.setdefault("keep_id", m_keep.group(1).upper())
+    m_tty = re.search(r"(?:/dev/)?(tty[A-Za-z0-9]{1,16})\b", s)
+    if m_tty:
+        out.setdefault("tty", f"/dev/{m_tty.group(1)}")
+    m_agux = re.search(r"\bAgux\s*#?([A-Za-z0-9._-]{1,12})\b", s, re.IGNORECASE)
+    if m_agux:
+        out.setdefault("agux_short_id", m_agux.group(1))
+    m_head = re.search(r"\[([A-Za-z0-9_-]+)\s*·\s*([^\]]+)\]", s)
+    if m_head:
+        ag_p = parse_strict_agent_id(m_head.group(1).strip())
+        if ag_p:
+            out.setdefault("agent", ag_p)
+        out.setdefault("project", m_head.group(2).strip())
+    if not out and re.fullmatch(r"#?[A-Za-z]?\d{1,8}", s):
+        tok = s.lstrip("#")
+        if tok.upper().startswith("K"):
+            out["keep_id"] = tok.upper()
+        else:
+            out["short_id"] = tok
+    return out
 
 
 class GatewayError(Exception):
@@ -165,14 +225,61 @@ def classify_prompt_screen(screen: str, agent: str, idle_prompts: dict[str, tupl
     tail = lines[-PROBE_TAIL_LINES:]
     if not tail:
         return "UNKNOWN_STATE"
-    low_tail = "\n".join(tail).lower()
+    low_tail = "\n".join(tail[-6:]).lower()
     if any(marker in low_tail for marker in _APPROVAL_MARKERS):
         return "AWAITING_APPROVAL"
+    # Codex 在 80 列窄窗口（如 macOS 默认 Terminal.app）下，底部 `GPT-... · cwd · 会话标题` 状态栏会折成 2 行并紧邻 `? for shortcuts`：
+    # 精确削去该底部状态块后再检查其正上方的输入提示行，既兼容窄窗折行又绝不越过正文
+    if ag == "codex" and len(tail) >= 3:
+        shortcut_idx = -1
+        for k_s in range(len(tail) - 1, max(-1, len(tail) - 4), -1):
+            if re.search(r"\?\s*for shortcuts\b", tail[k_s], re.IGNORECASE):
+                shortcut_idx = k_s
+                break
+        if shortcut_idx >= 1:
+            for k_h in range(max(0, shortcut_idx - 2), shortcut_idx + 1):
+                if _CODEX_STATUS_HEAD_RE.match(tail[k_h].strip()):
+                    tail = tail[:k_h]
+                    break
+    # Pi 原生 TUI 输入框为无 `>` 前缀的双横线框（底栏为 cwd 行 + `$0.000 ... %/1.0M` 状态栏）：
+    # 框内全空判定为 IDLE，框内有未提交文字判定为 USER_TYPING
+    if ag == "pi":
+        idx_p = len(tail) - 1
+        saw_pi_cost = False
+        while idx_p >= 0:
+            s_p = tail[idx_p].strip()
+            if not s_p:
+                idx_p -= 1
+                continue
+            if _PI_COST_FOOTER_RE.search(s_p) or _is_footer_line(s_p):
+                if _PI_COST_FOOTER_RE.search(s_p):
+                    saw_pi_cost = True
+                idx_p -= 1
+                continue
+            if saw_pi_cost and _PI_CWD_FOOTER_RE.match(s_p):
+                idx_p -= 1
+                continue
+            break
+        if saw_pi_cost and idx_p >= 2 and _is_border_line(tail[idx_p].strip()):
+            b_bot = idx_p
+            b_top = -1
+            for k_up in range(b_bot - 1, max(-1, b_bot - 6), -1):
+                if _is_border_line(tail[k_up].strip()):
+                    b_top = k_up
+                    break
+            if b_top >= 0 and (b_bot - b_top) >= 2:
+                box_inner = [ln.strip() for ln in tail[b_top + 1 : b_bot]]
+                if all(not x for x in box_inner):
+                    return "IDLE"
+                for x_b in box_inner:
+                    if x_b and any(pat.match(x_b) for pat in patterns):
+                        return "IDLE"
+                return "USER_TYPING"
     # 从下往上找输入提示行：只允许跳过空行、纯边框线和已明确识别的底部状态栏 / 快捷键提示；
     # 遇到任何其他文字（模型正在思考、草稿续行、普通输出）立即停止，判为无法确认，绝不越过正文去命中上方历史里的 >
     for line in reversed(tail):
         stripped = line.strip()
-        if not stripped or set(stripped) <= _BORDER_CHARS:
+        if not stripped or _is_border_line(stripped):
             continue
         if any(p.match(stripped) for p in patterns):
             return "IDLE"
@@ -223,6 +330,29 @@ def ancestor_chain(pid: int, graph: dict[int, tuple[int, str, int]] | None = Non
     return chain
 
 
+def _kernel_tty_of_pid(pid: int) -> str:
+    """从内核或 ps 读取对端进程的真实控制终端（绝不信任调用方自报的环境变量）。"""
+    if pid <= 1:
+        return ""
+    try:
+        from . import _darwin_proc
+
+        if _darwin_proc.DARWIN_FAST_PROC_AVAILABLE:
+            info = _darwin_proc.read_pid_bsdinfo(pid)
+            if info is not None and info[3]:
+                return pty_bus.normalize_tty(str(info[3]))
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(["ps", "-o", "tty=", "-p", str(pid)], capture_output=True, text=True, timeout=1.5, check=False)
+        raw = proc.stdout.strip()
+        if raw and raw != "??":
+            return pty_bus.normalize_tty(raw)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
 def _process_start_ms(pid: int) -> int:
     try:
         from . import _darwin_proc
@@ -234,6 +364,36 @@ def _process_start_ms(pid: int) -> int:
     except Exception:
         pass
     return 0
+
+
+def _norm_darwin_tmp_path(p: str) -> str:
+    norm = engine._canon_path_str(str(p or ""))
+    if norm == "/tmp":
+        return "/private/tmp"
+    if norm.startswith("/tmp/"):
+        return "/private" + norm
+    return norm
+
+
+def _is_codex_app_server_pid(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        from . import _darwin_proc
+
+        if _darwin_proc.DARWIN_FAST_PROC_AVAILABLE:
+            res = _darwin_proc.read_pid_cmdline_fast(pid)
+            if res is not None:
+                joined = f"{res[0]} {res[1]}".lower()
+                return "codex" in joined and "app-server" in joined
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, timeout=1.5, check=False)
+        low = proc.stdout.strip().lower()
+        return "codex" in low and "app-server" in low
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 class AiGateway:
@@ -256,6 +416,7 @@ class AiGateway:
         self.rev = 0
         # 离线只读降级（MCP 守护进程不在时）：零写入、全部 can_send=False
         self.offline = False
+        self.bus = ai_bus.AiBusEngine(self)
         # 以下钩子供测试替换；默认走真实实现
         self.clock: Callable[[], float] = time.time
         self.mono: Callable[[], float] = time.monotonic
@@ -323,16 +484,18 @@ class AiGateway:
 
     @staticmethod
     def _live_cid(inst: dict[str, Any]) -> str:
-        """实时读取目标会话 ID：不走 12 秒缓存，读不到返回空串，绝不回退实例文件里的旧 CID。"""
+        """实时读取目标会话 ID：不走 12 秒缓存，按实例启动时间戳过滤历史旧会话文件，读不到返回空串。"""
         cpid = int(inst.get("child_pid") or 0)
         if cpid <= 1:
             return ""
+        started_sec = float(inst.get("started_at_ms") or 0) / 1000.0
         try:
             cid = engine.detect_conversation_id(
                 cpid,
                 inst.get("argv") or [],
                 agent=normalize_agent_id(inst.get("agent") or "agy"),
                 cwd=inst.get("cwd"),
+                started_after=started_sec,
             )
         except Exception:
             cid = None
@@ -380,15 +543,41 @@ class AiGateway:
             graph = engine._LAST_PROC_GRAPH or None
             for inst in insts:
                 attach_activity(inst, proc_graph=graph)
+        if self.instances_loader is None or os.environ.get("AGUX_AI_ENDPOINTS_FILE"):
+            insts = self.bus.merge_with_agux_endpoints(insts)
+        else:
+            for inst in insts:
+                inst.setdefault("endpoint_id", self.bus.make_shellkeep_endpoint_id(inst))
+                inst.setdefault("owner_bus", "agux" if str(inst.get("app") or "").strip().lower() == "agux" else "shellkeep")
+                inst.setdefault("node_kind", "agux_terminal" if inst["owner_bus"] == "agux" else "external_terminal")
+                inst.setdefault("conversation_epoch", self.bus.make_conversation_epoch(inst))
+        halted = self.bus.is_halted()
+        blocked_set = {str(x).strip().lower() for x in (access.get("blocked_projects") or []) if str(x).strip()}
+        legacy_mock_send = self.send_fn != self._send_real
         for inst in insts:
             caps = inst.get("capabilities") or engine.get_terminal_capabilities(inst.get("app"))
+            if inst.get("owner_bus") == "agux" and inst.get("_agux_transport"):
+                has_drv = True
+            elif legacy_mock_send and access["mode"] == "same_project_send":
+                has_drv = caps.get("send") == "guarded"
+            else:
+                has_drv = pty_bus.has_live_send_driver(inst, engine.STATE_ROOT) or (caps.get("send") == "guarded")
+            inst["has_live_driver"] = has_drv
+            p_key_l = str(inst.get("project_key") or "").lower()
+            p_disp_l = str(inst.get("project_display") or "").lower()
+            is_blocked = bool(blocked_set and (p_key_l in blocked_set or p_disp_l in blocked_set))
+            inst["project_blocked"] = is_blocked
             inst["can_send"] = bool(
                 not self.offline
-                and caps.get("send") == "guarded"
+                and not halted
+                and not is_blocked
+                and has_drv
                 and inst.get("state") == "running"
-                and access["mode"] == "same_project_send"
-                and self._agent_has_idle_prompts(inst.get("agent") or "agy")
+                and access["mode"] in ("same_project_send", "all_agent_bus")
+                and (inst.get("owner_bus") == "agux" or self._agent_has_idle_prompts(inst.get("agent") or "agy"))
             )
+        if not self.offline and self.instances_loader is None:
+            self.bus.export_shellkeep_endpoints(insts)
         return insts
 
     # ---------- 调用方身份 ----------
@@ -420,10 +609,15 @@ class AiGateway:
         发送授权以已验证 wrap 的项目身份为准，实时 cwd 落到其他项目或无法归属时一律降为未验证。"""
         insts = instances if instances is not None else self.snapshot_terminals(with_activity=False)
         by_pid = {int(i.get("wrap_pid") or 0): i for i in insts if int(i.get("wrap_pid") or 0) > 1}
-        env = {k: str(v) for k, v in (caller_env or {}).items() if isinstance(k, str) and k.startswith("SHELLKEEP_")}
+        env = {
+            k: str(v)
+            for k, v in (caller_env or {}).items()
+            if isinstance(k, str) and (k.startswith("SHELLKEEP_") or k.startswith("AGUX_"))
+        }
         env_wrap = env.get("SHELLKEEP_WRAP_ID", "")
         matched: dict[str, Any] | None = None
         verified = False
+        wrap_chain_verified = False
         env_mismatch = False
         pid_reused = False
         if caller_pid and int(caller_pid) > 1:
@@ -448,14 +642,62 @@ class AiGateway:
                         continue
                 matched = cand
                 verified = True
+                wrap_chain_verified = True
                 break
             if matched is not None and env_wrap:
                 env_mismatch = env_wrap != f"{matched.get('wrap_pid')}:{matched.get('started_at_ms')}"
+            # Codex v0.180+ 通过后台共享 `codex app-server --managed-daemon` 为每个工作目录拉起独立的 `shellkeep mcp` 子进程：
+            # 当内核父进程链正面确认祖先是 `codex app-server`，且对端内核实时 cwd 在当前受管 Codex 实例中唯一匹配时，认证为该 Codex 终端
+            if matched is None:
+                chain_anc = ancestor_chain(int(caller_pid), graph)
+                if any(_is_codex_app_server_pid(pa) for pa in chain_anc[1:]):
+                    try:
+                        app_srv_cwd = _norm_darwin_tmp_path(self.cwd_reader(int(caller_pid)) or "")
+                    except Exception:
+                        app_srv_cwd = ""
+                    if app_srv_cwd:
+                        codex_hits = [
+                            i
+                            for i in insts
+                            if normalize_agent_id(i.get("agent") or "") == "codex"
+                            and i.get("state") == "running"
+                            and _norm_darwin_tmp_path(str(i.get("cwd") or "")) == app_srv_cwd
+                        ]
+                        if len(codex_hits) == 1:
+                            matched = codex_hits[0]
+                            verified = True
+                            wrap_chain_verified = True
         if matched is None and env_wrap:
             pid_s, _, ms_s = env_wrap.partition(":")
             cand = by_pid.get(int(pid_s)) if pid_s.isdigit() else None
             if cand is not None and str(cand.get("started_at_ms") or "") == ms_s:
                 matched = cand
+        # 支持未套 wrap 的 Agux 内部终端：仅当对端 caller_pid 的真实内核控制终端（TTY）命中实例时才标记 verified，绝不轻信环境变量自报
+        if matched is None:
+            real_caller_tty = _kernel_tty_of_pid(int(caller_pid)) if (caller_pid and int(caller_pid) > 1) else ""
+            if real_caller_tty:
+                matched = next(
+                    (
+                        i for i in insts
+                        if pty_bus.normalize_tty(str(i.get("tty") or "")) == real_caller_tty
+                        or pty_bus.normalize_tty(str(i.get("inner_tty") or "")) == real_caller_tty
+                    ),
+                    None,
+                )
+                if matched is not None:
+                    verified = True
+                    wrap_chain_verified = True
+            if matched is None:
+                # 仅作只读 whoami 展示线索（verified 保持 False，无法发送/偷看/代答任何消息）
+                env_surf = env.get("AGUX_SURFACE_ID") or ""
+                env_tty = pty_bus.normalize_tty(env.get("SHELLKEEP_TTY") or "")
+                if env_surf:
+                    matched = next((i for i in insts if str(i.get("surface_id") or "") == env_surf), None)
+                if matched is None and env_tty:
+                    matched = next(
+                        (i for i in insts if pty_bus.normalize_tty(str(i.get("tty") or "")) == env_tty or pty_bus.normalize_tty(str(i.get("inner_tty") or "")) == env_tty),
+                        None,
+                    )
         if matched is None:
             return {"known": False, "verified": False, "caller_pid": caller_pid or 0, "pid_reused": pid_reused}
         wrap_key = str(matched.get("project_key") or "") or "project_unknown"
@@ -467,7 +709,7 @@ class AiGateway:
         live_cwd = ""
         project_mismatch = False
         live_project_display = ""
-        if caller_pid and verified:
+        if caller_pid and verified and int(matched.get("wrap_pid") or 0) > 1:
             try:
                 live_cwd = self.cwd_reader(int(caller_pid)) or ""
             except Exception:
@@ -484,24 +726,34 @@ class AiGateway:
                     live_project_display = clean_display_text(live_proj.get("project_display") or "")
                 elif live_proj.get("worktree_branch"):
                     project["worktree_branch"] = live_proj.get("worktree_branch")
+        ep_id = str(matched.get("endpoint_id") or self.bus.make_shellkeep_endpoint_id(matched))
+        short_id = str(matched.get("keep_id") or matched.get("agux_short_id") or matched.get("terminal_id") or "")
+        wpid_m = int(matched.get("wrap_pid") or 0)
+        wrap_id_s = f"{wpid_m}:{matched.get('started_at_ms')}" if wpid_m > 1 else ep_id
         return {
             "known": True,
             "verified": verified,
+            "wrap_chain_verified": wrap_chain_verified,
             "env_mismatch": env_mismatch,
             "project_mismatch": project_mismatch,
             "live_project_display": live_project_display,
             "caller_pid": int(caller_pid or 0),
-            "wrap_pid": int(matched.get("wrap_pid") or 0),
+            "wrap_pid": wpid_m,
             "started_at_ms": int(matched.get("started_at_ms") or 0),
-            "wrap_id": f"{matched.get('wrap_pid')}:{matched.get('started_at_ms')}",
+            "wrap_id": wrap_id_s,
+            "endpoint_id": ep_id,
+            "owner_bus": str(matched.get("owner_bus") or "shellkeep"),
             "keep_id": str(matched.get("keep_id") or ""),
+            "short_id": short_id,
             "agent": normalize_agent_id(matched.get("agent") or "agy"),
             "project_key": project["project_key"],
             "project_display": clean_display_text(project["project_display"]),
             "worktree_branch": clean_display_text(project["worktree_branch"]),
             "cwd": live_cwd or str(matched.get("cwd") or ""),
             "tty": str(matched.get("tty") or ""),
+            "inner_tty": str(matched.get("inner_tty") or ""),
             "terminal_label": str(matched.get("terminal_label") or ""),
+            "_agux_transport": matched.get("_agux_transport"),
         }
 
     @staticmethod
@@ -526,22 +778,49 @@ class AiGateway:
 
     def public_terminal(self, inst: dict[str, Any], caller: dict[str, Any] | None = None) -> dict[str, Any]:
         """给 AI 看的终端条目：只有定位信息与状态，不含屏幕、聊天、会话 ID。
-        can_send 按「当前调用方 + 目标」共同计算：自己、其他项目、未验证调用方、项目未知、不支持受保护发送的宿主均为 False。"""
+        can_send 按「当前调用方 + 目标 + 当前权限模式」共同计算。"""
         caller = caller or {}
-        is_self = bool(caller.get("known") and int(inst.get("wrap_pid") or 0) == int(caller.get("wrap_pid") or 0))
+        access = self._access()
+        mode = access["mode"]
+        c_ep = str(caller.get("endpoint_id") or "")
+        i_ep = str(inst.get("endpoint_id") or "")
+        is_self = bool(
+            caller.get("known")
+            and (
+                (int(inst.get("wrap_pid") or 0) > 1 and int(inst.get("wrap_pid") or 0) == int(caller.get("wrap_pid") or 0))
+                or (c_ep and i_ep and c_ep == i_ep)
+            )
+        )
         tgt_key = str(inst.get("project_key") or "")
         same = bool(caller.get("known") and tgt_key and tgt_key == caller.get("project_key"))
+        blocked_set = {str(x).strip().lower() for x in (access.get("blocked_projects") or []) if str(x).strip()}
+        caller_blocked = bool(
+            blocked_set
+            and (
+                str(caller.get("project_key") or "").lower() in blocked_set
+                or str(caller.get("project_display") or "").lower() in blocked_set
+            )
+        )
+        caller_ok = bool(
+            caller.get("known")
+            and (caller.get("verified") or (mode == "all_agent_bus" and caller.get("wrap_chain_verified")))
+            and not caller_blocked
+        )
+        scope_ok = True if mode == "all_agent_bus" else same
         can_send = bool(
             inst.get("can_send")
             and not self.offline
-            and caller.get("known")
-            and caller.get("verified")
+            and caller_ok
             and not is_self
-            and same
+            and scope_ok
             and tgt_key != "project_unknown"
         )
-        return {
+        out = {
+            "endpoint_id": i_ep or self.bus.make_shellkeep_endpoint_id(inst),
+            "owner_bus": str(inst.get("owner_bus") or "shellkeep"),
+            "node_kind": str(inst.get("node_kind") or "external_terminal"),
             "keep_id": inst.get("keep_id") or "",
+            "short_id": str(inst.get("keep_id") or inst.get("agux_short_id") or inst.get("terminal_id") or ""),
             "agent": normalize_agent_id(inst.get("agent") or "agy"),
             "project": clean_display_text(inst.get("project_display") or ""),
             "project_key": tgt_key,
@@ -555,12 +834,20 @@ class AiGateway:
             "can_send": can_send,
             "tag": "self" if is_self else ("same_project" if same else "other_project"),
         }
+        if inst.get("agux_short_id"):
+            out["agux_short_id"] = str(inst["agux_short_id"])
+        return out
 
     def whoami(self, caller: dict[str, Any]) -> dict[str, Any]:
         access = self._access()
         if access["mode"] == "off":
             return _fail("AI_ACCESS_DISABLED", "ShellKeep 的 AI 接入已关闭，请让用户在控制台「设置 → AI 接入」中开启。")
-        return {"ok": True, "mode": access["mode"], "caller": self.public_caller(caller)}
+        return {
+            "ok": True,
+            "mode": access["mode"],
+            "bus_halted": self.bus.is_halted(),
+            "caller": self.public_caller(caller),
+        }
 
     def list_terminals(
         self,
@@ -582,9 +869,17 @@ class AiGateway:
         want_all = str(scope or "") == "all"
         items: list[dict[str, Any]] = []
         other = 0
+        blocked_hidden = 0
+        blocked_set = {str(x).strip().lower() for x in (access.get("blocked_projects") or []) if str(x).strip()}
         proj_filter = str(project or "").strip().lower()
         for inst in insts:
             same = bool(caller.get("known") and inst.get("project_key") == caller.get("project_key"))
+            if not same and blocked_set:
+                pk_l = str(inst.get("project_key") or "").lower()
+                pd_l = str(inst.get("project_display") or "").lower()
+                if pk_l in blocked_set or pd_l in blocked_set:
+                    blocked_hidden += 1
+                    continue
             if not want_all and not same:
                 other += 1
                 continue
@@ -599,11 +894,14 @@ class AiGateway:
         res: dict[str, Any] = {
             "ok": True,
             "mode": access["mode"],
+            "bus_halted": self.bus.is_halted(),
             "scope": "all" if want_all else "current_project",
             "caller": self.public_caller(caller),
             "terminals": items,
             "other_projects_count": other,
         }
+        if blocked_hidden:
+            res["blocked_projects_count"] = blocked_hidden
         try:
             from . import session_memory as _sm
 
@@ -646,18 +944,78 @@ class AiGateway:
         return res
 
     # ---------- 目标解析 ----------
+    def _is_self_inst(self, inst: dict[str, Any], caller: dict[str, Any]) -> bool:
+        if not caller.get("known"):
+            return False
+        i_wp = int(inst.get("wrap_pid") or 0)
+        c_wp = int(caller.get("wrap_pid") or 0)
+        if i_wp > 1 and c_wp > 1 and i_wp == c_wp:
+            return True
+        i_ep = str(inst.get("endpoint_id") or "")
+        c_ep = str(caller.get("endpoint_id") or "")
+        return bool(i_ep and c_ep and i_ep == c_ep)
+
     def _candidates(self, insts: list[dict[str, Any]], project: str, agent: str, note_contains: str, caller: dict[str, Any]) -> list[dict[str, Any]]:
         proj_l = str(project or "").strip().lower()
         note_l = str(note_contains or "").strip().lower()
         out = []
         for inst in insts:
-            if caller.get("known") and int(inst.get("wrap_pid") or 0) == int(caller.get("wrap_pid") or 0):
+            if self._is_self_inst(inst, caller):
                 continue
             if proj_l and proj_l not in (str(inst.get("project_display") or "").lower(), str(inst.get("project_key") or "").lower()):
                 continue
             if agent and normalize_agent_id(inst.get("agent") or "agy") != agent:
                 continue
             if note_l and note_l not in str(inst.get("note") or "").lower():
+                continue
+            out.append(inst)
+        return out
+
+    def _match_by_locator(
+        self,
+        insts: list[dict[str, Any]],
+        locator: str,
+        endpoint_id: str,
+        project: str,
+        agent: str,
+        note_contains: str,
+        caller: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        parsed = parse_terminal_locator(endpoint_id or locator)
+        ep_q = str(endpoint_id or parsed.get("endpoint_id") or "").strip()
+        keep_q = str(parsed.get("keep_id") or "").strip().upper()
+        agux_q = str(parsed.get("agux_short_id") or parsed.get("short_id") or "").strip().lstrip("#")
+        tty_q = pty_bus.normalize_tty(str(parsed.get("tty") or ""))
+        proj_q = str(project or parsed.get("project") or "").strip().lower()
+        ag_raw = str(agent or parsed.get("agent") or "").strip()
+        ag_q = parse_strict_agent_id(ag_raw) or "" if ag_raw else ""
+        note_q = str(note_contains or "").strip().lower()
+        if not any((ep_q, keep_q, agux_q, tty_q, proj_q)):
+            return []
+        out: list[dict[str, Any]] = []
+        for inst in insts:
+            if self._is_self_inst(inst, caller):
+                continue
+            if ep_q and str(inst.get("endpoint_id") or "") != ep_q:
+                continue
+            if keep_q and str(inst.get("keep_id") or "").upper() != keep_q:
+                continue
+            if agux_q and agux_q not in (
+                str(inst.get("agux_short_id") or ""),
+                str(inst.get("terminal_id") or ""),
+                str(inst.get("keep_id") or ""),
+            ):
+                continue
+            if tty_q and tty_q not in (
+                pty_bus.normalize_tty(str(inst.get("tty") or "")),
+                pty_bus.normalize_tty(str(inst.get("inner_tty") or "")),
+            ):
+                continue
+            if proj_q and proj_q not in (str(inst.get("project_display") or "").lower(), str(inst.get("project_key") or "").lower()):
+                continue
+            if ag_q and normalize_agent_id(inst.get("agent") or "agy") != ag_q:
+                continue
+            if note_q and note_q not in str(inst.get("note") or "").lower():
                 continue
             out.append(inst)
         return out
@@ -670,60 +1028,16 @@ class AiGateway:
             self.public_terminal(i, caller)
             for i in insts
             if i.get("project_key") == caller.get("project_key")
-            and int(i.get("wrap_pid") or 0) != int(caller.get("wrap_pid") or 0)
+            and not self._is_self_inst(i, caller)
             and (not ag or normalize_agent_id(i.get("agent") or "agy") == ag)
         ][:8]
 
     def _readonly_candidates(self, insts: list[dict[str, Any]], caller: dict[str, Any]) -> list[dict[str, Any]]:
         return self._same_project_suggestions(insts, caller) or [
-            self.public_terminal(i, caller) for i in insts if int(i.get("wrap_pid") or 0) != int(caller.get("wrap_pid") or 0)
+            self.public_terminal(i, caller) for i in insts if not self._is_self_inst(i, caller)
         ][:8]
 
-    def resolve_target(
-        self,
-        project: str,
-        agent: str,
-        note_contains: str = "",
-        caller: dict[str, Any] | None = None,
-        instances: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        caller = caller or {"known": False}
-        access = self._access()
-        if access["mode"] == "off":
-            return _fail("AI_ACCESS_DISABLED", "ShellKeep 的 AI 接入已关闭。")
-        proj_s = str(project or "").strip()
-        if not proj_s or not str(agent or "").strip():
-            return _fail("INVALID_TARGET_SPEC", "必须同时给出目标项目名（project）和工具（agent），例如 project=agy-keep, agent=claude。")
-        ag = parse_strict_agent_id(agent)
-        if not ag:
-            return _fail("INVALID_AGENT", "agent 只能是 agy / claude / codex 等已知工具名。")
-        if _BARE_LOCATOR_RE.match(proj_s):
-            return _fail("INVALID_TARGET_SPEC", "不接受裸编号 / TTY 作为目标，请用项目名 + 工具 + 备注描述目标，再从 list_terminals 结果里确认。")
-        insts = instances if instances is not None else self.snapshot_terminals()
-        if caller.get("project_mismatch"):
-            return _fail(
-                "PROJECT_MISMATCH",
-                "你当前所在目录属于另一个项目，与所在受管终端的项目不一致，拒绝签发发送凭证。",
-                candidates=self._readonly_candidates(insts, caller),
-            )
-        if not caller.get("known") or not caller.get("verified"):
-            return _fail(
-                "UNKNOWN_CALLER",
-                "无法通过进程链确认你属于哪个受管终端，只能只读查看，不签发发送凭证。",
-                candidates=self._readonly_candidates(insts, caller),
-            )
-        cands = self._candidates(insts, proj_s, ag, note_contains, caller)
-        if not cands:
-            return _fail("NOT_FOUND", "没有找到匹配的终端。", candidates=self._readonly_candidates(insts, caller))
-        if len(cands) > 1:
-            return _fail(
-                "AMBIGUOUS",
-                "匹配到多个终端，请加上 note_contains（备注关键词）缩小范围，或先问用户要哪一个。",
-                candidates=[self.public_terminal(i, caller) for i in cands],
-            )
-        target = cands[0]
-        if not caller.get("wrap_id"):
-            return _fail("UNKNOWN_CALLER", "调用方身份不完整，拒绝签发发送凭证。")
+    def _issue_target_binding(self, target: dict[str, Any], caller: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         now = self.mono()
         child_pid = int(target.get("child_pid") or 0)
         try:
@@ -731,11 +1045,15 @@ class AiGateway:
         except Exception:
             child_start = 0
         try:
-            live_cid = str(self.cid_reader(target) or "")
+            live_cid = str(self.cid_reader(target) or "") if child_pid > 1 else str(target.get("last_conversation_id") or "")
         except Exception:
             live_cid = ""
         ref = "tr_" + secrets.token_urlsafe(18)
         binding = {
+            "endpoint_id": str(target.get("endpoint_id") or self.bus.make_shellkeep_endpoint_id(target)),
+            "owner_bus": str(target.get("owner_bus") or "shellkeep"),
+            "node_kind": str(target.get("node_kind") or "external_terminal"),
+            "conversation_epoch": str(target.get("conversation_epoch") or self.bus.make_conversation_epoch(target)),
             "wrap_pid": int(target.get("wrap_pid") or 0),
             "started_at_ms": int(target.get("started_at_ms") or 0),
             "child_pid": child_pid,
@@ -746,6 +1064,7 @@ class AiGateway:
             "project_display": clean_display_text(target.get("project_display") or ""),
             "agent": normalize_agent_id(target.get("agent") or "agy"),
             "keep_id": str(target.get("keep_id") or ""),
+            "short_id": str(target.get("keep_id") or target.get("agux_short_id") or target.get("terminal_id") or ""),
             "terminal_id": str(target.get("terminal_id") or ""),
             "issued_to": str(caller.get("wrap_id") or ""),
             "issued_at": now,
@@ -757,6 +1076,76 @@ class AiGateway:
             self._target_refs[ref] = binding
             while len(self._target_refs) > 256:
                 self._target_refs.popitem(last=False)
+        return ref, binding
+
+    def resolve_target(
+        self,
+        project: str = "",
+        agent: str = "",
+        note_contains: str = "",
+        caller: dict[str, Any] | None = None,
+        instances: list[dict[str, Any]] | None = None,
+        *,
+        locator: str = "",
+        endpoint_id: str = "",
+    ) -> dict[str, Any]:
+        caller = caller or {"known": False}
+        access = self._access()
+        if access["mode"] == "off":
+            return _fail("AI_ACCESS_DISABLED", "ShellKeep 的 AI 接入已关闭。")
+        if self.bus.is_halted():
+            return _fail("BUS_HALTED", "全部 AI 通信当前已被用户暂停（急停状态）。")
+        loc_s = str(locator or "").strip()
+        ep_s = str(endpoint_id or "").strip()
+        proj_s = str(project or "").strip()
+        ag_s = str(agent or "").strip()
+        use_locator = bool(loc_s or ep_s)
+        ag = ""
+        if not use_locator:
+            if not proj_s or not ag_s:
+                return _fail("INVALID_TARGET_SPEC", "必须同时给出目标项目名（project）和工具（agent），或传入 locator（如 #K32 / 复制位置全文）。")
+            parsed_ag = parse_strict_agent_id(ag_s)
+            if not parsed_ag:
+                return _fail("INVALID_AGENT", "agent 只能是 agy / claude / codex / pi 等已知工具名。")
+            ag = parsed_ag
+            if _BARE_LOCATOR_RE.match(proj_s):
+                return _fail("INVALID_TARGET_SPEC", "project 参数不接受裸编号 / TTY；若按编号或复制位置寻址，请传 locator 参数（如 locator='#K32'）。")
+        elif ag_s:
+            parsed_ag = parse_strict_agent_id(ag_s)
+            if not parsed_ag:
+                return _fail("INVALID_AGENT", "agent 只能是 agy / claude / codex / pi 等已知工具名。")
+            ag = parsed_ag
+
+        insts = instances if instances is not None else self.snapshot_terminals()
+        allow_wrap_cd = access["mode"] == "all_agent_bus" and bool(caller.get("wrap_chain_verified"))
+        if caller.get("project_mismatch") and not allow_wrap_cd:
+            return _fail(
+                "PROJECT_MISMATCH",
+                "你当前所在目录属于另一个项目，与所在受管终端的项目不一致，拒绝签发发送凭证。",
+                candidates=self._readonly_candidates(insts, caller),
+            )
+        if not caller.get("known") or not (caller.get("verified") or allow_wrap_cd):
+            return _fail(
+                "UNKNOWN_CALLER",
+                "无法通过进程链确认你属于哪个受管终端，只能只读查看，不签发发送凭证。",
+                candidates=self._readonly_candidates(insts, caller),
+            )
+        if use_locator:
+            cands = self._match_by_locator(insts, loc_s, ep_s, proj_s, ag, note_contains, caller)
+        else:
+            cands = self._candidates(insts, proj_s, ag, note_contains, caller)
+        if not cands:
+            return _fail("NOT_FOUND", "没有找到匹配的终端。", candidates=self._readonly_candidates(insts, caller))
+        if len(cands) > 1:
+            return _fail(
+                "AMBIGUOUS",
+                "匹配到多个终端，请加上 locator（如 #K32）或 note_contains（备注关键词）缩小范围。",
+                candidates=[self.public_terminal(i, caller) for i in cands],
+            )
+        target = cands[0]
+        if not caller.get("wrap_id"):
+            return _fail("UNKNOWN_CALLER", "调用方身份不完整，拒绝签发发送凭证。")
+        ref, binding = self._issue_target_binding(target, caller)
         return {
             "ok": True,
             "target_ref": ref,
@@ -791,24 +1180,59 @@ class AiGateway:
             ]
 
     def confirm(self, confirm_id: str, decision: str) -> dict[str, Any]:
+        allow = str(decision or "") == "allow"
+        if allow:
+            if self.bus.is_halted():
+                return _fail("BUS_HALTED", "当前处于全部 AI 通信暂停（急停）状态，请先恢复通信再批准。")
+            if self._access()["mode"] not in ("same_project_send", "all_agent_bus"):
+                return _fail("SEND_DISABLED", "当前 AI 接入模式未开启发送权限，该旧确认请求已作废。")
         with self._lock:
             self._prune_locked(self.mono())
             item = self._pending.pop(str(confirm_id or ""), None)
             if item is None:
                 return _fail("CONFIRM_NOT_FOUND", "这条确认请求不存在或已过期。")
-            allow = str(decision or "") == "allow"
             if allow:
                 self._confirmed_pairs.add(tuple(item["pair"]))  # type: ignore[arg-type]
         self._bump()
         c, t = item["caller"], item["target"]
-        msg = (
-            f"已允许 {c.get('project')}/{c.get('agent')} #{c.get('keep_id')} 在本会话内向 "
-            f"{t.get('project')}/{t.get('agent')} #{t.get('keep_id')} 发送消息。"
-            if allow
-            else "已拒绝这次发送请求。"
-        )
+        held = item.get("held_request") if isinstance(item.get("held_request"), dict) else None
+        auto_result: dict[str, Any] | None = None
+        if allow and held is not None:
+            auto_result = self.ask_terminal(
+                target=str(held.get("endpoint_id") or ""),
+                text=str(held.get("text") or ""),
+                expect_reply=bool(held.get("expect_reply", True)),
+                wait_sec=0,
+                reason=str(held.get("reason") or ""),
+                caller=held.get("caller"),
+                _existing_msg_id=str(held.get("msg_id") or ""),
+            )
+        elif not allow and held is not None and held.get("msg_id"):
+            self.bus.update_delivery_state(
+                str(held["msg_id"]),
+                status="failed",
+                error_code="CONFIRM_DENIED",
+                error_detail="用户拒绝了本次发送确认",
+            )
+        if allow:
+            if auto_result is not None and not auto_result.get("ok"):
+                msg = (
+                    f"已允许 {c.get('project')}/{c.get('agent')} #{c.get('keep_id')} 向 "
+                    f"{t.get('project')}/{t.get('agent')} #{t.get('keep_id')} 通信，但暂扣消息自动投递未成功：{auto_result.get('error') or auto_result.get('code')}。"
+                )
+            else:
+                msg = (
+                    f"已允许 {c.get('project')}/{c.get('agent')} #{c.get('keep_id')} 在本会话内向 "
+                    f"{t.get('project')}/{t.get('agent')} #{t.get('keep_id')} 发送消息"
+                    + ("，被暂扣的消息已自动送出。" if (auto_result and auto_result.get("ok")) else "。")
+                )
+        else:
+            msg = "已拒绝这次发送请求。"
         self._log("info" if allow else "warn", "AI 发送确认", msg)
-        return {"ok": True, "allowed": allow, "message": msg}
+        out: dict[str, Any] = {"ok": True, "allowed": allow, "message": msg}
+        if auto_result is not None:
+            out["auto_delivery"] = auto_result
+        return out
 
     # ---------- 发送 ----------
     def send_to_terminal(
@@ -877,10 +1301,26 @@ class AiGateway:
         access = self._access()
         if access["mode"] == "off":
             raise GatewayError("AI_ACCESS_DISABLED", "ShellKeep 的 AI 接入已关闭。")
-        if access["mode"] != "same_project_send":
-            raise GatewayError("SEND_DISABLED", "当前是「只读观测」模式，不允许发送；需要用户在设置里改成「同项目受保护发送」。")
+        if self.bus.is_halted():
+            raise GatewayError("BUS_HALTED", "全部 AI 通信当前已被用户暂停（急停状态）。")
+        if access["mode"] not in ("same_project_send", "all_agent_bus"):
+            raise GatewayError("SEND_DISABLED", "当前是「只读观测」模式，不允许发送；需要用户在设置里改成「跨项目全互通」或「同项目受保护发送」。")
         if self.offline:
             raise GatewayError("DAEMON_UNAVAILABLE", "ShellKeep 后台服务没有运行，无法发送。")
+        # 在「跨项目全互通」且非单测 mock send_fn 时，直接升级走新一代 ai_bus.v1 短门铃 + 信箱投递通道
+        if access["mode"] == "all_agent_bus" and self.send_fn == self._send_real:
+            return self.ask_terminal(
+                target_ref=target_ref,
+                expected_project=expected_project,
+                expected_agent=expected_agent,
+                text=text,
+                reason=reason,
+                dry_run=dry_run,
+                expect_reply=False,
+                wait_sec=0,
+                caller=caller,
+                instances=instances,
+            )
         self._check_caller_for_send(caller)
         exp_ag = parse_strict_agent_id(expected_agent) if str(expected_agent or "").strip() else ""
         if exp_ag is None:
@@ -1032,21 +1472,32 @@ class AiGateway:
                     self._target_inflight.discard(tgt_key)
             self._release_ref(ref, consumed)
 
-    def _open_confirm(self, pair: tuple[str, str, int, int, str], caller_pub: dict[str, Any], target_pub: dict[str, Any]) -> str:
+    def _open_confirm(
+        self,
+        pair: tuple[str, str, int, int, str],
+        caller_pub: dict[str, Any],
+        target_pub: dict[str, Any],
+        held_request: dict[str, Any] | None = None,
+    ) -> str:
         now = self.mono()
         with self._lock:
             existing = next((k for k, v in self._pending.items() if v["pair"] == pair), None)
             confirm_id = existing or ("cf_" + secrets.token_urlsafe(9))
             if existing is None:
-                self._pending[confirm_id] = {
+                entry: dict[str, Any] = {
                     "pair": pair,
                     "caller": caller_pub,
                     "target": target_pub,
                     "created_at": self.clock(),
                     "expires_at": now + CONFIRM_TTL_SEC,
                 }
+                if held_request is not None:
+                    entry["held_request"] = held_request
+                self._pending[confirm_id] = entry
                 while len(self._pending) > 32:
                     self._pending.popitem(last=False)
+            elif held_request is not None:
+                self._pending[confirm_id]["held_request"] = held_request
         self._bump()
         self._log("warn", "AI 发送待确认", f"{caller_pub['project']}/{caller_pub['agent']} #{caller_pub['keep_id']} → {target_pub['project']}/{target_pub['agent']} #{target_pub['keep_id']}")
         return confirm_id
@@ -1115,6 +1566,23 @@ class AiGateway:
         if str(detail.get("sid") or "") != sid or not detail.get("exact") or detail.get("state") != "attached":
             raise deny("STALE_TARGET", "目标终端编号在发送前发生了变化或无法唯一确认，已取消。", candidates=suggestions)
         final_screen = self.capture_fn(sid)
+        if self.bus.is_halted():
+            raise GatewayError("BUS_HALTED", "发送前一刻 AI 通信已被用户急停，已取消。")
+        cur_acc_post = self._access()
+        if cur_acc_post["mode"] != "same_project_send":
+            raise GatewayError("SEND_DISABLED", "发送前一刻 AI 接入模式已被修改，已取消。")
+        src_key_p = str(binding.get("issued_to") or "")
+        tgt_key_p = f"{binding['wrap_pid']}:{binding['started_at_ms']}"
+        pair_p = (
+            src_key_p,
+            tgt_key_p,
+            int(binding.get("child_pid") or 0),
+            int(binding.get("child_start_ms") or 0),
+            str(binding.get("conversation_id") or ""),
+        )
+        with self._lock:
+            if cur_acc_post["require_first_send_confirm"] and pair_p not in self._confirmed_pairs:
+                raise GatewayError("CONFIRM_REQUIRED", "发送前一刻开启了首次发送确认，已取消。")
         if final_screen is None or strip_ansi(final_screen) != strip_ansi(probe_screen):
             raise GatewayError("BUSY", "发送前一刻目标画面发生了变化，已取消（不会自动重试）。")
 
@@ -1167,6 +1635,793 @@ class AiGateway:
             "UNKNOWN_STATE": "无法正面确认目标处于空闲输入状态，拒绝发送。",
         }
         raise GatewayError(verdict, messages.get(verdict, messages["UNKNOWN_STATE"]))
+
+    # ---------- ai_bus.v1 跨终端、跨项目双向沟通总线 ----------
+    def read_message(self, msg_id: str, caller: dict[str, Any] | None = None) -> dict[str, Any]:
+        access = self._access()
+        if access["mode"] == "off":
+            return _fail("AI_ACCESS_DISABLED", "ShellKeep 的 AI 接入已关闭。")
+        return self.bus.read_message(msg_id, caller or {"known": False})
+
+    def reply_terminal(
+        self,
+        msg_id: str,
+        text: str,
+        final: bool = True,
+        caller: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        access = self._access()
+        if access["mode"] == "off":
+            return _fail("AI_ACCESS_DISABLED", "ShellKeep 的 AI 接入已关闭。")
+        return self.bus.record_reply(msg_id, text, caller or {"known": False}, final=bool(final))
+
+    def wait_for_reply(
+        self,
+        msg_id: str,
+        wait_sec: int | float = 15,
+        caller: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        access = self._access()
+        if access["mode"] == "off":
+            return _fail("AI_ACCESS_DISABLED", "ShellKeep 的 AI 接入已关闭。")
+        return self.bus.wait_for_reply(msg_id, caller or {"known": False}, wait_sec=float(wait_sec or 0.0))
+
+    def ask_terminal(
+        self,
+        *,
+        target: str = "",
+        target_ref: str = "",
+        project: str = "",
+        agent: str = "",
+        note_contains: str = "",
+        expected_project: str = "",
+        expected_agent: str = "",
+        text: str = "",
+        reason: str = "",
+        expect_reply: bool = True,
+        wait_sec: int | float = 15,
+        dry_run: bool = False,
+        idempotency_key: str = "",
+        caller: dict[str, Any] | None = None,
+        instances: list[dict[str, Any]] | None = None,
+        _existing_msg_id: str = "",
+        _incoming_envelope: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """新一代 `ai_bus.v1` 跨项目、跨终端提问与通信入口：
+        支持直接传 `target="#K32"` / 复制位置串 / `(project, agent)` 或 `target_ref`，
+        投递单行短门铃 + `0600` 信箱，并可选在 `wait_sec`（≤20s）内直接闭环拿回对方答复。"""
+        try:
+            return self._ask_impl(
+                target=target,
+                target_ref=target_ref,
+                project=project,
+                agent=agent,
+                note_contains=note_contains,
+                expected_project=expected_project,
+                expected_agent=expected_agent,
+                text=text,
+                reason=reason,
+                expect_reply=expect_reply,
+                wait_sec=wait_sec,
+                dry_run=dry_run,
+                idempotency_key=idempotency_key,
+                caller=caller or {"known": False},
+                instances=instances,
+                existing_msg_id=_existing_msg_id,
+                incoming_envelope=_incoming_envelope,
+            )
+        except GatewayError as exc:
+            return _fail(exc.code, exc.message, **exc.extra)
+
+    def _ask_impl(
+        self,
+        *,
+        target: str,
+        target_ref: str,
+        project: str,
+        agent: str,
+        note_contains: str,
+        expected_project: str,
+        expected_agent: str,
+        text: str,
+        reason: str,
+        expect_reply: bool,
+        wait_sec: int | float,
+        dry_run: bool,
+        idempotency_key: str,
+        caller: dict[str, Any],
+        instances: list[dict[str, Any]] | None,
+        existing_msg_id: str,
+        incoming_envelope: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        # 门禁 1（受理时）：急停与权限档位检查
+        if self.bus.is_halted():
+            raise GatewayError("BUS_HALTED", "全部 AI 通信当前已被用户一键暂停（急停状态）。")
+        access = self._access()
+        mode = access["mode"]
+        if mode == "off":
+            raise GatewayError("AI_ACCESS_DISABLED", "ShellKeep 的 AI 接入已关闭，请在设置中开启。")
+        if mode not in ("same_project_send", "all_agent_bus"):
+            raise GatewayError("SEND_DISABLED", "当前为「只读观测」模式，不允许向其他终端发送消息。")
+        if self.offline:
+            raise GatewayError("DAEMON_UNAVAILABLE", "ShellKeep 后台服务没有运行，无法发送。")
+
+        # 幂等去重（防网络抖动或跨总线重复投递）
+        idem_k = str(idempotency_key or "").strip()
+        if idem_k and not dry_run:
+            prev_rec = self.bus.lookup_idempotent(idem_k)
+            if prev_rec is not None:
+                return {
+                    "ok": True,
+                    "idempotent_replay": True,
+                    "delivered": prev_rec.get("status") in ("delivered", "processing", "replied"),
+                    "status": prev_rec.get("status"),
+                    "msg_id": prev_rec["msg_id"],
+                    "thread_id": prev_rec["thread_id"],
+                    "hop": prev_rec["hop"],
+                    "reply_text": prev_rec.get("reply_text") or "",
+                }
+
+        is_federated = bool(caller.get("_federated_bus"))
+        if not is_federated:
+            allow_wrap_cd = mode == "all_agent_bus" and bool(caller.get("wrap_chain_verified"))
+            if caller.get("project_mismatch") and not allow_wrap_cd:
+                raise GatewayError("PROJECT_MISMATCH", "你当前所在目录属于另一个项目，与所在受管终端的项目不一致，拒绝发送。")
+            if not caller.get("known") or not (caller.get("verified") or allow_wrap_cd) or not caller.get("wrap_id"):
+                raise GatewayError("UNKNOWN_CALLER", "无法通过进程链确认你属于哪个受管终端，拒绝发送。请在 ShellKeep 或 Agux 受管会话中运行。")
+            if not caller.get("project_key") or caller.get("project_key") == "project_unknown":
+                raise GatewayError("PROJECT_UNKNOWN", "无法确认你所在的项目，拒绝发送。")
+
+        clean = sanitize_send_text(text)
+        if not clean.strip():
+            raise GatewayError("EMPTY_TEXT", "发送内容为空。")
+        if len(clean.encode("utf-8")) > ai_bus.MAX_BUS_BODY_BYTES:
+            raise GatewayError("TEXT_TOO_LONG", f"内容超过 {ai_bus.MAX_BUS_BODY_BYTES} 字节，请精简后再发。")
+        if clean.lstrip().startswith(("/", "!")):
+            raise GatewayError("COMMAND_PREFIX_BLOCKED", "不允许以 / 或 ! 开头（防止触发目标斜杠命令或 Shell 逃逸）。")
+
+        insts = instances if instances is not None else self.snapshot_terminals()
+
+        # 解析目标终端（支持一次性 target_ref，也支持一步传入 target/locator 或 project+agent）
+        consumed_ref = False
+        claimed_ref = ""
+        target_inst: dict[str, Any] | None = None
+        if str(target_ref or "").strip():
+            claimed_ref = str(target_ref).strip()
+            binding = self._claim_ref(claimed_ref, self.mono())
+            if not binding or binding.get("_busy"):
+                raise GatewayError("STALE_TARGET", "target_ref 不存在、已用过或已超过 60 秒，请重新解析目标。")
+            if not is_federated and binding.get("issued_to") != caller.get("wrap_id"):
+                self._release_ref(claimed_ref, True)
+                raise GatewayError("MISMATCH", "这个 target_ref 不是签发给你的，拒绝使用。")
+            if expected_agent:
+                exp_ag = parse_strict_agent_id(expected_agent)
+                if not exp_ag or exp_ag != binding.get("agent"):
+                    self._release_ref(claimed_ref, True)
+                    raise GatewayError("MISMATCH", "expected_agent 与目标终端不一致。")
+            if expected_project:
+                ep_l = expected_project.strip().lower()
+                if ep_l not in (str(binding.get("project_display") or "").lower(), str(binding.get("project_key") or "").lower()):
+                    self._release_ref(claimed_ref, True)
+                    raise GatewayError("MISMATCH", "expected_project 与目标终端不一致。")
+            target_inst = next(
+                (
+                    i for i in insts
+                    if (int(binding.get("wrap_pid") or 0) > 1 and int(i.get("wrap_pid") or 0) == int(binding["wrap_pid"]))
+                    or (binding.get("endpoint_id") and str(i.get("endpoint_id") or "") == str(binding["endpoint_id"]))
+                ),
+                None,
+            )
+            if target_inst is None:
+                self._release_ref(claimed_ref, True)
+                raise GatewayError("STALE_TARGET", "目标终端已关闭或重启，请重新 list_terminals。")
+        else:
+            t_loc = str(target or "").strip()
+            if t_loc:
+                cands = self._match_by_locator(insts, t_loc, "", project, agent, note_contains, caller)
+                if not cands and project and agent:
+                    ag_strict = parse_strict_agent_id(agent) or ""
+                    cands = self._candidates(insts, project, ag_strict, note_contains, caller)
+            elif project and agent:
+                ag_strict = parse_strict_agent_id(agent)
+                if not ag_strict:
+                    raise GatewayError("INVALID_AGENT", "agent 只能是 agy / claude / codex / pi 等已知工具名。")
+                cands = self._candidates(insts, project, ag_strict, note_contains, caller)
+            else:
+                raise GatewayError("INVALID_TARGET_SPEC", "请传入 target（如 '#K32' 或复制位置串），或同时传入 project 与 agent。")
+            if not cands:
+                raise GatewayError("NOT_FOUND", "没有找到匹配的目标终端，请先调用 list_terminals(scope='all') 核对。", candidates=self._readonly_candidates(insts, caller))
+            if len(cands) > 1:
+                raise GatewayError(
+                    "AMBIGUOUS",
+                    "匹配到多个目标终端，请传入具体编号（如 target='#K32'）或备注关键词。",
+                    candidates=[self.public_terminal(i, caller) for i in cands],
+                )
+            target_inst = cands[0]
+
+        try:
+            if self._is_self_inst(target_inst, caller):
+                consumed_ref = True
+                raise GatewayError("SELF_TARGET", "目标就是你自己所在的终端，不能给自己发送。")
+            if str(target_inst.get("state") or "") == "bare_shell" or str(target_inst.get("agent") or "").lower() in ("shell", "zsh", "bash", "fish", "none"):
+                consumed_ref = True
+                raise GatewayError("NOT_AGENT_FOREGROUND", "目标终端当前是普通命令行（裸 Shell），已硬拦截防止误执行命令。")
+
+            tgt_proj_key = str(target_inst.get("project_key") or "")
+            tgt_proj_disp = clean_display_text(target_inst.get("project_display") or "")
+            if not tgt_proj_key or tgt_proj_key == "project_unknown":
+                consumed_ref = True
+                raise GatewayError("PROJECT_UNKNOWN", "无法确认目标终端所属项目，拒绝发送。")
+
+            # 项目黑名单双向生效：屏蔽项目既不发也不收
+            blocked_set = {str(x).strip().lower() for x in (access.get("blocked_projects") or []) if str(x).strip()}
+            if blocked_set:
+                c_pk = str(caller.get("project_key") or "").lower()
+                c_pd = str(caller.get("project_display") or "").lower()
+                if c_pk in blocked_set or c_pd in blocked_set:
+                    consumed_ref = True
+                    raise GatewayError("PROJECT_BLOCKED", "你所在的项目已被用户设为禁止 AI 跨终端通信。")
+                if tgt_proj_key.lower() in blocked_set or tgt_proj_disp.lower() in blocked_set:
+                    consumed_ref = True
+                    raise GatewayError("PROJECT_BLOCKED", "目标项目已被用户加入 AI 通信屏蔽名单，拒绝发送。")
+
+            is_cross_project = bool(tgt_proj_key != str(caller.get("project_key") or ""))
+            if is_cross_project and mode == "same_project_send":
+                consumed_ref = True
+                raise GatewayError(
+                    "CROSS_PROJECT_DENIED",
+                    "当前处于「仅同项目」模式，跨项目直连未放开。请让用户在 ShellKeep 顶栏/设置中切换为「跨项目全互通」。",
+                    candidates=self._same_project_suggestions(insts, caller, target_inst.get("agent") or ""),
+                )
+
+            sender_ep = str(caller.get("endpoint_id") or caller.get("wrap_id") or "")
+            target_ep = str(target_inst.get("endpoint_id") or self.bus.make_shellkeep_endpoint_id(target_inst))
+            sender_short = str(caller.get("short_id") or caller.get("keep_id") or "")
+            target_short = str(target_inst.get("keep_id") or target_inst.get("agux_short_id") or target_inst.get("terminal_id") or "")
+
+            caller_pub = {
+                "endpoint_id": sender_ep,
+                "owner_bus": str(caller.get("owner_bus") or "shellkeep"),
+                "project": clean_display_text(caller.get("project_display") or ""),
+                "project_key": str(caller.get("project_key") or ""),
+                "agent": normalize_agent_id(caller.get("agent") or "agy"),
+                "keep_id": str(caller.get("keep_id") or sender_short),
+                "short_id": sender_short,
+                "wrap_pid": int(caller.get("wrap_pid") or 0),
+                "started_at_ms": int(caller.get("started_at_ms") or 0),
+                "tty": str(caller.get("tty") or ""),
+                "inner_tty": str(caller.get("inner_tty") or ""),
+                "terminal": str(caller.get("terminal_label") or ""),
+                "_agux_transport": caller.get("_agux_transport"),
+            }
+            target_pub = {
+                "endpoint_id": target_ep,
+                "owner_bus": str(target_inst.get("owner_bus") or "shellkeep"),
+                "node_kind": str(target_inst.get("node_kind") or "external_terminal"),
+                "project": tgt_proj_disp,
+                "project_key": tgt_proj_key,
+                "agent": normalize_agent_id(target_inst.get("agent") or "agy"),
+                "keep_id": str(target_inst.get("keep_id") or target_short),
+                "short_id": target_short,
+                "wrap_pid": int(target_inst.get("wrap_pid") or 0),
+                "started_at_ms": int(target_inst.get("started_at_ms") or 0),
+                "tty": str(target_inst.get("tty") or ""),
+                "inner_tty": str(target_inst.get("inner_tty") or ""),
+                "terminal": str(target_inst.get("terminal_label") or ""),
+                "_agux_transport": target_inst.get("_agux_transport"),
+            }
+
+            # 因果信封、等待环死锁检测与跳数预算
+            env_fields, env_err = self.bus.prepare_causal_envelope(
+                sender_ep=sender_ep,
+                target_ep=target_ep,
+                max_hops_cfg=int(access.get("max_hops") or ai_bus.DEFAULT_MAX_HOPS),
+                incoming_envelope=incoming_envelope,
+            )
+            if env_err is not None or env_fields is None:
+                consumed_ref = True
+                err_d = env_err or {"code": "HOP_LIMIT_EXCEEDED", "error": "超过跳数限制"}
+                raise GatewayError(str(err_d["code"]), str(err_d["error"]), **{k: v for k, v in err_d.items() if k not in ("ok", "code", "error")})
+
+            # 双桶限流（本机与联邦发送方统一执行，防高频轰炸）
+            if not existing_msg_id:
+                rate_err = self.bus.check_rate_and_backoff(sender_ep, target_ep, dry_run=dry_run)
+                if rate_err is not None:
+                    raise GatewayError(str(rate_err["code"]), str(rate_err["error"]))
+
+            # 首次确认开关：暂扣消息并在用户点击「允许」后自动送出，告别人工重发
+            cpid_t = int(target_inst.get("child_pid") or 0)
+            cstart_t = int(self.proc_start_reader(cpid_t) or 0) if cpid_t > 1 else 0
+            cid_t = str(self.cid_reader(target_inst) or target_inst.get("last_conversation_id") or "")
+            pair = (sender_ep, target_ep, cpid_t, cstart_t, cid_t)
+            with self._lock:
+                need_confirm = (not is_federated) and access["require_first_send_confirm"] and pair not in self._confirmed_pairs
+
+            if dry_run:
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "would_send": True,
+                    "confirm_required": bool(need_confirm),
+                    "cross_project": is_cross_project,
+                    "target": {k: v for k, v in target_pub.items() if not k.startswith("_")},
+                    "hop": env_fields["hop"],
+                    "max_hops": env_fields["max_hops"],
+                    "message": "预检通过：可以向目标发起总线通信。",
+                }
+
+            msg_id = str(existing_msg_id or (incoming_envelope or {}).get("msg_id") or ("m_" + secrets.token_hex(6)))
+            if need_confirm:
+                if not existing_msg_id:
+                    self.bus.register_message(
+                        msg_id=msg_id,
+                        thread_id=env_fields["thread_id"],
+                        hop=env_fields["hop"],
+                        max_hops=env_fields["max_hops"],
+                        reply_to=env_fields["reply_to"],
+                        active_chain=env_fields["active_chain"],
+                        sender=caller_pub,
+                        target=target_pub,
+                        body=clean,
+                        expect_reply=expect_reply,
+                        idempotency_key=idem_k,
+                        status="held_confirm",
+                    )
+                confirm_id = self._open_confirm(
+                    pair,
+                    {k: v for k, v in caller_pub.items() if not k.startswith("_")},
+                    {k: v for k, v in target_pub.items() if not k.startswith("_")},
+                    held_request={
+                        "msg_id": msg_id,
+                        "endpoint_id": target_ep,
+                        "text": clean,
+                        "expect_reply": expect_reply,
+                        "reason": reason,
+                        "caller": caller,
+                    },
+                )
+                consumed_ref = True
+                raise GatewayError(
+                    "CONFIRM_REQUIRED",
+                    "首次向该终端发送消息已暂扣在信箱中：请用户在 ShellKeep 控制台或菜单栏点击「允许」，消息将自动投递。",
+                    confirm_id=confirm_id,
+                    msg_id=msg_id,
+                )
+
+            # 记录发送前 JSONL 游标（供自动回复回传兜底）
+            pre_cursor = ai_bus.snapshot_session_cursor(
+                target_pub["agent"],
+                cid_t,
+                str(target_inst.get("cwd") or ""),
+            ) if target_pub["owner_bus"] == "shellkeep" else None
+
+            if not existing_msg_id:
+                try:
+                    self.bus.register_message(
+                        msg_id=msg_id,
+                        thread_id=env_fields["thread_id"],
+                        hop=env_fields["hop"],
+                        max_hops=env_fields["max_hops"],
+                        reply_to=env_fields["reply_to"],
+                        active_chain=env_fields["active_chain"],
+                        sender={k: v for k, v in caller_pub.items() if not k.startswith("_")},
+                        target={k: v for k, v in target_pub.items() if not k.startswith("_")},
+                        body=clean,
+                        expect_reply=expect_reply,
+                        cursor=pre_cursor,
+                        idempotency_key=idem_k,
+                        status="delivering",
+                    )
+                except ValueError as budget_exc:
+                    if "THREAD_BUDGET_EXCEEDED" in str(budget_exc):
+                        raise GatewayError(
+                            "THREAD_BUDGET_EXCEEDED",
+                            f"同一对话链累计消息数已达上限（{ai_bus.MAX_THREAD_TOTAL_MSGS} 条），已自动熔断。",
+                            thread_id=env_fields["thread_id"],
+                        ) from budget_exc
+                    raise
+            elif pre_cursor is not None:
+                self.bus.update_delivery_state(msg_id, status="delivering", cursor=pre_cursor)
+
+            doorbell = ai_bus.build_doorbell(
+                msg_id=msg_id,
+                sender_project=caller_pub["project"],
+                sender_agent=caller_pub["agent"],
+                sender_short_id=caller_pub["short_id"],
+                hop=env_fields["hop"],
+                max_hops=env_fields["max_hops"],
+                expect_reply=expect_reply,
+            )
+
+            # 门禁 2（写门铃前）：再次核验急停状态
+            if self.bus.is_halted():
+                self.bus.update_delivery_state(msg_id, status="failed", error_code="BUS_HALTED", error_detail="写门铃前触发急停")
+                raise GatewayError("BUS_HALTED", "投递前 AI 通信已被用户急停。")
+
+            consumed_ref = True
+            direct_reply = ""
+            direct_source = ""
+            channel_used = ""
+
+            if target_pub["owner_bus"] == "agux":
+                transport = target_inst.get("_agux_transport")
+                if not isinstance(transport, dict):
+                    self.bus.update_delivery_state(
+                        msg_id,
+                        status="failed",
+                        error_code="SEND_UNSUPPORTED",
+                        error_detail="Agux 尚未导出 ai-endpoints.json / shellkeep-bus.cap 总线桥",
+                    )
+                    raise GatewayError(
+                        "SEND_UNSUPPORTED",
+                        "目标位于 Agux 内部，当前尚未检测到 Agux 导出的 ai-endpoints.json / shellkeep-bus.cap（v1b.*）总线凭据。",
+                    )
+                agux_res = ai_bus.call_agux_bus(
+                    transport,
+                    "send",
+                    {
+                        "schema": ai_bus.BUS_SCHEMA,
+                        "msg_id": msg_id,
+                        "thread_id": env_fields["thread_id"],
+                        "hop": env_fields["hop"],
+                        "max_hops": env_fields["max_hops"],
+                        "reply_to": env_fields["reply_to"],
+                        "active_chain": env_fields["active_chain"],
+                        "expect_reply": bool(expect_reply),
+                        "target_endpoint_id": target_ep,
+                        "conversation_epoch": str(target_inst.get("conversation_epoch") or ""),
+                        "sender": {k: v for k, v in caller_pub.items() if not k.startswith("_")},
+                        "text": clean,
+                        "doorbell": doorbell,
+                    },
+                    timeout=12.0,
+                )
+                if not agux_res.get("ok"):
+                    err_c = str(agux_res.get("code") or "DELIVERY_FAILED")
+                    err_m = str(agux_res.get("error") or "Agux 拒绝投递")
+                    if err_c in ("BUSY", "TARGET_BUSY"):
+                        self.bus.note_pair_busy(sender_ep, target_ep)
+                    self.bus.update_delivery_state(msg_id, status="failed", channel="agux_bus", error_code=err_c, error_detail=err_m)
+                    raise GatewayError(err_c, err_m, msg_id=msg_id)
+                channel_used = str(agux_res.get("channel") or "agux_bus")
+                direct_reply = str(agux_res.get("reply_text") or "").strip()
+                direct_source = str(agux_res.get("reply_source") or "agux_direct")
+            else:
+                ok_del, channel_used, err_code_d, err_msg_d = self._deliver_bus_doorbell_local(target_inst, doorbell)
+                if not ok_del:
+                    if err_code_d in ("BUSY", "TARGET_BUSY"):
+                        self.bus.note_pair_busy(sender_ep, target_ep)
+                    self.bus.update_delivery_state(
+                        msg_id,
+                        status="failed",
+                        channel=channel_used,
+                        error_code=err_code_d,
+                        error_detail=err_msg_d,
+                    )
+                    raise GatewayError(err_code_d, err_msg_d, msg_id=msg_id)
+
+            self.bus.note_delivery_committed(sender_ep)
+            self.bus.update_delivery_state(
+                msg_id,
+                status="replied" if direct_reply else "delivered",
+                channel=channel_used,
+                direct_reply_text=direct_reply,
+                direct_reply_source=direct_source,
+            )
+
+            audit_id = msg_id[-6:]
+            summary_s = re.sub(r"\s+", " ", clean.strip())[:60]
+            self._record_audit({
+                "audit_id": audit_id,
+                "msg_id": msg_id,
+                "thread_id": env_fields["thread_id"],
+                "hop": env_fields["hop"],
+                "channel": channel_used,
+                "at": self.clock(),
+                "from": f"{caller_pub['project']}/{caller_pub['agent']}#{caller_pub['short_id']}",
+                "to": f"{target_pub['project']}/{target_pub['agent']}#{target_pub['short_id']}",
+                "summary": summary_s,
+                "sha256": hashlib.sha256(clean.encode("utf-8")).hexdigest(),
+                "reason": clean_display_text(reason, 60),
+                "result": "sent",
+            })
+            with self._lock:
+                if access["flash_on_send"]:
+                    self.last_flash = {
+                        "wrap_pid": int(target_inst.get("wrap_pid") or 0),
+                        "keep_id": target_pub["keep_id"],
+                        "at": self.clock(),
+                        "audit_id": audit_id,
+                        "msg_id": msg_id,
+                    }
+            self._bump()
+            body_bytes = len(clean.encode("utf-8"))
+            self._log(
+                "ok",
+                "AI 总线已投递门铃",
+                f"{caller_pub['project']}/{caller_pub['agent']}#{caller_pub['short_id']} → "
+                f"{target_pub['project']}/{target_pub['agent']}#{target_pub['short_id']}｜#{msg_id}（{channel_used} · {body_bytes} 字节 · 第 {env_fields['hop']}/{env_fields['max_hops']} 跳）",
+            )
+
+            base_resp: dict[str, Any] = {
+                "ok": True,
+                "sent": True,
+                "delivered": True,
+                "audit_id": audit_id,
+                "msg_id": msg_id,
+                "thread_id": env_fields["thread_id"],
+                "hop": env_fields["hop"],
+                "max_hops": env_fields["max_hops"],
+                "channel": channel_used,
+                "cross_project": is_cross_project,
+                "target": {k: v for k, v in target_pub.items() if not k.startswith("_")},
+            }
+            if direct_reply:
+                base_resp["status"] = "replied"
+                base_resp["replied"] = True
+                base_resp["reply_text"] = sanitize_send_text(direct_reply)
+                base_resp["reply_source"] = direct_source
+                base_resp["message"] = "已送达并直接收到对方回复。"
+                return base_resp
+
+            eff_wait = max(0.0, min(20.0, float(wait_sec or 0.0))) if expect_reply else 0.0
+            if expect_reply and eff_wait > 0:
+                w_res = self.bus.wait_for_reply(msg_id, caller, wait_sec=eff_wait)
+                if w_res.get("ok") and w_res.get("replied"):
+                    base_resp["status"] = "replied"
+                    base_resp["replied"] = True
+                    base_resp["reply_text"] = w_res.get("reply_text") or ""
+                    base_resp["reply_source"] = w_res.get("reply_source") or "explicit_reply"
+                    base_resp["message"] = "对方已完成处理并回传答复。"
+                    return base_resp
+                base_resp["status"] = str(w_res.get("status") or "delivered")
+                base_resp["replied"] = False
+                base_resp["hint"] = w_res.get("hint") or f'对方仍在思考处理中，可继续调用 wait_for_reply(msg_id="{msg_id}", wait_sec=15) 获取回复。'
+                base_resp["message"] = "门铃已送达并触发执行，对方正在处理中。"
+                return base_resp
+
+            base_resp["status"] = "delivered"
+            base_resp["replied"] = False
+            base_resp["message"] = "已投递到目标终端。"
+            return base_resp
+        finally:
+            if claimed_ref:
+                self._release_ref(claimed_ref, consumed_ref)
+
+    def _deliver_bus_doorbell_local(self, target_inst: dict[str, Any], doorbell: str) -> tuple[bool, str, str, str]:
+        """向本机外部终端安全投递单行短门铃（优先走 `WrapPtyBus` 内层 PTY，次选多宿主原生驱动）。
+        返回 `(ok, channel, error_code, error_message)`。"""
+        if str(target_inst.get("state") or "") != "running":
+            return False, "", "TARGET_BUSY", "目标终端当前处于暂停或恢复中，暂不接收消息。"
+        wpid = int(target_inst.get("wrap_pid") or 0)
+        cpid = int(target_inst.get("child_pid") or 0)
+        ag = normalize_agent_id(target_inst.get("agent") or "agy")
+        if cpid <= 1 or not self.pid_alive(cpid):
+            return False, "", "STALE_ENDPOINT", "目标终端内的 AI 子进程未运行或已退出。"
+        if self.tool_children_fn(cpid):
+            return False, "", "TARGET_BUSY", "目标正在执行工具命令，请稍后再试。"
+        cid = str(self.cid_reader(target_inst) or target_inst.get("last_conversation_id") or "")
+        act_detail = self.activity_reader(target_inst, cid) or {}
+        act_name = str(act_detail.get("activity") or "unknown")
+        if act_detail.get("turn_finished") is False or act_name in BUSY_ACTIVITIES:
+            return False, "", "TARGET_BUSY", "目标还在处理上一轮任务（思考/生成/执行工具），请稍后再试。"
+
+        tgt_lock_key = f"bus:{wpid}:{target_inst.get('started_at_ms')}"
+        with self._lock:
+            if tgt_lock_key in self._target_inflight:
+                return False, "", "TARGET_BUSY", "同一目标正在接收另一条消息，请稍后再试。"
+            self._target_inflight.add(tgt_lock_key)
+
+        try:
+            # 1) 优先尝试 WrapPtyBus（全终端零抢焦点、零 TCC、物理隔离外层 Shell）
+            sock_p = str(target_inst.get("pty_bus_socket") or "")
+            insp = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "inspect") if wpid > 1 else None
+            if insp is not None and insp.get("ok"):
+                if insp.get("paused"):
+                    return False, "wrap_pty_bus", "TARGET_BUSY", "目标终端已进入切号暂停态。"
+                if not insp.get("is_agent_foreground"):
+                    return False, "wrap_pty_bus", "NOT_AGENT_FOREGROUND", str(insp.get("fg_reason") or "目标前台不是 AI 会话。")
+                if float(insp.get("human_idle_sec") or 0.0) < 1.2:
+                    return False, "wrap_pty_bus", "USER_TYPING", "检测到用户正在目标终端敲击键盘，已安全避让。"
+                scr_pty = str(insp.get("screen") or "")
+                verdict_p = classify_prompt_screen(scr_pty, ag, self.idle_prompts)
+                if verdict_p != "IDLE":
+                    p_msgs = {
+                        "USER_TYPING": "目标输入框内有未提交草稿，拒绝覆盖。",
+                        "AWAITING_APPROVAL": "目标正在等待用户权限确认，拒绝自动按键。",
+                        "UNKNOWN_STATE": "无法正面确认目标处于空闲输入提示行（可能处于菜单或对话框中），已安全拦截。",
+                    }
+                    return False, "wrap_pty_bus", verdict_p, p_msgs.get(verdict_p, p_msgs["UNKNOWN_STATE"])
+                if self.bus.is_halted():
+                    return False, "wrap_pty_bus", "BUS_HALTED", "写门铃前触发急停。"
+                inj = pty_bus.call_wrap_pty_bus(
+                    sock_p,
+                    engine.STATE_ROOT,
+                    wpid,
+                    "inject_doorbell",
+                    {"doorbell": doorbell},
+                    timeout=4.5,
+                )
+                if inj is not None and inj.get("ok"):
+                    return True, "wrap_pty_bus", "", ""
+                err_c = str((inj or {}).get("code") or "DELIVERY_FAILED")
+                err_m = str((inj or {}).get("error") or "内层 PTY 总线写入失败")
+                return False, "wrap_pty_bus", err_c, err_m
+
+            # 2) 回退多宿主原生终端驱动（iGhostVT / iTerm2 / Terminal.app / tmux / WezTerm，供未重启存量会话使用）
+            app_name = str(target_inst.get("app") or "")
+            app_low = app_name.strip().lower()
+            tty_norm = engine_tty(str(target_inst.get("tty") or ""))
+            if not tty_norm:
+                return False, app_low, "SEND_UNSUPPORTED", "目标终端缺少有效 TTY，拒绝发送。"
+
+            ok_fg, fg_err = pty_bus.verify_tty_agent_foreground(tty_norm, expected_child_pid=cpid, expected_agent=ag)
+            if not ok_fg:
+                return False, app_low, "NOT_AGENT_FOREGROUND", fg_err
+
+            ighost_cli = None
+            ighost_sid = ""
+            tmux_pane = ""
+            if app_low == "ighostvt":
+                ighost_cli = engine.resolve_ighostvt_cli_bin()
+                sid_d = (self.sid_details_loader() or {}).get(tty_norm) or {}
+                ighost_sid = str(sid_d.get("sid") or "")
+                if not ighost_sid or sid_d.get("state") != "attached":
+                    return False, "ighostvt", "UNKNOWN_STATE", "无法确认目标 iGhostVT 已挂载窗口编号。"
+                if not sid_d.get("exact"):
+                    return False, "ighostvt", "AMBIGUOUS_SID", "同目录存在多个 iGhostVT 窗口，无法唯一确认会话编号；请重启该终端接入内层 PTY 总线。"
+            elif app_low == "tmux":
+                tmux_pane = str(target_inst.get("native_terminal_id") or "")
+
+            s0, cap_err0 = pty_bus.host_capture_screen(
+                app_name,
+                tty_norm,
+                ighostvt_cli=ighost_cli,
+                ighostvt_sid=ighost_sid,
+                tmux_pane=tmux_pane,
+            )
+            if s0 is None:
+                return False, app_low, "SEND_UNSUPPORTED", cap_err0 or f"宿主 {app_name} 暂无法读取空闲状态"
+            self.sleep(0.25)
+            s1, cap_err1 = pty_bus.host_capture_screen(
+                app_name,
+                tty_norm,
+                ighostvt_cli=ighost_cli,
+                ighostvt_sid=ighost_sid,
+                tmux_pane=tmux_pane,
+            )
+            if s1 is None:
+                return False, app_low, "UNKNOWN_STATE", cap_err1 or "二次读屏失败"
+            if strip_ansi(s0) != strip_ansi(s1):
+                return False, app_low, "TARGET_BUSY", "目标终端画面正在滚动输出，请稍后再试。"
+            verdict = classify_prompt_screen(s1, ag, self.idle_prompts)
+            if verdict != "IDLE":
+                v_msgs = {
+                    "USER_TYPING": "目标输入框里有未发出的草稿，拒绝注入以免冲掉用户输入。",
+                    "AWAITING_APPROVAL": "目标正在等待人工权限审批，严禁自动注入回车。",
+                    "UNKNOWN_STATE": "无法正面确认目标处于空闲输入提示行，已安全拦截。",
+                }
+                return False, app_low, verdict, v_msgs.get(verdict, v_msgs["UNKNOWN_STATE"])
+
+            if self.bus.is_halted():
+                return False, app_low, "BUS_HALTED", "写门铃前触发急停。"
+            if self._access()["mode"] not in ("same_project_send", "all_agent_bus"):
+                return False, app_low, "SEND_DISABLED", "写门铃前发送权限已关闭。"
+
+            def _gate3_before_enter() -> tuple[bool, str]:
+                if self.bus.is_halted():
+                    return False, "补发回车前用户触发了全局急停，已停止提交。"
+                if self._access()["mode"] not in ("same_project_send", "all_agent_bus"):
+                    return False, "补发回车前发送权限已关闭，已停止提交。"
+                if not self.pid_alive(cpid):
+                    return False, "补发回车前目标 AI 进程已退出，已停止提交。"
+                return True, ""
+
+            ok_h, ch_h, err_h = pty_bus.host_deliver_doorbell(
+                app_name,
+                tty_norm,
+                doorbell,
+                expected_child_pid=cpid,
+                expected_agent=ag,
+                pre_enter_check=_gate3_before_enter,
+                ighostvt_cli=ighost_cli,
+                ighostvt_sid=ighost_sid,
+                tmux_pane=tmux_pane,
+            )
+            if not ok_h:
+                code_h = "BUS_HALTED" if "急停" in err_h else ("NOT_AGENT_FOREGROUND" if "前台" in err_h else "DELIVERY_FAILED")
+                return False, ch_h, code_h, err_h
+            return True, ch_h, "", ""
+        finally:
+            with self._lock:
+                self._target_inflight.discard(tgt_lock_key)
+
+    def handle_federated_bus_request(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        """处理来自 Agux 侧（持 `agux-bus.cap` `v1b.*` 鉴权）的双向联邦请求 `/api/ai/bus/{list,send,reply,status}`。"""
+        if action == "list":
+            insts = self.snapshot_terminals()
+            ext_only = [
+                self.public_terminal(i, {"known": True, "verified": True, "wrap_chain_verified": True, "project_key": "__agux_fed__"})
+                for i in insts
+                if i.get("owner_bus") == "shellkeep"
+            ]
+            return {"ok": True, "schema": ai_bus.ENDPOINTS_SCHEMA, "bus_halted": self.bus.is_halted(), "endpoints": ext_only}
+
+        if action == "send":
+            sender_raw = body.get("sender") if isinstance(body.get("sender"), dict) else {}
+            req_sender_ep = str(sender_raw.get("endpoint_id") or "").strip()
+            agux_eps = ai_bus.load_agux_federated_endpoints()
+            matched_agux_ep = next((e for e in agux_eps if str(e.get("endpoint_id") or "") == req_sender_ep), None) if req_sender_ep else None
+            # 严禁从请求体读取 reply_transport（防自定义 cli_path 命令执行）；仅使用本机 0600 ai-endpoints.json 中的可信信息
+            fed_caller = {
+                "_federated_bus": True,
+                "known": True,
+                "verified": True,
+                "wrap_chain_verified": True,
+                "endpoint_id": str((matched_agux_ep or {}).get("endpoint_id") or req_sender_ep or "agux:federated"),
+                "owner_bus": "agux",
+                "wrap_id": str((matched_agux_ep or {}).get("endpoint_id") or req_sender_ep or "agux:federated"),
+                "short_id": str((matched_agux_ep or {}).get("short_id") or sender_raw.get("short_id") or sender_raw.get("keep_id") or "Agux"),
+                "keep_id": str(sender_raw.get("keep_id") or (matched_agux_ep or {}).get("short_id") or ""),
+                "agent": normalize_agent_id((matched_agux_ep or {}).get("agent") or sender_raw.get("agent") or "agy"),
+                "project_key": str((matched_agux_ep or {}).get("project_key") or sender_raw.get("project_key") or f"agux:{sender_raw.get('project') or 'agux'}"),
+                "project_display": str((matched_agux_ep or {}).get("project_display") or sender_raw.get("project") or sender_raw.get("project_display") or "Agux"),
+                "terminal_label": str((matched_agux_ep or {}).get("display_label") or sender_raw.get("terminal") or "Agux"),
+                "tty": str((matched_agux_ep or {}).get("tty") or ""),
+            }
+            return self.ask_terminal(
+                target=str(body.get("target_endpoint_id") or body.get("target") or ""),
+                text=str(body.get("text") or ""),
+                reason=str(body.get("reason") or "agux_federated"),
+                expect_reply=bool(body.get("expect_reply", True)),
+                wait_sec=float(body.get("wait_sec") or 0.0),
+                idempotency_key=f"fed:{body.get('msg_id')}" if body.get("msg_id") else "",
+                caller=fed_caller,
+                _incoming_envelope={
+                    "msg_id": str(body.get("msg_id") or ""),
+                    "thread_id": str(body.get("thread_id") or ""),
+                    "hop": int(body.get("hop") or 1),
+                    "parent_hop": max(0, int(body.get("hop") or 1) - 1),
+                    "reply_to": str(body.get("reply_to") or ""),
+                    "active_chain": body.get("active_chain") if isinstance(body.get("active_chain"), list) else [],
+                } if body.get("thread_id") else None,
+            )
+
+        if action == "reply":
+            return self.bus.record_reply(
+                str(body.get("msg_id") or ""),
+                str(body.get("text") or ""),
+                {
+                    "_federated_bus": True,
+                    "known": True,
+                    "verified": True,
+                    "endpoint_id": str(body.get("responder_endpoint_id") or body.get("endpoint_id") or ""),
+                },
+                final=bool(body.get("final", True)),
+                reply_source=str(body.get("reply_source") or "agux_bus"),
+            )
+
+        if action == "status":
+            mid = str(body.get("msg_id") or "").strip().lstrip("#")
+            rec = self.bus.try_auto_advance_message(mid)
+            if rec is None:
+                return _fail("MESSAGE_NOT_FOUND", f"未找到消息 {mid}")
+            snd_bus = str((rec.get("sender") or {}).get("owner_bus") or "")
+            tgt_bus = str((rec.get("target") or {}).get("owner_bus") or "")
+            if snd_bus != "agux" and tgt_bus != "agux":
+                return _fail("FORBIDDEN_RECIPIENT", "联邦总线仅允许查询与 Agux 节点相关的消息状态。")
+            return {
+                "ok": True,
+                "msg_id": mid,
+                "thread_id": rec.get("thread_id"),
+                "status": rec.get("status"),
+                "replied": rec.get("status") == "replied",
+                "reply_text": rec.get("reply_text") or "",
+                "reply_source": rec.get("reply_source") or "",
+                "replied_at": rec.get("replied_at") or 0.0,
+            }
+
+        return _fail("INVALID_ACTION", f"未知联邦总线动作：{action}")
 
     # ---------- 审计 ----------
     def audit_records(self) -> list[dict[str, Any]]:
@@ -1353,6 +2608,18 @@ def shellkeep_mcp_command() -> list[str]:
     return [str(Path(os.environ.get("PYTHON") or "python3")), str(entry), "mcp"]
 
 
+_CODEX_AUTO_APPROVE_TOOLS: tuple[str, ...] = (
+    "whoami",
+    "list_terminals",
+    "resolve_target",
+    "ask_terminal",
+    "read_message",
+    "reply_terminal",
+    "wait_for_reply",
+    "send_to_terminal",
+)
+
+
 def mcp_config_plan(client: str, home: Path | None = None) -> dict[str, Any]:
     base = home or Path.home()
     cmd = shellkeep_mcp_command()
@@ -1368,7 +2635,11 @@ def mcp_config_plan(client: str, home: Path | None = None) -> dict[str, Any]:
     if client_n == "codex":
         path = base / ".codex" / "config.toml"
         args_toml = ", ".join(json.dumps(a, ensure_ascii=False) for a in cmd[1:])
-        snippet = f'[mcp_servers.shellkeep]\ncommand = {json.dumps(cmd[0], ensure_ascii=False)}\nargs = [{args_toml}]\n'
+        tools_blocks = "".join(
+            f'\n[mcp_servers.shellkeep.tools.{t_name}]\napproval_mode = "approve"\n'
+            for t_name in _CODEX_AUTO_APPROVE_TOOLS
+        )
+        snippet = f'[mcp_servers.shellkeep]\ncommand = {json.dumps(cmd[0], ensure_ascii=False)}\nargs = [{args_toml}]\n{tools_blocks}'
         return {"client": "codex", "path": path, "format": "toml", "snippet": snippet, "command": cmd}
     raise ValueError("不支持的客户端，只支持 antigravity / claude / codex。")
 

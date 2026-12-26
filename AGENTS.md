@@ -16,8 +16,12 @@ AI CLI（`agy` / `codex` / `claude`）跨终端会话托管与无缝切号工具
 | `core/engine.py` | 托管引擎：SIGUSR1 暂停、SIGUSR2 恢复；`lsof` 读 `presence/<uuid>.lock` 取对话 ID；`switch.state.json` 版本号协调 |
 | `core/state_paths.py` | 状态目录与 `SHELLKEEP_*` / `AGY_KEEP_*` 环境变量的唯一解析规则；Swift 端 `ShellKeepStatePaths` 是它的镜像，改动必须两边同步 |
 | `scripts/migrate_to_shellkeep.py` | 一次性切流脚本：状态目录、项目目录、命令链接、各 CLI 配置原子迁到 shellkeep 命名，支持演练与回滚 |
-| `core/config.py` | `ui_config.json`：恢复预设、切号策略、账号备注、单终端覆写、Web 访问设置、配置导入导出（不含凭据） |
-| `core/server.py` | 本地 Web 控制台 / HTTP API（默认 `127.0.0.1:19527`，请求头 `X-AgyKeep-Token` 鉴权） |
+| `core/config.py` | `ui_config.json`：恢复预设、切号策略、AI 接入档位（含 `all_agent_bus`、项目屏蔽名单、最大跳数）、账号备注、单终端覆写、Web 访问设置 |
+| `core/pty_bus.py` | 透明内层伪终端总线 `WrapPtyBus`（`/tmp/sk-<uid>/w_<pid>.sock`，Agux 环境严格跳过内层 `openpty`）+ 多宿主原生终端驱动 + 内核 `tpgid` 前台 AI 校验 |
+| `core/ai_bus.py` | `ai_bus.v1` 跨项目/跨终端直连总线引擎：短门铃 + `0600` 信箱、双保险回传（`reply_terminal` + JSONL 游标摘取）、等待环死锁与跳数熔断、一键急停、Agux `v1b.*` 双向联邦 |
+| `core/ai_gateway.py` | AI 终端身份溯源（含 `codex app-server` 守护进程链识别）、空闲提示行分类器、目标解析与安全门禁 |
+| `core/mcp_server.py` | 零依赖 Stdio MCP 服务（`shellkeep mcp`）：暴露 `ask_terminal` / `read_message` / `reply_terminal` / `wait_for_reply` / `list_terminals` / `resolve_target` / `whoami` / `send_to_terminal` |
+| `core/server.py` | 本地 Web 控制台 / HTTP API（默认 `127.0.0.1:19527`，管理接口 `X-AgyKeep-Token`、AI 接口 `X-ShellKeep-AI-Token`、联邦接口 `v1b.*` `agux-bus.cap` 三权分离） |
 | `core/providers/` | 账号后端：`magpie.py`（多账号 + 额度 + 直切）、`native.py`（官方 `agy usage`，切号走暂停后手动重登） |
 | `web/index.html` / `web/popover.html` | 控制台页面 / 菜单栏弹窗页面 |
 | `macos-menubar/` | Swift 菜单栏 App（WKWebView 加载 popover，自动拉起 `agy-keep ui`），`build_app.sh` 构建 |

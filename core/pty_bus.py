@@ -1,0 +1,1232 @@
+"""全终端透明内层 PTY 总线（WrapPtyBus）与多宿主原生终端驱动（纯 Python 3.11+ 标准库）。
+
+核心铁律：
+1. 禁双层 PTY 铁律：检测到 Agux 终端（`terminal_app == "agux"` 或任一 `AGUX_*` 表面变量）时，
+   `should_use_inner_pty()` 强制返回 False，子进程直接挂在 Agux 原生 PTY 上，遵守 `AguxTerminalInjectionGate`。
+2. 物理级与内核级双重防误灌：
+   - `WrapPtySession` 内层 PTY 仅运行目标 AI 子进程本身（无外层登录 bash/zsh），且写入门铃与回车前
+     分两阶段核验 `tcgetpgrp(master_fd)` 前台进程组、人类输入静默时间与空闲提示符白名单；
+   - 原生宿主驱动（`iGhostVT` / `tmux` / `iTerm2` / `Terminal.app` / `WezTerm`）写入前和发回车前
+     均通过内核 `pbi_pgid == e_tpgid` 严格校验该 TTY 当前前台确为已识别 AI Agent（绝不灌入裸 bash/zsh/vim/ssh）。
+3. 短路径私有 Unix Socket：置于 `0700` `/tmp/sk-<uid>/w_<wrap_pid>.sock`（< 48 字节，避开 macOS 104 字节 `sun_path` 上限），
+   配对 `0600` `STATE_ROOT/bus/<wrap_pid>.key` 256-bit 随机密钥双向鉴权。
+"""
+
+from __future__ import annotations
+
+import codecs
+import errno
+import fcntl
+import hmac
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import secrets
+import select
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+from typing import Any, Callable
+import unicodedata
+
+from . import _darwin_proc
+from .adapters import list_adapters
+
+# 两阶段门铃提交间隔：需越过 Codex v0.180+ / Ratatui 的非括号粘贴爆发回车抑制窗口（~250ms），确保 \r 100% 触发提交而非换行
+_PRE_ENTER_SETTLE_SEC = 0.38
+
+
+_AGUX_ENV_MARKERS = (
+    "AGUX_TERMINAL_ID",
+    "AGUX_SURFACE_ID",
+    "AGUX_PANEL_ID",
+    "AGUX_WORKSPACE_ID",
+    "AGUX_BUNDLE_ID",
+    "AGUX_SESSION_ID",
+    "AGUX_TAB_ID",
+)
+
+# 一旦这些交互式程序占据 TTY 前台进程组（且非受识别的 AI CLI），严禁任何自动写入
+_FOREGROUND_BLOCKER_COMMS = frozenset({
+    "zsh", "-zsh", "bash", "-bash", "fish", "-fish", "sh", "-sh", "csh", "-csh", "tcsh", "-tcsh",
+    "ksh", "-ksh", "dash", "nu", "elvish", "xonsh",
+    "vim", "nvim", "vi", "view", "nano", "emacs", "hx", "helix", "micro",
+    "ssh", "scp", "sftp", "mosh", "mosh-client", "telnet",
+    "sudo", "su", "login", "passwd", "gpg", "pinentry",
+    "less", "more", "man", "most", "top", "htop", "btop",
+    "lldb", "gdb", "pdb", "sqlite3", "psql", "mysql", "redis-cli",
+})
+
+# 终端自动上报的控制序列（焦点进出、光标位置应答、设备属性应答、SGR 鼠标移动），不算人类敲键
+_AUTO_TERM_INPUT_RE = re.compile(
+    rb"^(?:\x1b\[[IO]|\x1b\[\?[0-9;]*[cRn]|\x1b\[[0-9;]*R|\x1b\[<[0-9;]*[Mm]|\x1b\][0-9]+;[^\x07\x1b]*(?:\x07|\x1b\\))+$"
+)
+
+_TTY_PATH_RE = re.compile(r"^(?:/dev/)?(tty[A-Za-z0-9]{1,16})$")
+
+
+def normalize_tty(raw: str | None) -> str:
+    m = _TTY_PATH_RE.match(str(raw or "").strip())
+    return f"/dev/{m.group(1)}" if m else ""
+
+
+def should_use_inner_pty(terminal_app: str | None, env: dict[str, str] | None = None) -> bool:
+    """判定当前 `*-wrap` 是否应启用内层透明 PTY 总线。
+    铁律：Agux 终端（含 `Agux.app` 与 `Agux Test.app`）一律返回 False，绝不建立双层 PTY。"""
+    src = os.environ if env is None else env
+    if str(src.get("SHELLKEEP_DISABLE_PTY_BUS") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    if str(terminal_app or "").strip().lower() == "agux":
+        return False
+    for key in _AGUX_ENV_MARKERS:
+        if src.get(key):
+            return False
+    if "agux" in str(src.get("__CFBundleIdentifier") or "").strip().lower():
+        return False
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except Exception:
+        return False
+
+
+def _ensure_short_socket_dir() -> Path | None:
+    """创建并严格校验 `/tmp/sk-<uid>`（0700、当前 UID 所有、非软链），保证 Unix Socket 路径远小于 104 字节。"""
+    uid = os.getuid()
+    sock_dir = Path(f"/tmp/sk-{uid}")
+    try:
+        if not sock_dir.exists():
+            sock_dir.mkdir(mode=0o700, exist_ok=True)
+        st = os.lstat(sock_dir)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            return None
+        if (st.st_mode & 0o077) != 0:
+            os.chmod(sock_dir, 0o700)
+            st = os.lstat(sock_dir)
+            if (st.st_mode & 0o077) != 0:
+                return None
+        return sock_dir
+    except OSError:
+        return None
+
+
+class VirtualTerminalScreen:
+    """轻量级 CSI 逻辑屏幕行跟踪器（默认 48 行 × 220 列）：
+    将内层 PTY 原始输出还原为干净的当前可见文本行，供空闲提示符分类器精准判读，不受 TUI 重绘碎片干扰。"""
+
+    def __init__(self, max_rows: int = 48, max_cols: int = 220) -> None:
+        self.max_rows = max_rows
+        self.max_cols = max_cols
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._rows: list[list[str]] = [[]]
+        self._row = 0
+        self._col = 0
+        self._esc_buf = ""
+        self._lock = threading.Lock()
+
+    def _ensure_row(self, idx: int) -> None:
+        while len(self._rows) <= idx:
+            self._rows.append([])
+        if len(self._rows) > self.max_rows * 2:
+            drop = len(self._rows) - self.max_rows
+            del self._rows[:drop]
+            self._row = max(0, self._row - drop)
+
+    def feed(self, raw_bytes: bytes) -> None:
+        if not raw_bytes:
+            return
+        text = self._decoder.decode(raw_bytes, final=False)
+        if not text:
+            return
+        with self._lock:
+            i = 0
+            n = len(text)
+            if self._esc_buf:
+                text = self._esc_buf + text
+                self._esc_buf = ""
+                n = len(text)
+            while i < n:
+                ch = text[i]
+                if ch == "\x1b":
+                    if i + 1 >= n:
+                        self._esc_buf = text[i:]
+                        break
+                    nxt = text[i + 1]
+                    if nxt == "[":
+                        # CSI: ESC [ params intermediates final(@-~)
+                        j = i + 2
+                        while j < n and not ("\x40" <= text[j] <= "\x7e"):
+                            j += 1
+                        if j >= n:
+                            if n - i < 64:
+                                self._esc_buf = text[i:]
+                                break
+                            i += 2
+                            continue
+                        params_s = text[i + 2 : j]
+                        cmd = text[j]
+                        self._apply_csi(params_s, cmd)
+                        i = j + 1
+                        continue
+                    if nxt == "]":
+                        # OSC: ESC ] ... BEL or ESC \
+                        bel = text.find("\x07", i + 2)
+                        st_pos = text.find("\x1b\\", i + 2)
+                        end_candidates = [p for p in (bel, st_pos) if p >= 0]
+                        if not end_candidates:
+                            if n - i < 256:
+                                self._esc_buf = text[i:]
+                                break
+                            i += 2
+                            continue
+                        end_p = min(end_candidates)
+                        i = end_p + (2 if end_p == st_pos else 1)
+                        continue
+                    # 2-char escape (e.g. ESC 7, ESC 8, ESC M)
+                    i += 2
+                    continue
+                if ch == "\r":
+                    self._col = 0
+                elif ch == "\n":
+                    self._row += 1
+                    self._col = 0
+                    self._ensure_row(self._row)
+                elif ch == "\x08":
+                    self._col = max(0, self._col - 1)
+                elif ch >= " " or ch == "\t":
+                    if ch == "\t":
+                        ch = " "
+                    ch_w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+                    self._ensure_row(self._row)
+                    line = self._rows[self._row]
+                    if self._col < self.max_cols:
+                        need_len = min(self.max_cols, self._col + ch_w)
+                        while len(line) < need_len:
+                            line.append(" ")
+                        if self._col > 0 and line[self._col] == "":
+                            line[self._col - 1] = " "
+                        line[self._col] = ch
+                        if ch_w == 2 and self._col + 1 < self.max_cols:
+                            line[self._col + 1] = ""
+                        self._col = min(self.max_cols, self._col + ch_w)
+                i += 1
+            if len(self._rows) > self.max_rows:
+                drop = len(self._rows) - self.max_rows
+                del self._rows[:drop]
+                self._row = max(0, self._row - drop)
+
+    def _apply_csi(self, params_s: str, cmd: str) -> None:
+        clean_p = params_s.lstrip("?>=")
+        nums: list[int] = []
+        for part in clean_p.split(";"):
+            nums.append(int(part) if part.isdigit() else 0)
+        n0 = nums[0] if nums else 0
+        if cmd == "K":
+            # EL: 0=cursor to end, 1=start to cursor, 2=entire line
+            self._ensure_row(self._row)
+            line = self._rows[self._row]
+            if n0 == 0:
+                del line[self._col :]
+            elif n0 == 1:
+                for k in range(min(self._col + 1, len(line))):
+                    line[k] = " "
+            elif n0 == 2:
+                line.clear()
+        elif cmd == "J":
+            if n0 in (2, 3):
+                self._rows = [[]]
+                self._row = 0
+                self._col = 0
+            elif n0 == 0:
+                self._ensure_row(self._row)
+                del self._rows[self._row][self._col :]
+                del self._rows[self._row + 1 :]
+        elif cmd == "A":
+            self._row = max(0, self._row - max(1, n0))
+        elif cmd == "B":
+            self._row = min(self.max_rows - 1, self._row + max(1, n0))
+            self._ensure_row(self._row)
+        elif cmd == "C":
+            self._col = min(self.max_cols - 1, self._col + max(1, n0))
+        elif cmd == "D":
+            self._col = max(0, self._col - max(1, n0))
+        elif cmd == "G":
+            self._col = min(self.max_cols - 1, max(0, (n0 or 1) - 1))
+        elif cmd in ("H", "f"):
+            r_target = max(0, (nums[0] if nums and nums[0] > 0 else 1) - 1)
+            c_target = max(0, (nums[1] if len(nums) > 1 and nums[1] > 0 else 1) - 1)
+            self._row = min(self.max_rows - 1, r_target)
+            self._col = min(self.max_cols - 1, c_target)
+            self._ensure_row(self._row)
+
+    def snapshot(self, tail_lines: int = 24) -> str:
+        with self._lock:
+            lines = ["".join(r).rstrip() for r in self._rows[-max(1, tail_lines) :]]
+        return "\n".join(lines)
+
+
+def verify_tty_agent_foreground(
+    tty_path: str,
+    expected_child_pid: int = 0,
+    expected_agent: str = "",
+) -> tuple[bool, str]:
+    """内核级前台身份核验：确认目标 TTY 当前前台进程组确为已识别 AI Agent，绝非裸 bash/zsh/vim/ssh/sudo。"""
+    norm = normalize_tty(tty_path)
+    if not norm:
+        return False, "缺少有效的目标终端 TTY，拒绝写入。"
+    tty_short = norm[5:]
+    rows = _darwin_proc.list_tty_processes_fast(tty_short)
+    if rows is None:
+        # 回退 ps 采样
+        rows = []
+        try:
+            proc = subprocess.run(
+                ["ps", "-ww", "-o", "pid=,ppid=,pgid=,tpgid=,stat=,comm=,args=", "-t", tty_short],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            for ln in proc.stdout.splitlines():
+                parts = ln.strip().split(None, 6)
+                if len(parts) < 6 or not (parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit()):
+                    continue
+                tpg_s = parts[3]
+                tpg_v = int(tpg_s) if tpg_s.lstrip("-").isdigit() else 0
+                if "Z" in parts[4]:
+                    continue
+                rows.append(
+                    {
+                        "pid": int(parts[0]),
+                        "ppid": int(parts[1]),
+                        "pgid": int(parts[2]),
+                        "tpgid": max(0, tpg_v),
+                        "tty": tty_short,
+                        "comm": parts[5],
+                        "short_comm": os.path.basename(parts[5]),
+                        "args": parts[6] if len(parts) > 6 else parts[5],
+                    }
+                )
+        except (OSError, subprocess.SubprocessError):
+            return False, "无法读取目标终端进程表，按 fail-closed 拒绝写入。"
+
+    if not rows:
+        return False, "目标终端上没有任何活跃进程，拒绝写入。"
+
+    tpgid = 0
+    for r in rows:
+        if int(r.get("tpgid") or 0) > 0:
+            tpgid = int(r["tpgid"])
+            break
+    if tpgid <= 0:
+        return False, "无法确认目标终端当前的前台进程组（tpgid=0），拒绝写入。"
+
+    fg_rows = [r for r in rows if int(r.get("pgid") or 0) == tpgid]
+    if not fg_rows:
+        return False, "目标终端前台进程组不在当前用户可见范围内（可能正运行 sudo/login/root 程序），拒绝写入。"
+
+    adapters = list_adapters()
+    agent_Matched = False
+    expected_in_fg = False
+    blockers_found: list[str] = []
+
+    for r in fg_rows:
+        pid_r = int(r["pid"])
+        comm_s = str(r.get("comm") or "")
+        short_base = os.path.basename(str(r.get("short_comm") or comm_s)).lower()
+        base_c = os.path.basename(comm_s).lower()
+        args_s = str(r.get("args") or "")
+        is_cli = False
+        for ad in adapters:
+            if expected_agent and ad.agent_id != expected_agent:
+                continue
+            if ad.matches_process(comm_s, args_s) or (short_base != base_c and ad.matches_process(short_base, args_s)):
+                is_cli = True
+                break
+        if is_cli:
+            agent_Matched = True
+            if expected_child_pid <= 1 or pid_r == expected_child_pid:
+                expected_in_fg = True
+            continue
+        if base_c in _FOREGROUND_BLOCKER_COMMS or short_base in _FOREGROUND_BLOCKER_COMMS:
+            b_name = short_base or base_c
+            if b_name not in blockers_found:
+                blockers_found.append(b_name)
+
+    # 铁律：只要前台进程组内混有任一普通 Shell（bash/zsh/fish）或交互式阻断程序（vim/ssh/sudo/less），一律硬拦截！
+    if blockers_found:
+        return False, f"目标终端前台存在普通命令行或交互程序（{','.join(blockers_found)}），已硬拦截防止误执行命令。"
+    if not agent_Matched:
+        fg_names = ",".join(sorted({os.path.basename(str(x.get("short_comm") or x.get("comm") or "")) for x in fg_rows}))
+        return False, f"目标终端前台不是受支持的 AI 会话（当前前台：{fg_names or '未知'}），已安全拦截。"
+    if expected_child_pid > 1 and not expected_in_fg:
+        # 检查 expected_child_pid 是否属于当前前台进程组的祖先/同组
+        by_pid = {int(x["pid"]): x for x in rows}
+        exp_row = by_pid.get(int(expected_child_pid))
+        if exp_row is None or int(exp_row.get("pgid") or 0) != tpgid:
+            return False, "目标 AI 进程当前不在终端前台，拒绝写入。"
+    return True, "ok"
+
+
+def _is_state_root_halted(state_root: Path) -> bool:
+    """内层 PTY 侧独立读取 `ai_bus_halt.json`（fail-closed：文件损坏或不可解析一律按急停处理）。"""
+    path = state_root / "ai_bus_halt.json"
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        return True
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(doc, dict) or not isinstance(doc.get("halted"), bool):
+        return True
+    return bool(doc["halted"])
+
+
+def _write_all_nonblocking(fd: int, data: bytes, timeout_sec: float = 1.5) -> bool:
+    view = memoryview(data)
+    sent = 0
+    total = len(data)
+    deadline = time.monotonic() + timeout_sec
+    while sent < total:
+        try:
+            n = os.write(fd, view[sent:])
+            if n <= 0:
+                return False
+            sent += n
+        except BlockingIOError:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            _, wlist, _ = select.select([], [fd], [], min(0.05, left))
+            if not wlist:
+                continue
+        except InterruptedError:
+            continue
+        except OSError:
+            return False
+    return True
+
+
+class WrapPtySession:
+    """`*-wrap` 进程内的透明内层 PTY 代理 + 短路径 `0600` Unix Socket 服务。"""
+
+    def __init__(
+        self,
+        *,
+        wrap_pid: int,
+        started_at_ms: int,
+        agent: str,
+        state_root: Path,
+        outer_stdin_fd: int = 0,
+        outer_stdout_fd: int = 1,
+    ) -> None:
+        self.wrap_pid = int(wrap_pid)
+        self.started_at_ms = int(started_at_ms)
+        self.agent = str(agent)
+        self.state_root = state_root
+        self.outer_stdin_fd = outer_stdin_fd
+        self.outer_stdout_fd = outer_stdout_fd
+
+        self.master_fd: int = -1
+        self.slave_fd: int = -1
+        self.inner_tty: str = ""
+        self.socket_path: str = ""
+        self.key_file: Path | None = None
+        self._auth_token: str = secrets.token_hex(32)
+        self.screen = VirtualTerminalScreen()
+        self.last_human_input_mono: float = 0.0
+        self.child_pid: int = 0
+        self.child_pgid: int = 0
+        self.paused: bool = False
+
+        self._srv_sock: socket.socket | None = None
+        self._wake_r: int = -1
+        self._wake_w: int = -1
+        self._stop_flag = False
+        self._thread: threading.Thread | None = None
+        self._inject_lock = threading.Lock()
+        self._saved_attrs: list[Any] | None = None
+
+    def open_for_child(self, saved_tty_attrs: list[Any] | None) -> tuple[int, str, str]:
+        """分配内层 `pty.openpty()`、切外层 raw 模式并启动独立 I/O 线程。返回 `(slave_fd, inner_tty, socket_path)`。"""
+        self._saved_attrs = saved_tty_attrs
+        master_fd, slave_fd = pty.openpty()
+        self.master_fd = master_fd
+        self.slave_fd = slave_fd
+        self.inner_tty = os.ttyname(slave_fd)
+        os.set_blocking(master_fd, False)
+        self.sync_winsize()
+
+        # 建立短路径 0600 Unix Socket + STATE_ROOT/bus/<wrap_pid>.key
+        sock_dir = _ensure_short_socket_dir()
+        bus_key_dir = self.state_root / "bus"
+        try:
+            bus_key_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(bus_key_dir, 0o700)
+        except OSError:
+            pass
+        if sock_dir is not None:
+            cand_sock = sock_dir / f"w_{self.wrap_pid}.sock"
+            try:
+                cand_sock.unlink(missing_ok=True)
+            except OSError:
+                pass
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                old_umask = os.umask(0o177)
+                try:
+                    srv.bind(str(cand_sock))
+                finally:
+                    os.umask(old_umask)
+                os.chmod(cand_sock, 0o600)
+                srv.listen(8)
+                srv.setblocking(False)
+                key_p = bus_key_dir / f"{self.wrap_pid}.key"
+                fd_k = os.open(str(key_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.write(fd_k, (self._auth_token + "\n").encode("ascii"))
+                finally:
+                    os.close(fd_k)
+                self._srv_sock = srv
+                self.socket_path = str(cand_sock)
+                self.key_file = key_p
+            except OSError:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+                try:
+                    cand_sock.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+
+        if saved_tty_attrs is not None:
+            try:
+                tty.setraw(self.outer_stdin_fd, when=termios.TCSANOW)
+            except termios.error:
+                pass
+
+        self._stop_flag = False
+        self._thread = threading.Thread(target=self._io_loop, name=f"sk-pty-{self.wrap_pid}", daemon=True)
+        self._thread.start()
+        return slave_fd, self.inner_tty, self.socket_path
+
+    def attach_child(self, child_pid: int) -> None:
+        """父进程 Popen 完成后绑定子进程 PID 并关闭父进程持有的 slave_fd。"""
+        self.child_pid = int(child_pid)
+        try:
+            self.child_pgid = os.getpgid(child_pid)
+        except OSError:
+            self.child_pgid = int(child_pid)
+        if self.slave_fd >= 0:
+            try:
+                os.close(self.slave_fd)
+            except OSError:
+                pass
+            self.slave_fd = -1
+
+    def sync_winsize(self) -> None:
+        if self.master_fd < 0:
+            return
+        try:
+            packed = fcntl.ioctl(self.outer_stdin_fd, termios.TIOCGWINSZ, b"\x00" * 8)
+            fcntl.ioctl(self.master_fd, termios.TIOCSWINSZ, packed)
+        except OSError:
+            pass
+
+    def _wake(self) -> None:
+        if self._wake_w >= 0:
+            try:
+                os.write(self._wake_w, b"w")
+            except OSError:
+                pass
+
+    def _io_loop(self) -> None:
+        stdin_open = True
+        pending_in = bytearray()
+        while not self._stop_flag and self.master_fd >= 0:
+            rlist: list[Any] = [self.master_fd]
+            wlist: list[Any] = []
+            if self._wake_r >= 0:
+                rlist.append(self._wake_r)
+            if stdin_open and not self.paused and len(pending_in) < 65536:
+                rlist.append(self.outer_stdin_fd)
+            if pending_in and self.master_fd >= 0:
+                wlist.append(self.master_fd)
+            if self._srv_sock is not None:
+                rlist.append(self._srv_sock)
+            try:
+                ready_r, ready_w, _ = select.select(rlist, wlist, [], 0.5)
+            except (OSError, ValueError):
+                if self._stop_flag or self.master_fd < 0:
+                    break
+                continue
+
+            if self._wake_r in ready_r:
+                try:
+                    os.read(self._wake_r, 256)
+                except OSError:
+                    pass
+                if self._stop_flag:
+                    break
+
+            if self.master_fd in ready_r:
+                try:
+                    chunk = os.read(self.master_fd, 16384)
+                except BlockingIOError:
+                    chunk = b""
+                except OSError as exc:
+                    if exc.errno in (errno.EIO, errno.EBADF):
+                        break
+                    chunk = b""
+                if not chunk:
+                    if self.master_fd < 0:
+                        break
+                else:
+                    self.screen.feed(chunk)
+                    _write_all_nonblocking(self.outer_stdout_fd, chunk, timeout_sec=1.5)
+
+            if stdin_open and self.outer_stdin_fd in ready_r:
+                try:
+                    in_bytes = os.read(self.outer_stdin_fd, 4096)
+                except OSError:
+                    in_bytes = b""
+                if not in_bytes:
+                    stdin_open = False
+                else:
+                    if not _AUTO_TERM_INPUT_RE.match(in_bytes):
+                        self.last_human_input_mono = time.monotonic()
+                    pending_in.extend(in_bytes)
+
+            if pending_in and (self.master_fd in ready_w or self.master_fd >= 0):
+                if self._inject_lock.acquire(blocking=False):
+                    try:
+                        if self.master_fd >= 0 and pending_in:
+                            try:
+                                n_w = os.write(self.master_fd, pending_in)
+                                if n_w > 0:
+                                    del pending_in[:n_w]
+                            except (BlockingIOError, InterruptedError):
+                                pass
+                            except OSError:
+                                pending_in.clear()
+                    finally:
+                        self._inject_lock.release()
+
+            if self._srv_sock is not None and self._srv_sock in ready_r:
+                try:
+                    conn, _ = self._srv_sock.accept()
+                except OSError:
+                    conn = None
+                if conn is not None:
+                    threading.Thread(target=self._handle_bus_client, args=(conn,), daemon=True).start()
+
+    def _check_foreground_inside(self) -> tuple[bool, int, str]:
+        if self.master_fd < 0 or self.child_pid <= 1 or self.paused:
+            return False, 0, "目标终端当前已暂停或未在运行。"
+        try:
+            os.kill(self.child_pid, 0)
+        except OSError:
+            return False, 0, "目标终端内的 AI 子进程已退出。"
+        fg_pgid = 0
+        try:
+            fg_pgid = os.tcgetpgrp(self.master_fd)
+        except OSError:
+            fg_pgid = 0
+        if self.inner_tty:
+            ok_fg, reason_fg = verify_tty_agent_foreground(self.inner_tty, expected_child_pid=self.child_pid, expected_agent=self.agent)
+            if not ok_fg:
+                return False, fg_pgid, reason_fg
+        elif fg_pgid > 0 and self.child_pgid > 0 and fg_pgid != self.child_pgid:
+            return False, fg_pgid, "目标终端内层前台进程组已切换为子程序，拒绝写入。"
+        return True, fg_pgid, "ok"
+
+    def _handle_bus_client(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(2.5)
+            buf = b""
+            while b"\n" not in buf and len(buf) < 65536:
+                chunk = conn.recv(8192)
+                if not chunk:
+                    break
+                buf += chunk
+            line = buf.split(b"\n", 1)[0].strip()
+            if not line:
+                return
+            req = json.loads(line.decode("utf-8", errors="replace"))
+            if not isinstance(req, dict):
+                return
+            tok = str(req.get("token") or "")
+            if not tok or not hmac.compare_digest(tok, self._auth_token):
+                resp = {"ok": False, "code": "AUTH_FAILED", "error": "总线密钥不匹配"}
+                conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                return
+
+            op = str(req.get("op") or "inspect")
+            if op == "inspect":
+                ok_fg, fg_pgid, fg_reason = self._check_foreground_inside()
+                human_age = (time.monotonic() - self.last_human_input_mono) if self.last_human_input_mono > 0 else 999999.0
+                resp = {
+                    "ok": True,
+                    "wrap_pid": self.wrap_pid,
+                    "started_at_ms": self.started_at_ms,
+                    "child_pid": self.child_pid,
+                    "inner_tty": self.inner_tty,
+                    "fg_pgid": fg_pgid,
+                    "is_agent_foreground": ok_fg,
+                    "fg_reason": fg_reason,
+                    "paused": self.paused,
+                    "human_idle_sec": round(human_age, 3),
+                    "screen": self.screen.snapshot(24),
+                }
+                conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                return
+
+            if op == "inject_doorbell":
+                doorbell = str(req.get("doorbell") or "").replace("\r", " ").replace("\n", " ").strip()
+                if not doorbell:
+                    conn.sendall((json.dumps({"ok": False, "code": "EMPTY_TEXT", "error": "门铃为空"}) + "\n").encode("utf-8"))
+                    return
+                with self._inject_lock:
+                    if _is_state_root_halted(self.state_root):
+                        conn.sendall((json.dumps({"ok": False, "code": "BUS_HALTED", "error": "写门铃前检测到全局急停已开启，已停止写入。"}) + "\n").encode("utf-8"))
+                        return
+                    ok_fg, fg_pgid, fg_reason = self._check_foreground_inside()
+                    if not ok_fg:
+                        conn.sendall((json.dumps({"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": fg_reason}) + "\n").encode("utf-8"))
+                        return
+                    human_before = self.last_human_input_mono
+                    if human_before > 0 and (time.monotonic() - human_before) < 1.2:
+                        conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "error": "检测到用户刚刚正在敲击键盘，已安全避让。"}) + "\n").encode("utf-8"))
+                        return
+                    if not _write_all_nonblocking(self.master_fd, doorbell.encode("utf-8"), timeout_sec=1.2):
+                        conn.sendall((json.dumps({"ok": False, "code": "DELIVERY_FAILED", "error": "写入内层 PTY 失败"}) + "\n").encode("utf-8"))
+                        return
+                    # 两阶段提交：等待 380ms 越过 Codex/Ratatui 粘贴爆发回车抑制窗口并让各 TUI 稳定消费输入缓冲，再次复核急停与前台后独立发送回车
+                    time.sleep(_PRE_ENTER_SETTLE_SEC)
+                    if _is_state_root_halted(self.state_root):
+                        conn.sendall((json.dumps({"ok": False, "code": "BUS_HALTED", "error": "补发回车前检测到全局急停已开启，已停止提交。"}) + "\n").encode("utf-8"))
+                        return
+                    ok_fg2, _, fg_reason2 = self._check_foreground_inside()
+                    if not ok_fg2:
+                        conn.sendall((json.dumps({"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": f"写门铃后前台发生变化（{fg_reason2}），已停止补发回车。"}) + "\n").encode("utf-8"))
+                        return
+                    if self.last_human_input_mono != human_before:
+                        conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "error": "投递期间检测到用户敲键，已停止自动提交回车。"}) + "\n").encode("utf-8"))
+                        return
+                    if not _write_all_nonblocking(self.master_fd, b"\r", timeout_sec=0.8):
+                        conn.sendall((json.dumps({"ok": False, "code": "DELIVERY_FAILED", "error": "发送提交回车失败"}) + "\n").encode("utf-8"))
+                        return
+                conn.sendall((json.dumps({"ok": True, "submitted": True, "channel": "wrap_pty_bus"}) + "\n").encode("utf-8"))
+                return
+
+            conn.sendall((json.dumps({"ok": False, "code": "UNKNOWN_OP", "error": f"未知操作 {op}"}) + "\n").encode("utf-8"))
+        except Exception as exc:
+            try:
+                conn.sendall((json.dumps({"ok": False, "code": "DELIVERY_FAILED", "error": str(exc)}) + "\n").encode("utf-8"))
+            except Exception:
+                pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def stop_and_restore(self) -> None:
+        """幂等关闭内层 PTY、注销私有 Socket/Key，并无条件恢复外层终端 termios 属性。"""
+        self._stop_flag = True
+        self.paused = True
+        self._wake()
+        srv = self._srv_sock
+        self._srv_sock = None
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+        if self.socket_path:
+            try:
+                Path(self.socket_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.socket_path = ""
+        if self.key_file is not None:
+            try:
+                self.key_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.key_file = None
+        if self.slave_fd >= 0:
+            try:
+                os.close(self.slave_fd)
+            except OSError:
+                pass
+            self.slave_fd = -1
+        if self._thread is not None and self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=0.35)
+        self._thread = None
+        mfd = self.master_fd
+        self.master_fd = -1
+        if mfd >= 0:
+            # 限时排空内层 PTY 残余末尾输出（如 TUI 退出光标/颜色复位序列），避免吞尾行
+            drain_deadline = time.monotonic() + 0.12
+            while time.monotonic() < drain_deadline:
+                try:
+                    r_d, _, _ = select.select([mfd], [], [], 0.02)
+                    if not r_d:
+                        break
+                    tail_b = os.read(mfd, 16384)
+                    if not tail_b:
+                        break
+                    self.screen.feed(tail_b)
+                    _write_all_nonblocking(self.outer_stdout_fd, tail_b, timeout_sec=0.3)
+                except OSError:
+                    break
+            try:
+                os.close(mfd)
+            except OSError:
+                pass
+        for fd_p in (self._wake_r, self._wake_w):
+            if fd_p >= 0:
+                try:
+                    os.close(fd_p)
+                except OSError:
+                    pass
+        self._wake_r = -1
+        self._wake_w = -1
+        if self._saved_attrs is not None:
+            try:
+                if sys.stdin.isatty():
+                    termios.tcsetattr(self.outer_stdin_fd, termios.TCSADRAIN, self._saved_attrs)
+            except termios.error:
+                pass
+
+
+def _read_wrap_bus_key(state_root: Path, wrap_pid: int) -> str:
+    key_p = state_root / "bus" / f"{int(wrap_pid)}.key"
+    try:
+        st = os.lstat(key_p)
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+            return ""
+        return key_p.read_text(encoding="ascii", errors="ignore").strip()
+    except OSError:
+        return ""
+
+
+def call_wrap_pty_bus(
+    socket_path: str,
+    state_root: Path,
+    wrap_pid: int,
+    op: str,
+    extra: dict[str, Any] | None = None,
+    timeout: float = 2.5,
+) -> dict[str, Any] | None:
+    """守护进程调用指定 `*-wrap` 内层 PTY 总线的客户端封装；不可用时返回 None 以便平滑回退原生驱动。"""
+    sp = str(socket_path or "").strip()
+    if not sp:
+        cand = Path(f"/tmp/sk-{os.getuid()}/w_{int(wrap_pid)}.sock")
+        if cand.exists():
+            sp = str(cand)
+    if not sp:
+        return None
+    try:
+        st = os.lstat(sp)
+        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
+            return None
+    except OSError:
+        return None
+    token = _read_wrap_bus_key(state_root, wrap_pid)
+    if not token:
+        return None
+    payload = {"op": op, "token": token, **(extra or {})}
+    cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    cli.settimeout(timeout)
+    try:
+        cli.connect(sp)
+        cli.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        buf = b""
+        while b"\n" not in buf and len(buf) < 131072:
+            chunk = cli.recv(16384)
+            if not chunk:
+                break
+            buf += chunk
+        line = buf.split(b"\n", 1)[0].strip()
+        if not line:
+            return None
+        parsed = json.loads(line.decode("utf-8", errors="replace"))
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            cli.close()
+        except OSError:
+            pass
+
+
+# ---------- 多宿主原生终端驱动（供存量未重启老会话与无内层 PTY 场景使用，全程不调用 activate 抢焦点） ----------
+
+_ITERM2_CAPTURE_SCRIPT = """
+on run argv
+  set targetTty to item 1 of argv
+  tell application "iTerm2"
+    if not running then error "APP_NOT_RUNNING"
+    set hitCount to 0
+    set outText to ""
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          try
+            if (tty of s as text) is targetTty then
+              set hitCount to hitCount + 1
+              set outText to (contents of s as text)
+            end if
+          end try
+        end repeat
+      end repeat
+    end repeat
+    if hitCount is 0 then error "TTY_NOT_FOUND"
+    if hitCount > 1 then error "TTY_AMBIGUOUS"
+    return outText
+  end tell
+end run
+"""
+
+_ITERM2_WRITE_SCRIPT = """
+on run argv
+  set targetTty to item 1 of argv
+  set modeFlag to item 2 of argv
+  set msgText to item 3 of argv
+  tell application "iTerm2"
+    if not running then error "APP_NOT_RUNNING"
+    set matchedSession to missing value
+    set hitCount to 0
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          try
+            if (tty of s as text) is targetTty then
+              set hitCount to hitCount + 1
+              set matchedSession to s
+            end if
+          end try
+        end repeat
+      end repeat
+    end repeat
+    if hitCount is not 1 then error "TTY_NOT_UNIQUE"
+    if modeFlag is "text_no_nl" then
+      tell matchedSession to write text msgText newline NO
+    else
+      tell matchedSession to write text ""
+    end if
+    return "OK"
+  end tell
+end run
+"""
+
+_TERMINAL_CAPTURE_SCRIPT = """
+on run argv
+  set targetTty to item 1 of argv
+  tell application "Terminal"
+    if not running then error "APP_NOT_RUNNING"
+    set hitCount to 0
+    set outText to ""
+    repeat with w in windows
+      repeat with t in tabs of w
+        try
+          if (tty of t as text) is targetTty then
+            set hitCount to hitCount + 1
+            set outText to (contents of t as text)
+          end if
+        end try
+      end repeat
+    end repeat
+    if hitCount is 0 then error "TTY_NOT_FOUND"
+    if hitCount > 1 then error "TTY_AMBIGUOUS"
+    return outText
+  end tell
+end run
+"""
+
+_TERMINAL_WRITE_SCRIPT = """
+on run argv
+  set targetTty to item 1 of argv
+  set msgText to item 2 of argv
+  tell application "Terminal"
+    if not running then error "APP_NOT_RUNNING"
+    set matchedTab to missing value
+    set hitCount to 0
+    repeat with w in windows
+      repeat with t in tabs of w
+        try
+          if (tty of t as text) is targetTty then
+            set hitCount to hitCount + 1
+            set matchedTab to t
+          end if
+        end try
+      end repeat
+    end repeat
+    if hitCount is not 1 or matchedTab is missing value then error "TTY_NOT_UNIQUE"
+    do script msgText in matchedTab
+    return "OK"
+  end tell
+end run
+"""
+
+
+def _run_osascript_stdin(script: str, args: list[str], timeout: float = 3.5) -> tuple[bool, str, str]:
+    """通过 stdin 传入固定 AppleScript 代码、`argv` 传参，100% 杜绝字符串拼接注入且不抢窗口焦点。"""
+    try:
+        proc = subprocess.run(
+            ["osascript", "-", *args],
+            input=script,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, "", str(exc)
+    if proc.returncode != 0:
+        return False, "", (proc.stderr or proc.stdout or "").strip()
+    return True, proc.stdout, ""
+
+
+def host_capture_screen(
+    app: str,
+    tty_path: str,
+    *,
+    ighostvt_cli: str | None = None,
+    ighostvt_sid: str = "",
+    tmux_pane: str = "",
+) -> tuple[str | None, str]:
+    """多宿主统一读屏（供空闲提示符正面核验）：返回 `(screen_text_or_None, err_reason)`。"""
+    norm_tty = normalize_tty(tty_path)
+    app_low = str(app or "").strip().lower()
+
+    if app_low == "ighostvt":
+        if not ighostvt_cli or not re.fullmatch(r"\d{1,8}", ighostvt_sid or ""):
+            return None, "缺少精确的 iGhostVT 会话编号"
+        try:
+            proc = subprocess.run([ighostvt_cli, "capture", ighostvt_sid], capture_output=True, text=True, timeout=3.0, check=False)
+            if proc.returncode == 0:
+                return proc.stdout, ""
+            return None, (proc.stderr or "读取 iGhostVT 画面失败").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, str(exc)
+
+    if app_low == "tmux":
+        tmux_bin = shutil.which("tmux")
+        if not tmux_bin or not re.fullmatch(r"%\d{1,8}", tmux_pane or ""):
+            return None, "缺少有效的 tmux 窗格编号"
+        try:
+            meta = subprocess.run(
+                [tmux_bin, "display-message", "-p", "-t", tmux_pane, "#{pane_tty}\t#{pane_in_mode}\t#{pane_synchronized}\t#{pane_dead}"],
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+                check=False,
+            )
+            if meta.returncode != 0:
+                return None, "未找到目标 tmux 窗格"
+            parts = meta.stdout.strip().split("\t")
+            if len(parts) < 4:
+                return None, "无法校验 tmux 窗格状态"
+            if norm_tty and normalize_tty(parts[0]) != norm_tty:
+                return None, "tmux 窗格 TTY 与目标终端不一致"
+            if parts[1] != "0":
+                return None, "目标 tmux 窗格处于复制/滚动模式（copy-mode），拒绝注入"
+            if parts[2] != "0":
+                return None, "目标 tmux 窗格开启了同步群发（synchronize-panes），拒绝注入"
+            if parts[3] != "0":
+                return None, "目标 tmux 窗格进程已退出"
+            cap = subprocess.run([tmux_bin, "capture-pane", "-p", "-t", tmux_pane], capture_output=True, text=True, timeout=2.5, check=False)
+            return (cap.stdout, "") if cap.returncode == 0 else (None, "tmux 抓屏失败")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, str(exc)
+
+    if app_low in ("iterm2", "iterm"):
+        if not norm_tty:
+            return None, "缺少有效的 iTerm2 TTY"
+        ok, out, err = _run_osascript_stdin(_ITERM2_CAPTURE_SCRIPT, [norm_tty])
+        return (out, "") if ok else (None, f"读取 iTerm2 画面失败：{err}")
+
+    if app_low == "terminal":
+        if not norm_tty:
+            return None, "缺少有效的 Terminal.app TTY"
+        ok, out, err = _run_osascript_stdin(_TERMINAL_CAPTURE_SCRIPT, [norm_tty])
+        return (out, "") if ok else (None, f"读取 Terminal.app 画面失败：{err}")
+
+    if app_low == "wezterm":
+        wez_bin = shutil.which("wezterm")
+        if not wez_bin or not norm_tty:
+            return None, "未找到 wezterm CLI 或缺少 TTY"
+        pane_id = _resolve_wezterm_pane(wez_bin, norm_tty)
+        if not pane_id:
+            return None, "在 WezTerm 中未找到唯一匹配该 TTY 的窗格"
+        try:
+            cap = subprocess.run([wez_bin, "cli", "get-text", "--pane-id", pane_id], capture_output=True, text=True, timeout=2.5, check=False)
+            return (cap.stdout, "") if cap.returncode == 0 else (None, "读取 WezTerm 画面失败")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, str(exc)
+
+    return None, f"终端宿主 {app or '未知'} 尚未接入内层 PTY 总线，请重启该受管终端后即可跨全终端通信。"
+
+
+def _resolve_wezterm_pane(wez_bin: str, norm_tty: str) -> str:
+    try:
+        proc = subprocess.run([wez_bin, "cli", "list", "--format", "json"], capture_output=True, text=True, timeout=2.5, check=False)
+        if proc.returncode != 0:
+            return ""
+        items = json.loads(proc.stdout or "[]")
+        hits = [str(x.get("pane_id")) for x in items if isinstance(x, dict) and normalize_tty(str(x.get("tty_name") or "")) == norm_tty and x.get("pane_id") is not None]
+        return hits[0] if len(hits) == 1 else ""
+    except Exception:
+        return ""
+
+
+def host_deliver_doorbell(
+    app: str,
+    tty_path: str,
+    doorbell: str,
+    *,
+    expected_child_pid: int = 0,
+    expected_agent: str = "",
+    pre_enter_check: Callable[[], tuple[bool, str]] | None = None,
+    ighostvt_cli: str | None = None,
+    ighostvt_sid: str = "",
+    tmux_pane: str = "",
+) -> tuple[bool, str, str]:
+    """原生宿主两阶段门铃投递：
+    1) 写前内核前台核验；2) 写入无换行单行门铃；3) 120ms 后复核熔断/前台状态；4) 独立发送回车。
+    返回 `(ok, channel_name, err_message)`。"""
+    norm_tty = normalize_tty(tty_path)
+    clean_doorbell = doorbell.replace("\r", " ").replace("\n", " ").strip()
+    if not clean_doorbell:
+        return False, "", "门铃内容为空"
+
+    ok_fg, fg_err = verify_tty_agent_foreground(norm_tty, expected_child_pid=expected_child_pid, expected_agent=expected_agent)
+    if not ok_fg:
+        return False, "", fg_err
+
+    def _recheck_before_enter() -> tuple[bool, str]:
+        ok_f2, err_f2 = verify_tty_agent_foreground(norm_tty, expected_child_pid=expected_child_pid, expected_agent=expected_agent)
+        if not ok_f2:
+            return False, err_f2
+        if pre_enter_check is not None:
+            return pre_enter_check()
+        return True, ""
+
+    app_low = str(app or "").strip().lower()
+
+    if app_low == "ighostvt":
+        if not ighostvt_cli or not re.fullmatch(r"\d{1,8}", ighostvt_sid or ""):
+            return False, "ighostvt", "缺少精确的 iGhostVT 会话编号"
+        try:
+            p1 = subprocess.run([ighostvt_cli, "send", ighostvt_sid, "text", clean_doorbell], capture_output=True, text=True, timeout=3.5, check=False)
+            if p1.returncode != 0:
+                return False, "ighostvt", (p1.stderr or "写入 iGhostVT 门铃失败").strip()
+            time.sleep(_PRE_ENTER_SETTLE_SEC)
+            ok_e, err_e = _recheck_before_enter()
+            if not ok_e:
+                return False, "ighostvt", err_e
+            p2 = subprocess.run([ighostvt_cli, "send", ighostvt_sid, "key", "Enter"], capture_output=True, text=True, timeout=3.0, check=False)
+            return (p2.returncode == 0, "ighostvt", "" if p2.returncode == 0 else "发送 iGhostVT 回车失败")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, "ighostvt", str(exc)
+
+    if app_low == "tmux":
+        tmux_bin = shutil.which("tmux")
+        if not tmux_bin or not re.fullmatch(r"%\d{1,8}", tmux_pane or ""):
+            return False, "tmux", "缺少有效的 tmux 窗格编号"
+        try:
+            p1 = subprocess.run([tmux_bin, "send-keys", "-t", tmux_pane, "-l", "--", clean_doorbell], capture_output=True, text=True, timeout=3.0, check=False)
+            if p1.returncode != 0:
+                return False, "tmux", "写入 tmux 门铃失败"
+            time.sleep(_PRE_ENTER_SETTLE_SEC)
+            ok_e, err_e = _recheck_before_enter()
+            if not ok_e:
+                return False, "tmux", err_e
+            p2 = subprocess.run([tmux_bin, "send-keys", "-t", tmux_pane, "Enter"], capture_output=True, text=True, timeout=3.0, check=False)
+            return (p2.returncode == 0, "tmux", "" if p2.returncode == 0 else "发送 tmux 回车失败")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, "tmux", str(exc)
+
+    if app_low in ("iterm2", "iterm"):
+        ok1, _, err1 = _run_osascript_stdin(_ITERM2_WRITE_SCRIPT, [norm_tty, "text_no_nl", clean_doorbell])
+        if not ok1:
+            return False, "iterm2", f"写入 iTerm2 失败：{err1}"
+        time.sleep(_PRE_ENTER_SETTLE_SEC)
+        ok_e, err_e = _recheck_before_enter()
+        if not ok_e:
+            return False, "iterm2", err_e
+        ok2, _, err2 = _run_osascript_stdin(_ITERM2_WRITE_SCRIPT, [norm_tty, "enter_only", ""])
+        return (ok2, "iterm2", "" if ok2 else f"发送 iTerm2 回车失败：{err2}")
+
+    if app_low == "terminal":
+        # 安全铁律：Terminal.app 的 AppleScript `do script` 无法分离文本与回车提交，存在单步盲提交风险；
+        # 仅允许已接入 WrapPtyBus 内层 PTY 的 Terminal.app 会话自动投递，存量老会话拒绝裸 `do script` 回退。
+        return False, "terminal_app", "Terminal.app 存量未重启会话不支持两阶段安全提交，请在该终端无损重启会话以启用内层 PTY 总线。"
+
+    if app_low == "wezterm":
+        wez_bin = shutil.which("wezterm")
+        pane_id = _resolve_wezterm_pane(wez_bin, norm_tty) if wez_bin else ""
+        if not wez_bin or not pane_id:
+            return False, "wezterm", "未找到唯一匹配的 WezTerm 窗格"
+        try:
+            p1 = subprocess.run([wez_bin, "cli", "send-text", "--pane-id", pane_id, "--no-paste"], input=clean_doorbell, capture_output=True, text=True, timeout=3.0, check=False)
+            if p1.returncode != 0:
+                return False, "wezterm", "写入 WezTerm 门铃失败"
+            time.sleep(_PRE_ENTER_SETTLE_SEC)
+            ok_e, err_e = _recheck_before_enter()
+            if not ok_e:
+                return False, "wezterm", err_e
+            p2 = subprocess.run([wez_bin, "cli", "send-text", "--pane-id", pane_id, "--no-paste"], input="\r", capture_output=True, text=True, timeout=3.0, check=False)
+            return (p2.returncode == 0, "wezterm", "" if p2.returncode == 0 else "发送 WezTerm 回车失败")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, "wezterm", str(exc)
+
+    return False, app_low or "unknown", f"终端宿主 {app} 暂不支持无内层 PTY 原生注入"
+
+
+def has_live_send_driver(inst: dict[str, Any], state_root: Path) -> bool:
+    """动态判定某个受管终端实例当前是否具备受保护发送通道（WrapPtyBus 优先，次选原生宿主驱动）。"""
+    if str(inst.get("state") or "") != "running":
+        return False
+    wrap_pid = int(inst.get("wrap_pid") or 0)
+    sock_p = str(inst.get("pty_bus_socket") or "").strip()
+    if not sock_p and wrap_pid > 1:
+        cand = Path(f"/tmp/sk-{os.getuid()}/w_{wrap_pid}.sock")
+        if cand.exists():
+            sock_p = str(cand)
+    if sock_p:
+        try:
+            st = os.lstat(sock_p)
+            if stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid() and _read_wrap_bus_key(state_root, wrap_pid):
+                return True
+        except OSError:
+            pass
+    app_low = str(inst.get("app") or "").strip().lower()
+    if app_low in ("ighostvt", "iterm2", "iterm", "tmux"):
+        return bool(normalize_tty(str(inst.get("tty") or "")))
+    if app_low == "wezterm":
+        return bool(shutil.which("wezterm") and normalize_tty(str(inst.get("tty") or "")))
+    return False

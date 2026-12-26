@@ -38,7 +38,7 @@ class ClaudeAdapter(AgentAdapter):
         if env_bin:
             p = Path(env_bin).expanduser()
             if p.is_file():
-                return str(p.resolve())
+                return os.path.abspath(str(p))
         for candidate in (
             shutil.which("claude"),
             str(HOME / ".local/bin/claude"),
@@ -46,7 +46,7 @@ class ClaudeAdapter(AgentAdapter):
             "/usr/local/bin/claude",
         ):
             if candidate and Path(candidate).exists():
-                return str(Path(candidate).resolve())
+                return os.path.abspath(str(candidate))
         raise FileNotFoundError("未找到 claude 命令，请确认已安装 Claude Code CLI 并在 PATH 中。")
 
     @staticmethod
@@ -85,7 +85,14 @@ class ClaudeAdapter(AgentAdapter):
 
         is_claude_exe = False
         arg_start = 1
-        if comm_name == "claude" or first_name == "claude":
+        comm_norm = comm.replace("\\", "/")
+        first_norm = parts[0].replace("\\", "/") if parts else ""
+        if (
+            comm_name == "claude"
+            or first_name == "claude"
+            or "/claude/versions/" in comm_norm
+            or "/claude/versions/" in first_norm
+        ):
             is_claude_exe = True
             arg_start = 1
         elif comm_name in ("node", "nodejs") and len(parts) > 1:

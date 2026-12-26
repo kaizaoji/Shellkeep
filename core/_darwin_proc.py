@@ -95,6 +95,83 @@ def _init_darwin_libc() -> tuple[Any, bool]:
 _LIBC, DARWIN_FAST_PROC_AVAILABLE = _init_darwin_libc()
 
 
+def read_pid_pgid_tpgid(pid: int) -> tuple[int, int, int, str] | None:
+    """零 fork 读取单个 PID 的 `(pbi_pgid, e_tpgid, e_tdev, comm)`，用于微秒级核验 TTY 前台进程组。"""
+    if not DARWIN_FAST_PROC_AVAILABLE or _LIBC is None or pid <= 0:
+        return None
+    info = _ProcBsdInfo()
+    ret = _LIBC.proc_pidinfo(int(pid), _PROC_PIDTBSDINFO, 0, ctypes.byref(info), 136)
+    if ret != 136 or int(info.pbi_status) == _SZOMB:
+        return None
+    raw_name = bytes(info.pbi_name) or bytes(info.pbi_comm)
+    comm = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+    if not comm:
+        comm = bytes(info.pbi_comm).split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+    return (
+        int(info.pbi_pgid),
+        int(info.e_tpgid),
+        int(info.e_tdev),
+        comm,
+    )
+
+
+def list_tty_processes_fast(tty_short: str) -> list[dict[str, Any]] | None:
+    """零子进程列出当前用户挂在指定 TTY（如 'ttys011'）上的全部存活进程（含 shell/vim/ssh，不做 _DEFINITE_NON_CLI_COMMS 过滤）。"""
+    if not DARWIN_FAST_PROC_AVAILABLE or _LIBC is None:
+        return None
+    target_short = str(tty_short or "").strip()
+    if target_short.startswith("/dev/"):
+        target_short = target_short[5:]
+    if not target_short:
+        return []
+    uid = os.getuid()
+    byte_est = _LIBC.proc_listpids(_PROC_UID_ONLY, uid, None, 0)
+    if byte_est <= 0:
+        return None
+    max_count = (byte_est // 4) + 64
+    pid_arr = (ctypes.c_int * max_count)()
+    actual_bytes = _LIBC.proc_listpids(_PROC_UID_ONLY, uid, pid_arr, max_count * 4)
+    if actual_bytes <= 0:
+        return None
+    count = min(actual_bytes // 4, max_count)
+    info = _ProcBsdInfo()
+    shared_buf = ctypes.create_string_buffer(16384)
+    rows: list[dict[str, Any]] = []
+    for idx in range(count):
+        pid = int(pid_arr[idx])
+        if pid <= 0:
+            continue
+        ret = _LIBC.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), 136)
+        if ret != 136 or int(info.pbi_status) == _SZOMB:
+            continue
+        e_tdev = int(info.e_tdev)
+        if e_tdev in (0, _NODEV):
+            continue
+        tname = _resolve_tty_name(e_tdev)
+        if tname != target_short:
+            continue
+        raw_name = bytes(info.pbi_name) or bytes(info.pbi_comm)
+        comm = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+        if not comm:
+            comm = bytes(info.pbi_comm).split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+        cmd_res = read_pid_cmdline_fast(pid, shared_buf)
+        exec_path = cmd_res[0] if cmd_res else comm
+        args_str = cmd_res[1] if cmd_res else comm
+        rows.append(
+            {
+                "pid": pid,
+                "ppid": int(info.pbi_ppid),
+                "pgid": int(info.pbi_pgid),
+                "tpgid": int(info.e_tpgid),
+                "tty": tname,
+                "comm": exec_path or comm,
+                "short_comm": comm,
+                "args": args_str,
+            }
+        )
+    return rows
+
+
 def read_pid_bsdinfo(pid: int) -> tuple[int, str, int, int, int] | None:
     """零 fork 读取单个 PID 的 `(ppid, comm, status, e_tdev, start_tvsec)`。"""
     if not DARWIN_FAST_PROC_AVAILABLE or _LIBC is None or pid <= 0:
