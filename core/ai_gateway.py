@@ -30,7 +30,7 @@ from typing import Any, Callable
 import unicodedata
 
 from . import ai_bus, config as ui_config, engine, pty_bus
-from .adapters import get_adapter, normalize_agent_id, parse_strict_agent_id
+from .adapters import STALLED_ACTIVITY_SEC, get_adapter, normalize_agent_id, parse_strict_agent_id
 
 
 TARGET_REF_TTL_SEC = 60.0
@@ -45,6 +45,71 @@ AUDIT_FILE_MAX_LINES = 500
 WRAP_START_TOLERANCE_MS = 5000
 # 会话日志 / 活动状态里表示「正在忙」的取值，命中一律拒发
 BUSY_ACTIVITIES = ("generating", "thinking", "running_tool", "paused")
+_SCREEN_RECONCILE_LOCK = threading.Lock()
+_SCREEN_RECONCILE_CACHE: dict[tuple[int, int, str], tuple[float, str]] = {}
+
+
+def is_instance_activity_sendable(inst: dict[str, Any]) -> bool:
+    """单一真源：判断实例当前 activity 是否允许发送（与发送门禁严格对齐）。
+    unknown / stalled_background / generating / thinking / running_tool / paused 一律返回 False。"""
+    if str(inst.get("owner_bus") or "") == "agux" and not int(inst.get("wrap_pid") or 0):
+        agux_act = str(inst.get("activity") or "idle").strip().lower()
+        return agux_act == "idle"
+    if "activity" not in inst:
+        return True
+    return str(inst.get("activity") or "unknown") == "idle" and inst.get("turn_finished") is not False
+
+
+def classify_target_activity_block(
+    act_detail: dict[str, Any] | None,
+    *,
+    legacy_busy_code: bool = False,
+) -> tuple[str, str] | None:
+    """统一裁决目标会话活动状态是否阻塞投递：
+    - 返回 None 表示活动状态机放行（后续仍须通过实时屏幕空闲提示行白名单门禁）；
+    - stalled_background 或未收尾/忙碌持续无输出 >= STALLED_ACTIVITY_SEC(300s) -> TARGET_STALLED（切勿轮询等待）；
+    - unknown（非无日志初态）-> UNKNOWN_STATE（绝不误报 TARGET_BUSY）；
+    - 短期正常执行中 -> TARGET_BUSY（旧版同项目直发兼容为 BUSY）。"""
+    detail = act_detail or {}
+    act_name = str(detail.get("activity") or "unknown")
+    sig = str(detail.get("signal") or "")
+    tf = detail.get("turn_finished")
+    raw_idle = detail.get("idle_seconds")
+    idle_sec = float(raw_idle) if isinstance(raw_idle, (int, float)) and not isinstance(raw_idle, bool) else None
+    mins = max(1, int((idle_sec or STALLED_ACTIVITY_SEC) // 60))
+
+    if act_name == "stalled_background":
+        hint = str(detail.get("hint") or "").strip()
+        msg = (
+            f"目标终端后台任务已挂起约 {mins} 分钟（前台虽停在输入框，但后台会话锁未释放），切勿继续轮询重试；"
+            f"{hint or '请在目标终端按一次回车或执行 --resume 重启会话恢复。'}"
+        )
+        return "TARGET_STALLED", msg
+
+    if idle_sec is not None and idle_sec >= STALLED_ACTIVITY_SEC:
+        if tf is False or act_name in ("running_tool", "thinking", "generating"):
+            return (
+                "TARGET_STALLED",
+                f"目标终端已超过 {mins} 分钟无新输出或后台任务挂死（状态：{act_name}），切勿继续轮询等待；需人工在目标终端回车确认或重启会话恢复。",
+            )
+        if act_name == "unknown":
+            return (
+                "UNKNOWN_STATE",
+                f"目标终端状态未知且已静默 {mins} 分钟，无法正面确认处于安全空闲态，拒绝发送。",
+            )
+
+    if act_name == "unknown":
+        if sig in ("no_conversation", "mtime") and tf is not False:
+            return None
+        return "UNKNOWN_STATE", "无法从会话记录确认目标已结束上一轮（状态 unknown），拒绝发送。"
+
+    if act_name in BUSY_ACTIVITIES or tf is False:
+        code = "BUSY" if legacy_busy_code else "TARGET_BUSY"
+        return code, "目标还在处理上一轮任务（思考/生成/执行工具），请稍后再试。"
+
+    if act_name != "idle":
+        return "UNKNOWN_STATE", f"无法正面确认目标处于空闲状态（当前状态：{act_name}），拒绝发送。"
+    return None
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 # 除换行外的全部 C0 控制字符、DEL 与 C1 控制字符（含 ESC）
@@ -541,8 +606,26 @@ class AiGateway:
             inst["note"] = clean_display_text(ov.get("note") or inst.get("note") or "", 60)
         if with_activity:
             graph = engine._LAST_PROC_GRAPH or None
+            custom_reader = self.activity_reader != self._live_activity
+            allow_host_probe = self.instances_loader is None
             for inst in insts:
-                attach_activity(inst, proc_graph=graph)
+                if custom_reader:
+                    cid_i = str(inst.get("last_conversation_id") or "")
+                    detail_i = self.activity_reader(inst, cid_i) or {}
+                    inst["activity"] = detail_i.get("activity") or "unknown"
+                    inst["idle_seconds"] = detail_i.get("idle_seconds")
+                    inst["turn_finished"] = detail_i.get("turn_finished")
+                    inst["activity_signal"] = detail_i.get("signal") or ""
+                    if detail_i.get("hint"):
+                        inst["activity_hint"] = str(detail_i["hint"])
+                else:
+                    attach_activity(
+                        inst,
+                        proc_graph=graph,
+                        reconcile_screen=True,
+                        allow_host_probe=allow_host_probe,
+                        idle_prompts=self.idle_prompts,
+                    )
         if self.instances_loader is None or os.environ.get("AGUX_AI_ENDPOINTS_FILE"):
             insts = self.bus.merge_with_agux_endpoints(insts)
         else:
@@ -573,6 +656,7 @@ class AiGateway:
                 and not is_blocked
                 and has_drv
                 and inst.get("state") == "running"
+                and is_instance_activity_sendable(inst)
                 and access["mode"] in ("same_project_send", "all_agent_bus")
                 and (inst.get("owner_bus") == "agux" or self._agent_has_idle_prompts(inst.get("agent") or "agy"))
             )
@@ -809,19 +893,22 @@ class AiGateway:
         scope_ok = True if mode == "all_agent_bus" else same
         can_send = bool(
             inst.get("can_send")
+            and is_instance_activity_sendable(inst)
             and not self.offline
             and caller_ok
             and not is_self
             and scope_ok
             and tgt_key != "project_unknown"
         )
+        raw_inst_ag = str(inst.get("agent") or "").strip().lower()
+        pub_ag = "shell" if (raw_inst_ag in ("shell", "zsh", "bash", "fish", "none") or str(inst.get("state") or "") == "bare_shell") else normalize_agent_id(raw_inst_ag or "agy")
         out = {
             "endpoint_id": i_ep or self.bus.make_shellkeep_endpoint_id(inst),
             "owner_bus": str(inst.get("owner_bus") or "shellkeep"),
             "node_kind": str(inst.get("node_kind") or "external_terminal"),
             "keep_id": inst.get("keep_id") or "",
             "short_id": str(inst.get("keep_id") or inst.get("agux_short_id") or inst.get("terminal_id") or ""),
-            "agent": normalize_agent_id(inst.get("agent") or "agy"),
+            "agent": pub_ag,
             "project": clean_display_text(inst.get("project_display") or ""),
             "project_key": tgt_key,
             "worktree_branch": clean_display_text(inst.get("worktree_branch") or ""),
@@ -834,6 +921,8 @@ class AiGateway:
             "can_send": can_send,
             "tag": "self" if is_self else ("same_project" if same else "other_project"),
         }
+        if inst.get("activity_hint"):
+            out["activity_hint"] = str(inst["activity_hint"])
         if inst.get("agux_short_id"):
             out["agux_short_id"] = str(inst["agux_short_id"])
         return out
@@ -873,6 +962,12 @@ class AiGateway:
         blocked_set = {str(x).strip().lower() for x in (access.get("blocked_projects") or []) if str(x).strip()}
         proj_filter = str(project or "").strip().lower()
         for inst in insts:
+            if (
+                str(inst.get("state") or "") == "bare_shell"
+                or str(inst.get("activity") or "") == "not_agent"
+                or str(inst.get("agent") or "").strip().lower() in ("shell", "zsh", "bash", "fish", "none")
+            ):
+                continue
             same = bool(caller.get("known") and inst.get("project_key") == caller.get("project_key"))
             if not same and blocked_set:
                 pk_l = str(inst.get("project_key") or "").lower()
@@ -1598,16 +1693,20 @@ class AiGateway:
         cpid = int(live.get("child_pid") or 0)
         if cpid <= 1 or not self.pid_alive(cpid):
             raise GatewayError("UNKNOWN_STATE", "无法确认目标终端里的 AI 进程仍在运行，拒绝发送。")
-        if self.tool_children_fn(cpid):
-            raise GatewayError("BUSY", "目标正在执行工具命令，请稍后再试。")
         cid = str(binding.get("conversation_id") or "")
-        detail = self.activity_reader(live, cid) or {}
-        activity = str(detail.get("activity") or "unknown")
-        if detail.get("turn_finished") is False or activity in BUSY_ACTIVITIES:
-            raise GatewayError("BUSY", "目标还在处理上一轮（思考、生成或执行工具），请稍后再试。")
-        no_session_log = (not cid) or str(detail.get("signal") or "") in ("no_conversation", "mtime")
-        if activity != "idle" and not (no_session_log and activity == "unknown"):
-            raise GatewayError("UNKNOWN_STATE", "无法从会话记录确认目标已结束上一轮，拒绝发送。")
+        detail = dict(self.activity_reader(live, cid) or {})
+        turn_done_long_ago = bool(
+            detail.get("turn_finished") is True
+            and isinstance(detail.get("idle_seconds"), (int, float))
+            and float(detail["idle_seconds"]) >= 15.0
+        )
+        if not turn_done_long_ago and self.tool_children_fn(cpid):
+            raise GatewayError("BUSY", "目标正在执行工具命令，请稍后再试。")
+        if not cid and "signal" not in detail and str(detail.get("activity") or "unknown") == "unknown" and detail.get("turn_finished") is not False:
+            detail["signal"] = "no_conversation"
+        act_block = classify_target_activity_block(detail, legacy_busy_code=True)
+        if act_block is not None:
+            raise GatewayError(act_block[0], act_block[1])
         details = self.sid_details_loader() or {}
         sid_detail = details.get(engine_tty(binding["tty"])) or {}
         sid = str(sid_detail.get("sid") or "")
@@ -2198,13 +2297,38 @@ class AiGateway:
         ag = normalize_agent_id(target_inst.get("agent") or "agy")
         if cpid <= 1 or not self.pid_alive(cpid):
             return False, "", "STALE_ENDPOINT", "目标终端内的 AI 子进程未运行或已退出。"
-        if self.tool_children_fn(cpid):
-            return False, "", "TARGET_BUSY", "目标正在执行工具命令，请稍后再试。"
         cid = str(self.cid_reader(target_inst) or target_inst.get("last_conversation_id") or "")
-        act_detail = self.activity_reader(target_inst, cid) or {}
-        act_name = str(act_detail.get("activity") or "unknown")
-        if act_detail.get("turn_finished") is False or act_name in BUSY_ACTIVITIES:
-            return False, "", "TARGET_BUSY", "目标还在处理上一轮任务（思考/生成/执行工具），请稍后再试。"
+        act_detail = dict(self.activity_reader(target_inst, cid) or {})
+        turn_done_long_ago = bool(
+            act_detail.get("turn_finished") is True
+            and isinstance(act_detail.get("idle_seconds"), (int, float))
+            and float(act_detail["idle_seconds"]) >= 15.0
+        )
+        if not turn_done_long_ago and self.tool_children_fn(cpid):
+            return False, "", "TARGET_BUSY", "目标正在执行工具命令，请稍后再试。"
+        if self.activity_reader == self._live_activity and str(act_detail.get("activity") or "unknown") == "unknown":
+            probe_inst = {
+                **target_inst,
+                "activity": act_detail.get("activity") or "unknown",
+                "idle_seconds": act_detail.get("idle_seconds"),
+                "turn_finished": act_detail.get("turn_finished"),
+                "activity_signal": act_detail.get("signal") or "",
+            }
+            reconcile_activity_with_screen(
+                probe_inst,
+                allow_host_probe=self.instances_loader is None,
+                idle_prompts=self.idle_prompts,
+            )
+            act_detail["activity"] = probe_inst.get("activity") or "unknown"
+            act_detail["turn_finished"] = probe_inst.get("turn_finished")
+            act_detail["signal"] = probe_inst.get("activity_signal") or ""
+            if probe_inst.get("activity_hint"):
+                act_detail["hint"] = probe_inst["activity_hint"]
+        if not cid and "signal" not in act_detail and str(act_detail.get("activity") or "unknown") == "unknown" and act_detail.get("turn_finished") is not False:
+            act_detail["signal"] = "no_conversation"
+        act_block = classify_target_activity_block(act_detail, legacy_busy_code=False)
+        if act_block is not None:
+            return False, "", act_block[0], act_block[1]
 
         tgt_lock_key = f"bus:{wpid}:{target_inst.get('started_at_ms')}"
         with self._lock:
@@ -2579,7 +2703,115 @@ def enrich_terminal_identities(
         inst["capabilities"] = caps
 
 
-def attach_activity(inst: dict[str, Any], proc_graph: dict[int, tuple[int, str, int]] | None = None) -> None:
+def _probe_screen_verdict_nonintrusive(
+    inst: dict[str, Any],
+    *,
+    allow_host_probe: bool = True,
+    idle_prompts: dict[str, tuple[str, ...]] | None = None,
+) -> str:
+    """零抢焦点、零 AppleScript 的非侵入式屏幕提示行分类：
+    1) 优先直读内层 WrapPtyBus 环形缓冲（0.3ms 内存 Socket，全终端通用）；
+    2) 存量未套内层 PTY 的会话在 allow_host_probe=True 时支持 iGhostVT / tmux 后台读屏（带 8 秒缓存防高频子进程开销）。"""
+    ag = normalize_agent_id(inst.get("agent") or "agy")
+    wpid = int(inst.get("wrap_pid") or 0)
+    cpid = int(inst.get("child_pid") or 0)
+    sock_p = str(inst.get("pty_bus_socket") or "")
+    if wpid > 1 and sock_p:
+        insp = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "inspect", timeout=0.25)
+        if insp is not None and insp.get("ok"):
+            if insp.get("paused") or not insp.get("is_agent_foreground"):
+                return "UNKNOWN_STATE"
+            return classify_prompt_screen(str(insp.get("screen") or ""), ag, idle_prompts)
+
+    if not allow_host_probe or cpid <= 1:
+        return ""
+    app_low = str(inst.get("app") or "").strip().lower()
+    if app_low not in ("ighostvt", "tmux"):
+        return ""
+    sig_key = str(inst.get("activity_signal") or "")
+    cache_key = (wpid, cpid, sig_key)
+    now_mono = time.monotonic()
+    with _SCREEN_RECONCILE_LOCK:
+        hit = _SCREEN_RECONCILE_CACHE.get(cache_key)
+        if hit is not None and (now_mono - hit[0]) < 8.0:
+            return hit[1]
+
+    verdict = ""
+    tty_norm = engine_tty(str(inst.get("tty") or ""))
+    if tty_norm:
+        ok_fg, _ = pty_bus.verify_tty_agent_foreground(tty_norm, expected_child_pid=cpid, expected_agent=ag)
+        if ok_fg:
+            scr: str | None = None
+            if app_low == "ighostvt":
+                sid_d = ((engine.resolve_ighostvt_sid_details() or {}).get("details") or {}).get(tty_norm) or {}
+                sid_s = str(sid_d.get("sid") or "")
+                if sid_s and sid_d.get("state") == "attached" and sid_d.get("exact"):
+                    scr, _ = pty_bus.host_capture_screen(
+                        "ighostvt",
+                        tty_norm,
+                        ighostvt_cli=engine.resolve_ighostvt_cli_bin(),
+                        ighostvt_sid=sid_s,
+                    )
+            elif app_low == "tmux":
+                pane_s = str(inst.get("native_terminal_id") or "")
+                if pane_s:
+                    scr, _ = pty_bus.host_capture_screen("tmux", tty_norm, tmux_pane=pane_s)
+            if scr is not None:
+                verdict = classify_prompt_screen(scr, ag, idle_prompts)
+
+    with _SCREEN_RECONCILE_LOCK:
+        if len(_SCREEN_RECONCILE_CACHE) > 256:
+            _SCREEN_RECONCILE_CACHE.clear()
+        _SCREEN_RECONCILE_CACHE[cache_key] = (now_mono, verdict)
+    return verdict
+
+
+def reconcile_activity_with_screen(
+    inst: dict[str, Any],
+    *,
+    allow_host_probe: bool = True,
+    idle_prompts: dict[str, tuple[str, ...]] | None = None,
+) -> None:
+    """结合非侵入式屏幕提示行状态，消解两类日志与 TUI 脱节边界：
+    1) AGY 后台 LS 挂起脱节：会话日志停在未闭合步骤（如 tool_calls / RUNNING）超过 STALLED_ACTIVITY_SEC，
+       但前台 TUI 屏幕底部却是干净的空闲 `>` 输入框 -> 标记为 `stalled_background` 并提示人工回车或 `--resume` 释放锁；
+    2) 存量静默终端热切换归一：当前为 `unknown` 且无后台未闭合运行锁（turn_finished is not False），
+       屏幕底部正面匹配干净空闲提示行 -> 主动从 `unknown` 归一为 `idle`。"""
+    if str(inst.get("state") or "") != "running":
+        return
+    act = str(inst.get("activity") or "unknown")
+    if act != "unknown":
+        return
+    ag = normalize_agent_id(inst.get("agent") or "agy")
+    tf = inst.get("turn_finished")
+    raw_idle = inst.get("idle_seconds")
+    idle_sec = float(raw_idle) if isinstance(raw_idle, (int, float)) and not isinstance(raw_idle, bool) else None
+    is_agy_stalled_cand = bool(ag == "agy" and tf is False and idle_sec is not None and idle_sec >= STALLED_ACTIVITY_SEC)
+    is_silent_unknown_cand = bool(tf is not False)
+    if not (is_agy_stalled_cand or is_silent_unknown_cand):
+        return
+    verdict = _probe_screen_verdict_nonintrusive(inst, allow_host_probe=allow_host_probe, idle_prompts=idle_prompts)
+    if verdict != "IDLE":
+        return
+    if is_agy_stalled_cand:
+        inst["activity"] = "stalled_background"
+        inst["activity_signal"] = "agy_ls_background_stalled"
+        inst["activity_hint"] = "前台输入框虽空闲，但 AGY 后台会话锁卡在未闭合步骤；请在该终端按一次回车或执行 agy --resume 释放锁。"
+    elif is_silent_unknown_cand:
+        inst["activity"] = "idle"
+        inst["turn_finished"] = True
+        inst["activity_signal"] = "screen_prompt_idle"
+        inst.pop("activity_hint", None)
+
+
+def attach_activity(
+    inst: dict[str, Any],
+    proc_graph: dict[int, tuple[int, str, int]] | None = None,
+    *,
+    reconcile_screen: bool = True,
+    allow_host_probe: bool = True,
+    idle_prompts: dict[str, tuple[str, ...]] | None = None,
+) -> None:
     ag = normalize_agent_id(inst.get("agent") or "agy")
     try:
         detail = get_adapter(ag).detect_activity_detail(
@@ -2594,6 +2826,9 @@ def attach_activity(inst: dict[str, Any], proc_graph: dict[int, tuple[int, str, 
     inst["idle_seconds"] = detail.get("idle_seconds")
     inst["turn_finished"] = detail.get("turn_finished")
     inst["activity_signal"] = detail.get("signal") or ""
+    inst.pop("activity_hint", None)
+    if reconcile_screen:
+        reconcile_activity_with_screen(inst, allow_host_probe=allow_host_probe, idle_prompts=idle_prompts)
 
 
 # ---------- MCP 配置写入（不覆盖用户已有的其他 MCP 服务器） ----------

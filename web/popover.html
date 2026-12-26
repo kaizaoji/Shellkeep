@@ -1467,7 +1467,8 @@
             const keepChip = formatKeepId(inst) ? `<span class="keep-id" title="ShellKeep 终端编号">${esc(formatKeepId(inst))}</span>` : '';
             const wtChip = (isPopTermShown() && inst.is_worktree && inst.worktree_branch) ? `<span class="wt-branch" title="git worktree 分支">⎇ ${esc(inst.worktree_branch)}</span>` : '';
             const actLbl = activityBadgeLabel(inst);
-            const actChip = actLbl ? `${activityWave(!paused && ["generating", "thinking", "running_tool"].includes(inst.activity), inst.activity === "thinking")}<span class="act-badge ${esc(activityBadgeClass(inst))}">${esc(actLbl)}</span>` : '';
+            const actHint = (!paused && inst.activity_hint) ? ` title="${esc(inst.activity_hint)}"` : '';
+            const actChip = actLbl ? `${activityWave(!paused && ["generating", "thinking", "running_tool"].includes(inst.activity), inst.activity === "thinking")}<span class="act-badge ${esc(activityBadgeClass(inst))}"${actHint}>${esc(actLbl)}</span>` : '';
             const flashCls = (popFlashPid && popFlashPid === String(inst.wrap_pid)) ? ' ai-flash' : '';
             const ag = inst.agent || 'agy';
             const agLbl = inst.agent_label || POP_AG_LABELS[ag] || ag.toUpperCase();
@@ -1623,6 +1624,7 @@
     if (act === 'generating') return '生成中';
     if (act === 'thinking') return '思考中';
     if (act === 'running_tool') return '执行工具';
+    if (act === 'stalled_background') return '后台挂起';
     if (act === 'unknown') return '状态未知';
     return '';
   }
@@ -1630,7 +1632,7 @@
     const act = String((term && term.activity) || '');
     const st = String((term && term.state) || '');
     if (act === 'stop_failed' || st === 'stop_failed') return 'failed';
-    if (st === 'paused' || st === 'pausing' || act === 'paused' || act === 'pausing' || act === 'resuming' || st === 'resuming') return 'paused';
+    if (st === 'paused' || st === 'pausing' || act === 'paused' || act === 'pausing' || act === 'resuming' || st === 'resuming' || act === 'stalled_background') return 'paused';
     if (act === 'generating') return 'busy';
     if (act === 'thinking') return 'think';
     if (act === 'running_tool') return 'tool';

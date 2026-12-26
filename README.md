@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/kaizaoji/Shellkeep?color=3f6ee8&label=Release)](https://github.com/kaizaoji/Shellkeep/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-109%20Passed-2e9549.svg)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-110%20Passed-2e9549.svg)](#development--testing)
 [![macOS](https://img.shields.io/badge/macOS-13%2B-111827.svg)](#installation)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20Stdlib%20Only-3776AB.svg)](#installation)
 [![Website](https://img.shields.io/badge/Website-shellkeep.kaizaoji.com-2563eb.svg)](https://shellkeep.kaizaoji.com)
@@ -26,7 +26,7 @@
 ### 30-Second Quick Start
 
 ```bash
-# Option A: Download ShellKeep-v0.3.6-macOS.dmg from Releases & drag to Applications
+# Option A: Download ShellKeep-v0.3.7-macOS.dmg from Releases & drag to Applications
 # Option B: Run directly from source (Web console only, no DMG needed)
 git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
@@ -145,7 +145,7 @@ Every switch, pause, resume, snapshot, adoption event, and cross-project AI-to-A
 
 ### Option 1: macOS DMG App (Recommended)
 
-1. Download **`ShellKeep-v0.3.6-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
+1. Download **`ShellKeep-v0.3.7-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
 2. Open the DMG and drag `ShellKeep.app` into `Applications`.
 3. **First-launch Gatekeeper note:** Because this open-source build is not Apple-notarized, right-click `ShellKeep.app` → **Open** on first launch (or run `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`).
 4. `ShellKeep.app` bundles ShellKeep's Python source runtime (calling your local `python3`), automatically installs `~/.local/bin/shellkeep`, and starts the local Web server (`127.0.0.1:19527`) powering both the desktop app and browser Web console.
@@ -165,7 +165,7 @@ shellkeep ui                     # Opens http://127.0.0.1:19527 in your browser
 ```bash
 bash macos-menubar/build_app.sh            # Build local .app
 bash macos-menubar/build_app.sh --install  # Install to /Applications/ShellKeep.app
-bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.3.6-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.3.7-macOS.dmg
 ```
 
 ---
@@ -213,7 +213,7 @@ bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.3.6-macOS.d
 python3 -m unittest discover -s tests -v
 ```
 
-All 109 unit & end-to-end tests run against isolated temporary state directories (`STATE_ROOT`) with `DummyProvider` and never touch real credentials or live terminal sessions. PRs and issue reports are welcome!
+All 110 unit & end-to-end tests run against isolated temporary state directories (`STATE_ROOT`) with `DummyProvider` and never touch real credentials or live terminal sessions. PRs and issue reports are welcome!
 
 ---
 

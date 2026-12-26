@@ -9879,7 +9879,7 @@
         state.defaultPresetId,
         document.body.classList.contains("remote-client"),
         (state.presets || []).map(p => [p.id, p.name, p.risk]),
-        scopeInstances.map(i => [i.wrap_pid, i.child_pid, i.agent, i.state, i.activity, i.cwd, i.tty, i.app, i.terminal_id, i.note, i.effective_preset_id, i.is_override, i.resume_command, i.full_resume_command, i.last_conversation_id, i.keep_id, i.terminal_label, i.project_key, i.project_root, i.project_display, i.worktree_branch, i.is_worktree, activityIdleBucket(i)]),
+        scopeInstances.map(i => [i.wrap_pid, i.child_pid, i.agent, i.state, i.activity, i.activity_hint, i.cwd, i.tty, i.app, i.terminal_id, i.note, i.effective_preset_id, i.is_override, i.resume_command, i.full_resume_command, i.last_conversation_id, i.keep_id, i.terminal_label, i.project_key, i.project_root, i.project_display, i.worktree_branch, i.is_worktree, activityIdleBucket(i)]),
         (isCrossAgentTermFilter ? state.unmanaged : curAgUnmanaged).map(u => [u.pid, u.agent, u.cwd, u.tty, u.app, u.terminal_id, u.adopt_command, u.full_adopt_command, u.keep_id, u.terminal_label, u.activity]),
         scopeMemoryItems.map(m => [m.memory_id, m.project_key, m.project_pinned, m.agent, m.conversation_id, m.end_reason, m.ended_at, m.pinned, m.note, m.full_resume_command]),
         getAiFlashWrapPid(),
@@ -10062,6 +10062,7 @@
               <code class="term-cmd-text">${formatCommandHtml(shownCmd)}</code>
               <button type="button" class="term-cmd-copy-btn" data-copy-cmd="${escapeHtml(copyCmd)}" title="复制完整恢复命令（含 cd 目录）">${icon("copy", "xs")}<span>复制</span></button>
             </div>
+            ${!isPaused && inst.activity === "stalled_background" ? `<div style="margin-top:6px;padding:5px 9px;border-radius:8px;font-size:11px;line-height:1.45;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.28);color:var(--amber, #d97706);">${escapeHtml(inst.activity_hint || "前台输入框虽空闲，但后台会话锁卡在未闭合步骤；请在该终端按一次回车或执行 --resume 释放锁。")}</div>` : ""}
           </div>
         `;
       }
@@ -13791,6 +13792,10 @@
       if (act === "generating") return "生成中";
       if (act === "thinking") return "思考中";
       if (act === "running_tool") return "执行工具";
+      if (act === "stalled_background") {
+        const mins = activityIdleBucket(term);
+        return mins >= 1 ? `后台挂起 ${mins}m` : "后台挂起";
+      }
       if (act === "unknown") return "状态未知";
       return "";
     }
@@ -13800,6 +13805,7 @@
       const st = String((term && term.state) || "");
       if (act === "stop_failed" || st === "stop_failed") return "badge-danger";
       if (st === "paused" || st === "pausing" || act === "paused" || act === "pausing") return "badge-amber";
+      if (act === "stalled_background") return "badge-amber";
       if (act === "generating") return "badge-act-busy";
       if (act === "thinking") return "badge-act-think";
       if (act === "running_tool") return "badge-act-tool";
@@ -13812,7 +13818,8 @@
       const label = isPaused ? "已暂停" : activityBadgeLabel(term);
       if (!label) return "";
       const cls = isPaused ? "badge-amber" : activityBadgeClass(term);
-      return `<span class="badge ${cls}" style="font-size:10px; padding:1.5px 6px;">${escapeHtml(label)}</span>`;
+      const hint = (!isPaused && term && term.activity_hint) ? ` title="${escapeHtml(term.activity_hint)}"` : "";
+      return `<span class="badge ${cls}" style="font-size:10px; padding:1.5px 6px;"${hint}>${escapeHtml(label)}</span>`;
     }
 
     // 给 AI 用的语义地址：shellkeep:project=...;agent=...;keep=K7

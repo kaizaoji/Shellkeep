@@ -1076,12 +1076,18 @@ def is_resident_helper_process(comm: str, cmdline: str) -> bool:
     if args and os.path.basename(args[0]).lower() == exe:
         args = args[1:]
     if comm_base in _SHELL_EXES or exe in _SHELL_EXES:
+        # Claude Code 常驻 git 引用观察器包装脚本（非用户工具命令）
+        if "watcher=$!" in cmdline and "for-each-ref" in cmdline and "stopper=$!" in cmdline:
+            return True
         return False
     if _is_helper_name(comm_base) or _is_helper_name(exe):
         return True
     if args and args[0].lower() in _RESIDENT_HELPER_SUBCMDS:
         return True
     if _INTERPRETER_EXES_RE.match(exe or comm_base):
+        # Claude Code 常驻配置/插件状态观察器（node -e ... CLAUDE_CONFIG_DIR / CLAUDE_PLUGIN_ROOT）
+        if "-e" in args[:3] and ("CLAUDE_CONFIG_DIR" in cmdline or "CLAUDE_PLUGIN_ROOT" in cmdline):
+            return True
         # 解释器：看它运行的脚本 / 模块 / 包名本身（及脚本所在目录名），不看其余参数
         idx = 0
         while idx < len(args) and args[idx].startswith("-") and args[idx] not in ("-m",):

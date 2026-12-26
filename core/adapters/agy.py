@@ -9,7 +9,7 @@ import sqlite3
 import time
 from typing import Any
 
-from . import STALE_NONTERMINAL_SEC, AgentAdapter, UUID_RE, _latest_mtime, make_activity, read_jsonl_tail
+from . import STALLED_ACTIVITY_SEC, STALE_NONTERMINAL_SEC, AgentAdapter, UUID_RE, _latest_mtime, make_activity, read_jsonl_tail
 
 HOME = Path.home()
 AGY_CLI_HOME = HOME / ".gemini" / "antigravity-cli"
@@ -271,8 +271,13 @@ class AgyAdapter(AgentAdapter):
                 # 本轮已收尾但数据库仍在写：多半是新一轮刚开始，保守判为生成中
                 return make_activity("generating", idle_seconds=idle, turn_finished=False, signal="agy_wal_after_done")
             return make_activity("idle", idle_seconds=idle, turn_finished=True, signal="agy_planner_done")
-        if idle is not None and idle > STALE_NONTERMINAL_SEC and not wal_recent:
-            return make_activity("unknown", idle_seconds=idle, turn_finished=False, signal="agy_stale_nonterminal")
+        if idle is not None and idle > min(STALLED_ACTIVITY_SEC, STALE_NONTERMINAL_SEC) and not wal_recent:
+            sig_stale = (
+                "agy_unclosed_tool_calls"
+                if ((ev_type == "PLANNER_RESPONSE" and has_tools) or (ev_type == "GENERIC" and status == "RUNNING"))
+                else "agy_stale_nonterminal"
+            )
+            return make_activity("unknown", idle_seconds=idle, turn_finished=False, signal=sig_stale)
         if ev_type == "GENERIC" and status == "RUNNING":
             return make_activity("running_tool", idle_seconds=idle, turn_finished=False, signal="agy_tool_running")
         if ev_type == "PLANNER_RESPONSE" and has_tools:

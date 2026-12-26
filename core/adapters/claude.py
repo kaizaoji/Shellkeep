@@ -330,7 +330,37 @@ class ClaudeAdapter(AgentAdapter):
         events = [e for e in read_jsonl_tail(fp, predicate=_is_turn) if _is_turn(e)]
         if not events:
             return None
-        last = events[-1]
+
+        def _is_synthetic_idle_user_event(ev: dict[str, Any]) -> bool:
+            if str(ev.get("type") or "") != "user":
+                return False
+            if ev.get("isCompactSummary") or ev.get("isMeta"):
+                return True
+            m_obj = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+            raw_c = m_obj.get("content")
+            if isinstance(raw_c, str):
+                s_strip = raw_c.lstrip()
+                if s_strip.startswith((
+                    "This session is being continued from a previous conversation",
+                    "<task-notification>",
+                    "<local-command-stdout>",
+                    "<local-command-caveat>",
+                    "<command-name>/",
+                )):
+                    return True
+            return False
+
+        idx_last = len(events) - 1
+        skipped_meta_user = False
+        while idx_last >= 0 and _is_synthetic_idle_user_event(events[idx_last]):
+            skipped_meta_user = True
+            idx_last -= 1
+        if idx_last < 0:
+            return make_activity("idle", idle_seconds=idle, turn_finished=True, signal="claude_compact_idle")
+        last = events[idx_last]
+        if skipped_meta_user and str(last.get("type")) == "user" and idle >= 15.0:
+            # /compact 摘要或后台任务停止通知之后未触发新模型轮次：会话处于空闲提示行
+            return make_activity("idle", idle_seconds=idle, turn_finished=True, signal="claude_compact_idle")
         msg = last.get("message") if isinstance(last.get("message"), dict) else {}
         content = msg.get("content")
         blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []

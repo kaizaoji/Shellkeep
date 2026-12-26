@@ -9558,6 +9558,137 @@ class TestAiBusV1AndFederation(unittest.TestCase):
             )
         )
 
+    def test_stalled_background_can_send_consistency_and_dynamic_mcp_mode(self) -> None:
+        """实测三项边界回归：
+        1) list_terminals 的 can_send 与发送门禁单一真源（activity=unknown/stalled_background 时 can_send=False；超时无输出报 TARGET_STALLED、未知态报 UNKNOWN_STATE，绝不误报 TARGET_BUSY）；
+        2) AGY 前台空闲 `>` 与后台未闭合 tool_calls 脱节识别为 stalled_background，无后台锁的静默 unknown 终端自动归一为 idle；
+        3) MCP initialize instructions 与 tools/list 描述随当前 mode 动态渲染并声明以 list_terminals 为准。"""
+        from unittest import mock
+        from core import ai_gateway, mcp_server, pty_bus
+        from core.adapters import agy as agy_mod, claude as claude_mod, get_adapter
+
+        # --- 1) can_send 单一真源 + TARGET_STALLED / UNKNOWN_STATE 错误码 ---
+        gw, state = self._make_bus_gateway(mode="all_agent_bus", require_confirm=False)
+        state["activity"] = {"activity": "idle", "turn_finished": True, "signal": "done"}
+        gw.activity_reader = lambda _inst, _cid: dict(state["activity"])
+        # 恢复真实本地门铃裁决链以验证错误码
+        gw._deliver_bus_doorbell_local = ai_gateway.AiGateway._deliver_bus_doorbell_local.__get__(gw, ai_gateway.AiGateway)  # type: ignore[method-assign]
+
+        # 当目标 #K3 处于 unknown（且尚未超时到 300s，或无 idle_seconds）时：can_send 必须为 False，发送报 UNKNOWN_STATE 而非 TARGET_BUSY
+        state["activity"] = {"activity": "unknown", "idle_seconds": 120.0, "turn_finished": False, "signal": "agy_stale_nonterminal"}
+        insts_u = gw.snapshot_terminals()
+        caller_u = gw.resolve_caller_identity(caller_pid=5001, instances=insts_u)
+        lst_u = gw.list_terminals(caller_u, scope="all", instances=insts_u)
+        by_k_u = {t["keep_id"]: t for t in lst_u["terminals"]}
+        self.assertFalse(by_k_u["K3"]["can_send"], "activity=unknown 时 can_send 必须为 False")
+        res_u = gw.ask_terminal(target="#K3", text="跨项目测试未知态", wait_sec=0, caller=caller_u, instances=insts_u)
+        self.assertEqual(res_u["code"], "UNKNOWN_STATE", res_u)
+
+        # 当目标持续无输出 >= 300s（例如 10791.5s = 3 小时）且 turn_finished=False 时：报 TARGET_STALLED，明确提示人工回车/重启恢复
+        state["activity"] = {"activity": "unknown", "idle_seconds": 10791.5, "turn_finished": False, "signal": "agy_unclosed_tool_calls"}
+        insts_s = gw.snapshot_terminals()
+        by_k_s = {t["keep_id"]: t for t in gw.list_terminals(caller_u, scope="all", instances=insts_s)["terminals"]}
+        self.assertFalse(by_k_s["K3"]["can_send"])
+        res_s = gw.ask_terminal(target="#K3", text="跨项目测试后台挂起", wait_sec=0, caller=caller_u, instances=insts_s)
+        self.assertEqual(res_s["code"], "TARGET_STALLED", res_s)
+        self.assertIn("回车", res_s["error"])
+
+        # 短期正常忙碌（<300s）仍保持 TARGET_BUSY
+        state["activity"] = {"activity": "running_tool", "idle_seconds": 12.0, "turn_finished": False, "signal": "agy_tool_running"}
+        res_b = gw.ask_terminal(target="#K3", text="正常忙碌中", wait_sec=0, caller=caller_u, instances=gw.snapshot_terminals())
+        self.assertEqual(res_b["code"], "TARGET_BUSY", res_b)
+
+        # --- 2) AGY 前台 `>` 空闲但后台 LS 未闭合 tool_calls -> stalled_background；静默无锁 unknown -> 归一为 idle ---
+        root = Path(self._tmp.name)
+        agy_home = root / "agy-stalled-home"
+        cid_stalled = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        tr_stalled = agy_home / "brain" / cid_stalled / ".system_generated" / "logs" / "transcript.jsonl"
+        tr_stalled.parent.mkdir(parents=True, exist_ok=True)
+        tr_stalled.write_text(
+            json.dumps({"step_index": 383, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command"}]}) + "\n",
+            encoding="utf-8",
+        )
+        old_mt = time.time() - 10791.5
+        os.utime(tr_stalled, (old_mt, old_mt))
+
+        idle_agy_screen = {
+            "ok": True,
+            "paused": False,
+            "is_agent_foreground": True,
+            "human_idle_sec": 300.0,
+            "screen": "────────────\n> \n────── ctx 42% ──\n",
+        }
+        with mock.patch.object(agy_mod, "AGY_CLI_HOME", agy_home), \
+             mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=idle_agy_screen):
+            inst_stalled = {
+                "wrap_pid": 9101,
+                "child_pid": 9102,
+                "agent": "agy",
+                "state": "running",
+                "last_conversation_id": cid_stalled,
+                "pty_bus_socket": "/tmp/fake-stalled.sock",
+            }
+            ai_gateway.attach_activity(inst_stalled, allow_host_probe=False)
+            self.assertEqual(inst_stalled["activity"], "stalled_background")
+            self.assertEqual(inst_stalled["activity_signal"], "agy_ls_background_stalled")
+            self.assertFalse(ai_gateway.is_instance_activity_sendable(inst_stalled))
+            self.assertIn("agy --resume", inst_stalled.get("activity_hint", ""))
+
+            # 无后台未闭合锁的存量静默终端（如刚热切到 all_agent_bus、尚未落盘会话 ID）+ 干净 `>` 输入框 -> 主动归一为 idle
+            inst_silent = {
+                "wrap_pid": 9103,
+                "child_pid": 9104,
+                "agent": "agy",
+                "state": "running",
+                "last_conversation_id": "",
+                "pty_bus_socket": "/tmp/fake-silent.sock",
+            }
+            ai_gateway.attach_activity(inst_silent, allow_host_probe=False)
+            self.assertEqual(inst_silent["activity"], "idle")
+            self.assertTrue(inst_silent["turn_finished"])
+            self.assertEqual(inst_silent["activity_signal"], "screen_prompt_idle")
+            self.assertTrue(ai_gateway.is_instance_activity_sendable(inst_silent))
+
+        # Claude /compact 摘要或后台任务通知结尾静默后不应卡在 unknown
+        claude_home = root / "claude-compact-home"
+        cid_cl = "cccccccc-dddd-4eee-8fff-111111111111"
+        cl_fp = claude_home / "projects" / "-tmp-p" / f"{cid_cl}.jsonl"
+        cl_fp.parent.mkdir(parents=True, exist_ok=True)
+        cl_fp.write_text(
+            "\n".join([
+                json.dumps({"type": "user", "message": {"role": "user", "content": "deploy"}}),
+                json.dumps({"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}]}}),
+                json.dumps({"type": "user", "message": {"role": "user", "content": "This session is being continued from a previous conversation that ran out of context."}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        old_cl = time.time() - 1800.0
+        os.utime(cl_fp, (old_cl, old_cl))
+        cl_adapter = get_adapter("claude")
+        cl_adapter._session_path_cache.clear()
+        with mock.patch.object(claude_mod, "CLAUDE_HOME", claude_home):
+            d_cl = cl_adapter.detect_activity_detail(cid_cl)
+            self.assertEqual((d_cl["activity"], d_cl["turn_finished"]), ("idle", True))
+        cl_adapter._session_path_cache.clear()
+
+        # --- 3) MCP instructions 与工具 schema 按当前 mode 动态渲染，彻底去除写死「仅限同项目」 ---
+        srv = mcp_server.McpServer(daemon=lambda p, a: {"ok": True})
+        ui_config.update_ui_config_atomic(lambda c: c["ai_access"].update({"mode": "all_agent_bus"}))
+        init_bus = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})["result"]
+        tools_bus = {t["name"]: t["description"] for t in srv.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]}
+        self.assertIn("all_agent_bus", init_bus["instructions"])
+        self.assertIn("TARGET_STALLED", init_bus["instructions"])
+        self.assertNotIn("仅限同项目", tools_bus["send_to_terminal"])
+        self.assertIn("all_agent_bus", tools_bus["send_to_terminal"])
+
+        ui_config.update_ui_config_atomic(lambda c: c["ai_access"].update({"mode": "same_project_send"}))
+        init_same = srv.handle({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}})["result"]
+        tools_same = {t["name"]: t["description"] for t in srv.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})["result"]["tools"]}
+        self.assertIn("same_project_send", init_same["instructions"])
+        self.assertIn("list_terminals", init_same["instructions"])
+        self.assertIn("same_project_send", tools_same["send_to_terminal"])
+        self.assertIn("all_agent_bus", tools_same["send_to_terminal"])
+
 
 if __name__ == "__main__":
     unittest.main()

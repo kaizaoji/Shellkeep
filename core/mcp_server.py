@@ -40,21 +40,6 @@ CALLER_ENV_KEYS = (
 SEND_TIMEOUT_SEC = 15.0
 DEFAULT_TIMEOUT_SEC = 8.0
 
-SERVER_INSTRUCTIONS = (
-    "ShellKeep 管理着这台电脑上多个 AI CLI 终端（agy / claude / codex / pi）与 Agux 跨项目总线。使用规则：\n"
-    "1. 主动向其他终端发起提问前，先调用 list_terminals(scope='all') 查看当前可用会话，"
-    "禁止凭旧记忆猜测编号（#K 号、Agux 编号、TTY 都可能变化）。\n"
-    "2. 发起跨终端或跨项目提问首选一步调用 ask_terminal(target='#K32', text='...', wait_sec=15)："
-    "全文（支持多行代码与中文，≤8192 字节）安全存入本机 0600 信箱，目标终端空闲时自动触发执行并闭环拿回答复；"
-    "若对方仍在处理，继续调用 wait_for_reply(msg_id=...) 获取结果。\n"
-    "3. 被动收到【AI总线来信 #m_xxx】门铃提示时，无需先调 list_terminals，直接调用 read_message(msg_id='m_xxx') 读取完整来信，"
-    "处理完毕后调用 reply_terminal(msg_id='m_xxx', text='你的答复') 将结果精准回传给提问方（不反向敲对方屏幕）。\n"
-    "4. 旧接口 resolve_target + send_to_terminal 继续兼容；若返回 CROSS_PROJECT_DENIED 或 CONFIRM_REQUIRED，"
-    "提醒用户在 ShellKeep 顶栏/设置中切换为「跨项目全互通」或点击「允许」（暂扣消息会在允许后自动送出）；"
-    "返回 BUS_HALTED / CYCLE_DETECTED / HOP_LIMIT_EXCEEDED / NOT_AGENT_FOREGROUND / USER_TYPING 时绝不自动重试。\n"
-    "5. 发送内容不能以 / 或 ! 开头；不要转发密钥或敏感凭据。"
-)
-
 _READONLY_LOCAL_ANNOTATIONS: dict[str, Any] = {
     "readOnlyHint": True,
     "destructiveHint": False,
@@ -68,127 +53,178 @@ _BUS_ACTION_ANNOTATIONS: dict[str, Any] = {
     "openWorldHint": False,
 }
 
-TOOLS: list[dict[str, Any]] = [
-    {
-        "name": "whoami",
-        "description": "返回你自己所在的 ShellKeep / Agux 受管会话身份：#K 编号、工具、项目、终端位置与总线状态。",
-        "annotations": _READONLY_LOCAL_ANNOTATIONS,
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
-        "name": "list_terminals",
-        "description": "实时列出受管终端与 Agux 联邦会话（传 scope='all' 可查看全部跨项目会话，标出 self / same_project / other_project）。",
-        "annotations": _READONLY_LOCAL_ANNOTATIONS,
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "scope": {"type": "string", "enum": ["current_project", "all"], "default": "current_project"},
-                "project": {"type": "string", "description": "按项目名过滤（可选）"},
-                "agent": {"type": "string", "description": "按工具过滤：agy / claude / codex / pi（可选）"},
-            },
-            "additionalProperties": False,
+
+def _normalize_mode_name(raw_mode: Any) -> str:
+    m = str(raw_mode or "").strip()
+    if m in ("cross_project_send", "all_projects", "all"):
+        return "all_agent_bus"
+    if m in ("all_agent_bus", "same_project_send", "read_only", "off"):
+        return m
+    return "all_agent_bus"
+
+
+def build_server_instructions(mode: str = "all_agent_bus", *, bus_halted: bool = False) -> str:
+    norm = _normalize_mode_name(mode)
+    mode_banner = {
+        "all_agent_bus": "当前 AI 接入模式：all_agent_bus（跨项目全互通总线已开启，允许跨项目、跨终端直接向 can_send=true 的 AI 会话发起通信）。",
+        "same_project_send": "当前 AI 接入模式：same_project_send（同项目受保护发送，仅向同项目 can_send=true 会话直接发送；若用户随后在控制台热切换为 all_agent_bus 则自动放开跨项目）。",
+        "read_only": "当前 AI 接入模式：read_only（只读观测模式，可列出终端，发送需用户在控制台切换至 all_agent_bus 或 same_project_send）。",
+        "off": "当前 AI 接入模式：off（AI 接入已关闭，需用户在 ShellKeep 顶栏或设置中开启）。",
+    }[norm]
+    halt_note = "【急停提示】当前总线处于全局急停（bus_halted=true），恢复前请勿发送。\n" if bus_halted else ""
+    return (
+        f"ShellKeep 管理着这台电脑上多个 AI CLI 终端（agy / claude / codex / pi）与 Agux 跨项目总线。{mode_banner}\n"
+        f"{halt_note}"
+        "使用规则：\n"
+        "1. 主动向其他终端发起提问或派活前，先实时调用 list_terminals(scope='all') 查看当前可用会话，禁止凭旧记忆猜测编号（#K 号、Agux 编号、TTY 都可能变化）。"
+        "由于用户可在运行中热切换权限模式，实际是否允许跨项目发送及目标当前是否可投递，一律以 list_terminals 实时返回的 mode 与目标条目的 can_send 为唯一准绳："
+        "mode='all_agent_bus' 且目标 can_send=true 时允许直接跨项目调用 ask_terminal / send_to_terminal；mode='same_project_send' 时限同项目；can_send=false（如 activity 为 unknown / stalled_background 或忙碌）时切勿盲发。\n"
+        "2. 发起跨终端或跨项目提问首选一步调用 ask_terminal(target='#K32', text='...', wait_sec=15)："
+        "全文（支持多行代码与中文，≤8192 字节）安全存入本机 0600 信箱，目标终端空闲时自动触发执行并闭环拿回答复；"
+        "若对方仍在处理，继续调用 wait_for_reply(msg_id=...) 获取结果。\n"
+        "3. 被动收到【AI总线来信 #m_xxx】门铃提示时，无需先调 list_terminals，直接调用 read_message(msg_id='m_xxx') 读取完整来信，"
+        "处理完毕后调用 reply_terminal(msg_id='m_xxx', text='你的答复') 将结果精准回传给提问方（不反向敲对方屏幕）。\n"
+        "4. 旧接口 resolve_target + send_to_terminal 继续兼容；若返回 CROSS_PROJECT_DENIED 或 CONFIRM_REQUIRED，"
+        "提醒用户在 ShellKeep 顶栏/设置中切换为「跨项目全互通（all_agent_bus）」或点击「允许」（暂扣消息会在允许后自动送出）；"
+        "返回 TARGET_STALLED（目标终端后台任务挂起或长时间无输出）或 UNKNOWN_STATE 时，绝不轮询重试，直接告知用户需在目标终端按一次回车或执行 --resume 重启会话释放锁；"
+        "返回 TARGET_BUSY 时说明目标正在正常执行短期任务，可稍后再试；返回 BUS_HALTED / CYCLE_DETECTED / HOP_LIMIT_EXCEEDED / NOT_AGENT_FOREGROUND / USER_TYPING 时绝不自动重试。\n"
+        "5. 发送内容不能以 / 或 ! 开头；不要转发密钥或敏感凭据。"
+    )
+
+
+def build_tools_schema(mode: str = "all_agent_bus") -> list[dict[str, Any]]:
+    norm = _normalize_mode_name(mode)
+    if norm == "all_agent_bus":
+        scope_note = "当前为 all_agent_bus（跨项目全互通），支持跨项目与同项目投递；实际可发送性以 list_terminals 返回的 mode 与 can_send 为准。"
+    elif norm == "same_project_send":
+        scope_note = "当前快照为 same_project_send（同项目发送）；若用户热切换至 all_agent_bus 则支持跨项目投递，一律以实时 list_terminals 返回的 mode 与 can_send 为准。"
+    else:
+        scope_note = f"当前快照模式为 {norm}；实际是否允许同项目或跨项目发送一律以实时 list_terminals 返回的 mode（all_agent_bus 允许跨项目）与 can_send 为准。"
+    return [
+        {
+            "name": "whoami",
+            "description": "返回你自己所在的 ShellKeep / Agux 受管会话身份：#K 编号、工具、项目、终端位置与实时 mode / bus_halted 状态。",
+            "annotations": _READONLY_LOCAL_ANNOTATIONS,
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         },
-    },
-    {
-        "name": "resolve_target",
-        "description": "解析唯一目标终端并签发 60 秒一次性 target_ref。支持传 locator（如 '#K32'、'Agux #12' 或复制位置全文）或 project + agent。",
-        "annotations": _READONLY_LOCAL_ANNOTATIONS,
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project": {"type": "string", "description": "目标项目名（不接受裸编号；按编号寻址请用 locator）"},
-                "agent": {"type": "string", "description": "目标工具：agy / claude / codex / pi"},
-                "note_contains": {"type": "string", "description": "目标终端备注关键词（可选）"},
-                "locator": {"type": "string", "description": "目标定位符：如 '#K32'、'Agux #12'、'/dev/ttys011' 或控制台复制位置全文（可选）"},
-                "endpoint_id": {"type": "string", "description": "精确 endpoint_id（从 list_terminals 获取，可选）"},
+        {
+            "name": "list_terminals",
+            "description": "实时列出受管终端与 Agux 联邦会话（传 scope='all' 可查看全部跨项目会话，返回当前 mode 与每个终端的单一真源 can_send / activity）。",
+            "annotations": _READONLY_LOCAL_ANNOTATIONS,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": {"type": "string", "enum": ["current_project", "all"], "default": "current_project"},
+                    "project": {"type": "string", "description": "按项目名过滤（可选）"},
+                    "agent": {"type": "string", "description": "按工具过滤：agy / claude / codex / pi（可选）"},
+                },
+                "additionalProperties": False,
             },
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "ask_terminal",
-        "description": "【推荐】跨项目、跨终端向另一个 AI 会话提问或发送多行消息（短门铃 + 0600 信箱），自动触发执行并在 wait_sec 内闭环等待对方答复。",
-        "annotations": _BUS_ACTION_ANNOTATIONS,
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "target": {"type": "string", "description": "目标定位符：如 '#K32'、'Agux #12'、'agux:free:...' 或复制位置全文"},
-                "target_ref": {"type": "string", "description": "可选：已由 resolve_target 签发的一次性 target_ref"},
-                "project": {"type": "string", "description": "可选：目标项目名（未传 target 时与 agent 配合使用）"},
-                "agent": {"type": "string", "description": "可选：目标工具名（agy / claude / codex / pi）"},
-                "note_contains": {"type": "string", "description": "可选：目标备注关键词"},
-                "text": {"type": "string", "description": "完整提问或消息正文（支持多行 Markdown 与代码块，≤8192 字节，不能以 / 或 ! 开头）"},
-                "reason": {"type": "string", "description": "通信目的简述（写入审计记录）"},
-                "expect_reply": {"type": "boolean", "default": True, "description": "是否需要对方回复（纯通知可设为 false）"},
-                "wait_sec": {"type": "number", "default": 15, "description": "本次同步等待回复的秒数（0~20，超时后可调 wait_for_reply 继续取回）"},
-                "dry_run": {"type": "boolean", "default": False, "description": "只做安全预检不实际投递"},
-                "idempotency_key": {"type": "string", "description": "可选幂等键（300 秒内防重发）"},
+        {
+            "name": "resolve_target",
+            "description": f"解析唯一目标终端并签发 60 秒一次性 target_ref（支持跨项目或同项目解析，传 locator 如 '#K32' 或 project + agent）。{scope_note}",
+            "annotations": _READONLY_LOCAL_ANNOTATIONS,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "目标项目名（不接受裸编号；按编号寻址请用 locator）"},
+                    "agent": {"type": "string", "description": "目标工具：agy / claude / codex / pi"},
+                    "note_contains": {"type": "string", "description": "目标终端备注关键词（可选）"},
+                    "locator": {"type": "string", "description": "目标定位符：如 '#K32'、'Agux #12'、'/dev/ttys011' 或控制台复制位置全文（可选）"},
+                    "endpoint_id": {"type": "string", "description": "精确 endpoint_id（从 list_terminals 获取，可选）"},
+                },
+                "additionalProperties": False,
             },
-            "required": ["text"],
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "read_message",
-        "description": "读取【AI总线来信 #m_xxx】门铃对应的 0600 信箱完整正文与已校验发送方身份。",
-        "annotations": _READONLY_LOCAL_ANNOTATIONS,
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "msg_id": {"type": "string", "description": "来信编号，如 'm_7f3a9c'"},
+        {
+            "name": "ask_terminal",
+            "description": f"【推荐】向另一个 AI 会话提问或发送多行消息（短门铃 + 0600 信箱），自动触发执行并在 wait_sec 内闭环等待对方答复。{scope_note}",
+            "annotations": _BUS_ACTION_ANNOTATIONS,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "目标定位符：如 '#K32'、'Agux #12'、'agux:free:...' 或复制位置全文"},
+                    "target_ref": {"type": "string", "description": "可选：已由 resolve_target 签发的一次性 target_ref"},
+                    "project": {"type": "string", "description": "可选：目标项目名（未传 target 时与 agent 配合使用）"},
+                    "agent": {"type": "string", "description": "可选：目标工具名（agy / claude / codex / pi）"},
+                    "note_contains": {"type": "string", "description": "可选：目标备注关键词"},
+                    "text": {"type": "string", "description": "完整提问或消息正文（支持多行 Markdown 与代码块，≤8192 字节，不能以 / 或 ! 开头）"},
+                    "reason": {"type": "string", "description": "通信目的简述（写入审计记录）"},
+                    "expect_reply": {"type": "boolean", "default": True, "description": "是否需要对方回复（纯通知可设为 false）"},
+                    "wait_sec": {"type": "number", "default": 15, "description": "本次同步等待回复的秒数（0~20，超时后可调 wait_for_reply 继续取回）"},
+                    "dry_run": {"type": "boolean", "default": False, "description": "只做安全预检不实际投递"},
+                    "idempotency_key": {"type": "string", "description": "可选幂等键（300 秒内防重发）"},
+                },
+                "required": ["text"],
+                "additionalProperties": False,
             },
-            "required": ["msg_id"],
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "reply_terminal",
-        "description": "向【AI总线来信 #m_xxx】的发起方精准回传答复（直接写入信箱唤醒等待方，不敲击对方终端屏幕）。",
-        "annotations": _BUS_ACTION_ANNOTATIONS,
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "msg_id": {"type": "string", "description": "要回复的来信编号，如 'm_7f3a9c'"},
-                "text": {"type": "string", "description": "完整答复正文（≤8192 字节）"},
-                "final": {"type": "boolean", "default": True, "description": "是否为本轮最终回复"},
+        {
+            "name": "read_message",
+            "description": "读取【AI总线来信 #m_xxx】门铃对应的 0600 信箱完整正文与已校验发送方身份。",
+            "annotations": _READONLY_LOCAL_ANNOTATIONS,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "msg_id": {"type": "string", "description": "来信编号，如 'm_7f3a9c'"},
+                },
+                "required": ["msg_id"],
+                "additionalProperties": False,
             },
-            "required": ["msg_id", "text"],
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "wait_for_reply",
-        "description": "继续等待某条已发出消息（msg_id）的回复（单次最长 20 秒，支持主动回传与会话日志双保险提取）。",
-        "annotations": _READONLY_LOCAL_ANNOTATIONS,
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "msg_id": {"type": "string", "description": "ask_terminal 返回的 msg_id"},
-                "wait_sec": {"type": "number", "default": 15, "description": "本次等待秒数（0~20）"},
+        {
+            "name": "reply_terminal",
+            "description": "向【AI总线来信 #m_xxx】的发起方精准回传答复（直接写入信箱唤醒等待方，不敲击对方终端屏幕）。",
+            "annotations": _BUS_ACTION_ANNOTATIONS,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "msg_id": {"type": "string", "description": "要回复的来信编号，如 'm_7f3a9c'"},
+                    "text": {"type": "string", "description": "完整答复正文（≤8192 字节）"},
+                    "final": {"type": "boolean", "default": True, "description": "是否为本轮最终回复"},
+                },
+                "required": ["msg_id", "text"],
+                "additionalProperties": False,
             },
-            "required": ["msg_id"],
-            "additionalProperties": False,
         },
-    },
-    {
-        "name": "send_to_terminal",
-        "description": "兼容旧版：凭 resolve_target 返回的 target_ref 向目标终端发送消息（「跨项目全互通」模式下同样支持跨项目投递）。",
-        "annotations": _BUS_ACTION_ANNOTATIONS,
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "target_ref": {"type": "string"},
-                "expected_project": {"type": "string", "description": "你认为目标所属的项目名，用于二次核对"},
-                "expected_agent": {"type": "string", "description": "你认为目标运行的工具，用于二次核对"},
-                "text": {"type": "string", "description": "要转发的内容（≤4096 字节，不能以 / 或 ! 开头）"},
-                "reason": {"type": "string", "description": "转发原因（写入审计摘要）"},
-                "dry_run": {"type": "boolean", "default": False, "description": "只预检不发送"},
+        {
+            "name": "wait_for_reply",
+            "description": "继续等待某条已发出消息（msg_id）的回复（单次最长 20 秒，支持主动回传与会话日志双保险提取）。",
+            "annotations": _READONLY_LOCAL_ANNOTATIONS,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "msg_id": {"type": "string", "description": "ask_terminal 返回的 msg_id"},
+                    "wait_sec": {"type": "number", "default": 15, "description": "本次等待秒数（0~20）"},
+                },
+                "required": ["msg_id"],
+                "additionalProperties": False,
             },
-            "required": ["target_ref", "expected_project", "expected_agent", "text"],
-            "additionalProperties": False,
         },
-    },
-]
+        {
+            "name": "send_to_terminal",
+            "description": f"兼容接口：凭 resolve_target 返回的 target_ref 向目标空闲终端发送消息。{scope_note}",
+            "annotations": _BUS_ACTION_ANNOTATIONS,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_ref": {"type": "string"},
+                    "expected_project": {"type": "string", "description": "你认为目标所属的项目名，用于二次核对"},
+                    "expected_agent": {"type": "string", "description": "你认为目标运行的工具，用于二次核对"},
+                    "text": {"type": "string", "description": "要转发的内容（≤4096 字节，不能以 / 或 ! 开头）"},
+                    "reason": {"type": "string", "description": "转发原因（写入审计摘要）"},
+                    "dry_run": {"type": "boolean", "default": False, "description": "只预检不发送"},
+                },
+                "required": ["target_ref", "expected_project", "expected_agent", "text"],
+                "additionalProperties": False,
+            },
+        },
+    ]
+
+
+SERVER_INSTRUCTIONS = build_server_instructions("all_agent_bus")
+TOOLS: list[dict[str, Any]] = build_tools_schema("all_agent_bus")
 
 _TOOL_PATHS = {
     "whoami": "/api/ai/whoami",
@@ -240,6 +276,20 @@ def _read_config_json() -> dict[str, Any]:
         return raw if isinstance(raw, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _read_live_mode_and_halt() -> tuple[str, bool]:
+    cfg = _read_config_json()
+    raw_acc = cfg.get("ai_access") if isinstance(cfg.get("ai_access"), dict) else {}
+    raw_mode = raw_acc.get("mode") if isinstance(raw_acc, dict) and raw_acc.get("mode") else "all_agent_bus"
+    mode = _normalize_mode_name(raw_mode)
+    halted = False
+    try:
+        bus_st = json.loads((_state_root() / "ai_bus_state.json").read_text(encoding="utf-8"))
+        halted = bool(isinstance(bus_st, dict) and bus_st.get("halted"))
+    except (OSError, ValueError):
+        halted = False
+    return mode, halted
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -441,18 +491,20 @@ class McpServer:
     def _dispatch(self, method: str, params: dict[str, Any]) -> Any:
         if method == "initialize":
             client_ver = str(params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION)
+            live_mode, live_halted = _read_live_mode_and_halt()
             return {
                 "protocolVersion": client_ver,
                 "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False, "subscribe": False}},
                 "serverInfo": {"name": "shellkeep", "version": __version__},
-                "instructions": SERVER_INSTRUCTIONS,
+                "instructions": build_server_instructions(live_mode, bus_halted=live_halted),
             }
         if method.startswith("notifications/"):
             return None
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": TOOLS}
+            live_mode, _ = _read_live_mode_and_halt()
+            return {"tools": build_tools_schema(live_mode)}
         if method == "tools/call":
             name = params.get("name")
             if not isinstance(name, str) or not name:

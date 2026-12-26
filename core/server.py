@@ -2498,12 +2498,13 @@ class AgyKeepStateService:
             pd_l = str(item.get("project_display") or "").lower()
             proj_blocked = bool(blocked_projs and (pk_l in blocked_projs or pd_l in blocked_projs))
             item["project_blocked"] = proj_blocked
-            # 与 AI 网关同一口径：具备实时发送驱动、正在运行、模式允许、未急停、项目未屏蔽且有空闲提示符
+            # 与 AI 网关同一口径：具备实时发送驱动、正在运行、活动态为空闲（unknown / stalled_background / 忙碌均不可发）、模式允许、未急停、项目未屏蔽且有空闲提示符
             item["can_send"] = bool(
                 not bus_halted_now
                 and not proj_blocked
                 and has_drv
                 and item.get("state") == "running"
+                and ai_gateway.is_instance_activity_sendable(item)
                 and ai_cfg["mode"] in ("same_project_send", "all_agent_bus")
                 and self.ai_gateway._agent_has_idle_prompts(item.get("agent") or "agy")
             )

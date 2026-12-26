@@ -56,9 +56,11 @@ def parse_strict_agent_id(raw: Any) -> str | None:
     return _STRICT_AGENT_ALIASES.get(raw.strip().lower())
 
 
-ACTIVITY_VALUES = ("idle", "generating", "thinking", "running_tool", "paused", "unknown")
+ACTIVITY_VALUES = ("idle", "generating", "thinking", "running_tool", "paused", "stalled_background", "unknown")
+# 后台工具或未收尾步骤超过 5 分钟无任何输出/写入，视为挂起阈值（与暂时忙碌区分）
+STALLED_ACTIVITY_SEC = 300.0
 # 未收尾事件超过这么久仍无任何写入，可能卡在等待确认或进程已异常，不再冒充「运行中」
-STALE_NONTERMINAL_SEC = 900.0
+STALE_NONTERMINAL_SEC = 300.0
 _TAIL_STEPS = (4096, 65536, 262144)
 
 
@@ -219,21 +221,31 @@ class AgentAdapter:
             if st == "stop_failed":
                 return make_activity("unknown", turn_finished=None, signal="state:stop_failed")
             return make_activity("unknown", signal=f"state:{st}")
-        if child_pid:
+        now = time.time()
+        detail: dict[str, Any] | None = None
+        if conversation_id:
+            try:
+                detail = self._tail_activity(conversation_id, now)
+            except Exception:
+                detail = None
+        # 若会话日志已正面确认本轮结束（turn_finished=True）且静默 >=15 秒，残留子进程属于后台常驻服务（如 IsDaemon dev server），不再误标 running_tool
+        turn_clearly_done = bool(
+            detail is not None
+            and detail.get("turn_finished") is True
+            and isinstance(detail.get("idle_seconds"), (int, float))
+            and float(detail["idle_seconds"]) >= 15.0
+        )
+        if child_pid and not turn_clearly_done:
             try:
                 from .. import engine as _engine
 
                 if _engine.has_active_tool_children(int(child_pid), proc_graph=proc_graph):
-                    return make_activity("running_tool", turn_finished=False, signal="tool_child")
+                    idle_hint = detail.get("idle_seconds") if isinstance(detail, dict) else None
+                    return make_activity("running_tool", idle_seconds=idle_hint, turn_finished=False, signal="tool_child")
             except Exception:
                 pass
         if not conversation_id:
             return make_activity("unknown", signal="no_conversation")
-        now = time.time()
-        try:
-            detail = self._tail_activity(conversation_id, now)
-        except Exception:
-            detail = None
         if detail is not None:
             return detail
         legacy = self.detect_activity(conversation_id)
