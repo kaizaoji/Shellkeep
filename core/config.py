@@ -103,6 +103,33 @@ RISK_LABELS = {
     "adaptive": "自适应",
 }
 
+def default_bridge_dir(home: Path | None = None) -> str:
+    base = home or Path.home()
+    preferred_parent = base / "Desktop" / "DeskTop" / "ai-prompt"
+    if preferred_parent.is_dir():
+        return str(preferred_parent / ".bridge")
+    return str(base / "AI-Bridge" / ".bridge")
+
+
+def is_tcc_protected_bridge_path(raw_path: str, home: Path | None = None) -> bool:
+    p = str(raw_path or "").strip()
+    if not p:
+        return False
+    base = (home or Path.home()).expanduser()
+    try:
+        expanded = os.path.abspath(os.path.expanduser(p))
+    except OSError:
+        expanded = p
+    protected_prefixes = (
+        str(base / "Desktop"),
+        str(base / "Documents"),
+        str(base / "Downloads"),
+        str(base / "Library" / "Mobile Documents"),
+        "/Volumes/",
+    )
+    return any(expanded == pref.rstrip("/") or expanded.startswith(pref.rstrip("/") + os.sep) for pref in protected_prefixes)
+
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "theme": "light",
     "provider_mode": "auto",
@@ -137,10 +164,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "flash_on_send": True,
         "blocked_projects": [],
         "max_hops": 6,
+        "external_allowed_projects": [],
+        "external_require_confirm": True,
+        "external_allow_danger_targets": False,
+        "bridge_enabled": False,
+        "bridge_dir": "",
+        "tunnel_mode": "quick",
+        "tunnel_custom_domain": "",
     },
 }
 
 AI_ACCESS_MODES = ("off", "read_only", "same_project_send", "all_agent_bus")
+TUNNEL_MODES = ("quick", "named")
 
 
 _AI_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{24,128}$")
@@ -151,24 +186,53 @@ def is_valid_ai_token(tok: Any) -> bool:
     return isinstance(tok, str) and bool(_AI_TOKEN_RE.fullmatch(tok))
 
 
+def _normalize_clean_str_list(raw_list: Any, *, max_items: int = 128, max_len: int = 120) -> list[str]:
+    out: list[str] = []
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            s = str(item or "").strip()
+            if s and s not in out and len(out) < max_items:
+                out.append(s[:max_len])
+    return out
+
+
+def _normalize_https_origin(raw_url: Any) -> str:
+    s = str(raw_url or "").strip().rstrip("/")
+    if not s:
+        return ""
+    if not s.startswith("https://"):
+        return ""
+    rest = s[len("https://") :]
+    host_part = rest.split("/", 1)[0].strip().lower()
+    if not host_part or any(ch in host_part for ch in (" ", "\t", "\r", "\n", "@", "?", "#")):
+        return ""
+    return f"https://{host_part}"
+
+
 def normalize_ai_access(raw: Any) -> dict[str, Any]:
     src = raw if isinstance(raw, dict) else {}
     mode = str(src.get("mode") or "off")
     if mode in ("cross_project_send", "all_projects", "all"):
         mode = "all_agent_bus"
     tok = src.get("ai_token")
-    raw_blocked = src.get("blocked_projects")
-    blocked: list[str] = []
-    if isinstance(raw_blocked, list):
-        for item in raw_blocked:
-            s = str(item or "").strip()
-            if s and s not in blocked and len(blocked) < 128:
-                blocked.append(s[:120])
+    blocked = _normalize_clean_str_list(src.get("blocked_projects"))
+    ext_projects = _normalize_clean_str_list(src.get("external_allowed_projects"))
     raw_hops = src.get("max_hops", 6)
     try:
-        max_hops = max(1, min(12, int(raw_hops))) if not isinstance(raw_hops, bool) else 6
+        max_hops = max(1, min(10, int(raw_hops))) if not isinstance(raw_hops, bool) else 6
     except (TypeError, ValueError):
         max_hops = 6
+    raw_bridge_dir = str(src.get("bridge_dir") or "").strip()
+    if raw_bridge_dir:
+        try:
+            norm_bridge_dir = os.path.abspath(os.path.expanduser(raw_bridge_dir))[:360]
+        except OSError:
+            norm_bridge_dir = ""
+    else:
+        norm_bridge_dir = ""
+    t_mode = str(src.get("tunnel_mode") or "quick").strip().lower()
+    if t_mode not in TUNNEL_MODES:
+        t_mode = "quick"
     return {
         "mode": mode if mode in AI_ACCESS_MODES else "off",
         # 令牌被改坏（非 ASCII、长度不对）时置空，由 load/save 重新生成
@@ -177,6 +241,13 @@ def normalize_ai_access(raw: Any) -> dict[str, Any]:
         "flash_on_send": bool(src.get("flash_on_send", True)),
         "blocked_projects": blocked,
         "max_hops": max_hops,
+        "external_allowed_projects": ext_projects,
+        "external_require_confirm": bool(src.get("external_require_confirm", True)),
+        "external_allow_danger_targets": bool(src.get("external_allow_danger_targets", False)),
+        "bridge_enabled": bool(src.get("bridge_enabled", False)),
+        "bridge_dir": norm_bridge_dir,
+        "tunnel_mode": t_mode,
+        "tunnel_custom_domain": _normalize_https_origin(src.get("tunnel_custom_domain")),
     }
 
 
@@ -410,26 +481,35 @@ def update_ui_config_atomic(mutator: Callable[[dict[str, Any]], None]) -> dict[s
         return save_ui_config(cfg)
 
 
-def sanitize_config_for_response(cfg: dict[str, Any]) -> dict[str, Any]:
+def sanitize_config_for_response(cfg: dict[str, Any], *, client_is_local: bool = True) -> dict[str, Any]:
     """返回给 HTTP 响应的安全配置视图（剥离 web_access.token 与 standalone_slots 指纹）。"""
     return {
         "theme": cfg.get("theme", "light"),
         "provider_mode": cfg.get("provider_mode", "auto"),
         "default_preset_id": cfg.get("default_preset_id", "preserve-original"),
         "switch_policy": cfg.get("switch_policy") or {},
-        "ai_access": public_ai_access(cfg),
+        "ai_access": public_ai_access(cfg, client_is_local=client_is_local),
     }
 
 
-def public_ai_access(cfg: dict[str, Any]) -> dict[str, Any]:
-    """对外（HTTP 响应 / 页面）展示的 AI 接入摘要，绝不含明文 ai_token。"""
+def public_ai_access(cfg: dict[str, Any], *, client_is_local: bool = False) -> dict[str, Any]:
+    """对外（HTTP 响应 / 页面）展示的 AI 接入摘要，绝不含明文 ai_token 或隧道凭据；非本机来源隐藏本机路径与自定义域名。"""
     aa = normalize_ai_access(cfg.get("ai_access"))
+    eff_bridge_dir = aa["bridge_dir"] or default_bridge_dir()
     return {
         "mode": aa["mode"],
         "require_first_send_confirm": aa["require_first_send_confirm"],
         "flash_on_send": aa["flash_on_send"],
         "blocked_projects": list(aa.get("blocked_projects") or []),
         "max_hops": int(aa.get("max_hops") or 6),
+        "external_allowed_projects": list(aa.get("external_allowed_projects") or []),
+        "external_require_confirm": bool(aa.get("external_require_confirm", True)),
+        "external_allow_danger_targets": bool(aa.get("external_allow_danger_targets", False)),
+        "bridge_enabled": bool(aa.get("bridge_enabled", False)),
+        "bridge_dir": eff_bridge_dir if client_is_local else "",
+        "bridge_dir_tcc_protected": is_tcc_protected_bridge_path(eff_bridge_dir) if client_is_local else False,
+        "tunnel_mode": aa.get("tunnel_mode") or "quick",
+        "tunnel_custom_domain": (aa.get("tunnel_custom_domain") or "") if client_is_local else "",
         "token_configured": bool(aa["ai_token"]),
         "mcp_command": "shellkeep mcp",
     }

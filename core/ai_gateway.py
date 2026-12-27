@@ -159,7 +159,8 @@ _FOOTER_LINE_RES: tuple[re.Pattern[str], ...] = tuple(
         r"^(?:ctrl|⌃)\s*\+?\s*[a-z]\s+(?:newline|transcript|quit|exit)\b",
         r"^context left until auto-compact:\s*\d{1,3}%$",
         r"\$\d+\.\d+\s+session\b.*\|",
-        r"耗时\s+\d+(?:\.\d+)?s?\s*·.*(?:\||│)\s*(?:上下文|ctx)\s+\d{1,3}%",
+        r"耗时\s+(?:\d+\s*小时)?(?:\d+\s*分)?\d+(?:\.\d+)?\s*(?:秒|s)\b.*(?:\||│)\s*(?:上下文|ctx)\s+\d{1,3}%",
+        r"(?:Gemini\s+\w+|Claude\s+\w+|GPT-[\d.]+|Opus\s+[\d.]+).*?·\s*(?:low|medium|high|xhigh|max)\s*·.*?\d{1,3}%\(\d+[hd]\)",
         r"^(?:GPT-|o[134]-|codex-|claude-|gemini-)[^\n]{1,64}\s+·\s+[^\n]{1,48}\s+·\s+(?:~|/)[^\n]+$",
         r"\$\d+\.\d+.*\b\d+(?:\.\d+)?%/\d+(?:\.\d+)?[KMG]\b",
     )
@@ -440,6 +441,191 @@ def _norm_darwin_tmp_path(p: str) -> str:
     return norm
 
 
+EXTERNAL_PRINCIPAL_KINDS: tuple[str, ...] = ("local_mcp_client", "remote_oauth_mcp", "folder_bridge")
+STRICT_EXTERNAL_PRINCIPAL_KINDS: tuple[str, ...] = ("remote_oauth_mcp", "folder_bridge")
+EXTERNAL_CONSECUTIVE_RECONFIRM_LIMIT = 10
+
+_LOCAL_GUI_CLIENT_MARKERS: tuple[tuple[str, str, str], ...] = (
+    ("claude.app", "claude_desktop", "Claude Desktop"),
+    ("cursor.app", "cursor", "Cursor"),
+    ("antigravity.app", "antigravity_desktop", "Antigravity Desktop"),
+    ("gemini.app", "gemini_desktop", "Gemini Desktop"),
+    ("windsurf.app", "windsurf", "Windsurf"),
+    ("zed.app", "zed", "Zed"),
+)
+
+_CLIENT_SEEN_LOCK = threading.RLock()
+_CLIENT_SEEN_PATH: str = ""
+_CLIENT_SEEN_CACHE: dict[str, dict[str, Any]] | None = None
+
+
+def _client_seen_file() -> Path:
+    return engine.STATE_ROOT / "mcp_clients_seen.json"
+
+
+def normalize_mcp_client_key(raw: str) -> str:
+    low = str(raw or "").strip().lower()
+    if not low:
+        return ""
+    if "claude-desktop" in low or "claude desktop" in low or low == "claude_desktop" or "claude-ai" in low:
+        return "claude_desktop"
+    if "claude-code" in low or "claude code" in low or low == "claude":
+        return "claude_code"
+    if "antigravity" in low or low == "agy":
+        return "antigravity"
+    if "codex" in low:
+        return "codex"
+    if "gemini-cli" in low or "gemini cli" in low:
+        return "gemini_cli"
+    if "gemini" in low:
+        return "gemini_remote"
+    if "cursor" in low:
+        return "cursor"
+    if low == "pi" or "pi-coding-agent" in low or low.startswith("pi-"):
+        return "pi"
+    return re.sub(r"[^a-z0-9_-]+", "_", low)[:40]
+
+
+def load_clients_seen() -> dict[str, dict[str, Any]]:
+    global _CLIENT_SEEN_CACHE, _CLIENT_SEEN_PATH
+    with _CLIENT_SEEN_LOCK:
+        path = _client_seen_file()
+        p_str = str(path)
+        loaded = engine._read_private_owner_file(path, max_bytes=262144)
+        _CLIENT_SEEN_PATH = p_str
+        if loaded is None:
+            _CLIENT_SEEN_CACHE = {}
+            return {}
+        try:
+            doc = json.loads(loaded[1])
+            if isinstance(doc, dict):
+                _CLIENT_SEEN_CACHE = {str(k): dict(v) for k, v in doc.items() if isinstance(v, dict)}
+                return {k: dict(v) for k, v in _CLIENT_SEEN_CACHE.items()}
+        except ValueError:
+            pass
+        _CLIENT_SEEN_CACHE = {}
+        return {}
+
+
+def record_client_seen(
+    client_key: str,
+    *,
+    client_name: str = "",
+    transport: str = "stdio",
+    pid: int = 0,
+    offline: bool = False,
+) -> None:
+    """记录真实客户端连上 ShellKeep 的最近活跃时间（供 UI 真实绿灯判断，绝不把自检探针记为客户端已连通）。"""
+    global _CLIENT_SEEN_CACHE, _CLIENT_SEEN_PATH
+    ck = normalize_mcp_client_key(client_key)
+    if not ck or offline or ck == "shellkeep_probe":
+        return
+    now = round(time.time(), 3)
+    with _CLIENT_SEEN_LOCK:
+        path = _client_seen_file()
+        p_str = str(path)
+        cur = load_clients_seen() if (_CLIENT_SEEN_CACHE is None or _CLIENT_SEEN_PATH != p_str) else dict(_CLIENT_SEEN_CACHE)
+        prev = cur.get(ck) if isinstance(cur.get(ck), dict) else {}
+        if prev and (now - float(prev.get("last_seen_at") or 0.0)) < 15.0 and prev.get("transport") == transport:
+            return
+        cur[ck] = {
+            "client_key": ck,
+            "client_name": clean_display_text(client_name or prev.get("client_name") or ck, 48),
+            "transport": str(transport or "stdio")[:24],
+            "last_seen_at": now,
+            "first_seen_at": float(prev.get("first_seen_at") or now),
+            "last_pid": int(pid or 0),
+        }
+        try:
+            engine.ensure_state_dirs()
+            engine.write_private_json(path, cur)
+            _CLIENT_SEEN_PATH = p_str
+            _CLIENT_SEEN_CACHE = cur
+        except OSError:
+            pass
+
+
+def make_external_principal(
+    *,
+    kind: str,
+    principal_id: str,
+    display_label: str,
+    allowed_projects: list[str] | None = None,
+    transport: str = "",
+    grant_id: str = "",
+    client_key: str = "",
+) -> dict[str, Any]:
+    """构造一等受控外部调用方身份（绝不伪装成受管终端 wrap_pid，也绝不把未知客户端标成 AGY）。"""
+    eff_kind = kind if kind in EXTERNAL_PRINCIPAL_KINDS else "folder_bridge"
+    pid_clean = re.sub(r"[^0-9A-Za-z._:-]", "_", str(principal_id or "ext"))[:64] or "ext"
+    ep = f"ext:{eff_kind}:{pid_clean}"
+    lbl = clean_display_text(display_label or pid_clean, 48)
+    out: dict[str, Any] = {
+        "known": True,
+        "verified": True,
+        "is_external": True,
+        "principal_kind": eff_kind,
+        "wrap_chain_verified": False,
+        "env_mismatch": False,
+        "project_mismatch": False,
+        "caller_pid": 0,
+        "wrap_pid": 0,
+        "started_at_ms": 0,
+        "wrap_id": ep,
+        "endpoint_id": ep,
+        "owner_bus": "external",
+        "keep_id": "",
+        "short_id": lbl[:20],
+        "agent": eff_kind,
+        "display_label": lbl,
+        "project_key": f"ext:{eff_kind}",
+        "project_display": lbl,
+        "worktree_branch": "",
+        "cwd": "",
+        "tty": "",
+        "inner_tty": "",
+        "terminal_label": lbl,
+        "transport": str(transport or eff_kind),
+        "grant_id": str(grant_id or ""),
+        "client_key": normalize_mcp_client_key(client_key or lbl),
+    }
+    if allowed_projects is not None:
+        out["allowed_projects"] = [str(x).strip() for x in allowed_projects if str(x).strip()]
+    return out
+
+
+def _detect_local_gui_mcp_client(
+    caller_pid: int,
+    graph: dict[int, tuple[int, str, int]] | None,
+) -> tuple[str, str] | None:
+    """沿内核父进程链检查调用方是否由本机已知桌面 AI 应用（Claude.app / Cursor.app 等）拉起。
+    仅校验内核可执行文件路径中的 `/<Name>.app/Contents/` 路径段，绝不用命令行参数子串判断（防 argv 伪造）。"""
+    if caller_pid <= 1:
+        return None
+    for pid_a in ancestor_chain(caller_pid, graph)[1:]:
+        exec_path = ""
+        try:
+            from . import _darwin_proc
+
+            if _darwin_proc.DARWIN_FAST_PROC_AVAILABLE:
+                fast = _darwin_proc.read_pid_cmdline_fast(pid_a)
+                if fast and fast[0]:
+                    exec_path = str(fast[0])
+        except Exception:
+            exec_path = ""
+        if not exec_path:
+            comm_raw = str((graph or {}).get(pid_a, (0, "", 0))[1] or "")
+            if comm_raw.startswith("/"):
+                exec_path = comm_raw
+        exec_low = exec_path.lower()
+        if ".app/contents/" not in exec_low:
+            continue
+        for marker, ckey, cname in _LOCAL_GUI_CLIENT_MARKERS:
+            if f"/{marker}/contents/" in exec_low:
+                return ckey, cname
+    return None
+
+
 def _is_codex_app_server_pid(pid: int) -> bool:
     if pid <= 1:
         return False
@@ -471,6 +657,7 @@ class AiGateway:
         self._target_refs: OrderedDict[str, dict[str, Any]] = OrderedDict()
         # 确认记录绑定：(来源 wrap_id, 目标 wrap 指纹, 目标子进程 PID, 子进程启动时间, 会话 ID)；子进程或会话更替后自动失效
         self._confirmed_pairs: set[tuple[str, str, int, int, str]] = set()
+        self._ext_pair_counts: dict[tuple[str, str], int] = {}
         self._pending: OrderedDict[str, dict[str, Any]] = OrderedDict()
         # 来源分钟额度：元素为 (单调时刻, 预留令牌)；失败时按令牌归还
         self._src_rate: dict[str, deque[tuple[float, str]]] = {}
@@ -783,6 +970,26 @@ class AiGateway:
                         None,
                     )
         if matched is None:
+            # 受管终端未命中时，检查内核祖先进程是否属于本机已安装桌面 AI 客户端（如 Claude.app / Cursor.app）
+            # 绝不对已命中受管终端但项目不匹配的调用方降级为外部身份
+            if caller_pid and int(caller_pid) > 1:
+                try:
+                    g_gui = self.proc_graph_loader()
+                except Exception:
+                    g_gui = None
+                gui_hit = _detect_local_gui_mcp_client(int(caller_pid), g_gui)
+                if gui_hit is not None:
+                    ckey, cname = gui_hit
+                    record_client_seen(ckey, client_name=cname, transport="stdio", pid=int(caller_pid), offline=self.offline)
+                    ext_p = make_external_principal(
+                        kind="local_mcp_client",
+                        principal_id=ckey,
+                        display_label=cname,
+                        transport="stdio",
+                        client_key=ckey,
+                    )
+                    ext_p["caller_pid"] = int(caller_pid)
+                    return ext_p
             return {"known": False, "verified": False, "caller_pid": caller_pid or 0, "pid_reused": pid_reused}
         wrap_key = str(matched.get("project_key") or "") or "project_unknown"
         project = {
@@ -841,12 +1048,91 @@ class AiGateway:
         }
 
     @staticmethod
+    def _is_external_caller(caller: dict[str, Any] | None) -> bool:
+        c = caller or {}
+        return bool(c.get("is_external") or str(c.get("principal_kind") or "") in EXTERNAL_PRINCIPAL_KINDS)
+
+    @staticmethod
+    def _is_strict_external_caller(caller: dict[str, Any] | None) -> bool:
+        c = caller or {}
+        return str(c.get("principal_kind") or "") in STRICT_EXTERNAL_PRINCIPAL_KINDS
+
+    @staticmethod
+    def _is_danger_target_inst(inst: dict[str, Any]) -> bool:
+        if str(inst.get("effective_risk") or "").lower() == "danger":
+            return True
+        cmd = str(inst.get("resume_command") or "")
+        if "--dangerously-skip-permissions" in cmd:
+            return True
+        argv = inst.get("argv")
+        if isinstance(argv, list) and any(str(a) == "--dangerously-skip-permissions" for a in argv):
+            return True
+        return False
+
+    def _effective_external_allowed_projects(self, caller: dict[str, Any], access: dict[str, Any]) -> set[str]:
+        cfg_allow = {str(x).strip().lower() for x in (access.get("external_allowed_projects") or []) if str(x).strip()}
+        if "allowed_projects" in caller and isinstance(caller.get("allowed_projects"), list):
+            caller_allow = {str(x).strip().lower() for x in caller["allowed_projects"] if str(x).strip()}
+            if not cfg_allow:
+                return set()
+            return cfg_allow & caller_allow
+        return cfg_allow
+
+    def _project_visible_for_caller(self, inst: dict[str, Any], caller: dict[str, Any], access: dict[str, Any]) -> bool:
+        pk_l = str(inst.get("project_key") or "").lower()
+        pd_l = str(inst.get("project_display") or "").lower()
+        blocked_set = {str(x).strip().lower() for x in (access.get("blocked_projects") or []) if str(x).strip()}
+        if blocked_set and (pk_l in blocked_set or pd_l in blocked_set):
+            return False
+        if self._is_strict_external_caller(caller):
+            allowed = self._effective_external_allowed_projects(caller, access)
+            if not allowed:
+                return False
+            return bool(pk_l in allowed or pd_l in allowed)
+        return True
+
+    def revoke_external_grants(self, *, principal_kind: str = "", grant_id: str = "") -> int:
+        """撤销外部授权时同步清掉关联的已确认通信对与待审批暂扣消息。"""
+        removed = 0
+        with self._lock:
+            for pair in list(self._confirmed_pairs):
+                src_ep = str(pair[0] or "")
+                if (principal_kind and src_ep.startswith(f"ext:{principal_kind}:")) or (not principal_kind and src_ep.startswith("ext:")):
+                    self._confirmed_pairs.discard(pair)
+                    removed += 1
+            for k_cnt in list(self._ext_pair_counts.keys()):
+                src_ep = str(k_cnt[0] or "")
+                if (principal_kind and src_ep.startswith(f"ext:{principal_kind}:")) or (not principal_kind and src_ep.startswith("ext:")):
+                    self._ext_pair_counts.pop(k_cnt, None)
+            for cid, item in list(self._pending.items()):
+                c_obj = item.get("caller") or {}
+                c_kind = str(c_obj.get("principal_kind") or "")
+                c_grant = str(c_obj.get("grant_id") or "")
+                match_k = (not principal_kind and c_kind in EXTERNAL_PRINCIPAL_KINDS) or (principal_kind and c_kind == principal_kind)
+                match_g = (not grant_id) or (c_grant == grant_id)
+                if match_k and match_g:
+                    self._pending.pop(cid, None)
+                    held = item.get("held_request")
+                    if isinstance(held, dict) and held.get("msg_id"):
+                        self.bus.update_delivery_state(
+                            str(held["msg_id"]),
+                            status="failed",
+                            error_code="GRANT_REVOKED",
+                            error_detail="外部客户端授权已撤销",
+                        )
+                    removed += 1
+        if removed:
+            self._bump()
+        return removed
+
+    @staticmethod
     def public_caller(caller: dict[str, Any]) -> dict[str, Any]:
         if not caller.get("known"):
             return {"known": False, "verified": False}
         out = {
             "known": True,
             "verified": bool(caller.get("verified")),
+            "principal_kind": str(caller.get("principal_kind") or "managed_terminal"),
             "keep_id": caller.get("keep_id"),
             "agent": caller.get("agent"),
             "project": caller.get("project_display"),
@@ -855,6 +1141,8 @@ class AiGateway:
             "terminal": caller.get("terminal_label"),
             "tty": caller.get("tty"),
         }
+        if caller.get("display_label"):
+            out["label"] = caller.get("display_label")
         if caller.get("project_mismatch"):
             out["project_mismatch"] = True
             out["live_project"] = caller.get("live_project_display") or ""
@@ -868,18 +1156,22 @@ class AiGateway:
         mode = access["mode"]
         c_ep = str(caller.get("endpoint_id") or "")
         i_ep = str(inst.get("endpoint_id") or "")
+        is_ext = self._is_external_caller(caller)
+        is_strict_ext = self._is_strict_external_caller(caller)
         is_self = bool(
             caller.get("known")
+            and not is_ext
             and (
                 (int(inst.get("wrap_pid") or 0) > 1 and int(inst.get("wrap_pid") or 0) == int(caller.get("wrap_pid") or 0))
                 or (c_ep and i_ep and c_ep == i_ep)
             )
         )
         tgt_key = str(inst.get("project_key") or "")
-        same = bool(caller.get("known") and tgt_key and tgt_key == caller.get("project_key"))
+        same = bool(caller.get("known") and not is_ext and tgt_key and tgt_key == caller.get("project_key"))
         blocked_set = {str(x).strip().lower() for x in (access.get("blocked_projects") or []) if str(x).strip()}
         caller_blocked = bool(
-            blocked_set
+            not is_ext
+            and blocked_set
             and (
                 str(caller.get("project_key") or "").lower() in blocked_set
                 or str(caller.get("project_display") or "").lower() in blocked_set
@@ -887,10 +1179,18 @@ class AiGateway:
         )
         caller_ok = bool(
             caller.get("known")
-            and (caller.get("verified") or (mode == "all_agent_bus" and caller.get("wrap_chain_verified")))
+            and (
+                caller.get("verified")
+                or (mode == "all_agent_bus" and caller.get("wrap_chain_verified"))
+            )
             and not caller_blocked
         )
-        scope_ok = True if mode == "all_agent_bus" else same
+        proj_visible = self._project_visible_for_caller(inst, caller, access)
+        danger_blocked = bool(is_strict_ext and self._is_danger_target_inst(inst) and not access.get("external_allow_danger_targets"))
+        if is_ext:
+            scope_ok = bool(mode == "all_agent_bus" and proj_visible and not danger_blocked)
+        else:
+            scope_ok = True if mode == "all_agent_bus" else same
         can_send = bool(
             inst.get("can_send")
             and is_instance_activity_sendable(inst)
@@ -921,6 +1221,8 @@ class AiGateway:
             "can_send": can_send,
             "tag": "self" if is_self else ("same_project" if same else "other_project"),
         }
+        if danger_blocked:
+            out["danger_blocked_for_external"] = True
         if inst.get("activity_hint"):
             out["activity_hint"] = str(inst["activity_hint"])
         if inst.get("agux_short_id"):
@@ -955,7 +1257,10 @@ class AiGateway:
             if not ag_filter:
                 return _fail("INVALID_AGENT", "agent 只能是 agy / claude / codex 等已知工具名。")
         insts = instances if instances is not None else self.snapshot_terminals()
-        want_all = str(scope or "") == "all"
+        is_ext = self._is_external_caller(caller)
+        is_strict_ext = self._is_strict_external_caller(caller)
+        # 外部客户端没有「当前终端项目」，自动默认 scope=all（并严格按授权项目白名单过滤，不泄露未授权项目）
+        want_all = True if is_ext else (str(scope or "") == "all")
         items: list[dict[str, Any]] = []
         other = 0
         blocked_hidden = 0
@@ -968,13 +1273,11 @@ class AiGateway:
                 or str(inst.get("agent") or "").strip().lower() in ("shell", "zsh", "bash", "fish", "none")
             ):
                 continue
-            same = bool(caller.get("known") and inst.get("project_key") == caller.get("project_key"))
-            if not same and blocked_set:
-                pk_l = str(inst.get("project_key") or "").lower()
-                pd_l = str(inst.get("project_display") or "").lower()
-                if pk_l in blocked_set or pd_l in blocked_set:
+            same = bool(caller.get("known") and not is_ext and inst.get("project_key") == caller.get("project_key"))
+            if not self._project_visible_for_caller(inst, caller, access):
+                if not is_strict_ext and not same and blocked_set:
                     blocked_hidden += 1
-                    continue
+                continue
             if not want_all and not same:
                 other += 1
                 continue
@@ -997,6 +1300,10 @@ class AiGateway:
         }
         if blocked_hidden:
             res["blocked_projects_count"] = blocked_hidden
+        if is_strict_ext and not self._effective_external_allowed_projects(caller, access):
+            res["hint"] = "当前尚未在 ShellKeep「AI 接入中心 → Gemini」勾选允许访问的项目，请先勾选项目后再重试。"
+            res["recently_disconnected_count"] = 0
+            return res
         try:
             from . import session_memory as _sm
 
@@ -1008,12 +1315,22 @@ class AiGateway:
                     agent_filter=ag_filter,
                     limit=20,
                 )
-                disc_count = sum(int(p.get("recoverable_count") or 0) for p in (mem_view.get("projects") or []))
+                ext_allowed_set = self._effective_external_allowed_projects(caller, access) if is_strict_ext else None
+                filtered_projs = []
+                for p_obj in (mem_view.get("projects") or []):
+                    pk_m = str(p_obj.get("project_key") or "").lower()
+                    pd_m = str(p_obj.get("project_display") or "").lower()
+                    if blocked_set and (pk_m in blocked_set or pd_m in blocked_set):
+                        continue
+                    if ext_allowed_set is not None and pk_m not in ext_allowed_set and pd_m not in ext_allowed_set:
+                        continue
+                    filtered_projs.append(p_obj)
+                disc_count = sum(int(p.get("recoverable_count") or 0) for p in filtered_projs)
                 res["recently_disconnected_count"] = disc_count
                 if disc_count > 0:
                     now_ts = time.time()
                     disc_preview: list[dict[str, Any]] = []
-                    for p_obj in (mem_view.get("projects") or []):
+                    for p_obj in filtered_projs:
                         for m_it in (p_obj.get("items") or [])[:5]:
                             ended_t = float(m_it.get("ended_at") or m_it.get("last_seen_at") or 0.0)
                             disc_preview.append({
@@ -1128,9 +1445,76 @@ class AiGateway:
         ][:8]
 
     def _readonly_candidates(self, insts: list[dict[str, Any]], caller: dict[str, Any]) -> list[dict[str, Any]]:
-        return self._same_project_suggestions(insts, caller) or [
-            self.public_terminal(i, caller) for i in insts if not self._is_self_inst(i, caller)
+        access = self._access()
+        visible = [i for i in insts if not self._is_self_inst(i, caller) and self._project_visible_for_caller(i, caller, access)]
+        if self._is_external_caller(caller):
+            return [self.public_terminal(i, caller) for i in visible][:8]
+        return self._same_project_suggestions(visible, caller) or [
+            self.public_terminal(i, caller) for i in visible
         ][:8]
+
+    def _find_historical_keep_successors(
+        self,
+        locator: str,
+        insts: list[dict[str, Any]],
+        caller: dict[str, Any],
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """当按旧 `#K70` 寻址未命中活跃终端时，检索会话记忆，找出同一会话或同一宿主窗口的继任终端（绝不静默自动投递）。"""
+        parsed = parse_terminal_locator(locator)
+        old_keep = str(parsed.get("keep_id") or "").strip().upper()
+        if not old_keep:
+            return "", []
+        try:
+            from . import session_memory as _sm
+
+            doc = _sm.load_session_memory(readonly=True)
+        except Exception:
+            return old_keep, []
+        hist_hits: list[dict[str, Any]] = []
+        for p_obj in (doc.get("projects") or {}).values():
+            if not isinstance(p_obj, dict):
+                continue
+            for sess in (p_obj.get("sessions") or {}).values():
+                if not isinstance(sess, dict):
+                    continue
+                if str(sess.get("last_keep_id") or "").strip().upper() == old_keep:
+                    hist_hits.append(sess)
+        if not hist_hits:
+            return old_keep, []
+        hist_hits.sort(key=lambda s: float(s.get("last_seen_at") or 0.0), reverse=True)
+        access = self._access()
+        out: list[dict[str, Any]] = []
+        seen_eps: set[str] = set()
+        for sess in hist_hits[:4]:
+            s_cid = str(sess.get("conversation_id") or "").strip()
+            s_lbl = str(sess.get("last_terminal_label") or "").strip().lower()
+            s_tty = pty_bus.normalize_tty(str(sess.get("last_tty") or ""))
+            s_pk = str(sess.get("project_key") or "").strip().lower()
+            for inst in insts:
+                if self._is_self_inst(inst, caller) or not self._project_visible_for_caller(inst, caller, access):
+                    continue
+                ep = str(inst.get("endpoint_id") or self.bus.make_shellkeep_endpoint_id(inst))
+                if ep in seen_eps:
+                    continue
+                i_cid = str(inst.get("last_conversation_id") or "").strip()
+                i_lbl = str(inst.get("terminal_label") or "").strip().lower()
+                i_tty = pty_bus.normalize_tty(str(inst.get("tty") or ""))
+                i_pk = str(inst.get("project_key") or "").strip().lower()
+                confidence = ""
+                reason = ""
+                if s_cid and i_cid and s_cid == i_cid:
+                    confidence = "same_session"
+                    reason = f"同一会话已恢复为 #{inst.get('keep_id') or ''}"
+                elif (s_lbl and i_lbl and s_lbl == i_lbl) or (s_tty and i_tty and s_tty == i_tty and s_pk == i_pk):
+                    confidence = "same_window"
+                    reason = f"同一终端窗口（{inst.get('terminal_label') or inst.get('tty')}）当前编号为 #{inst.get('keep_id') or ''}（可能是重启后的继任会话）"
+                if confidence:
+                    seen_eps.add(ep)
+                    pub = self.public_terminal(inst, caller)
+                    pub["match_confidence"] = confidence
+                    pub["match_reason"] = reason
+                    out.append(pub)
+        return old_keep, out[:5]
 
     def _issue_target_binding(self, target: dict[str, Any], caller: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         now = self.mono()
@@ -1229,7 +1613,18 @@ class AiGateway:
             cands = self._match_by_locator(insts, loc_s, ep_s, proj_s, ag, note_contains, caller)
         else:
             cands = self._candidates(insts, proj_s, ag, note_contains, caller)
+        cands = [i for i in cands if self._project_visible_for_caller(i, caller, access)]
         if not cands:
+            if use_locator:
+                old_k, succs = self._find_historical_keep_successors(loc_s, insts, caller)
+                if succs:
+                    top_k = succs[0].get("keep_id") or succs[0].get("short_id") or ""
+                    return _fail(
+                        "TARGET_MOVED",
+                        f"旧编号 #{old_k} 已退出或重启；检测到原会话/原窗口当前继任终端为 #{top_k}（{succs[0].get('match_reason') or ''}），请核对后显式使用新编号。",
+                        previous_keep_id=old_k,
+                        candidates=succs,
+                    )
             return _fail("NOT_FOUND", "没有找到匹配的终端。", candidates=self._readonly_candidates(insts, caller))
         if len(cands) > 1:
             return _fail(
@@ -1259,20 +1654,34 @@ class AiGateway:
             self.rev += 1
 
     # ---------- 首次确认 ----------
-    def pending_confirms_public(self) -> list[dict[str, Any]]:
+    def pending_confirms_public(self, *, include_bodies: bool = True) -> list[dict[str, Any]]:
         now = self.mono()
         with self._lock:
             self._prune_locked(now)
-            return [
-                {
+            out: list[dict[str, Any]] = []
+            for cid, item in self._pending.items():
+                held = item.get("held_request") if isinstance(item.get("held_request"), dict) else {}
+                raw_txt = str(held.get("text") or "")
+                raw_bytes = len(raw_txt.encode("utf-8"))
+                flat = re.sub(r"\s+", " ", raw_txt.strip()) if raw_txt else ""
+                truncated = bool(len(flat) > 140 or ("\n" in raw_txt.strip()))
+                summary = (flat[:140] + ("…" if len(flat) > 140 else "")) if (include_bodies and raw_txt) else (
+                    f"（本机私密请求 · {raw_bytes} 字节）" if raw_txt else ""
+                )
+                out.append({
                     "confirm_id": cid,
                     "caller": dict(item["caller"]),
                     "target": dict(item["target"]),
+                    "message_summary": summary,
+                    "message_full": raw_txt[:4096] if (include_bodies and raw_txt) else "",
+                    "message_truncated": truncated if include_bodies else False,
+                    "message_bytes": raw_bytes,
+                    "msg_id": str(held.get("msg_id") or ""),
+                    "principal_kind": str((item.get("caller") or {}).get("principal_kind") or "managed_terminal"),
                     "created_at": item["created_at"],
                     "expires_in": max(0, int(item["expires_at"] - now)),
-                }
-                for cid, item in self._pending.items()
-            ]
+                })
+            return out
 
     def confirm(self, confirm_id: str, decision: str) -> dict[str, Any]:
         allow = str(decision or "") == "allow"
@@ -1309,16 +1718,21 @@ class AiGateway:
                 error_code="CONFIRM_DENIED",
                 error_detail="用户拒绝了本次发送确认",
             )
+        c_lbl = (
+            str(c.get("label") or c.get("display_label") or c.get("project") or "外部 AI")
+            if (c.get("is_external") or str(c.get("principal_kind") or "") in EXTERNAL_PRINCIPAL_KINDS)
+            else f"{c.get('project')}/{c.get('agent')} #{c.get('keep_id')}"
+        )
+        t_lbl = f"{t.get('project')}/{t.get('agent')} #{t.get('keep_id')}"
         if allow:
             if auto_result is not None and not auto_result.get("ok"):
                 msg = (
-                    f"已允许 {c.get('project')}/{c.get('agent')} #{c.get('keep_id')} 向 "
-                    f"{t.get('project')}/{t.get('agent')} #{t.get('keep_id')} 通信，但暂扣消息自动投递未成功：{auto_result.get('error') or auto_result.get('code')}。"
+                    f"已允许 {c_lbl} 向 {t_lbl} 通信，但暂扣消息自动投递未成功："
+                    f"{auto_result.get('error') or auto_result.get('code')}。"
                 )
             else:
                 msg = (
-                    f"已允许 {c.get('project')}/{c.get('agent')} #{c.get('keep_id')} 在本会话内向 "
-                    f"{t.get('project')}/{t.get('agent')} #{t.get('keep_id')} 发送消息"
+                    f"已允许 {c_lbl} 在本会话内向 {t_lbl} 发送消息"
                     + ("，被暂扣的消息已自动送出。" if (auto_result and auto_result.get("ok")) else "。")
                 )
         else:
@@ -1327,6 +1741,8 @@ class AiGateway:
         out: dict[str, Any] = {"ok": True, "allowed": allow, "message": msg}
         if auto_result is not None:
             out["auto_delivery"] = auto_result
+            if auto_result.get("msg_id"):
+                out["msg_id"] = auto_result["msg_id"]
         return out
 
     # ---------- 发送 ----------
@@ -1575,12 +1991,21 @@ class AiGateway:
         held_request: dict[str, Any] | None = None,
     ) -> str:
         now = self.mono()
+        held_sha = hashlib.sha256(str((held_request or {}).get("text") or "").encode("utf-8")).hexdigest() if held_request else ""
         with self._lock:
-            existing = next((k for k, v in self._pending.items() if v["pair"] == pair), None)
+            # 不可变绑定：只有当 pair 和待确认消息内容摘要都一致时才复用 confirm_id，严禁后续新消息篡改用户正在审阅的待批准正文
+            existing = next(
+                (
+                    k for k, v in self._pending.items()
+                    if v["pair"] == pair and str(v.get("held_sha") or "") == held_sha
+                ),
+                None,
+            )
             confirm_id = existing or ("cf_" + secrets.token_urlsafe(9))
             if existing is None:
                 entry: dict[str, Any] = {
                     "pair": pair,
+                    "held_sha": held_sha,
                     "caller": caller_pub,
                     "target": target_pub,
                     "created_at": self.clock(),
@@ -1591,10 +2016,8 @@ class AiGateway:
                 self._pending[confirm_id] = entry
                 while len(self._pending) > 32:
                     self._pending.popitem(last=False)
-            elif held_request is not None:
-                self._pending[confirm_id]["held_request"] = held_request
         self._bump()
-        self._log("warn", "AI 发送待确认", f"{caller_pub['project']}/{caller_pub['agent']} #{caller_pub['keep_id']} → {target_pub['project']}/{target_pub['agent']} #{target_pub['keep_id']}")
+        self._log("warn", "AI 发送待确认", f"{caller_pub.get('label') or caller_pub.get('project')}/{caller_pub.get('agent')} #{caller_pub.get('keep_id')} → {target_pub.get('project')}/{target_pub.get('agent')} #{target_pub.get('keep_id')}")
         return confirm_id
 
     def _check_target_alive(
@@ -1845,10 +2268,28 @@ class AiGateway:
         if self.offline:
             raise GatewayError("DAEMON_UNAVAILABLE", "ShellKeep 后台服务没有运行，无法发送。")
 
-        # 幂等去重（防网络抖动或跨总线重复投递）
+        # 先验证调用方身份，再查按调用方隔离的幂等键（杜绝未认证或无关调用方凭 idempotency_key 窥探他人回复）
+        is_federated = bool(caller.get("_federated_bus"))
+        is_ext = self._is_external_caller(caller)
+        is_strict_ext = self._is_strict_external_caller(caller)
+        if not is_federated and not is_ext:
+            allow_wrap_cd = mode == "all_agent_bus" and bool(caller.get("wrap_chain_verified"))
+            if caller.get("project_mismatch") and not allow_wrap_cd:
+                raise GatewayError("PROJECT_MISMATCH", "你当前所在目录属于另一个项目，与所在受管终端的项目不一致，拒绝发送。")
+            if not caller.get("known") or not (caller.get("verified") or allow_wrap_cd) or not caller.get("wrap_id"):
+                raise GatewayError("UNKNOWN_CALLER", "无法通过进程链确认你属于哪个受管终端，拒绝发送。请在 ShellKeep 或 Agux 受管会话中运行，或在 AI 接入中心完成客户端接入。")
+            if not caller.get("project_key") or caller.get("project_key") == "project_unknown":
+                raise GatewayError("PROJECT_UNKNOWN", "无法确认你所在的项目，拒绝发送。")
+        elif is_ext:
+            if not caller.get("known") or not caller.get("verified") or not caller.get("endpoint_id"):
+                raise GatewayError("UNKNOWN_CALLER", "外部客户端身份未通过认证，拒绝发送。")
+            if mode != "all_agent_bus":
+                raise GatewayError("CROSS_PROJECT_DENIED", "外部客户端与桌面端通信需要开启「跨项目全互通」模式。")
+
+        caller_ep_for_idem = str(caller.get("endpoint_id") or caller.get("wrap_id") or "")
         idem_k = str(idempotency_key or "").strip()
         if idem_k and not dry_run:
-            prev_rec = self.bus.lookup_idempotent(idem_k)
+            prev_rec = self.bus.lookup_idempotent(idem_k, owner_ep=caller_ep_for_idem)
             if prev_rec is not None:
                 return {
                     "ok": True,
@@ -1860,16 +2301,6 @@ class AiGateway:
                     "hop": prev_rec["hop"],
                     "reply_text": prev_rec.get("reply_text") or "",
                 }
-
-        is_federated = bool(caller.get("_federated_bus"))
-        if not is_federated:
-            allow_wrap_cd = mode == "all_agent_bus" and bool(caller.get("wrap_chain_verified"))
-            if caller.get("project_mismatch") and not allow_wrap_cd:
-                raise GatewayError("PROJECT_MISMATCH", "你当前所在目录属于另一个项目，与所在受管终端的项目不一致，拒绝发送。")
-            if not caller.get("known") or not (caller.get("verified") or allow_wrap_cd) or not caller.get("wrap_id"):
-                raise GatewayError("UNKNOWN_CALLER", "无法通过进程链确认你属于哪个受管终端，拒绝发送。请在 ShellKeep 或 Agux 受管会话中运行。")
-            if not caller.get("project_key") or caller.get("project_key") == "project_unknown":
-                raise GatewayError("PROJECT_UNKNOWN", "无法确认你所在的项目，拒绝发送。")
 
         clean = sanitize_send_text(text)
         if not clean.strip():
@@ -1928,7 +2359,20 @@ class AiGateway:
                 cands = self._candidates(insts, project, ag_strict, note_contains, caller)
             else:
                 raise GatewayError("INVALID_TARGET_SPEC", "请传入 target（如 '#K32' 或复制位置串），或同时传入 project 与 agent。")
+            # 严格外部来源必须先按已授权项目白名单过滤候选，防止通过编号枚举未授权项目名
+            if is_strict_ext and cands:
+                cands = [i for i in cands if self._project_visible_for_caller(i, caller, access)]
             if not cands:
+                if t_loc:
+                    old_k, succs = self._find_historical_keep_successors(t_loc, insts, caller)
+                    if succs:
+                        top_k = succs[0].get("keep_id") or succs[0].get("short_id") or ""
+                        raise GatewayError(
+                            "TARGET_MOVED",
+                            f"旧编号 #{old_k} 已退出或重启；检测到原会话/原窗口当前继任终端为 #{top_k}（{succs[0].get('match_reason') or ''}），请核对后改用新编号重新发起。",
+                            previous_keep_id=old_k,
+                            candidates=succs,
+                        )
                 raise GatewayError("NOT_FOUND", "没有找到匹配的目标终端，请先调用 list_terminals(scope='all') 核对。", candidates=self._readonly_candidates(insts, caller))
             if len(cands) > 1:
                 raise GatewayError(
@@ -1964,7 +2408,20 @@ class AiGateway:
                     consumed_ref = True
                     raise GatewayError("PROJECT_BLOCKED", "目标项目已被用户加入 AI 通信屏蔽名单，拒绝发送。")
 
-            is_cross_project = bool(tgt_proj_key != str(caller.get("project_key") or ""))
+            if is_strict_ext and not self._project_visible_for_caller(target_inst, caller, access):
+                consumed_ref = True
+                raise GatewayError(
+                    "EXTERNAL_PROJECT_NOT_ALLOWED",
+                    "目标终端所属项目尚未对外部通道开放，请在 ShellKeep「AI 接入中心 → Gemini」中勾选该项目。",
+                )
+            if is_strict_ext and self._is_danger_target_inst(target_inst) and not access.get("external_allow_danger_targets"):
+                consumed_ref = True
+                raise GatewayError(
+                    "DANGER_TARGET_BLOCKED",
+                    "目标终端运行在高危免审批模式（--dangerously-skip-permissions），默认禁止远程/文件夹通道直接投递；如确需放行，请在「权限与记录」中手动开启。",
+                )
+
+            is_cross_project = bool(is_ext or (tgt_proj_key != str(caller.get("project_key") or "")))
             if is_cross_project and mode == "same_project_send":
                 consumed_ref = True
                 raise GatewayError(
@@ -1977,20 +2434,25 @@ class AiGateway:
             target_ep = str(target_inst.get("endpoint_id") or self.bus.make_shellkeep_endpoint_id(target_inst))
             sender_short = str(caller.get("short_id") or caller.get("keep_id") or "")
             target_short = str(target_inst.get("keep_id") or target_inst.get("agux_short_id") or target_inst.get("terminal_id") or "")
+            principal_kind = str(caller.get("principal_kind") or ("agux_federated" if is_federated else "managed_terminal"))
+            sender_display_lbl = str(caller.get("display_label") or "")
 
             caller_pub = {
                 "endpoint_id": sender_ep,
-                "owner_bus": str(caller.get("owner_bus") or "shellkeep"),
-                "project": clean_display_text(caller.get("project_display") or ""),
+                "owner_bus": str(caller.get("owner_bus") or ("external" if is_ext else "shellkeep")),
+                "principal_kind": principal_kind,
+                "label": sender_display_lbl,
+                "grant_id": str(caller.get("grant_id") or ""),
+                "project": clean_display_text(caller.get("project_display") or sender_display_lbl or ""),
                 "project_key": str(caller.get("project_key") or ""),
-                "agent": normalize_agent_id(caller.get("agent") or "agy"),
+                "agent": str(caller.get("agent") or principal_kind) if is_ext else normalize_agent_id(caller.get("agent") or "agy"),
                 "keep_id": str(caller.get("keep_id") or sender_short),
                 "short_id": sender_short,
                 "wrap_pid": int(caller.get("wrap_pid") or 0),
                 "started_at_ms": int(caller.get("started_at_ms") or 0),
                 "tty": str(caller.get("tty") or ""),
                 "inner_tty": str(caller.get("inner_tty") or ""),
-                "terminal": str(caller.get("terminal_label") or ""),
+                "terminal": str(caller.get("terminal_label") or sender_display_lbl or ""),
                 "_agux_transport": caller.get("_agux_transport"),
             }
             target_pub = {
@@ -2028,13 +2490,22 @@ class AiGateway:
                 if rate_err is not None:
                     raise GatewayError(str(rate_err["code"]), str(rate_err["error"]))
 
-            # 首次确认开关：暂扣消息并在用户点击「允许」后自动送出，告别人工重发
+            # 首次确认开关：暂扣消息并在用户点击「允许」后自动送出；外部通道强制首次确认并按连续次数周期复核
             cpid_t = int(target_inst.get("child_pid") or 0)
             cstart_t = int(self.proc_start_reader(cpid_t) or 0) if cpid_t > 1 else 0
             cid_t = str(self.cid_reader(target_inst) or target_inst.get("last_conversation_id") or "")
             pair = (sender_ep, target_ep, cpid_t, cstart_t, cid_t)
             with self._lock:
-                need_confirm = (not is_federated) and access["require_first_send_confirm"] and pair not in self._confirmed_pairs
+                if is_ext and self._ext_pair_counts.get((sender_ep, target_ep), 0) >= EXTERNAL_CONSECUTIVE_RECONFIRM_LIMIT:
+                    self._confirmed_pairs.discard(pair)
+                    self._ext_pair_counts[(sender_ep, target_ep)] = 0
+                if is_strict_ext:
+                    require_c = bool(access.get("external_require_confirm", True))
+                elif is_ext:
+                    require_c = True
+                else:
+                    require_c = (not is_federated) and bool(access["require_first_send_confirm"])
+                need_confirm = require_c and pair not in self._confirmed_pairs
 
             if dry_run:
                 return {
@@ -2065,6 +2536,8 @@ class AiGateway:
                         expect_reply=expect_reply,
                         idempotency_key=idem_k,
                         status="held_confirm",
+                        min_total_msgs=int(env_fields.get("thread_total_msgs") or 0),
+                        allow_auto_extract=not is_strict_ext,
                     )
                 confirm_id = self._open_confirm(
                     pair,
@@ -2087,12 +2560,12 @@ class AiGateway:
                     msg_id=msg_id,
                 )
 
-            # 记录发送前 JSONL 游标（供自动回复回传兜底）
+            # 记录发送前 JSONL 游标（供自动回复回传兜底）；远程 HTTPS 与本地文件夹通道默认禁止自动摘取后台终端日志，仅接受显式 reply_terminal
             pre_cursor = ai_bus.snapshot_session_cursor(
                 target_pub["agent"],
                 cid_t,
                 str(target_inst.get("cwd") or ""),
-            ) if target_pub["owner_bus"] == "shellkeep" else None
+            ) if (target_pub["owner_bus"] == "shellkeep" and not is_strict_ext) else None
 
             if not existing_msg_id:
                 try:
@@ -2110,6 +2583,8 @@ class AiGateway:
                         cursor=pre_cursor,
                         idempotency_key=idem_k,
                         status="delivering",
+                        min_total_msgs=int(env_fields.get("thread_total_msgs") or 0),
+                        allow_auto_extract=not is_strict_ext,
                     )
                 except ValueError as budget_exc:
                     if "THREAD_BUDGET_EXCEEDED" in str(budget_exc):
@@ -2130,6 +2605,7 @@ class AiGateway:
                 hop=env_fields["hop"],
                 max_hops=env_fields["max_hops"],
                 expect_reply=expect_reply,
+                sender_label=sender_display_lbl if is_ext else "",
             )
 
             # 门禁 2（写门铃前）：再次核验急停状态
@@ -2164,12 +2640,19 @@ class AiGateway:
                         "thread_id": env_fields["thread_id"],
                         "hop": env_fields["hop"],
                         "max_hops": env_fields["max_hops"],
+                        "thread_total_msgs": env_fields.get("thread_total_msgs", env_fields["hop"]),
                         "reply_to": env_fields["reply_to"],
                         "active_chain": env_fields["active_chain"],
                         "expect_reply": bool(expect_reply),
                         "target_endpoint_id": target_ep,
                         "conversation_epoch": str(target_inst.get("conversation_epoch") or ""),
                         "sender": {k: v for k, v in caller_pub.items() if not k.startswith("_")},
+                        "origin_principal": {
+                            "kind": principal_kind,
+                            "principal_id": sender_ep,
+                            "display_label": sender_display_lbl or caller_pub["project"],
+                            "confirmed": not need_confirm,
+                        },
                         "text": clean,
                         "doorbell": doorbell,
                     },
@@ -2200,6 +2683,9 @@ class AiGateway:
                     raise GatewayError(err_code_d, err_msg_d, msg_id=msg_id)
 
             self.bus.note_delivery_committed(sender_ep)
+            if is_ext:
+                with self._lock:
+                    self._ext_pair_counts[(sender_ep, target_ep)] = self._ext_pair_counts.get((sender_ep, target_ep), 0) + 1
             self.bus.update_delivery_state(
                 msg_id,
                 status="replied" if direct_reply else "delivered",
@@ -2349,6 +2835,29 @@ class AiGateway:
                     return False, "wrap_pty_bus", "USER_TYPING", "检测到用户正在目标终端敲击键盘，已安全避让。"
                 scr_pty = str(insp.get("screen") or "")
                 verdict_p = classify_prompt_screen(scr_pty, ag, self.idle_prompts)
+                if verdict_p == "UNKNOWN_STATE":
+                    # 全屏 Ink/TUI 光标覆写可能让轻量 VT 缓冲页脚错位：交叉核对宿主真 2D 屏幕，仅当真 2D 屏幕正面确认 IDLE 时才放行
+                    app_h = str(target_inst.get("app") or "")
+                    tty_h = engine_tty(str(target_inst.get("tty") or ""))
+                    sid_h = ""
+                    cli_h = None
+                    if app_h.strip().lower() == "ighostvt" and tty_h:
+                        cli_h = engine.resolve_ighostvt_cli_bin()
+                        sd_h = (self.sid_details_loader() or {}).get(tty_h) or {}
+                        if sd_h.get("exact") and sd_h.get("state") == "attached":
+                            sid_h = str(sd_h.get("sid") or "")
+                    if tty_h and (sid_h or app_h.strip().lower() in ("iterm2", "iterm", "terminal", "tmux")):
+                        s_host, _ = pty_bus.host_capture_screen(
+                            app_h,
+                            tty_h,
+                            ighostvt_cli=cli_h,
+                            ighostvt_sid=sid_h,
+                            tmux_pane=str(target_inst.get("native_terminal_id") or ""),
+                        )
+                        if s_host:
+                            verdict_host = classify_prompt_screen(s_host, ag, self.idle_prompts)
+                            if verdict_host != "UNKNOWN_STATE":
+                                verdict_p = verdict_host
                 if verdict_p != "IDLE":
                     p_msgs = {
                         "USER_TYPING": "目标输入框内有未提交草稿，拒绝覆盖。",
@@ -2473,26 +2982,48 @@ class AiGateway:
 
         if action == "send":
             sender_raw = body.get("sender") if isinstance(body.get("sender"), dict) else {}
+            orig_p = body.get("origin_principal") if isinstance(body.get("origin_principal"), dict) else {}
+            orig_kind = str(orig_p.get("kind") or sender_raw.get("principal_kind") or "").strip()
             req_sender_ep = str(sender_raw.get("endpoint_id") or "").strip()
             agux_eps = ai_bus.load_agux_federated_endpoints()
             matched_agux_ep = next((e for e in agux_eps if str(e.get("endpoint_id") or "") == req_sender_ep), None) if req_sender_ep else None
-            # 严禁从请求体读取 reply_transport（防自定义 cli_path 命令执行）；仅使用本机 0600 ai-endpoints.json 中的可信信息
-            fed_caller = {
-                "_federated_bus": True,
-                "known": True,
-                "verified": True,
-                "wrap_chain_verified": True,
-                "endpoint_id": str((matched_agux_ep or {}).get("endpoint_id") or req_sender_ep or "agux:federated"),
-                "owner_bus": "agux",
-                "wrap_id": str((matched_agux_ep or {}).get("endpoint_id") or req_sender_ep or "agux:federated"),
-                "short_id": str((matched_agux_ep or {}).get("short_id") or sender_raw.get("short_id") or sender_raw.get("keep_id") or "Agux"),
-                "keep_id": str(sender_raw.get("keep_id") or (matched_agux_ep or {}).get("short_id") or ""),
-                "agent": normalize_agent_id((matched_agux_ep or {}).get("agent") or sender_raw.get("agent") or "agy"),
-                "project_key": str((matched_agux_ep or {}).get("project_key") or sender_raw.get("project_key") or f"agux:{sender_raw.get('project') or 'agux'}"),
-                "project_display": str((matched_agux_ep or {}).get("project_display") or sender_raw.get("project") or sender_raw.get("project_display") or "Agux"),
-                "terminal_label": str((matched_agux_ep or {}).get("display_label") or sender_raw.get("terminal") or "Agux"),
-                "tty": str((matched_agux_ep or {}).get("tty") or ""),
-            }
+            # 严禁从请求体读取 reply_transport（防自定义 cli_path 命令执行）；
+            # 同时对 origin_principal 采用 fail-closed 策略：仅当未声明外部来源或明确为内部受管/联邦类型时才走内部通道，
+            # 任何外部或未知 origin_principal 一律按严格外部主体处理，并保留 grant_id 与 allowed_projects 防洗白
+            internal_kinds = ("", "managed_terminal", "agux_federated")
+            is_ext_origin = (orig_kind not in internal_kinds) or (bool(orig_p) and str(orig_p.get("kind") or "").strip() not in internal_kinds)
+            if is_ext_origin:
+                eff_ext_kind = orig_kind if orig_kind in EXTERNAL_PRINCIPAL_KINDS else "remote_oauth_mcp"
+                orig_allowed = orig_p.get("allowed_projects")
+                eff_allowed = [str(x).strip() for x in orig_allowed if str(x).strip()] if isinstance(orig_allowed, list) else None
+                fed_caller = make_external_principal(
+                    kind=eff_ext_kind,
+                    principal_id=str(orig_p.get("principal_id") or req_sender_ep or "agux_ext"),
+                    display_label=str(orig_p.get("display_label") or orig_p.get("label") or sender_raw.get("label") or sender_raw.get("project") or eff_ext_kind),
+                    allowed_projects=eff_allowed,
+                    transport="agux_federated",
+                    grant_id=str(orig_p.get("grant_id") or sender_raw.get("grant_id") or ""),
+                )
+                fed_caller["_federated_bus"] = True
+                fed_caller["owner_bus"] = "agux"
+            else:
+                fed_caller = {
+                    "_federated_bus": True,
+                    "known": True,
+                    "verified": True,
+                    "wrap_chain_verified": True,
+                    "principal_kind": "agux_federated",
+                    "endpoint_id": str((matched_agux_ep or {}).get("endpoint_id") or req_sender_ep or "agux:federated"),
+                    "owner_bus": "agux",
+                    "wrap_id": str((matched_agux_ep or {}).get("endpoint_id") or req_sender_ep or "agux:federated"),
+                    "short_id": str((matched_agux_ep or {}).get("short_id") or sender_raw.get("short_id") or sender_raw.get("keep_id") or "Agux"),
+                    "keep_id": str(sender_raw.get("keep_id") or (matched_agux_ep or {}).get("short_id") or ""),
+                    "agent": normalize_agent_id((matched_agux_ep or {}).get("agent") or sender_raw.get("agent") or "agy"),
+                    "project_key": str((matched_agux_ep or {}).get("project_key") or sender_raw.get("project_key") or f"agux:{sender_raw.get('project') or 'agux'}"),
+                    "project_display": str((matched_agux_ep or {}).get("project_display") or sender_raw.get("project") or sender_raw.get("project_display") or "Agux"),
+                    "terminal_label": str((matched_agux_ep or {}).get("display_label") or sender_raw.get("terminal") or "Agux"),
+                    "tty": str((matched_agux_ep or {}).get("tty") or ""),
+                }
             return self.ask_terminal(
                 target=str(body.get("target_endpoint_id") or body.get("target") or ""),
                 text=str(body.get("text") or ""),
@@ -2506,9 +3037,10 @@ class AiGateway:
                     "thread_id": str(body.get("thread_id") or ""),
                     "hop": int(body.get("hop") or 1),
                     "parent_hop": max(0, int(body.get("hop") or 1) - 1),
+                    "thread_total_msgs": int(body.get("thread_total_msgs") or body.get("total_msgs") or 0),
                     "reply_to": str(body.get("reply_to") or ""),
                     "active_chain": body.get("active_chain") if isinstance(body.get("active_chain"), list) else [],
-                } if body.get("thread_id") else None,
+                } if (body.get("thread_id") or body.get("thread_total_msgs") or body.get("total_msgs")) else None,
             )
 
         if action == "reply":

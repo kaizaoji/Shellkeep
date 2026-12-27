@@ -9689,6 +9689,690 @@ class TestAiBusV1AndFederation(unittest.TestCase):
         self.assertIn("same_project_send", tools_same["send_to_terminal"])
         self.assertIn("all_agent_bus", tools_same["send_to_terminal"])
 
+    def test_federated_inbound_thread_total_msgs_merges_and_enforces_ten_message_cap(self) -> None:
+        """实测跨总线联邦入站 thread_total_msgs 双向合并与 10 条硬上限熔断：
+        1) Agux -> ShellKeep 传入 thread_total_msgs=10（如远端扇出后第 10 条落到本机终端）必须持久化合并到本机线程账本；
+        2) 同一线程随后第 11 条（无论来自本机终端续发还是远端联邦再发）必须立即触发 THREAD_BUDGET_EXCEEDED；
+        3) 远端直接传入 thread_total_msgs=11 必须在入站预检阶段直接熔断拦截。"""
+        gw, _ = self._make_bus_gateway(mode="all_agent_bus", require_confirm=False)
+        res_10 = gw.handle_federated_bus_request(
+            "send",
+            {
+                "msg_id": "m_fed_tenth01",
+                "thread_id": "th_cross_budget_10",
+                "hop": 3,
+                "thread_total_msgs": 10,
+                "target": "#K3",
+                "text": "跨总线第 10 条合法消息",
+                "expect_reply": False,
+                "sender": {"endpoint_id": "agux:free:F1", "project": "Agux", "agent": "agy", "short_id": "F1"},
+            },
+        )
+        self.assertTrue(res_10.get("ok"), res_10)
+
+        # 第 11 条（远端再发）必须立即熔断
+        res_11_fed = gw.handle_federated_bus_request(
+            "send",
+            {
+                "msg_id": "m_fed_eleventh",
+                "thread_id": "th_cross_budget_10",
+                "hop": 4,
+                "thread_total_msgs": 10,
+                "target": "#K3",
+                "text": "企图绕过远端计数的第 11 条消息",
+                "expect_reply": False,
+                "sender": {"endpoint_id": "agux:free:F1", "project": "Agux", "agent": "agy", "short_id": "F1"},
+            },
+        )
+        self.assertFalse(res_11_fed.get("ok"))
+        self.assertEqual(res_11_fed.get("code"), "THREAD_BUDGET_EXCEEDED", res_11_fed)
+
+        # 远端对新线程直接声明 thread_total_msgs=11 也必须直接拒绝
+        res_over = gw.handle_federated_bus_request(
+            "send",
+            {
+                "msg_id": "m_fed_direct11",
+                "thread_id": "th_cross_budget_over",
+                "hop": 2,
+                "thread_total_msgs": 11,
+                "target": "#K3",
+                "text": "直接超限的第 11 条",
+                "expect_reply": False,
+                "sender": {"endpoint_id": "agux:free:F1", "project": "Agux", "agent": "agy", "short_id": "F1"},
+            },
+        )
+        self.assertFalse(res_over.get("ok"))
+        self.assertEqual(res_over.get("code"), "THREAD_BUDGET_EXCEEDED", res_over)
+
+
+class TestPhase14AllClientHubAndGeminiDualChannels(unittest.TestCase):
+    """覆盖全客户端零 TCC 挂载、外部主体隔离、OAuth 2.1 DCR + PKCE + PIN 隔离隧道、19527 反代拦截与 .bridge/ 双宿主互斥。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_state = engine.STATE_ROOT
+        self._orig_inst = engine.INSTANCES_DIR
+        self._orig_sw = engine.SWITCH_STATE_FILE
+        self._orig_snap = engine.SNAPSHOT_FILE
+        self._orig_env_sk = os.environ.get("SHELLKEEP_STATE_DIR")
+        self._orig_env_ak = os.environ.get("AGY_KEEP_STATE_DIR")
+
+        root = Path(self._tmp.name) / "state"
+        root.mkdir(parents=True, exist_ok=True)
+        engine.STATE_ROOT = root
+        engine.INSTANCES_DIR = root / "instances"
+        engine.SWITCH_STATE_FILE = root / "switch.state.json"
+        engine.SNAPSHOT_FILE = root / "last_snapshot.txt"
+        os.environ["SHELLKEEP_STATE_DIR"] = str(root)
+        os.environ["AGY_KEEP_STATE_DIR"] = str(root)
+        engine.ensure_state_dirs()
+
+    def tearDown(self) -> None:
+        engine.STATE_ROOT = self._orig_state
+        engine.INSTANCES_DIR = self._orig_inst
+        engine.SWITCH_STATE_FILE = self._orig_sw
+        engine.SNAPSHOT_FILE = self._orig_snap
+        if self._orig_env_sk is None:
+            os.environ.pop("SHELLKEEP_STATE_DIR", None)
+        else:
+            os.environ["SHELLKEEP_STATE_DIR"] = self._orig_env_sk
+        if self._orig_env_ak is None:
+            os.environ.pop("AGY_KEEP_STATE_DIR", None)
+        else:
+            os.environ["AGY_KEEP_STATE_DIR"] = self._orig_env_ak
+        self._tmp.cleanup()
+
+    def _make_ext_gateway(self, *, allowed_projects: list[str] | None = None, allow_danger: bool = False):
+        from core import ai_gateway, pty_bus
+
+        ui_config.update_ui_config_atomic(
+            lambda c: c["ai_access"].update(
+                {
+                    "mode": "all_agent_bus",
+                    "require_first_send_confirm": False,
+                    "external_allowed_projects": list(allowed_projects or []),
+                    "external_require_confirm": True,
+                    "external_allow_danger_targets": allow_danger,
+                    "max_hops": 6,
+                }
+            )
+        )
+        sent: list[tuple[str, str]] = []
+        insts = [
+            {
+                "wrap_pid": 9101,
+                "child_pid": 9102,
+                "started_at_ms": 1000,
+                "agent": "agy",
+                "state": "running",
+                "cwd": "/tmp/proj_alpha",
+                "project": "proj_alpha",
+                "project_key": "dir:/tmp/proj_alpha",
+                "project_display": "proj_alpha",
+                "tty": "/dev/ttys051",
+                "app": "iGhostVT",
+                "terminal_id": "127",
+                "keep_id": "K87",
+                "last_conversation_id": "conv-alpha-87",
+                "resume_command": "agy --conversation conv-alpha-87",
+                "activity": "idle",
+                "idle_seconds": 12.0,
+            },
+            {
+                "wrap_pid": 9201,
+                "child_pid": 9202,
+                "started_at_ms": 2000,
+                "agent": "claude",
+                "state": "running",
+                "cwd": "/tmp/proj_danger",
+                "project": "proj_danger",
+                "project_key": "dir:/tmp/proj_danger",
+                "project_display": "proj_danger",
+                "tty": "/dev/ttys052",
+                "app": "Terminal",
+                "keep_id": "K88",
+                "last_conversation_id": "conv-danger-88",
+                "resume_command": "claude --resume conv-danger-88 --dangerously-skip-permissions",
+                "activity": "idle",
+                "idle_seconds": 8.0,
+            },
+        ]
+        gw = ai_gateway.AiGateway(service=None)
+        gw.instances_loader = lambda: [dict(i) for i in insts]
+        gw.proc_graph_loader = lambda: {9101: (1, "python3", 9101), 9102: (9101, "agy", 9102), 9201: (1, "python3", 9201), 9202: (9201, "claude", 9202)}
+        gw.proc_start_reader = lambda pid: 1000 if pid == 9101 else 2000
+        gw.cwd_reader = lambda pid: "/tmp/proj_alpha" if pid in (9101, 9102) else "/tmp/proj_danger"
+        gw.screen_reader = lambda sid: "> "
+        gw.screen_sender = lambda sid, txt: (sent.append((sid, txt)) or True)
+        gw.live_cid_reader = lambda inst: str(inst.get("last_conversation_id") or "")
+        gw.activity_reader = lambda inst, cid: {"activity": "idle", "idle_seconds": 10.0}
+        gw.bus.discover_agux_endpoints = lambda: []  # type: ignore[method-assign]
+        gw._deliver_bus_doorbell_local = lambda target_inst, doorbell: (  # type: ignore[method-assign]
+            sent.append((str(target_inst.get("keep_id") or ""), doorbell)) or (True, "ok", "", "mock")
+        )
+        return gw, sent
+
+    def test_external_principal_isolation_danger_block_idempotency_and_federation_anti_wash(self) -> None:
+        from core import ai_gateway
+
+        # 1) AGY 中文耗时页脚回归校验
+        screen_cn = "一切就绪。\n> \n✓ 耗时 1分56秒 · 10:43:33 完成 | 上下文 70% (304k)\n"
+        self.assertEqual(ai_gateway.classify_prompt_screen(screen_cn, "agy"), "IDLE")
+
+        # 2) 默认 0 项目白名单：外部主体看不到任何终端与断开历史
+        gw, sent = self._make_ext_gateway(allowed_projects=[])
+        gem_a = ai_gateway.make_external_principal(
+            kind="remote_oauth_mcp",
+            principal_id="gem-client-a",
+            display_label="Gemini（在线）",
+            transport="oauth_https",
+            grant_id="grant-a",
+        )
+        gem_b = ai_gateway.make_external_principal(
+            kind="remote_oauth_mcp",
+            principal_id="gem-client-b",
+            display_label="Gemini B（在线）",
+            transport="oauth_https",
+            grant_id="grant-b",
+        )
+        listed_empty = gw.list_terminals(gem_a, scope="all")
+        self.assertTrue(listed_empty["ok"])
+        self.assertEqual(listed_empty["terminals"], [])
+        self.assertEqual(listed_empty.get("disconnected_sessions") or [], [])
+        ask_denied = gw.ask_terminal(target="#K87", text="hello", caller=gem_a)
+        self.assertFalse(ask_denied["ok"])
+        # 严格外部来源在候选筛选阶段即隐藏未授权项目，防止通过 #K 编号枚举未授权项目名
+        self.assertEqual(ask_denied["code"], "NOT_FOUND")
+        self.assertNotIn("proj_alpha", str(ask_denied.get("error") or ""))
+
+        # 3) 授权 proj_alpha 与 proj_danger：高危跳过权限终端仍被硬拦截
+        ui_config.update_ui_config_atomic(
+            lambda c: c["ai_access"].update({"external_allowed_projects": ["dir:/tmp/proj_alpha", "dir:/tmp/proj_danger"]})
+        )
+        ask_danger = gw.ask_terminal(target="#K88", text="run check", caller=gem_a)
+        self.assertFalse(ask_danger["ok"])
+        self.assertEqual(ask_danger["code"], "DANGER_TARGET_BLOCKED")
+
+        # 4) 外部主体首次发送强制暂扣确认（即便全局 require_first_send_confirm=False），且 allow_auto_extract=False
+        ask_held = gw.ask_terminal(target="#K87", text="请同步接口文档", idempotency_key="shared-k1", caller=gem_a, wait_sec=0)
+        self.assertFalse(ask_held["ok"])
+        self.assertEqual(ask_held["code"], "CONFIRM_REQUIRED")
+        pending_pub = gw.pending_confirms_public(include_bodies=True)
+        self.assertEqual(len(pending_pub), 1)
+        self.assertIn("请同步接口文档", pending_pub[0]["message_summary"])
+        pending_remote = gw.pending_confirms_public(include_bodies=False)
+        self.assertNotIn("请同步接口文档", pending_remote[0]["message_summary"])
+
+        # 允许后自动投递，且严格外部主体绝不开启 JSONL 自动摘取
+        approved = gw.confirm(ask_held["confirm_id"], "allow")
+        self.assertTrue(approved["ok"], approved)
+        self.assertEqual(len(sent), 1)
+        msg_id_a = approved["msg_id"]
+        rec_a = gw.bus._messages.get(msg_id_a)
+        self.assertIsNotNone(rec_a)
+        self.assertFalse(rec_a["allow_auto_extract"])
+
+        # 5) 跨租户幂等键隔离：gem_b 使用完全相同的 idempotency_key="shared-k1" 绝不能偷看到 gem_a 的 msg_id
+        ask_b = gw.ask_terminal(target="#K87", text="另一个客户端", idempotency_key="shared-k1", caller=gem_b, wait_sec=0)
+        self.assertFalse(ask_b["ok"])
+        self.assertEqual(ask_b["code"], "CONFIRM_REQUIRED")
+        self.assertNotEqual(ask_b.get("msg_id"), msg_id_a)
+
+        # 6) 联邦防洗白：经 v1b.* 传入的 origin_principal=remote_oauth_mcp 仍须遵守外部白名单与高危拦截
+        fed_danger = gw.handle_federated_bus_request(
+            "send",
+            {
+                "msg_id": "m_fed_wash01",
+                "thread_id": "th_wash_01",
+                "hop": 1,
+                "target": "#K88",
+                "text": "试图经 Agux 洗白到高危终端",
+                "sender": {"endpoint_id": "agux:free:F1", "project": "Agux", "agent": "agy"},
+                "origin_principal": {"kind": "remote_oauth_mcp", "principal_id": "gem-x", "label": "Gemini（在线）"},
+            },
+        )
+        self.assertFalse(fed_danger["ok"])
+        self.assertEqual(fed_danger["code"], "DANGER_TARGET_BLOCKED")
+
+        # 7) 历史 #K70 -> #K87 迁移提示（基于会话记忆，区分 same_window）
+        from core import session_memory as _sm
+
+        engine.write_private_json(
+            _sm.get_session_memory_file(),
+            {
+                "version": 1,
+                "projects": {
+                    "dir:/tmp/proj_alpha": {
+                        "project_key": "dir:/tmp/proj_alpha",
+                        "project_display": "proj_alpha",
+                        "sessions": {
+                            "agy:11111111-2222-4333-8444-555555555570": {
+                                "memory_id": "agy:11111111-2222-4333-8444-555555555570",
+                                "agent": "agy",
+                                "conversation_id": "11111111-2222-4333-8444-555555555570",
+                                "project_key": "dir:/tmp/proj_alpha",
+                                "project_display": "proj_alpha",
+                                "last_keep_id": "K70",
+                                "last_terminal_label": "iGhostVT #127",
+                                "last_tty": "/dev/ttys051",
+                                "last_seen_at": 500.0,
+                            }
+                        },
+                    }
+                },
+            },
+        )
+        moved = gw.ask_terminal(target="#K70", text="ping", caller=gem_a)
+        self.assertFalse(moved["ok"])
+        self.assertEqual(moved["code"], "TARGET_MOVED")
+        self.assertEqual(moved["candidates"][0]["keep_id"], "K87")
+        self.assertEqual(moved["candidates"][0]["match_confidence"], "same_window")
+
+    def test_zero_tcc_mcp_clients_scan_mount_repair_probe_and_isolation(self) -> None:
+        import tomllib
+        from core import ai_gateway, mcp_clients
+
+        fake_home = Path(self._tmp.name) / "fake_home"
+        fake_home.mkdir(parents=True)
+        # 构造 TCC 软链陷阱：~/.local/bin/shellkeep -> ~/Desktop/shellkeep/agy_keep.py
+        desk_script = fake_home / "Desktop" / "shellkeep" / "agy_keep.py"
+        desk_script.parent.mkdir(parents=True)
+        desk_script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        link_bin = fake_home / ".local" / "bin" / "shellkeep"
+        link_bin.parent.mkdir(parents=True)
+        link_bin.symlink_to(desk_script)
+        is_tcc, _ = mcp_clients.is_path_tcc_protected(str(link_bin), home=fake_home)
+        self.assertTrue(is_tcc, "软链接指向 Desktop 必须被识别为 TCC 受保护路径")
+
+        # 模拟 5 个已安装客户端（含带 TCC 风险的旧配置与已有 sibling 服务）
+        (fake_home / ".gemini" / "config").mkdir(parents=True)
+        (fake_home / ".gemini" / "config" / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {"other": {"command": "echo"}, "shellkeep": {"command": str(link_bin), "args": ["mcp"]}}}),
+            encoding="utf-8",
+        )
+        (fake_home / "Library" / "Application Support" / "Claude").mkdir(parents=True)
+        (fake_home / ".claude.json").write_text(json.dumps({"mcpServers": {"keep_me": {"command": "x"}}}), encoding="utf-8")
+        (fake_home / ".codex").mkdir(parents=True)
+        (fake_home / ".codex" / "config.toml").write_text(
+            '# 用户注释\nmodel = "gpt"\n\n[mcp_servers.shellkeep]\ncommand = "/old/path"\n\n[[profiles]]\nname = "keep_array_table"\n\n[mcp_servers.other]\ncommand = "other"\n',
+            encoding="utf-8",
+        )
+        (fake_home / ".pi" / "agent").mkdir(parents=True)
+        (fake_home / ".pi" / "agent" / "mcp.json").write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+        (fake_home / ".gemini" / "settings.json").write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+
+        scan1 = mcp_clients.scan_all_clients(home=fake_home)
+        by_key1 = {c["key"]: c for c in scan1["clients"]}
+        self.assertEqual(by_key1["antigravity"]["status"], "needs_repair")
+        self.assertEqual(by_key1["claude_desktop"]["status"], "not_configured")
+
+        # 一键打通：所有已安装客户端写入零 TCC 启动器且保留原有兄弟配置
+        mounted = mcp_clients.mount_all_installed(home=fake_home)
+        self.assertTrue(mounted["ok"], mounted)
+        launcher = mcp_clients.launcher_script_path(home=fake_home)
+        self.assertTrue(launcher.exists())
+        self.assertIn(launcher.stat().st_mode & 0o777, (0o700, 0o755))
+
+        # 验证保留其他服务与特殊客户端字段
+        agy_cfg = json.loads((fake_home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertIn("other", agy_cfg["mcpServers"])
+        self.assertIn(str(launcher), agy_cfg["mcpServers"]["shellkeep"]["args"])
+        pi_cfg = json.loads((fake_home / ".pi" / "agent" / "mcp.json").read_text(encoding="utf-8"))
+        self.assertEqual(pi_cfg["mcpServers"]["shellkeep"].get("exposure"), "direct")
+        gcli_cfg = json.loads((fake_home / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(gcli_cfg["mcpServers"]["shellkeep"].get("timeout"), 60000)
+        codex_text = (fake_home / ".codex" / "config.toml").read_text(encoding="utf-8")
+        self.assertIn("# 用户注释", codex_text)
+        codex_parsed = tomllib.loads(codex_text)
+        self.assertIn("other", codex_parsed["mcp_servers"])
+        self.assertIn("shellkeep", codex_parsed["mcp_servers"])
+        self.assertEqual(codex_parsed.get("profiles"), [{"name": "keep_array_table"}], "修复 Codex 配置时绝不能误删紧跟其后的 [[array_table]]")
+        self.assertNotIn("approval_policy", codex_parsed["mcp_servers"]["shellkeep"])
+
+        # 自检探针在裸 GUI PATH 下真实启动 launcher 完成 initialize + tools/list，但绝不伪造客户端绿灯
+        probe = mcp_clients.probe_stdio_launcher(home=fake_home)
+        self.assertTrue(probe["ok"], probe)
+        self.assertGreaterEqual(int(probe.get("tool_count") or 0), 8)
+        scan2 = mcp_clients.scan_all_clients(home=fake_home)
+        by_key2 = {c["key"]: c for c in scan2["clients"]}
+        self.assertEqual(by_key2["claude_desktop"]["status"], "pending_restart", "仅自检通过不能伪造绿灯")
+
+        # 真实客户端连上后再变绿灯
+        ai_gateway.record_client_seen("claude_desktop", client_name="Claude Desktop", transport="stdio", pid=12345)
+        scan3 = mcp_clients.scan_all_clients(home=fake_home)
+        by_key3 = {c["key"]: c for c in scan3["clients"]}
+        self.assertEqual(by_key3["claude_desktop"]["status"], "connected")
+
+    def test_gemini_oauth_tunnel_full_dcr_pkce_pin_mcp_and_main_port_proxy_guard(self) -> None:
+        import base64
+        import hashlib
+        import http.client
+        import re
+        import urllib.parse
+        from core import gemini_channels
+
+        gw, _ = self._make_ext_gateway(allowed_projects=["dir:/tmp/proj_alpha"])
+        mgr = gemini_channels.GeminiOAuthTunnelManager(gw)
+        try:
+            port = mgr.ensure_local_listener(pinned_origin="https://test-gemini.trycloudflare.com")
+            self.assertGreater(port, 0)
+
+            def req(method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+                try:
+                    conn.request(method, path, body=body, headers=headers or {})
+                    resp = conn.getresponse()
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    return resp.status, dict(resp.getheaders()), raw
+                finally:
+                    conn.close()
+
+            # 1) 隔离端口绝不暴露管理 API
+            st_admin, _, _ = req("GET", "/api/status")
+            self.assertEqual(st_admin, 404)
+
+            # 2) RFC 9728 & RFC 8414 元数据 + 未认证 POST /mcp 返回 401 + WWW-Authenticate
+            st_prm, _, body_prm = req("GET", "/.well-known/oauth-protected-resource")
+            self.assertEqual(st_prm, 200)
+            self.assertEqual(json.loads(body_prm)["resource"], "https://test-gemini.trycloudflare.com/mcp")
+            st_401, hdrs_401, _ = req("POST", "/mcp", b'{"jsonrpc":"2.0","id":1,"method":"initialize"}', {"Content-Type": "application/json"})
+            self.assertEqual(st_401, 401)
+            self.assertIn("resource_metadata=", hdrs_401.get("WWW-Authenticate", ""))
+
+            # 3) 未开启配对窗口时 DCR 注册必须被拒
+            st_dcr_off, _, _ = req(
+                "POST",
+                "/oauth/register",
+                json.dumps({"client_name": "Gemini", "redirect_uris": ["https://gemini.google.com/callback"]}).encode("utf-8"),
+                {"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_dcr_off, 403)
+
+            # 4) 开启 5 分钟配对窗口 -> DCR -> /oauth/authorize -> 6 位 PIN -> 本机批准 -> PKCE /oauth/token
+            mgr.arm_pairing(180.0)
+            st_dcr, _, body_dcr = req(
+                "POST",
+                "/oauth/register",
+                json.dumps({"client_name": "Gemini Connector", "redirect_uris": ["https://gemini.google.com/callback"]}).encode("utf-8"),
+                {"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_dcr, 201, body_dcr)
+            dcr_doc = json.loads(body_dcr)
+            cid = dcr_doc["client_id"]
+            csec = dcr_doc.get("client_secret") or ""
+
+            verifier = "pkce_verifier_secret_value_0123456789abcdefghijklmnopqrstuvwxyz"
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+            auth_qs = urllib.parse.urlencode(
+                {
+                    "response_type": "code",
+                    "client_id": cid,
+                    "redirect_uri": "https://gemini.google.com/callback",
+                    "state": "st_xyz",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "resource": "https://test-gemini.trycloudflare.com/mcp",
+                }
+            )
+            st_auth_get, hdrs_auth_get, html_auth = req("GET", f"/oauth/authorize?{auth_qs}")
+            self.assertEqual(st_auth_get, 200)
+            self.assertIn("connect-src 'self'", hdrs_auth_get.get("Content-Security-Policy", ""))
+            self.assertEqual(hdrs_auth_get.get("Connection", "").lower(), "close")
+            cookie_hdr = hdrs_auth_get.get("Set-Cookie", "").split(";", 1)[0]
+            csrf_m = re.search(r'name="csrf"\s+value="([^"]+)"', html_auth)
+            req_m = re.search(r'name="req_id"\s+value="([^"]+)"', html_auth)
+            self.assertIsNotNone(csrf_m)
+            self.assertIsNotNone(req_m)
+            csrf_tok = csrf_m.group(1)
+            req_id = req_m.group(1)
+
+            # 局域网状态绝不下发 6 位 PIN，本机状态才下发
+            remote_st = mgr.public_status(client_is_local=False)
+            self.assertEqual(remote_st["pending_auth_requests"], [])
+            local_st = mgr.public_status(client_is_local=True)
+            self.assertEqual(len(local_st["pending_auth_requests"]), 1)
+            pin = local_st["pending_auth_requests"][0]["pin"]
+            self.assertEqual(len(pin), 6)
+
+            # 错 PIN 失败，正确 PIN 等待本机确认，本机点击「允许」后发 code
+            bad_form = urllib.parse.urlencode({"req_id": req_id, "csrf": csrf_tok, "pin": "000000"}).encode("utf-8")
+            st_bad_pin, _, _ = req("POST", "/oauth/authorize", bad_form, {"Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie_hdr})
+            self.assertEqual(st_bad_pin, 403)
+
+            ok_form = urllib.parse.urlencode({"req_id": req_id, "csrf": csrf_tok, "pin": pin}).encode("utf-8")
+            st_ok_pin, _, body_wait = req("POST", "/oauth/authorize", ok_form, {"Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie_hdr})
+            self.assertEqual(st_ok_pin, 200)
+            self.assertIn("等待", body_wait)
+
+            dec = mgr.decide_auth_request(req_id, "approve")
+            self.assertTrue(dec["ok"], dec)
+            st_poll, _, body_poll = req("GET", f"/oauth/authorize/status?req_id={req_id}")
+            self.assertEqual(st_poll, 200)
+            cb_url = json.loads(body_poll)["redirect_url"]
+            cb_qs = urllib.parse.parse_qs(urllib.parse.urlparse(cb_url).query)
+            auth_code = cb_qs["code"][0]
+            self.assertEqual(cb_qs["state"][0], "st_xyz")
+
+            tok_form = urllib.parse.urlencode(
+                {
+                    "grant_type": "authorization_code",
+                    "code": auth_code,
+                    "client_id": cid,
+                    "client_secret": csec,
+                    "redirect_uri": "https://gemini.google.com/callback",
+                    "code_verifier": verifier,
+                    "resource": "https://test-gemini.trycloudflare.com/mcp",
+                }
+            ).encode("utf-8")
+            st_tok, _, body_tok = req("POST", "/oauth/token", tok_form, {"Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(st_tok, 200, body_tok)
+            tok_doc = json.loads(body_tok)
+            access_tok = tok_doc["access_token"]
+            refresh_tok = tok_doc["refresh_token"]
+
+            # 5) 携带 Bearer 访问无状态 POST /mcp：仅暴露 4 个受限工具 + 只返回已授权项目 + GET/DELETE 405 + 急停 503
+            auth_h = {"Content-Type": "application/json", "Authorization": f"Bearer {access_tok}"}
+            st_list_t, _, body_list_t = req("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode("utf-8"), auth_h)
+            self.assertEqual(st_list_t, 200)
+            t_names = {t["name"] for t in json.loads(body_list_t)["result"]["tools"]}
+            self.assertEqual(t_names, set(gemini_channels.REMOTE_ALLOWED_TOOLS))
+
+            st_call, _, body_call = req(
+                "POST",
+                "/mcp",
+                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_terminals", "arguments": {"scope": "all"}}}).encode("utf-8"),
+                auth_h,
+            )
+            self.assertEqual(st_call, 200)
+            terms = json.loads(body_call)["result"]["structuredContent"]["terminals"]
+            self.assertEqual([t["keep_id"] for t in terms], ["K87"], "只应看到已授权项目 proj_alpha 的 #K87")
+
+            self.assertEqual(req("GET", "/mcp", headers=auth_h)[0], 405)
+            self.assertEqual(req("DELETE", "/mcp", headers=auth_h)[0], 405)
+
+            # 刷新令牌轮换生效
+            rf_form = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": refresh_tok, "client_id": cid, "client_secret": csec}).encode("utf-8")
+            st_rf, _, body_rf = req("POST", "/oauth/token", rf_form, {"Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(st_rf, 200, body_rf)
+            new_access = json.loads(body_rf)["access_token"]
+            self.assertNotEqual(new_access, access_tok)
+
+            # 急停返回 503，恢复后可用，撤销后 401
+            gw.bus.set_halted(True, reason="test")
+            st_503, _, _ = req("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}).encode("utf-8"), {"Content-Type": "application/json", "Authorization": f"Bearer {new_access}"})
+            self.assertEqual(st_503, 503)
+            gw.bus.set_halted(False)
+            mgr.revoke_all()
+            st_rev, _, _ = req("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}).encode("utf-8"), {"Content-Type": "application/json", "Authorization": f"Bearer {new_access}"})
+            self.assertEqual(st_rev, 401)
+        finally:
+            mgr.shutdown()
+
+        # 6) 主管理端口 19527：反代/隧道头（Cf-Ray 等）与非法 Host/Origin 一律 403，回环 /mcp 正常
+        srv, admin_tok, svc = server.create_http_server(host="127.0.0.1", port=0, allow_lan=False)
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            mp = srv.server_address[1]
+            def mreq(method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None):
+                c = http.client.HTTPConnection("127.0.0.1", mp, timeout=8)
+                try:
+                    c.request(method, path, body=body, headers=headers or {})
+                    r = c.getresponse()
+                    return r.status, r.read().decode("utf-8", errors="replace")
+                finally:
+                    c.close()
+
+            self.assertEqual(mreq("GET", "/api/status", headers={"X-AgyKeep-Token": admin_tok, "Cf-Ray": "abc-123"})[0], 403)
+            self.assertEqual(mreq("GET", "/api/status", headers={"X-AgyKeep-Token": admin_tok, "X-Forwarded-For": "1.2.3.4"})[0], 403)
+            self.assertEqual(mreq("GET", "/api/status", headers={"X-AgyKeep-Token": admin_tok, "Host": "evil.example.com"})[0], 403)
+            self.assertEqual(mreq("POST", "/api/config", b"{}", headers={"X-AgyKeep-Token": admin_tok, "Origin": "https://evil.example.com"})[0], 403)
+
+            ai_tok = ui_config.normalize_ai_access(ui_config.load_ui_config().get("ai_access"))["ai_token"]
+            self.assertEqual(mreq("POST", "/mcp", b'{"jsonrpc":"2.0","id":1,"method":"initialize"}')[0], 401)
+            st_lmcp, body_lmcp = mreq(
+                "POST",
+                "/mcp",
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "TestLocalClient"}}}).encode("utf-8"),
+                {"Content-Type": "application/json", "X-ShellKeep-AI-Token": ai_tok},
+            )
+            self.assertEqual(st_lmcp, 200, body_lmcp)
+            self.assertEqual(json.loads(body_lmcp)["result"]["protocolVersion"], "2025-06-18")
+            # 7) 经 /api/config 真实保存 external_allowed_projects（回归 Claude #1 limit->max_items 修复）& 非本机不泄露路径与域名
+            st_cfg_save, body_cfg_save = mreq(
+                "POST",
+                "/api/config",
+                json.dumps({"ai_access": {"external_allowed_projects": ["dir:/tmp/proj_alpha"], "mode": "off"}}).encode("utf-8"),
+                {"Content-Type": "application/json", "X-AgyKeep-Token": admin_tok},
+            )
+            self.assertEqual(st_cfg_save, 200, body_cfg_save)
+            # mode=off 时开启通道不得隐式提权，必须返回 MODE_REQUIRED
+            st_br_off, body_br_off = mreq(
+                "POST",
+                "/api/ai/bridge",
+                json.dumps({"action": "start"}).encode("utf-8"),
+                {"Content-Type": "application/json", "X-AgyKeep-Token": admin_tok},
+            )
+            self.assertEqual(st_br_off, 400)
+            self.assertEqual(json.loads(body_br_off).get("code"), "MODE_REQUIRED")
+            # 局域网视图绝不泄露本机 bridge_dir 与 tunnel_custom_domain
+            remote_pub = ui_config.public_ai_access(ui_config.load_ui_config(), client_is_local=False)
+            self.assertEqual(remote_pub["bridge_dir"], "")
+            self.assertEqual(remote_pub["tunnel_custom_domain"], "")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            svc.shutdown_background_tasks()
+
+    def test_folder_bridge_consumer_lock_security_crash_recovery_and_roundtrip(self) -> None:
+        from core import gemini_channels
+
+        gw, sent = self._make_ext_gateway(allowed_projects=["dir:/tmp/proj_alpha"])
+        bdir = Path(self._tmp.name) / "ai-prompt" / ".bridge"
+        # 预先放一个含点号 req_id 的模拟上次崩溃残留 .inflight 文件
+        (bdir / ".inflight").mkdir(parents=True, exist_ok=True)
+        (bdir / ".inflight" / "orphan.v1.9999.abcd1234.json").write_text('{"id":"orphan.v1","target":"#K87","message":"old"}', encoding="utf-8")
+
+        w1 = gemini_channels.FolderBridgeWatcher(gw, settle_sec=0.1)
+        w2 = gemini_channels.FolderBridgeWatcher(gw, settle_sec=0.1)
+        try:
+            w1.start(bdir)
+            deadline = time.time() + 3.0
+            while time.time() < deadline and w1.public_status(client_is_local=True)["role"] != "leader":
+                time.sleep(0.05)
+            self.assertEqual(w1.public_status(client_is_local=True)["role"], "leader")
+            self.assertTrue((bdir / "README.md").exists())
+            self.assertTrue((bdir / "status.json").exists())
+
+            # 1) 崩溃残留恢复为 SEND_RESULT_UNKNOWN，保留含点号 req_id 且绝不重投
+            orphan_out = bdir / "outbox" / "orphan.v1.json"
+            self.assertTrue(orphan_out.exists())
+            self.assertEqual(json.loads(orphan_out.read_text(encoding="utf-8"))["code"], "SEND_RESULT_UNKNOWN")
+            self.assertEqual(len(sent), 0)
+
+            # 2) 双守护进程共享 .consumer.lock：第二个进入 standby，不抢单
+            w2.start(bdir)
+            time.sleep(0.25)
+            self.assertEqual(w2.public_status()["role"], "standby")
+
+            # 3) 拒绝符号链接与畸形 JSON（给出示例模板）
+            secret_file = Path(self._tmp.name) / "secret.txt"
+            secret_file.write_text("TOP_SECRET", encoding="utf-8")
+            (bdir / "inbox" / "evil_link.json").symlink_to(secret_file)
+            (bdir / "inbox" / "bad_fmt.json").write_text("{broken json", encoding="utf-8")
+
+            # 4) 合法请求 -> 暂扣确认 -> 用户批准 -> 投递 -> 目标回传 -> outbox + LATEST_REPLY.md 闭环
+            req_payload = json.dumps({"id": "gem_req_01", "target": "#K87", "message": "请汇报构建状态", "expect_reply": True}, ensure_ascii=False)
+            (bdir / "inbox" / "gem_req_01.json").write_text(req_payload, encoding="utf-8")
+
+            # 等待处理完成并进入 pending_confirm（防抖 + 异步 ask_terminal）
+            deadline = time.time() + 4.0
+            out_req = bdir / "outbox" / "gem_req_01.json"
+            doc_held: dict[str, Any] = {}
+            while time.time() < deadline:
+                if out_req.exists() and (bdir / "outbox" / "bad_fmt.json").exists():
+                    try:
+                        doc_held = json.loads(out_req.read_text(encoding="utf-8"))
+                        if doc_held.get("status") != "delivering":
+                            break
+                    except ValueError:
+                        pass
+                time.sleep(0.05)
+            self.assertTrue((bdir / "outbox" / "bad_fmt.json").exists())
+            self.assertIn("example", json.loads((bdir / "outbox" / "bad_fmt.json").read_text(encoding="utf-8")))
+            # 符号链接绝不被读取、绝不泄露 secret.txt 内容
+            self.assertFalse((bdir / "outbox" / "evil_link.json").exists())
+            raw_sym, sym_err = w1._safe_read_regular_file(bdir / "inbox", "evil_link.json")
+            self.assertIsNone(raw_sym)
+            self.assertTrue(bool(sym_err))
+
+            self.assertEqual(doc_held.get("status"), "held_confirm", doc_held)
+            self.assertIn("confirm_id", doc_held)
+
+            # 本机批准 -> 触发投递 -> 目标回复 -> 后台监控自动更新 outbox 与 LATEST_REPLY.md
+            app_res = gw.confirm(doc_held["confirm_id"], "allow")
+            self.assertTrue(app_res["ok"], app_res)
+            msg_id = app_res["msg_id"]
+            target_ep = gw.bus._messages[msg_id]["target"]["endpoint_id"]
+            rep_res = gw.bus.record_reply(
+                msg_id,
+                "构建已全部绿灯通过！",
+                caller={"known": True, "verified": True, "endpoint_id": target_ep},
+                final=True,
+            )
+            self.assertTrue(rep_res["ok"], rep_res)
+
+            deadline = time.time() + 4.0
+            replied_ok = False
+            while time.time() < deadline:
+                cur_doc = json.loads(out_req.read_text(encoding="utf-8"))
+                if cur_doc.get("status") == "replied":
+                    replied_ok = True
+                    self.assertIn("构建已全部绿灯通过", cur_doc.get("reply_text") or "")
+                    break
+                time.sleep(0.08)
+            self.assertTrue(replied_ok, out_req.read_text(encoding="utf-8"))
+            self.assertIn("构建已全部绿灯通过", (bdir / "LATEST_REPLY.md").read_text(encoding="utf-8"))
+
+            # 5) w1 停止释放锁后，w2 自动接管为 leader
+            w1.stop()
+            deadline = time.time() + 3.0
+            while time.time() < deadline and w2.public_status()["role"] != "leader":
+                time.sleep(0.05)
+            self.assertEqual(w2.public_status(client_is_local=True)["role"], "leader")
+
+            # 6) 写入端符号链接目录逃逸防御：将目录换成软链时 _atomic_write_text 必须拒绝写入
+            outside_dir = Path(self._tmp.name) / "outside_victim"
+            outside_dir.mkdir(parents=True)
+            sym_sub = bdir / "sym_escape"
+            sym_sub.symlink_to(outside_dir)
+            with self.assertRaises(OSError):
+                w1._atomic_write_text(sym_sub / "pwn.json", "{}")
+            self.assertFalse((outside_dir / "pwn.json").exists())
+        finally:
+            w1.stop()
+            w2.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

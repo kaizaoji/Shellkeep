@@ -20,7 +20,15 @@ from . import __version__
 from .state_paths import resolve_default_state_root
 
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26")
 RESOURCE_URI = "shellkeep://project/current/terminals"
+
+
+def negotiate_protocol_version(requested: Any) -> str:
+    req = str(requested or "").strip()
+    if req in SUPPORTED_PROTOCOL_VERSIONS:
+        return req
+    return DEFAULT_PROTOCOL_VERSION
 # Stdio 帧上限：单行 ≤64KB、头部总长 ≤16KB、消息体 1 字节 ~ 2MB
 MAX_LINE_BYTES = 64 * 1024
 MAX_HEADER_BYTES = 16 * 1024
@@ -54,13 +62,13 @@ _BUS_ACTION_ANNOTATIONS: dict[str, Any] = {
 }
 
 
-def _normalize_mode_name(raw_mode: Any) -> str:
+def _normalize_mode_name(raw_mode: Any, *, fallback: str = "off") -> str:
     m = str(raw_mode or "").strip()
     if m in ("cross_project_send", "all_projects", "all"):
         return "all_agent_bus"
     if m in ("all_agent_bus", "same_project_send", "read_only", "off"):
         return m
-    return "all_agent_bus"
+    return fallback
 
 
 def build_server_instructions(mode: str = "all_agent_bus", *, bus_halted: bool = False) -> str:
@@ -281,14 +289,24 @@ def _read_config_json() -> dict[str, Any]:
 def _read_live_mode_and_halt() -> tuple[str, bool]:
     cfg = _read_config_json()
     raw_acc = cfg.get("ai_access") if isinstance(cfg.get("ai_access"), dict) else {}
-    raw_mode = raw_acc.get("mode") if isinstance(raw_acc, dict) and raw_acc.get("mode") else "all_agent_bus"
-    mode = _normalize_mode_name(raw_mode)
+    raw_mode = raw_acc.get("mode") if isinstance(raw_acc, dict) else ""
+    mode = _normalize_mode_name(raw_mode, fallback="off")
+    halt_path = _state_root() / "ai_bus_halt.json"
     halted = False
     try:
-        bus_st = json.loads((_state_root() / "ai_bus_state.json").read_text(encoding="utf-8"))
-        halted = bool(isinstance(bus_st, dict) and bus_st.get("halted"))
-    except (OSError, ValueError):
+        st = os.lstat(halt_path)
+        if not os.path.isfile(halt_path) or os.path.islink(halt_path) or st.st_uid != os.getuid():
+            halted = True
+        else:
+            bus_st = json.loads(halt_path.read_text(encoding="utf-8"))
+            if not isinstance(bus_st, dict) or not isinstance(bus_st.get("halted"), bool):
+                halted = True
+            else:
+                halted = bool(bus_st.get("halted"))
+    except FileNotFoundError:
         halted = False
+    except (OSError, ValueError):
+        halted = True
     return mode, halted
 
 
@@ -345,7 +363,13 @@ class DaemonTimeout(Exception):
     """守护进程连上了但在超时内没有回应：结果未知（可能已经发出），绝不能自动重试。"""
 
 
-def call_daemon(path: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+def call_daemon(
+    path: str,
+    payload: dict[str, Any],
+    timeout: float | None = None,
+    *,
+    client_hint: str = "",
+) -> dict[str, Any]:
     """直连本机回环 http.client.HTTPConnection：天然绕过系统代理与重定向，且不加载 ssl / email / _scproxy。"""
     import http.client
 
@@ -353,7 +377,11 @@ def call_daemon(path: str, payload: dict[str, Any], timeout: float | None = None
         token = str((_read_config_json().get("ai_access") or {}).get("ai_token") or "")
     except Exception:
         token = ""
-    body = json.dumps({**payload, "caller_env": _caller_env()}, ensure_ascii=False).encode("utf-8")
+    eff_client = (client_hint or os.environ.get("SHELLKEEP_MCP_CLIENT") or "").strip()[:64]
+    req_obj: dict[str, Any] = {**payload, "caller_env": _caller_env()}
+    if eff_client:
+        req_obj["mcp_client"] = eff_client
+    body = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
     if timeout is not None:
         wait = timeout
     elif path in ("/api/ai/ask", "/api/ai/wait"):
@@ -364,19 +392,20 @@ def call_daemon(path: str, payload: dict[str, Any], timeout: float | None = None
         wait = SEND_TIMEOUT_SEC
     else:
         wait = DEFAULT_TIMEOUT_SEC
+    headers = {
+        "Content-Type": "application/json",
+        "Content-Length": str(len(body)),
+        "X-ShellKeep-AI-Token": token,
+        "Connection": "close",
+    }
+    if eff_client:
+        headers["X-ShellKeep-MCP-Client"] = eff_client
     conn = http.client.HTTPConnection("127.0.0.1", _daemon_port(), timeout=wait)
+    sent_request = False
     try:
-        conn.request(
-            "POST",
-            path,
-            body=body,
-            headers={
-                "Content-Type": "application/json",
-                "Content-Length": str(len(body)),
-                "X-ShellKeep-AI-Token": token,
-                "Connection": "close",
-            },
-        )
+        conn.connect()
+        sent_request = True
+        conn.request("POST", path, body=body, headers=headers)
         resp = conn.getresponse()
         raw_resp = resp.read().decode("utf-8", errors="replace")
         if 200 <= resp.status < 300:
@@ -393,6 +422,9 @@ def call_daemon(path: str, payload: dict[str, Any], timeout: float | None = None
     except (TimeoutError, socket.timeout) as exc:
         raise DaemonTimeout(str(exc)) from exc
     except (http.client.HTTPException, ConnectionError, OSError) as exc:
+        if sent_request and path in ("/api/ai/send", "/api/ai/ask"):
+            # 请求可能已写入回环套接字后连接中断：按结果未知处理，严禁上层故障转移重投敲两次回车
+            raise DaemonTimeout(f"请求发出后连接中断: {exc}") from exc
         raise DaemonUnavailable(str(exc)) from exc
     except ValueError:
         return {"ok": False, "code": "BAD_RESPONSE", "error": "守护进程返回的内容无法解析。"}
@@ -456,8 +488,20 @@ def run_tool(name: str, args: dict[str, Any], daemon: Callable[[str, dict[str, A
 
 
 class McpServer:
-    def __init__(self, daemon: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None) -> None:
+    def __init__(
+        self,
+        daemon: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        *,
+        default_scope: str = "current_project",
+        allowed_tools: set[str] | None = None,
+        mode_override: str = "",
+    ) -> None:
         self.daemon = daemon
+        self.negotiated_version = DEFAULT_PROTOCOL_VERSION
+        self.client_info_name = ""
+        self.default_scope = default_scope
+        self.allowed_tools = allowed_tools
+        self.mode_override = mode_override
 
     def handle(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         is_request = "id" in msg
@@ -490,10 +534,22 @@ class McpServer:
 
     def _dispatch(self, method: str, params: dict[str, Any]) -> Any:
         if method == "initialize":
-            client_ver = str(params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION)
+            negotiated = negotiate_protocol_version(params.get("protocolVersion"))
+            self.negotiated_version = negotiated
+            cinfo = params.get("clientInfo")
+            if isinstance(cinfo, dict) and isinstance(cinfo.get("name"), str):
+                self.client_info_name = cinfo["name"].strip()[:64]
             live_mode, live_halted = _read_live_mode_and_halt()
+            if self.mode_override:
+                live_mode = _normalize_mode_name(self.mode_override)
+            # 顺带向在线守护进程异步Ping一次 whoami 记录真实客户端握手（忽略离线错误）
+            if self.daemon is None and (self.client_info_name or os.environ.get("SHELLKEEP_MCP_CLIENT")):
+                try:
+                    call_daemon("/api/ai/whoami", {}, timeout=1.2, client_hint=self.client_info_name)
+                except Exception:
+                    pass
             return {
-                "protocolVersion": client_ver,
+                "protocolVersion": negotiated,
                 "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False, "subscribe": False}},
                 "serverInfo": {"name": "shellkeep", "version": __version__},
                 "instructions": build_server_instructions(live_mode, bus_halted=live_halted),
@@ -504,11 +560,18 @@ class McpServer:
             return {}
         if method == "tools/list":
             live_mode, _ = _read_live_mode_and_halt()
-            return {"tools": build_tools_schema(live_mode)}
+            if self.mode_override:
+                live_mode = _normalize_mode_name(self.mode_override)
+            tools = build_tools_schema(live_mode)
+            if self.allowed_tools is not None:
+                tools = [t for t in tools if t["name"] in self.allowed_tools]
+            return {"tools": tools}
         if method == "tools/call":
             name = params.get("name")
             if not isinstance(name, str) or not name:
                 raise _RpcError(-32602, "tools/call 缺少工具名 name")
+            if self.allowed_tools is not None and name not in self.allowed_tools:
+                raise _RpcError(-32601, f"当前连接通道未开放工具：{name}")
             raw_args = params.get("arguments", {})
             if raw_args is None:
                 raw_args = {}
@@ -518,19 +581,25 @@ class McpServer:
                 err = _validate_tool_args(name, raw_args)
                 if err:
                     raise _RpcError(-32602, err)
-            res = run_tool(name, raw_args, self.daemon)
-            return {
+            eff_daemon = self.daemon
+            if eff_daemon is None and self.client_info_name:
+                eff_daemon = lambda p, pl: call_daemon(p, pl, client_hint=self.client_info_name)
+            res = run_tool(name, raw_args, eff_daemon)
+            is_err = not bool(res.get("ok"))
+            out_call: dict[str, Any] = {
                 "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
-                "structuredContent": res,
-                "isError": not bool(res.get("ok")),
+                "isError": is_err,
             }
+            if not is_err:
+                out_call["structuredContent"] = res
+            return out_call
         if method == "resources/list":
             return {
                 "resources": [
                     {
                         "uri": RESOURCE_URI,
-                        "name": "当前项目的终端列表",
-                        "description": "与 list_terminals(scope=current_project) 相同的实时结果",
+                        "name": "当前可见的终端列表",
+                        "description": f"与 list_terminals(scope={self.default_scope}) 相同的实时结果",
                         "mimeType": "application/json",
                     }
                 ]
@@ -540,7 +609,7 @@ class McpServer:
         if method == "resources/read":
             if str(params.get("uri") or "") != RESOURCE_URI:
                 raise _RpcError(-32602, "未知资源")
-            res = run_tool("list_terminals", {"scope": "current_project"}, self.daemon)
+            res = run_tool("list_terminals", {"scope": self.default_scope}, self.daemon)
             return {"contents": [{"uri": RESOURCE_URI, "mimeType": "application/json", "text": json.dumps(res, ensure_ascii=False, indent=2)}]}
         if method == "prompts/list":
             return {"prompts": []}

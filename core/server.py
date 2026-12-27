@@ -32,7 +32,20 @@ import time
 from typing import Any
 import webbrowser
 
-from . import APP_NAME, REPO_URL, __version__, ai_bus, ai_gateway, config as ui_config, engine, pty_bus, session_memory
+from . import (
+    APP_NAME,
+    REPO_URL,
+    __version__,
+    ai_bus,
+    ai_gateway,
+    config as ui_config,
+    engine,
+    gemini_channels,
+    mcp_clients,
+    mcp_server,
+    pty_bus,
+    session_memory,
+)
 from .adapters import AGENT_ORDER, get_adapter, normalize_agent_id
 from .providers import get_provider
 from .providers import magpie as magpie_provider_mod
@@ -139,6 +152,11 @@ LOCAL_ONLY_PATHS = frozenset(
         "/api/ai/mcp-config",
         "/api/ai/rotate-token",
         "/api/ai/thread-stop",
+        "/api/ai/clients",
+        "/api/ai/clients/action",
+        "/api/ai/bridge",
+        "/api/ai/tunnel",
+        "/mcp",
         "/api/session-memory/restore",
         "/api/session-memory/restore-project",
         "/api/session-memory/patch",
@@ -917,6 +935,11 @@ class AgyKeepStateService:
         # AI 统一网关（MCP / CLI / HTTP 共用唯一裁决入口）；peer_pid_resolver 可在测试中替换
         self.ai_gateway = ai_gateway.AiGateway(service=self)
         self.ai_peer_pid_resolver: Any = _peer_pid_for_loopback_port
+        # Gemini 官方双通道（隔离回环 OAuth2.1 + Cloudflare 隧道 / 纯本地 .bridge/ 队列）
+        self.gemini_tunnel = gemini_channels.GeminiOAuthTunnelManager(self.ai_gateway, service=self)
+        self.folder_bridge = gemini_channels.FolderBridgeWatcher(self.ai_gateway, service=self)
+        self._clients_summary_lock = threading.Lock()
+        self._clients_summary_cache: tuple[float, dict[str, Any]] | None = None
 
     def _refresh_state_file(self) -> Path:
         return engine.STATE_ROOT / "refresh_state.json"
@@ -1211,6 +1234,21 @@ class AgyKeepStateService:
             except Exception:
                 pass
 
+            # 若已开启纯本地 .bridge/ 文件夹桥接，服务启动时自动挂载监听（与 Agux 通过 .consumer.lock 零冲突协同）
+            try:
+                ai_cfg_boot = ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access"))
+                if ai_cfg_boot.get("bridge_enabled"):
+                    bdir = str(ai_cfg_boot.get("bridge_dir") or ui_config.default_bridge_dir())
+                    self.folder_bridge.start(bdir)
+            except Exception:
+                pass
+            # 若本机已安装零 TCC 启动器，静默校验并同步最新脚本（绝不触碰任何客户端配置）
+            try:
+                if mcp_clients.launcher_script_path().exists():
+                    mcp_clients.ensure_zero_tcc_launcher()
+            except Exception:
+                pass
+
         def _auto_quota_daemon() -> None:
             # 预热留 12s 让首次 list_all_accounts 完成填充后再进入定时错峰巡检
             if self._bg_stop_event.wait(12.0):
@@ -1242,6 +1280,16 @@ class AgyKeepStateService:
         self._stopping = True
         if hasattr(self, "_bg_stop_event"):
             self._bg_stop_event.set()
+        try:
+            if getattr(self, "gemini_tunnel", None) is not None:
+                self.gemini_tunnel.shutdown()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "folder_bridge", None) is not None:
+                self.folder_bridge.stop()
+        except Exception:
+            pass
         try:
             magpie_provider_mod.shutdown_active_magpie_probes(grace_sec=0.25)
         except Exception:
@@ -1286,6 +1334,10 @@ class AgyKeepStateService:
                 cache_m = getattr(self, "_memory_resp_cache", None)
                 if isinstance(cache_m, dict):
                     cache_m.clear()
+        cs_lock = getattr(self, "_clients_summary_lock", None)
+        if cs_lock is not None:
+            with cs_lock:
+                self._clients_summary_cache = None
 
     def rotate_token(self) -> str:
         new_tok = secrets.token_urlsafe(24)
@@ -2629,13 +2681,16 @@ class AgyKeepStateService:
                 live_instances=enriched_instances,
                 unmanaged_procs=unmanaged,
             ),
-            "ai_access": ui_config.public_ai_access(cfg),
+            "ai_access": ui_config.public_ai_access(cfg, client_is_local=bool(client_is_local)),
             "ai_bus": self.ai_gateway.bus.ui_summary(
                 include_bodies=bool(client_is_local),
                 limit=(8 if not include_logs else 40),
             ),
-            "pending_ai_confirms": self.ai_gateway.pending_confirms_public(),
+            "pending_ai_confirms": self.ai_gateway.pending_confirms_public(include_bodies=bool(client_is_local)),
             "last_ai_send_flash": dict(self.ai_gateway.last_flash) if self.ai_gateway.last_flash else None,
+            "ai_clients_summary": self.get_ai_clients_summary_cached(),
+            "gemini_bridge": self.folder_bridge.public_status(client_is_local=bool(client_is_local)),
+            "gemini_tunnel": self.gemini_tunnel.public_status(client_is_local=bool(client_is_local)),
         }
 
     def _get_disk_stamps_fast(self) -> tuple[Any, Any, str, Any, Any]:
@@ -2983,10 +3038,32 @@ class AgyKeepStateService:
                     changes.append(f"AI 通信屏蔽项目（{len(cleaned_bp)} 个）")
                 if "max_hops" in patch_ai and not isinstance(patch_ai["max_hops"], bool):
                     try:
-                        cur_ai["max_hops"] = max(1, min(12, int(patch_ai["max_hops"])))
+                        cur_ai["max_hops"] = max(1, min(10, int(patch_ai["max_hops"])))
                         changes.append(f"AI 连续对话上限 → {cur_ai['max_hops']} 跳")
                     except (TypeError, ValueError):
                         pass
+                if "external_allowed_projects" in patch_ai and isinstance(patch_ai["external_allowed_projects"], list):
+                    cleaned_ext = ui_config._normalize_clean_str_list(patch_ai["external_allowed_projects"], max_items=128)
+                    cur_ai["external_allowed_projects"] = cleaned_ext
+                    changes.append(f"外部允许项目（{len(cleaned_ext)} 个）")
+                if "external_require_confirm" in patch_ai:
+                    cur_ai["external_require_confirm"] = bool(patch_ai["external_require_confirm"])
+                    changes.append(f"外部首次确认 → {'开' if cur_ai['external_require_confirm'] else '关'}")
+                if "external_allow_danger_targets" in patch_ai:
+                    cur_ai["external_allow_danger_targets"] = bool(patch_ai["external_allow_danger_targets"])
+                    changes.append(f"允许外部发往高危终端 → {'开' if cur_ai['external_allow_danger_targets'] else '关'}")
+                if "bridge_enabled" in patch_ai:
+                    cur_ai["bridge_enabled"] = bool(patch_ai["bridge_enabled"])
+                    changes.append(f"本地文件夹桥接 → {'开' if cur_ai['bridge_enabled'] else '关'}")
+                if "bridge_dir" in patch_ai and isinstance(patch_ai["bridge_dir"], str):
+                    raw_bd = patch_ai["bridge_dir"].strip()
+                    if raw_bd:
+                        cur_ai["bridge_dir"] = os.path.expanduser(raw_bd)
+                        changes.append("更新本地桥接目录")
+                if "tunnel_mode" in patch_ai and str(patch_ai["tunnel_mode"]) in ("quick", "named"):
+                    cur_ai["tunnel_mode"] = str(patch_ai["tunnel_mode"])
+                if "tunnel_custom_domain" in patch_ai and isinstance(patch_ai["tunnel_custom_domain"], str):
+                    cur_ai["tunnel_custom_domain"] = ui_config._normalize_https_origin(patch_ai["tunnel_custom_domain"])
                 # ai_token 只能由服务端生成，不接受页面传入
                 cfg["ai_access"] = cur_ai
 
@@ -3004,6 +3081,17 @@ class AgyKeepStateService:
                     changes.append(f"更新终端配置 ({key[:12]})")
 
         saved = ui_config.update_ui_config_atomic(_mutator)
+        if isinstance(body.get("ai_access"), dict):
+            patch_ai_post = body["ai_access"]
+            saved_ai = ui_config.normalize_ai_access(saved.get("ai_access"))
+            if "bridge_enabled" in patch_ai_post or "bridge_dir" in patch_ai_post:
+                try:
+                    if saved_ai.get("bridge_enabled"):
+                        self.folder_bridge.start(str(saved_ai.get("bridge_dir") or ui_config.default_bridge_dir()))
+                    else:
+                        self.folder_bridge.stop()
+                except Exception:
+                    pass
         if invalidate_accounts:
             self._invalidate_accounts_cache(drop_data=True)
             self._refresh_accounts_sync(saved)
@@ -5328,6 +5416,8 @@ class AgyKeepStateService:
         client_port: int,
         client_ip: str = "127.0.0.1",
         server_port: int = 0,
+        mcp_client: str = "",
+        transport: str = "stdio",
     ) -> tuple[int, dict[str, Any]]:
         """AI 网关 HTTP 入口：调用方身份以 lsof 反查到的对端进程为准，请求体里自报的 PID 不作数。"""
         gw = self.ai_gateway
@@ -5346,6 +5436,23 @@ class AgyKeepStateService:
             peer_pid = 0
         insts = gw.snapshot_terminals()
         caller = gw.resolve_caller_identity(caller_pid=peer_pid or None, caller_env=caller_env, instances=insts)
+        client_hint = str(mcp_client or body.get("mcp_client") or "").strip()
+        if client_hint and client_hint != "shellkeep_probe":
+            ai_gateway.record_client_seen(
+                client_hint,
+                client_name=client_hint,
+                transport=transport,
+                pid=peer_pid,
+                offline=gw.offline,
+            )
+        elif caller.get("known") and not caller.get("is_external") and caller.get("agent"):
+            ai_gateway.record_client_seen(
+                str(caller.get("agent") or ""),
+                client_name=str(caller.get("agent") or ""),
+                transport=transport,
+                pid=peer_pid,
+                offline=gw.offline,
+            )
         if path == "/api/ai/whoami":
             return 200, gw.whoami(caller)
         if path == "/api/ai/terminals":
@@ -5411,6 +5518,234 @@ class AgyKeepStateService:
                 caller=caller,
             )
         return 404, {"ok": False, "error": "接口不存在"}
+
+    def handle_loopback_mcp_rpc(
+        self,
+        msg: Any,
+        client_port: int,
+        *,
+        client_ip: str = "127.0.0.1",
+        server_port: int = 0,
+        mcp_client: str = "",
+    ) -> tuple[int, dict[str, Any] | None]:
+        """本机回环 Streamable HTTP `POST /mcp`：与 stdio MCP 共用同一协议引擎与 AiGateway。"""
+        if not isinstance(msg, dict):
+            return 400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+        effective_client = str(mcp_client or "").strip()
+        if msg.get("method") == "initialize" and isinstance(msg.get("params"), dict):
+            ci = msg["params"].get("clientInfo")
+            if isinstance(ci, dict) and ci.get("name"):
+                effective_client = str(ci.get("name") or "").strip()[:64]
+                if effective_client and effective_client != "shellkeep_probe":
+                    try:
+                        peer_pid = int(
+                            self.ai_peer_pid_resolver(str(client_ip), int(client_port), int(server_port or self.bound_port or 0))
+                            or 0
+                        )
+                    except Exception:
+                        peer_pid = 0
+                    ai_gateway.record_client_seen(
+                        effective_client,
+                        client_name=effective_client,
+                        transport="streamable_http",
+                        pid=peer_pid,
+                        offline=self.ai_gateway.offline,
+                    )
+
+        def _daemon_dispatch(api_path: str, payload: dict[str, Any]) -> dict[str, Any]:
+            _, res_d = self.handle_ai_request(
+                api_path,
+                payload if isinstance(payload, dict) else {},
+                client_port,
+                client_ip=client_ip,
+                server_port=server_port,
+                mcp_client=effective_client,
+                transport="streamable_http",
+            )
+            return res_d
+
+        srv = mcp_server.McpServer(daemon=_daemon_dispatch)
+        out = srv.handle(msg)
+        if out is None:
+            return 202, None
+        return 200, out
+
+    def get_ai_clients_summary_cached(self) -> dict[str, Any]:
+        mono = time.monotonic()
+        with self._clients_summary_lock:
+            cached = self._clients_summary_cache
+            if cached is not None and (mono - cached[0]) < 10.0:
+                return dict(cached[1])
+        try:
+            scanned = mcp_clients.scan_all_clients(daemon_running=True)
+            summary = dict(scanned.get("summary") or {})
+        except Exception:
+            summary = {"installed_count": 0, "connected_count": 0, "configured_count": 0, "needs_action_count": 0}
+        with self._clients_summary_lock:
+            self._clients_summary_cache = (mono, summary)
+        return dict(summary)
+
+    def get_ai_clients(self) -> tuple[int, dict[str, Any]]:
+        scanned = mcp_clients.scan_all_clients(daemon_running=True)
+        with self._clients_summary_lock:
+            self._clients_summary_cache = (time.monotonic(), dict(scanned.get("summary") or {}))
+        return 200, scanned
+
+    def handle_ai_clients_action(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        action = str(body.get("action") or "scan").strip().lower()
+        client = str(body.get("client") or "").strip()
+        try:
+            if action == "scan":
+                return self.get_ai_clients()
+            if action == "preview":
+                plan = mcp_clients.build_client_plan(client)
+                return 200, {**plan, "ok": True, "path": str(plan.get("display_path") or plan.get("path") or ""), "label": plan.get("name") or client}
+            if action == "probe":
+                res = mcp_clients.probe_stdio_launcher()
+                msg = (
+                    f"启动器自检通过（{res.get('tool_count', 0)} 个工具 · {res.get('latency_ms', 0)}ms · Python {res.get('python_path', '')}）"
+                    if res.get("ok")
+                    else str(res.get("error") or "启动器自检失败")
+                )
+                return (200 if res.get("ok") else 400), {**res, "message": msg}
+            if action in ("mount", "repair"):
+                res = mcp_clients.mount_or_repair_client(client, repair=(action == "repair"))
+                self._bump_state_rev()
+                if res.get("ok"):
+                    self._add_log("config", "ok", f"接入本机客户端 · {res.get('client') or client}", str(res.get("message") or ""))
+                return (200 if res.get("ok") else 400), res
+            if action == "mount_all":
+                res = mcp_clients.mount_all_installed()
+                self._bump_state_rev()
+                succ = int(res.get("succeeded") or 0)
+                fail = int(res.get("failed") or 0)
+                msg = (
+                    f"已一键接入/修复 {succ} 个本机客户端" + (f"（{fail} 个需手动处理）" if fail else "，全部已切换免沙盒启动器。")
+                    if (succ or fail)
+                    else "所有已安装客户端均已配置免沙盒启动器，无需改动。"
+                )
+                res = {**res, "message": msg}
+                self._add_log("config", "ok" if fail == 0 else "warn", "一键打通本机 AI 客户端", msg)
+                return 200, res
+            if action == "remove":
+                res = mcp_clients.remove_client_config(client)
+                self._bump_state_rev()
+                if res.get("ok"):
+                    self._add_log("config", "info", f"移除本机客户端配置 · {res.get('client') or client}", str(res.get("message") or ""))
+                return (200 if res.get("ok") else 400), res
+            return 400, {"ok": False, "error": f"不支持的操作：{action}"}
+        except (ValueError, OSError) as exc:
+            return 400, {"ok": False, "error": str(exc)}
+
+    def handle_bridge_action(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        action = str(body.get("action") or "status").strip().lower()
+        if action == "status":
+            return 200, {"ok": True, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+        if action == "set_dir":
+            raw_dir = str(body.get("bridge_dir") or "").strip()
+            if not raw_dir:
+                raw_dir = ui_config.default_bridge_dir()
+            exp_dir = os.path.expanduser(raw_dir)
+            def _mut_dir(cfg: dict[str, Any]) -> None:
+                cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
+                cur_ai["bridge_dir"] = exp_dir
+                cfg["ai_access"] = cur_ai
+            saved = ui_config.update_ui_config_atomic(_mut_dir)
+            saved_ai = ui_config.normalize_ai_access(saved.get("ai_access"))
+            if saved_ai.get("bridge_enabled"):
+                res_s = self.folder_bridge.start(exp_dir)
+                if not res_s.get("ok"):
+                    return 400, {**res_s, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+            self._bump_state_rev()
+            return 200, {"ok": True, "bridge_dir": exp_dir, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+        if action == "start":
+            raw_dir = str(body.get("bridge_dir") or "").strip()
+            cur_ai0 = ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access"))
+            if cur_ai0.get("mode") == "off":
+                return 400, {
+                    "ok": False,
+                    "code": "MODE_REQUIRED",
+                    "error": "当前 AI 接入档位为「关闭」，请先在「权限与记录」中选择「只读」或「跨项目全互通」后再开启本地桥接。",
+                    "bridge": self.folder_bridge.public_status(client_is_local=True),
+                }
+            target_dir = os.path.expanduser(raw_dir) if raw_dir else str(cur_ai0.get("bridge_dir") or ui_config.default_bridge_dir())
+            res = self.folder_bridge.start(target_dir)
+            if not res.get("ok"):
+                return 400, {**res, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+            def _mut_on(cfg: dict[str, Any]) -> None:
+                cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
+                cur_ai["bridge_enabled"] = True
+                cur_ai["bridge_dir"] = target_dir
+                cfg["ai_access"] = cur_ai
+            ui_config.update_ui_config_atomic(_mut_on)
+            self._bump_state_rev()
+            return 200, {"ok": True, "bridge": self.folder_bridge.public_status(client_is_local=True), "message": res.get("message") or "本地文件夹桥接已启动。"}
+        if action == "stop":
+            res = self.folder_bridge.stop()
+            def _mut_off(cfg: dict[str, Any]) -> None:
+                cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
+                cur_ai["bridge_enabled"] = False
+                cfg["ai_access"] = cur_ai
+            ui_config.update_ui_config_atomic(_mut_off)
+            self._bump_state_rev()
+            return 200, {"ok": True, "bridge": self.folder_bridge.public_status(client_is_local=True), "message": res.get("message") or "本地文件夹桥接已停止。"}
+        return 400, {"ok": False, "error": f"不支持的桥接操作：{action}"}
+
+    def handle_tunnel_action(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        action = str(body.get("action") or "status").strip().lower()
+        if action == "status":
+            return 200, {"ok": True, "tunnel": self.gemini_tunnel.public_status(client_is_local=True)}
+        if action == "start":
+            cur_ai0 = ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access"))
+            if cur_ai0.get("mode") == "off":
+                return 400, {
+                    "ok": False,
+                    "code": "MODE_REQUIRED",
+                    "error": "当前 AI 接入档位为「关闭」，请先在「权限与记录」中选择「只读」或「跨项目全互通」后再开启在线连接。",
+                    "tunnel": self.gemini_tunnel.public_status(client_is_local=True),
+                }
+            mode = str(body.get("mode") or "quick").strip().lower()
+            if mode not in ("quick", "named"):
+                mode = "quick"
+            tunnel_token = str(body.get("tunnel_token") or "").strip()
+            custom_domain = ui_config._normalize_https_origin(body.get("custom_domain") or "")
+            res = self.gemini_tunnel.start_tunnel(
+                mode=mode,
+                named_token=tunnel_token,
+                custom_domain=custom_domain,
+            )
+            if res.get("ok"):
+                def _mut_tun(cfg: dict[str, Any]) -> None:
+                    cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
+                    cur_ai["tunnel_mode"] = mode
+                    if custom_domain:
+                        cur_ai["tunnel_custom_domain"] = custom_domain
+                    cfg["ai_access"] = cur_ai
+                ui_config.update_ui_config_atomic(_mut_tun)
+            self._bump_state_rev()
+            return (200 if res.get("ok") else 400), {**res, "tunnel": self.gemini_tunnel.public_status(client_is_local=True)}
+        if action == "stop":
+            keep_grants = bool(body.get("keep_grants", True))
+            res = self.gemini_tunnel.stop_tunnel(keep_grants=keep_grants)
+            self._bump_state_rev()
+            return 200, {**res, "tunnel": self.gemini_tunnel.public_status(client_is_local=True)}
+        if action == "arm_pairing":
+            dur = float(body.get("duration_sec") or gemini_channels.PAIRING_WINDOW_SEC)
+            res = self.gemini_tunnel.arm_pairing(duration_sec=max(30.0, min(600.0, dur)))
+            return 200, {**res, "tunnel": self.gemini_tunnel.public_status(client_is_local=True)}
+        if action == "disarm_pairing":
+            res = self.gemini_tunnel.disarm_pairing()
+            return 200, {**res, "tunnel": self.gemini_tunnel.public_status(client_is_local=True)}
+        if action in ("approve_auth", "deny_auth"):
+            req_id = str(body.get("request_id") or body.get("req_id") or "").strip()
+            decision = "approve" if action == "approve_auth" else "deny"
+            res = self.gemini_tunnel.decide_auth_request(req_id, decision)
+            return (200 if res.get("ok") else 400), {**res, "tunnel": self.gemini_tunnel.public_status(client_is_local=True)}
+        if action == "revoke":
+            cid = str(body.get("client_id") or "").strip()
+            res = self.gemini_tunnel.revoke_all(client_id=cid)
+            return 200, {**res, "tunnel": self.gemini_tunnel.public_status(client_is_local=True)}
+        return 400, {"ok": False, "error": f"不支持的隧道操作：{action}"}
 
     def rotate_ai_token(self) -> tuple[int, dict[str, Any]]:
         def _mut_ai_tok(cfg: dict[str, Any]) -> None:
@@ -6946,8 +7281,92 @@ def create_http_server(
             except json.JSONDecodeError:
                 return {}
 
-        def do_GET(self) -> None:
+        def _check_main_port_ingress(self, *, check_origin: bool = False) -> bool:
+            """主管理端口安全防线：
+            1) 严禁经 Cloudflare Tunnel 或任何反向代理暴露 19527（一旦检测到代理头立即 403）；
+            2) Host 校验防 DNS Rebinding；
+            3) 写操作 / /mcp 校验 Origin 防跨站请求伪造。
+            """
+            for hdr_name in ("Cf-Connecting-Ip", "Cf-Ray", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host"):
+                if self.headers.get(hdr_name):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "code": "PROXY_BLOCKED", "error": "管理端口禁止经公网隧道或反向代理暴露，请使用专用 Gemini 隧道端口。"},
+                    )
+                    return False
+
+            def _host_allowed(h: str) -> bool:
+                hl = h.strip().lower()
+                if hl in ("127.0.0.1", "localhost", "::1"):
+                    return True
+                if not allow_lan:
+                    return False
+                if hl.endswith(".local"):
+                    return True
+                try:
+                    ipaddress.ip_address(hl)
+                    return True
+                except ValueError:
+                    return False
+
+            raw_host = (self.headers.get("Host") or "").strip()
+            if raw_host:
+                if raw_host.startswith("["):
+                    h_only = raw_host[1:].split("]", 1)[0]
+                else:
+                    h_only = raw_host.split(":", 1)[0]
+                if h_only and not _host_allowed(h_only):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "code": "INVALID_HOST", "error": "非法 Host 头。"})
+                    return False
+
+            if check_origin:
+                raw_origin = (self.headers.get("Origin") or "").strip()
+                if raw_origin and raw_origin.lower() != "null":
+                    from urllib.parse import urlparse
+
+                    parsed_o = urlparse(raw_origin)
+                    o_host = str(parsed_o.hostname or "")
+                    if parsed_o.scheme not in ("http", "https") or not o_host or not _host_allowed(o_host):
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "code": "INVALID_ORIGIN", "error": "非法来源 Origin。"})
+                        return False
+            return True
+
+        def do_OPTIONS(self) -> None:
+            if not self._check_main_port_ingress(check_origin=True):
+                return
             path = self.path.split("?", 1)[0]
+            if path == "/mcp":
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.send_header("Allow", "POST, OPTIONS")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_DELETE(self) -> None:
+            if not self._check_main_port_ingress(check_origin=True):
+                return
+            path = self.path.split("?", 1)[0]
+            if path == "/mcp":
+                self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+                self.send_header("Allow", "POST, OPTIONS")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_json(404, {"ok": False, "error": "接口不存在"})
+
+        def do_GET(self) -> None:
+            if not self._check_main_port_ingress(check_origin=False):
+                return
+            path = self.path.split("?", 1)[0]
+            if path == "/mcp":
+                self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+                self.send_header("Allow", "POST, OPTIONS")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if path in ("/", "/index.html", "/popover"):
                 target_file = popover_path if path == "/popover" else index_path
                 try:
@@ -7107,6 +7526,16 @@ def create_http_server(
                 self._send_json(code, res)
                 return
 
+            if path == "/api/ai/clients":
+                if not self._check_auth():
+                    return
+                if not is_loopback_client(str(self.client_address[0])):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "code": "LOCAL_ONLY", "error": "本机客户端检测只能在这台电脑上操作。"})
+                    return
+                code_c, res_c = service.get_ai_clients()
+                self._send_json(code_c, res_c)
+                return
+
             if path == "/api/migration/export":
                 if not self._check_auth():
                     return
@@ -7116,7 +7545,42 @@ def create_http_server(
             self._send_json(404, {"ok": False, "error": "接口不存在"})
 
         def do_POST(self) -> None:
+            if not self._check_main_port_ingress(check_origin=True):
+                return
             path = self.path.split("?", 1)[0]
+            if path == "/mcp":
+                if not is_loopback_client(str(self.client_address[0])):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "code": "LOCAL_ONLY", "error": "本机 /mcp 仅允许回环访问。"})
+                    return
+                ai_tok = ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access")).get("ai_token") or ""
+                auth_hdr = self.headers.get("Authorization", "")
+                bearer_ai = auth_hdr[7:].strip() if auth_hdr.startswith("Bearer ") else ""
+                provided_ai = self.headers.get("X-ShellKeep-AI-Token", "") or bearer_ai
+                if not _safe_token_equal(provided_ai, ai_tok):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "code": "UNAUTHORIZED", "error": "缺少或错误的本机 AI 访问令牌。"})
+                    return
+                mcp_body = self._read_json_body()
+                code_m, res_m = service.handle_loopback_mcp_rpc(
+                    mcp_body,
+                    int(self.client_address[1]),
+                    client_ip=str(self.client_address[0]),
+                    server_port=int(self.server.server_address[1]),
+                    mcp_client=self.headers.get("X-ShellKeep-MCP-Client", ""),
+                )
+                if code_m == 202 or res_m is None:
+                    self.send_response(HTTPStatus.ACCEPTED)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                raw_m = json.dumps(res_m, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self.send_response(code_m)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("MCP-Protocol-Version", mcp_server.SUPPORTED_PROTOCOL_VERSIONS[0])
+                self.send_header("Content-Length", str(len(raw_m)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw_m)
+                return
             if not path.startswith("/api/"):
                 self._send_json(404, {"ok": False, "error": "接口不存在"})
                 return
@@ -7160,6 +7624,7 @@ def create_http_server(
                     int(self.client_address[1]),
                     client_ip=str(self.client_address[0]),
                     server_port=int(self.server.server_address[1]),
+                    mcp_client=self.headers.get("X-ShellKeep-MCP-Client", ""),
                 )
                 self._send_json(code_ai, res_ai)
                 return
@@ -7291,6 +7756,18 @@ def create_http_server(
                 code, res = service.handle_mcp_config(body)
                 self._send_json(code, res)
                 return
+            if path == "/api/ai/clients/action":
+                code, res = service.handle_ai_clients_action(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/ai/bridge":
+                code, res = service.handle_bridge_action(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/ai/tunnel":
+                code, res = service.handle_tunnel_action(body)
+                self._send_json(code, res)
+                return
             if path == "/api/shell-init/enable":
                 code, res = service.enable_shell_init()
                 self._send_json(code, res)
@@ -7334,6 +7811,16 @@ def create_http_server(
                 code, res = service.delete_standalone_account(body)
                 self._send_json(code, res)
                 return
+            if path == "/api/ai/clients":
+                if not self._check_auth():
+                    return
+                if not is_loopback_client(str(self.client_address[0])):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "code": "LOCAL_ONLY", "error": "本机客户端检测只能在这台电脑上操作。"})
+                    return
+                code_c, res_c = service.get_ai_clients()
+                self._send_json(code_c, res_c)
+                return
+
             if path == "/api/migration/export":
                 selected = body.get("selected_accounts")
                 if selected is not None and not isinstance(selected, list):

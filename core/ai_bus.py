@@ -60,6 +60,13 @@ _SECRET_REDACT_RES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bv1[bf]\.[A-Za-z0-9._-]{16,}\b"), "[已脱敏能力凭据]"),
     (re.compile(r"\b(?:sk|rk|pk|ak)_[A-Za-z0-9_-]{20,}\b"), "[已脱敏密钥]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), "[已脱敏密钥]"),
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b", re.IGNORECASE), "Bearer [已脱敏令牌]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[已脱敏JWT]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"), "[已脱敏Google密钥]"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,})\b"), "[已脱敏代码仓令牌]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b"), "[已脱敏令牌]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[已脱敏AWS密钥]"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[已脱敏私钥块]"),
 )
 
 
@@ -93,27 +100,33 @@ def build_doorbell(
     hop: int,
     max_hops: int = DEFAULT_MAX_HOPS,
     expect_reply: bool = True,
+    sender_label: str = "",
 ) -> str:
     """构造单行、零 ASCII Shell 元字符的短门铃文本。
     即使极端情况下落入普通命令行，首词也是不存在的中文全角括号词，绝不触发子进程、管道、重定向或通配符展开。"""
     mid = re.sub(r"[^0-9A-Za-z_-]", "", str(msg_id or ""))[:40]
-    proj = _safe_label(sender_project, 28)
-    try:
-        ag_lbl = _safe_label(get_adapter(sender_agent).short_label, 12)
-    except Exception:
-        ag_lbl = _safe_label(sender_agent, 12)
-    sid = _safe_label(str(sender_short_id or "").lstrip("#"), 16)
-    id_part = f" #{sid}" if sid and sid != "unknown" else ""
+    custom_lbl = _safe_label(sender_label, 36) if str(sender_label or "").strip() else ""
+    if custom_lbl and custom_lbl != "unknown":
+        origin_part = custom_lbl
+    else:
+        proj = _safe_label(sender_project, 28)
+        try:
+            ag_lbl = _safe_label(get_adapter(sender_agent).short_label, 12)
+        except Exception:
+            ag_lbl = _safe_label(sender_agent, 12)
+        sid = _safe_label(str(sender_short_id or "").lstrip("#"), 16)
+        id_part = f" #{sid}" if sid and sid != "unknown" else ""
+        origin_part = f"{proj}/{ag_lbl}{id_part}"
     hop_n = max(1, int(hop or 1))
     max_h = max(1, int(max_hops or DEFAULT_MAX_HOPS))
     if expect_reply:
         return (
-            f"【AI总线来信 #{mid}｜来自 {proj}/{ag_lbl}{id_part}｜第{hop_n}/{max_h}跳】"
+            f"【AI总线来信 #{mid}｜来自 {origin_part}｜第{hop_n}/{max_h}跳】"
             f"请立即调用 shellkeep 的 read_message 读取 msg_id 为 {mid} 的来信并用 reply_terminal 回复，"
             f"无MCP可执行 shellkeep msg read {mid}"
         )
     return (
-        f"【AI总线来信 #{mid}｜来自 {proj}/{ag_lbl}{id_part}｜第{hop_n}/{max_h}跳｜仅通知】"
+        f"【AI总线来信 #{mid}｜来自 {origin_part}｜第{hop_n}/{max_h}跳｜仅通知】"
         f"请调用 shellkeep 的 read_message 读取 msg_id 为 {mid} 的通知，无需回复，"
         f"无MCP可执行 shellkeep msg read {mid}"
     )
@@ -735,6 +748,12 @@ class AiBusEngine:
             if isinstance(m, dict) and m.get("msg_id"):
                 if now_wall - float(m.get("created_at") or 0.0) <= MAILBOX_TTL_SEC:
                     self._messages[str(m["msg_id"])] = dict(m)
+        mono_now = self.gateway.mono()
+        for idem_row in (doc.get("idempotency") or []):
+            if isinstance(idem_row, dict) and idem_row.get("key") and idem_row.get("msg_id"):
+                age_w = max(0.0, now_wall - float(idem_row.get("at_wall") or 0.0))
+                if age_w <= IDEMPOTENCY_TTL_SEC and str(idem_row["msg_id"]) in self._messages:
+                    self._idempotency[str(idem_row["key"])] = (mono_now - age_w, str(idem_row["msg_id"]), now_wall - age_w)
         self._trim_locked(now_wall)
 
     def _trim_locked(self, now_wall: float) -> None:
@@ -755,11 +774,22 @@ class AiBusEngine:
             return
         now_wall = self.gateway.clock()
         self._trim_locked(now_wall)
+        mono_now = self.gateway.mono()
+        idem_dump = [
+            {
+                "key": ik,
+                "msg_id": val[1],
+                "at_wall": round(val[2] if len(val) > 2 else (now_wall - max(0.0, mono_now - val[0])), 3),
+            }
+            for ik, val in list(self._idempotency.items())[-256:]
+            if val[1] in self._messages
+        ]
         doc = {
             "schema": BUS_SCHEMA,
             "updated_at": round(now_wall, 3),
             "threads": list(self._threads.values()),
             "messages": list(self._messages.values()),
+            "idempotency": idem_dump,
         }
         try:
             engine.ensure_state_dirs()
@@ -1114,7 +1144,8 @@ class AiBusEngine:
                     "max_hops": eff_max_hops,
                 }
 
-            cur_total = int((th or {}).get("total_msgs") or 0)
+            incoming_total = int((incoming_envelope or {}).get("thread_total_msgs") or 0) if isinstance(incoming_envelope, dict) else 0
+            cur_total = max(int((th or {}).get("total_msgs") or 0), max(0, incoming_total - 1), max(0, hop - 1))
             if cur_total >= MAX_THREAD_TOTAL_MSGS:
                 return None, {
                     "ok": False,
@@ -1128,6 +1159,7 @@ class AiBusEngine:
                 "thread_id": thread_id,
                 "hop": hop,
                 "max_hops": eff_max_hops,
+                "thread_total_msgs": cur_total + 1,
                 "reply_to": reply_to,
                 "active_chain": active_chain,
             }, None
@@ -1175,17 +1207,26 @@ class AiBusEngine:
             self._delivery_bucket.setdefault(sender_ep, deque()).append(self.gateway.mono())
 
     # ---------- 信箱消息创建、读取、回复、同步等待与自动提取 ----------
-    def lookup_idempotent(self, idem_key: str) -> dict[str, Any] | None:
-        if not idem_key:
+    @staticmethod
+    def _scoped_idem_key(idem_key: str, owner_ep: str) -> str:
+        clean_k = str(idem_key or "").strip()
+        if not clean_k:
+            return ""
+        clean_ep = str(owner_ep or "").strip() or "anon"
+        return f"u:{clean_ep}:{clean_k}"
+
+    def lookup_idempotent(self, idem_key: str, *, owner_ep: str = "") -> dict[str, Any] | None:
+        scoped = self._scoped_idem_key(idem_key, owner_ep)
+        if not scoped:
             return None
         mono_now = self.gateway.mono()
         with self._lock:
             self._ensure_loaded_locked()
-            hit = self._idempotency.get(idem_key)
+            hit = self._idempotency.get(scoped)
             if hit is None:
                 return None
             if (mono_now - hit[0]) > IDEMPOTENCY_TTL_SEC:
-                self._idempotency.pop(idem_key, None)
+                self._idempotency.pop(scoped, None)
                 return None
             msg = self._messages.get(hit[1])
             return dict(msg) if msg else None
@@ -1206,6 +1247,8 @@ class AiBusEngine:
         cursor: dict[str, Any] | None = None,
         idempotency_key: str = "",
         status: str = "registered",
+        min_total_msgs: int = 0,
+        allow_auto_extract: bool = True,
     ) -> dict[str, Any]:
         now_wall = self.gateway.clock()
         rec: dict[str, Any] = {
@@ -1234,12 +1277,14 @@ class AiBusEngine:
             "reply_summary": "",
             "reply_source": "",  # explicit_reply | jsonl_extract | agux_direct
             "cursor": cursor,
+            "allow_auto_extract": bool(allow_auto_extract),
             "auto_extract_aborted": "",
         }
         with self._cond:
             self._ensure_loaded_locked()
             th = self._threads.get(thread_id)
-            if th is not None and status != "held_confirm" and int(th.get("total_msgs") or 0) >= MAX_THREAD_TOTAL_MSGS:
+            eff_prev_total = max(int((th or {}).get("total_msgs") or 0), max(0, int(min_total_msgs) - 1), max(0, int(hop) - 1))
+            if status != "held_confirm" and eff_prev_total >= MAX_THREAD_TOTAL_MSGS:
                 raise ValueError(f"THREAD_BUDGET_EXCEEDED:{thread_id}")
             self._messages[msg_id] = rec
             if th is None:
@@ -1255,7 +1300,9 @@ class AiBusEngine:
                 self._threads[thread_id] = th
             th["updated_at"] = round(now_wall, 3)
             if status != "held_confirm":
-                th["total_msgs"] = int(th.get("total_msgs") or 0) + 1
+                th["total_msgs"] = max(int(th.get("total_msgs") or 0) + 1, eff_prev_total + 1, int(min_total_msgs))
+            elif int(min_total_msgs) > 1:
+                th["total_msgs"] = max(int(th.get("total_msgs") or 0), int(min_total_msgs) - 1)
             parts = list(th.get("participants") or [])
             for p_lbl in (
                 f"{sender.get('project')}/{sender.get('agent')}#{sender.get('short_id')}",
@@ -1265,8 +1312,9 @@ class AiBusEngine:
                     parts.append(p_lbl)
             th["participants"] = parts[:8]
             if idempotency_key:
-                self._idempotency[idempotency_key] = (self.gateway.mono(), msg_id)
-            self._idempotency[f"msgid:{msg_id}"] = (self.gateway.mono(), msg_id)
+                scoped_k = self._scoped_idem_key(idempotency_key, str(sender.get("endpoint_id") or ""))
+                if scoped_k:
+                    self._idempotency[scoped_k] = (self.gateway.mono(), msg_id, now_wall)
             self._persist_locked()
         return dict(rec)
 
@@ -1550,7 +1598,7 @@ class AiBusEngine:
             return snap
 
         # 2) 本机外部终端：按发送前记录的 JSONL 游标做严格归属摘取（若接收方未主动调 reply_terminal 也能闭环拿回答复）
-        if snap.get("auto_extract_aborted"):
+        if snap.get("allow_auto_extract") is False or snap.get("auto_extract_aborted"):
             return snap
         cursor = snap.get("cursor")
         if not isinstance(cursor, dict) and allow_remote:
@@ -1748,18 +1796,22 @@ class AiBusEngine:
                     pass
 
         with self._lock:
-            msgs_raw = list(self._messages.values())[-max(1, limit) :]
+            all_msgs = list(self._messages.values())
+            msgs_raw = all_msgs[-max(1, limit) :]
             threads_map = {k: dict(v) for k, v in self._threads.items()}
 
-        items: list[dict[str, Any]] = []
         active_processing = 0
         waiting_reply = 0
+        for m_all in all_msgs:
+            st_all = str(m_all.get("status") or "")
+            if st_all == "processing":
+                active_processing += 1
+            if st_all in ("delivered", "processing") and m_all.get("expect_reply"):
+                waiting_reply += 1
+
+        items: list[dict[str, Any]] = []
         for m in reversed(msgs_raw):
             st = str(m.get("status") or "")
-            if st == "processing":
-                active_processing += 1
-            if st in ("delivered", "processing") and m.get("expect_reply"):
-                waiting_reply += 1
             tid = str(m.get("thread_id") or "")
             th_info = threads_map.get(tid) or {}
             entry: dict[str, Any] = {
@@ -1783,6 +1835,8 @@ class AiBusEngine:
                     "short_id": (m.get("sender") or {}).get("short_id") or "",
                     "terminal": (m.get("sender") or {}).get("terminal") or "",
                     "tty": (m.get("sender") or {}).get("tty") or "",
+                    "label": (m.get("sender") or {}).get("label") or "",
+                    "principal_kind": (m.get("sender") or {}).get("principal_kind") or "",
                 },
                 "target": {
                     "project": (m.get("target") or {}).get("project") or "",

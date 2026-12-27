@@ -19,9 +19,11 @@ AI CLI（`agy` / `codex` / `claude`）跨终端会话托管与无缝切号工具
 | `core/config.py` | `ui_config.json`：恢复预设、切号策略、AI 接入档位（含 `all_agent_bus`、项目屏蔽名单、最大跳数）、账号备注、单终端覆写、Web 访问设置 |
 | `core/pty_bus.py` | 透明内层伪终端总线 `WrapPtyBus`（`/tmp/sk-<uid>/w_<pid>.sock`，Agux 环境严格跳过内层 `openpty`）+ 多宿主原生终端驱动 + 内核 `tpgid` 前台 AI 校验 |
 | `core/ai_bus.py` | `ai_bus.v1` 跨项目/跨终端直连总线引擎：短门铃 + `0600` 信箱、双保险回传（`reply_terminal` + JSONL 游标摘取）、等待环死锁与跳数熔断、一键急停、Agux `v1b.*` 双向联邦 |
-| `core/ai_gateway.py` | AI 终端身份溯源（含 `codex app-server` 守护进程链识别）、空闲提示行分类器、目标解析与安全门禁 |
-| `core/mcp_server.py` | 零依赖 Stdio MCP 服务（`shellkeep mcp`）：暴露 `ask_terminal` / `read_message` / `reply_terminal` / `wait_for_reply` / `list_terminals` / `resolve_target` / `whoami` / `send_to_terminal` |
-| `core/server.py` | 本地 Web 控制台 / HTTP API（默认 `127.0.0.1:19527`，管理接口 `X-AgyKeep-Token`、AI 接口 `X-ShellKeep-AI-Token`、联邦接口 `v1b.*` `agux-bus.cap` 三权分离） |
+| `core/ai_gateway.py` | AI 终端身份溯源（含 `codex app-server` 守护进程链识别）、外部主体隔离与项目白名单、空闲提示行分类器、目标解析与安全门禁 |
+| `core/mcp_server.py` | 零依赖 Stdio / 回环 Streamable HTTP MCP 服务（`shellkeep mcp`）：暴露 `ask_terminal` / `read_message` / `reply_terminal` / `wait_for_reply` / `list_terminals` / `resolve_target` / `whoami` / `send_to_terminal` |
+| `core/mcp_clients.py` | 全客户端自动发现与零 TCC 沙盒挂载（Antigravity / Claude Desktop / Claude Code / Codex / Pi / Gemini CLI / Cursor）：生成 `~/.local/share/shellkeep/mcp_stdio_entry.py` 独立启动器、支持 Agux 离线降级与真实连通绿灯检测 |
+| `core/gemini_channels.py` | 官方 Gemini 双通道引擎：通道 A 独立端口 OAuth 2.1 (PKCE + DCR + 6 位配对码) + `cloudflared` HTTPS MCP；通道 B 纯本地 `.bridge/` 目录队列（与 Agux 共用 `.consumer.lock` 零冲突选主） |
+| `core/server.py` | 本地 Web 控制台 / HTTP API（默认 `127.0.0.1:19527`，主端口反代防线 + 回环 `/mcp` + 管理/AI/联邦三权分离） |
 | `core/providers/` | 账号后端：`magpie.py`（多账号 + 额度 + 直切）、`native.py`（官方 `agy usage`，切号走暂停后手动重登） |
 | `web/index.html` / `web/popover.html` | 控制台页面 / 菜单栏弹窗页面 |
 | `macos-menubar/` | Swift 菜单栏 App（WKWebView 加载 popover，自动拉起 `agy-keep ui`），`build_app.sh` 构建 |

@@ -227,12 +227,66 @@ def print_help() -> None:
         "  shellkeep msg <read|reply|ask|wait> ...\n"
         "                            无 MCP 终端直接读取【AI总线来信】、回传答复或向其他终端提问\n"
         "  shellkeep mcp             启动 Stdio MCP 服务（供 Antigravity / Claude Code / Codex 接入）\n"
+        "  shellkeep mcp-clients [scan|mount <客户端>|mount-all|probe]\n"
+        "                            自动发现并一键打通本机全部 AI 客户端（零 TCC 沙盒启动器）\n"
         "  shellkeep shell-init      输出自动纳管片段：eval \"$(shellkeep shell-init)\"\n"
         "  shellkeep snapshot        刷新并打印恢复命令快照（不暂停、不切号）\n"
         "  shellkeep resume          手动唤醒所有处于暂停状态的受管终端\n"
         "  shellkeep install         安装 shellkeep / agy-wrap / agy-keep 等命令到 ~/.local/bin\n"
         "  shellkeep uninstall       卸载 ~/.local/bin 下的软链接"
     )
+
+
+def run_mcp_clients_cli(argv: list[str]) -> int:
+    """shellkeep mcp-clients：扫描、一键挂载/修复或自检本机 AI 客户端零 TCC 启动器。"""
+    from core import mcp_clients
+
+    as_json = "--json" in argv
+    args_clean = [a for a in argv if a != "--json"]
+    sub = args_clean[0] if args_clean else "scan"
+    rest = args_clean[1:]
+
+    if sub == "scan":
+        res = mcp_clients.scan_all_clients()
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        s = res.get("summary") or {}
+        print(
+            f"已安装 {s.get('installed_count', 0)} 个 AI 客户端 · 已连通 {s.get('connected_count', 0)} · "
+            f"需处理 {s.get('needs_action_count', 0)}"
+        )
+        for c in res.get("clients") or []:
+            mark = {"connected": "◉", "pending_restart": "▲", "configured": "▲", "needs_repair": "▲", "not_configured": "○", "not_installed": "–"}.get(
+                str(c.get("status")), "○"
+            )
+            print(f"  {mark} {str(c.get('name') or c.get('label') or c.get('key')):18s} [{c.get('status')}]  {c.get('status_text') or ''}")
+        return 0
+    if sub in ("mount", "repair") and rest:
+        res = mcp_clients.mount_or_repair_client(rest[0])
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(res.get("message") or res.get("error") or "")
+        return 0 if res.get("ok") else 1
+    if sub == "mount-all":
+        res = mcp_clients.mount_all_installed()
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(res.get("message") or "")
+            for r in res.get("results") or []:
+                print(f"  - {r.get('label') or r.get('client')}: {'OK' if r.get('ok') else 'FAIL'} {r.get('message') or r.get('error') or ''}")
+        return 0 if res.get("ok") else 1
+    if sub == "probe":
+        res = mcp_clients.probe_stdio_launcher()
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(res.get("message") or res.get("error") or "")
+        return 0 if res.get("ok") else 1
+    print("用法：shellkeep mcp-clients [scan|mount <client>|mount-all|probe] [--json]")
+    return 0 if sub in ("help", "-h", "--help") else 1
 
 
 def print_ai_terminals(argv: list[str]) -> int:
@@ -549,6 +603,8 @@ def run_keep(argv: list[str]) -> int:
         from core.mcp_server import run_stdio_server
 
         return run_stdio_server()
+    if cmd == "mcp-clients":
+        return run_mcp_clients_cli(argv[1:])
     if cmd == "terminals":
         return print_ai_terminals(argv[1:])
     if cmd in ("msg", "bus"):
