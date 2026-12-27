@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import base64
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 import fcntl
 import getpass
@@ -1060,6 +1060,36 @@ def _recovery_keychain_service(agent: str, user: str) -> str:
     return f"agy-keep.recovery.{ag}.{digest}"
 
 
+# 登录钥匙串条目堆积到数千条时，单次读取会从毫秒级涨到 6~8 秒（2026-12-27 实测）；
+# 上限必须明显高于该值，否则「读得慢」会被当成「读不到」，导致全部账号同时无法切换。
+KEYCHAIN_QUERY_TIMEOUT_SEC = 15
+KEYCHAIN_READ_TIMEOUT_SEC = 25
+KEYCHAIN_WRITE_TIMEOUT_SEC = 45
+# 切号需等待后台查额释放槽位锁，而查额期间可能包含多次慢速钥匙串读取
+SLOT_LOCK_SWITCH_WAIT_SEC = 20.0
+# 暂停终端之前的等待上限：此时终端仍在正常工作，可以等正在进行的查额（慢钥匙串下约 60 秒）自然结束
+SLOT_LOCK_PREPARE_WAIT_SEC = 90.0
+
+_KEYCHAIN_UNAVAILABLE_MARKERS = ("超时", "已锁定", "访问 macOS 钥匙串异常", "读取 Keychain 条目失败")
+
+
+def _is_keychain_unavailable(ok: bool, reason: str) -> bool:
+    """区分「钥匙串暂时读不到」（慢、锁定、异常）与「条目确实不存在/已损坏」：前者绝不能当成没有凭据处理。"""
+    return (not ok) and any(m in str(reason or "") for m in _KEYCHAIN_UNAVAILABLE_MARKERS)
+
+
+def _keychain_unavailable_message(owner: str, reason: str) -> str:
+    """钥匙串暂时读不到时的统一提示；server 端按「钥匙串暂时读不到」识别为瞬时故障，不隔离账号。"""
+    return f"钥匙串暂时读不到 {owner} 的登录凭据（{reason}）。账号无需重新登录，请稍后重试"
+
+
+def _live_unavailable_message(agent: str, reason: str) -> str:
+    """当前登录读取失败的提示归一：已是统一文案的原样返回，裸原因则包装一次，避免重复套话。"""
+    if "钥匙串暂时读不到" in reason:
+        return reason
+    return _keychain_unavailable_message(f"当前 {agent.upper()} 账号", reason)
+
+
 def _security_binary() -> str:
     return "/usr/bin/security" if os.path.isfile("/usr/bin/security") else "security"
 
@@ -1073,7 +1103,7 @@ def _find_keychain_item_status(service: str) -> tuple[str, str]:
             [_security_binary(), "find-generic-password", "-s", service],
             capture_output=True,
             text=True,
-            timeout=4,
+            timeout=KEYCHAIN_QUERY_TIMEOUT_SEC,
             cwd=_safe_subprocess_cwd(),
             stdin=subprocess.DEVNULL,
             check=False,
@@ -1105,13 +1135,13 @@ def _read_single_keychain_raw(service: str, account: str = "") -> tuple[bool, st
             cmd,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=KEYCHAIN_READ_TIMEOUT_SEC,
             cwd=_safe_subprocess_cwd(),
             stdin=subprocess.DEVNULL,
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return False, "读取 macOS 钥匙串超时（5 秒）"
+        return False, f"读取 macOS 钥匙串超时（{KEYCHAIN_READ_TIMEOUT_SEC} 秒）"
     except Exception:
         return False, "访问 macOS 钥匙串异常"
     if proc.returncode != 0:
@@ -1693,6 +1723,9 @@ def _read_live_credential(agent: str = "agy", *, interactive_user_action: bool =
         except OSError:
             oauth_raw = ""
         kc_ok, kc_val = _read_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)
+        # 读不到不等于为空：若当成空值打包，残缺凭据会被写回槽位覆盖完整凭据
+        if _is_keychain_unavailable(kc_ok, kc_val):
+            return False, _keychain_unavailable_message("当前 AGY 账号", kc_val)
         kc_raw = kc_val if (kc_ok and kc_val) else ""
 
         u_oauth_path, cli_u_flag, home_u_flag = _agy_unified_paths()
@@ -1706,6 +1739,8 @@ def _read_live_credential(agent: str = "agy", *, interactive_user_action: bool =
             except OSError:
                 u_oauth_raw = ""
             uk_ok, uk_val = _read_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_UNIFIED_KEYCHAIN_ACCOUNT)
+            if _is_keychain_unavailable(uk_ok, uk_val):
+                return False, _keychain_unavailable_message("当前 AGY 账号", uk_val)
             u_kc_raw = uk_val if (uk_ok and uk_val) else ""
 
         if not oauth_raw and not kc_raw and not u_oauth_raw and not u_kc_raw:
@@ -1742,9 +1777,48 @@ def _read_live_credential(agent: str = "agy", *, interactive_user_action: bool =
     return False, f"不支持的 CLI 类型：{agent}"
 
 
-def _write_live_credential(agent: str, secret_value: str) -> tuple[bool, str]:
-    """按 CLI 类型将槽位凭据写回官方激活位置（0600 原子写入或 macOS Keychain）。"""
+def _agy_live_stamp() -> str:
+    """当前 agy 登录的「版本戳」：登录文件内容摘要 + 钥匙串条目修改时间。只读公开元数据，不解密，慢钥匙串下也只需约 1 秒。
+
+    取不到、或条目刚刚被改过（修改时间只精确到秒，无法排除同一秒内再次改动）时返回空串，调用方须退回完整读取。
+    """
+    try:
+        file_raw = AGY_OAUTH_TOKEN_FILE.read_bytes() if AGY_OAUTH_TOKEN_FILE.is_file() else b""
+        _u_path, cli_u_flag, home_u_flag = _agy_unified_paths()
+        if cli_u_flag.exists() or home_u_flag.exists():
+            return ""  # 双槽位登录涉及更多条目，直接走完整读取
+        proc = subprocess.run(
+            [_security_binary(), "find-generic-password", "-s", AGY_KEYCHAIN_SERVICE, "-a", AGY_KEYCHAIN_ACCOUNT],
+            capture_output=True,
+            text=True,
+            timeout=KEYCHAIN_QUERY_TIMEOUT_SEC,
+            cwd=_safe_subprocess_cwd(),
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+        hit = re.search(r'"mdat"<timedate>=0x[0-9A-Fa-f]+\s+"(\d{14})Z', proc.stdout or "")
+        if proc.returncode != 0 or not hit:
+            return ""
+        changed_at = datetime.strptime(hit.group(1), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).timestamp()
+        if time.time() - changed_at < 3.0:
+            return ""
+        return f"{hashlib.sha256(file_raw).hexdigest()}:{hit.group(1)}"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+
+
+def _write_live_credential(agent: str, secret_value: str, *, known_live: str = "") -> tuple[bool, str]:
+    """按 CLI 类型将槽位凭据写回官方激活位置（0600 原子写入或 macOS Keychain）。
+
+    `known_live` 为调用方刚读到的当前登录（仅 agy 使用），供写入失败时回滚，避免再读一次钥匙串。
+    """
     ag = normalize_agent_id(agent)
+    known_kc: str | None = None
+    if ag == "agy" and known_live:
+        try:
+            known_kc = str(json.loads(known_live).get("keychain") or "") or None
+        except Exception:
+            known_kc = None
     if ag == "agy":
         try:
             parsed = json.loads(secret_value)
@@ -1802,7 +1876,9 @@ def _write_live_credential(agent: str, secret_value: str) -> tuple[bool, str]:
                 _cleanup_agy_unified_live_state()
                 return True, "ok"
             if kc_raw:
-                k_ok, k_err = _write_keychain_secret(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, kc_raw)
+                k_ok, k_err = _write_keychain_secret(
+                    AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT, kc_raw, **({"known_previous": known_kc} if known_kc else {})
+                )
                 if not k_ok:
                     return False, k_err
                 if oauth_raw:
@@ -1874,7 +1950,7 @@ def _delete_single_keychain_item(service: str, account: str) -> None:
             cmd_d,
             capture_output=True,
             text=True,
-            timeout=4,
+            timeout=KEYCHAIN_QUERY_TIMEOUT_SEC,
             cwd=_safe_subprocess_cwd(),
             stdin=subprocess.DEVNULL,
             check=False,
@@ -1899,6 +1975,7 @@ def _write_keychain_secret(
     secret_value: str,
     *,
     _allow_rollback: bool = True,
+    known_previous: str | None = None,
 ) -> tuple[bool, str]:
     """零 argv 暴露、100% 走 `/usr/bin/security -i`（零 python3 跨程序钥匙串弹窗）、带代次原子分片（零 4096B 截断）且强制回读校验的 Keychain 写入：
     1) 全程仅调用 `/usr/bin/security -i`，彻底移除 python3 Security.framework 直写路径，杜绝第三方钥匙串弹窗与 python3 过度授权；
@@ -1920,10 +1997,18 @@ def _write_keychain_secret(
     prev_thirdparty_val = ""
     if is_own_svc:
         ok_old, val_old = _read_single_keychain_raw(service, account)
+        # 读不到旧值就无法回滚或清理旧分片；此时尚未写入任何内容，直接中止最安全
+        if _is_keychain_unavailable(ok_old, val_old):
+            return False, f"写入前{val_old}，未改动任何凭据"
         if ok_old and val_old:
             prev_manifest = _parse_chunked_manifest(val_old)
     elif _allow_rollback:
-        prev_thirdparty_ok, prev_thirdparty_val = _read_keychain_secret(service, account)
+        # 调用方刚读过旧值时直接复用（仅用于失败回滚），少一次慢速读取
+        prev_thirdparty_ok, prev_thirdparty_val = (
+            (True, known_previous) if known_previous else _read_keychain_secret(service, account)
+        )
+        if _is_keychain_unavailable(prev_thirdparty_ok, prev_thirdparty_val):
+            return False, f"写入前{prev_thirdparty_val}，未改动任何凭据"
 
     stdin_lines: list[str] = []
     chunk_count = 0
@@ -1975,11 +2060,14 @@ def _write_keychain_secret(
             input="\n".join(stdin_lines) + "\n",
             capture_output=True,
             text=True,
-            timeout=max(5, 3 + chunk_count),
+            timeout=KEYCHAIN_WRITE_TIMEOUT_SEC + 20 * chunk_count,  # 慢钥匙串每写一段约 7 秒
             cwd=_safe_subprocess_cwd(),
             check=False,
         )
     except subprocess.TimeoutExpired:
+        # 超时前可能已写入部分新分片；旧清单仍有效，清掉无主分片，避免反复重试把钥匙串越堆越慢
+        if new_gen_tag:
+            _cleanup_manifest_chunks(service, account, {"v": new_gen_tag, "n": chunk_count})
         return False, "写入 macOS 钥匙串超时（请检查钥匙串是否处于锁定弹窗状态）"
     except Exception:
         return False, "调用 macOS 钥匙串写入接口失败"
@@ -2277,6 +2365,8 @@ def _resolve_slot_secret_with_recovery(
     ag = normalize_agent_id(agent)
     slot_svc = _slot_keychain_service(slot_user, ag)
     ok_slot, slot_raw = _read_keychain_secret(slot_svc, slot_user)
+    if _is_keychain_unavailable(ok_slot, slot_raw):
+        return False, f"[BUSY] {_keychain_unavailable_message(slot_user, slot_raw)}", "", "", ""
     if ag not in ("codex", "claude"):
         if not ok_slot or not slot_raw:
             return False, (slot_raw or "未找到 Keychain 凭据"), "", "", ""
@@ -2778,6 +2868,8 @@ class NativeProvider(AccountProvider):
         """在 0700 临时隔离 HOME 中执行官方 `agy usage` 查询指定非激活本地槽位额度（CAS 安全写回续期令牌，写回失败绝不伪报成功）。"""
         svc_name = _slot_keychain_service(slot_user, "agy")
         ok_kc, secret_val = _read_keychain_secret(svc_name, slot_user)
+        if _is_keychain_unavailable(ok_kc, secret_val):
+            return [], f"[BUSY] {_keychain_unavailable_message(slot_user, secret_val)}", ""
         if not ok_kc or not secret_val:
             return [], f"槽位 {slot_user} 未保存 Keychain 凭据，请重新登录添加。", ""
         oauth_json, is_unified = _extract_agy_bundle_oauth_json(secret_val)
@@ -2805,6 +2897,8 @@ class NativeProvider(AccountProvider):
             merged_bundle = _merge_refreshed_agy_bundle(secret_val, tmp_home, is_unified)
             if merged_bundle and merged_bundle != secret_val:
                 ok_chk, cur_kc = _read_keychain_secret(svc_name, slot_user)
+                if _is_keychain_unavailable(ok_chk, cur_kc):
+                    return [], f"[BUSY] {_keychain_unavailable_message(slot_user, cur_kc)}", ""
                 if not ok_chk or cur_kc != secret_val:
                     return [], "查额期间槽位凭据已并发变更，已中止旧结果写回", ""
                 wb_ok, wb_err = _write_keychain_secret(svc_name, slot_user, merged_bundle)
@@ -3056,6 +3150,8 @@ class NativeProvider(AccountProvider):
                     self._persist_slot_refresh_outcome(ag, target_user, windows=None, read_error=msg_no_kc)
                     return False, msg_no_kc
                 ok_sec, raw_sec = _read_keychain_secret(slot_svc, target_user)
+                if _is_keychain_unavailable(ok_sec, raw_sec):
+                    return False, f"[BUSY] {_keychain_unavailable_message(target_user, raw_sec)}"
                 if not ok_sec or not raw_sec:
                     msg_miss = f"未能读取槽位 {target_user} 的 Keychain 凭据（{raw_sec or '条目不存在'}）"
                     self._persist_slot_refresh_outcome(ag, target_user, windows=None, read_error=msg_miss)
@@ -3303,11 +3399,11 @@ class NativeProvider(AccountProvider):
             u_oauth, cli_u_flag, home_u_flag = _agy_unified_paths()
             if AGY_OAUTH_TOKEN_FILE.is_file() or u_oauth.is_file() or home_u_flag.exists() or cli_u_flag.exists():
                 return True
-            return _find_keychain_item_account(AGY_KEYCHAIN_SERVICE)[0]
+            return _find_keychain_item_status(AGY_KEYCHAIN_SERVICE)[0] != "not_found"
         if ag == "codex":
             return CODEX_AUTH_FILE.is_file()
         if ag == "claude":
-            return _find_keychain_item_account(CLAUDE_KEYCHAIN_SERVICE)[0]
+            return _find_keychain_item_status(CLAUDE_KEYCHAIN_SERVICE)[0] != "not_found"  # 查询异常不等于未登录
         if ag == "copilot":
             ok_c, _ = _discover_local_copilot_token(interactive_user_action=False)
             return ok_c
@@ -3510,6 +3606,10 @@ class NativeProvider(AccountProvider):
             if not email and cp_err:
                 return False, cp_err, {}
 
+        if not email and capture_keychain and not raw_api_key and isolated_home is None and ag in ("agy", "claude"):
+            chk_ok, chk_reason = _read_live_credential(ag)
+            if _is_keychain_unavailable(chk_ok, chk_reason):
+                return False, _live_unavailable_message(ag, chk_reason), {}
         if not email:
             return False, "请输入账号邮箱或标识名（AGY / Codex / Claude Code / GitHub Copilot 已登录时可留空自动识别）。", {}
 
@@ -3539,6 +3639,8 @@ class NativeProvider(AccountProvider):
             stashed_fp = ""
             if isolated_home is None and ag in ("agy", "codex", "claude"):
                 ok_stash, stashed_secret = _read_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
+                if _is_keychain_unavailable(ok_stash, stashed_secret):
+                    return False, _keychain_unavailable_message("暂存区", stashed_secret), {}
                 has_stashed_original = bool(ok_stash and stashed_secret)
                 if has_stashed_original:
                     stashed_fp = _credential_stable_fingerprint(ag, stashed_secret)
@@ -3667,6 +3769,8 @@ class NativeProvider(AccountProvider):
                     if ag in ("codex", "claude"):
                         _delete_keychain_secret(_recovery_keychain_service(ag, email), email)
                     has_kc = True
+                elif _is_keychain_unavailable(ok, secret_val):
+                    return False, _live_unavailable_message(ag, secret_val), {}
                 else:
                     return (
                         False,
@@ -3721,7 +3825,9 @@ class NativeProvider(AccountProvider):
             activate_first_isolated = False
             has_live_now = False
             if isolated_home is not None and ag == "agy" and not use_magpie_mode and captured_secret:
-                has_live_now, _ = _read_live_credential("agy")
+                has_live_now, live_reason = _read_live_credential("agy")
+                if _is_keychain_unavailable(has_live_now, live_reason):
+                    has_live_now = True  # 无法确认时按「已有登录」处理，绝不覆盖当前账号
                 existing_ag_slots = [
                     s for s in (cfg_before.get("standalone_slots") or []) if normalize_agent_id(s.get("cli_agent") or "agy") == "agy"
                 ]
@@ -3849,9 +3955,14 @@ class NativeProvider(AccountProvider):
             return False, f"{ag.upper()} 不支持本地浏览器 OAuth 登录。"
         stash_svc = STASH_KEYCHAIN_SERVICE if ag == "agy" else f"{STASH_KEYCHAIN_SERVICE}.{ag}"
         # 若已存在未清理的 stash，保护原账号不被二次点击覆盖
-        has_stash, _ = _read_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
+        has_stash, stash_reason = _read_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
+        if _is_keychain_unavailable(has_stash, stash_reason):
+            return False, f"{_keychain_unavailable_message('暂存区', stash_reason)}（当前账号未改动）"
         if not has_stash:
             ok, cur_secret = _read_live_credential(ag)
+            # 下方会清空当前登录；读不到就无法暂存，必须中止，否则原账号登录态会永久丢失
+            if _is_keychain_unavailable(ok, cur_secret):
+                return False, f"无法暂存当前 {ag.upper()} 账号，已中止且未改动：{cur_secret}"
             if ok and cur_secret:
                 w_ok, w_err = _write_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT, cur_secret)
                 if not w_ok:
@@ -3881,6 +3992,8 @@ class NativeProvider(AccountProvider):
         ag = normalize_agent_id(agent)
         stash_svc = STASH_KEYCHAIN_SERVICE if ag == "agy" else f"{STASH_KEYCHAIN_SERVICE}.{ag}"
         ok, stashed = _read_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
+        if _is_keychain_unavailable(ok, stashed):
+            return False, f"原账号凭据仍在暂存区但暂时无法还原：{_keychain_unavailable_message('暂存区', stashed)}"
         if ok and stashed:
             w_ok, w_err = _write_live_credential(ag, stashed)
             if not w_ok:
@@ -3943,7 +4056,176 @@ class NativeProvider(AccountProvider):
             self.invalidate_recent_usage_cache()
             return True, f"已移除 {ag.upper()} 独立账号槽位 {canonical_box[0]}"
 
-    def switch_account(self, target: str, agent: str = "agy") -> tuple[bool, str]:
+    def preflight_slot_secret(self, target: str, agent: str = "agy") -> tuple[bool, str]:
+        """暂停终端前先确认目标槽位凭据读得出来（只读），避免先停掉全部终端才发现切不过去。"""
+        ok, msg, _secret = self._load_target_secret(target, agent)
+        return ok, msg
+
+    @staticmethod
+    def _load_target_secret(target: str, agent: str) -> tuple[bool, str, str]:
+        """读取切号目标的槽位凭据，返回 `(ok, 错误说明, 凭据)`。"""
+        ag = normalize_agent_id(agent)
+        user = target.strip()
+        ok, val = _read_keychain_secret(_slot_keychain_service(user, ag), user)
+        if _is_keychain_unavailable(ok, val):
+            return False, _keychain_unavailable_message(user, val), ""
+        if ok and val:
+            return True, "", val
+        if ag in ("codex", "claude"):
+            # 槽位缺失但恢复区可能仍有最新凭据，交由正式切号流程核验晋升
+            return True, "", ""
+        return False, f"槽位 {user} 未保存本机 Keychain 凭据（{val or '条目为空'}），请先用该账号登录官方 {ag.upper()} 后点击「录入当前已登录号」。", ""
+
+    def _save_departing_slot(
+        self,
+        ag: str,
+        prev_active_u: str,
+        slot_user: str,
+        slots: list[dict[str, Any]],
+        prep: dict[str, Any],
+    ) -> tuple[bool, str]:
+        """切走前把当前登录保存回原账号槽位。`prep` 记录已读到/已保存的内容（仅存内存），供暂停终端后复核时跳过重复的慢速读写。"""
+        # 切离原本地槽位前：仅在严格验证本机当前凭据确实归属原账号（且空间一致）时才写回原槽位；
+        # 若确属原账号且凭据已续期更新，但写回 Keychain 失败，必须 fail-closed 中止切号以防覆盖丢失唯一有效新令牌！
+        if prev_active_u and prev_active_u.lower() != slot_user.lower() and ag in ("agy", "codex", "claude"):
+            prev_slot = next((s for s in slots if str(s.get("user") or "").strip().lower() == prev_active_u.lower()), None)
+            if prev_slot and prev_slot.get("has_keychain_slot"):
+                p_svc = _slot_keychain_service(prev_active_u, ag)
+                p_acc_name = str(prev_slot.get("user") or prev_active_u)
+                stamp_now = _agy_live_stamp() if (ag == "agy" and prep.get("agent")) else ""
+                if stamp_now and prep.get("saved_live") and prep.get("live_stamp") == stamp_now:
+                    return True, ""  # 暂停前已保存过，且登录文件与钥匙串条目此后都没有改动
+                if prep.get("prev_raw"):
+                    ok_prev_kc, prev_slot_raw = True, str(prep["prev_raw"])
+                else:
+                    ok_prev_kc, prev_slot_raw = _read_keychain_secret(p_svc, p_acc_name)
+                ok_live_prev, live_prev_sec = _read_live_credential(ag)
+                # 读不到就无法判断原账号凭据是否已续期；继续切号可能用旧凭据顶掉唯一有效的新凭据
+                for chk_ok, chk_val in ((ok_prev_kc, prev_slot_raw), (ok_live_prev, live_prev_sec)):
+                    if _is_keychain_unavailable(chk_ok, chk_val):
+                        return False, f"切号前保存原账号 {p_acc_name} 时钥匙串暂时读不到（{chk_val}），已中止且未改动凭据，请稍后重试"
+                prep["live_raw"] = live_prev_sec if ok_live_prev else ""
+                if ok_live_prev and live_prev_sec and prep.get("saved_live") == live_prev_sec:
+                    return True, ""  # 暂停前已保存过，且当前登录此后没有变化
+                if ok_prev_kc and prev_slot_raw and ok_live_prev and live_prev_sec:
+                    should_sync_prev = False
+                    sync_payload = live_prev_sec
+                    sync_cl_uid = ""
+                    sync_cl_org = ""
+                    if ag == "codex":
+                        should_sync_prev = _is_same_codex_account_identity(live_prev_sec, prev_slot_raw, slot_user=p_acc_name)
+                    elif ag == "agy":
+                        p_agy_em = detect_live_agy_email().strip().lower()
+                        should_sync_prev = bool(p_agy_em and p_agy_em == prev_active_u.lower())
+                    elif ag == "claude":
+                        sync_payload = _strip_claude_mcp_for_slot(live_prev_sec)
+                        cl_v, _cl_em, sync_cl_uid, sync_cl_org = _verify_claude_live_matches_slot(
+                            live_prev_sec,
+                            prev_slot_raw,
+                            slot_user=p_acc_name,
+                            slot_meta=prev_slot,
+                            allow_network=True,
+                        )
+                        if cl_v == "same":
+                            should_sync_prev = True
+                        elif cl_v == "unknown" and sync_payload != prev_slot_raw:
+                            # 离线或接口不可达导致无法证明/证伪身份，且本机令牌已变更：覆盖前必须先安全备份到恢复区，备份失败则中止切号！
+                            rec_sw_svc = _recovery_keychain_service("claude", p_acc_name)
+                            rec_sw_ok, rec_sw_err = _write_keychain_secret(rec_sw_svc, p_acc_name, sync_payload)
+                            if not rec_sw_ok:
+                                return (
+                                    False,
+                                    f"离线切号前备份原 Claude 账号 {p_acc_name} 当前凭据至恢复区失败（{rec_sw_err}），为防止登录令牌丢失已中止切号。",
+                                )
+                    if should_sync_prev and sync_payload != prev_slot_raw:
+                        sync_ok, sync_err = _write_keychain_secret(p_svc, p_acc_name, sync_payload)
+                        if not sync_ok:
+                            return (
+                                False,
+                                f"保存原活跃账号 {p_acc_name} 最新续期凭据失败（{sync_err}），为防止登录令牌丢失已中止切号。",
+                            )
+                        if ag in ("codex", "claude"):
+                            _delete_keychain_secret(_recovery_keychain_service(ag, p_acc_name), p_acc_name)
+                        new_prev_fp = _credential_stable_fingerprint(ag, sync_payload)
+
+                        def _sync_prev_fp(c_p: dict[str, Any]) -> None:
+                            for slot_item in c_p.get("standalone_slots") or []:
+                                if (
+                                    normalize_agent_id(slot_item.get("cli_agent") or "agy") == ag
+                                    and str(slot_item.get("user") or "").strip().lower() == prev_active_u.lower()
+                                ):
+                                    slot_item["cred_fingerprint"] = new_prev_fp
+                                    if sync_cl_uid:
+                                        slot_item["claude_account_uuid"] = sync_cl_uid
+                                    if sync_cl_org:
+                                        slot_item["claude_org_uuid"] = sync_cl_org
+
+                        ui_config.update_ui_config_atomic(_sync_prev_fp)
+                    if should_sync_prev:
+                        prep["prev_raw"] = sync_payload
+                        prep["saved_live"] = live_prev_sec
+                        prep["live_stamp"] = stamp_now  # 取自读取之前：读取期间若被改动，下次比对必然不同
+                    elif ok_prev_kc and prev_slot_raw:
+                        prep["prev_raw"] = prev_slot_raw
+        return True, ""
+
+    @contextmanager
+    def prepare_switch(self, target: str, agent: str = "agy") -> Iterator[tuple[bool, str, dict[str, Any]]]:
+        """暂停终端之前完成切号的慢速准备，并一直持有槽位锁到退出上下文：
+
+        等待进行中的查额结束 → 读出目标凭据 → 把当前登录保存回原账号。
+        终端暂停后 `switch_account(prepared=...)` 只需复核当前登录并写入，缩短终端停顿时间。
+        """
+        ag = normalize_agent_id(agent)
+        target_low = target.strip().lower()
+
+        def _locate() -> tuple[dict[str, Any] | None, list[dict[str, Any]], str]:
+            cfg = ui_config.load_ui_config()
+            slots = [
+                s for s in (cfg.get("standalone_slots") or []) if normalize_agent_id(s.get("cli_agent") or "agy") == ag
+            ]
+            slot = next((s for s in slots if str(s.get("user") or "").strip().lower() == target_low), None)
+            amap = cfg.get("standalone_active_users") or {}
+            prev_u = str(
+                (amap.get(ag) if isinstance(amap, dict) else "")
+                or (cfg.get("standalone_active_user") if ag == "agy" else "")
+                or ""
+            ).strip()
+            return slot, slots, prev_u
+
+        slot0, _, prev0 = _locate()
+        if not slot0:
+            yield False, f"未找到 {ag.upper()} 独立账号槽位：{target.strip()}", {}
+            return
+        slot_user = str(slot0.get("user") or target).strip()
+        with _multi_slot_file_lock(ag, ["__live__", prev0, slot_user], wait_sec=SLOT_LOCK_PREPARE_WAIT_SEC) as got_lock:
+            if not got_lock:
+                yield False, f"账号 {slot_user} 当前正在执行额度刷新或切号，请等待几秒后重试。", {}
+                return
+            slot, slots, prev_u = _locate()
+            if not slot or prev_u.lower() != prev0.lower():
+                yield False, "账号激活状态并发变更，请稍后几秒后重试。", {}
+                return
+            pre_ok, pre_msg, target_secret = self._load_target_secret(slot_user, ag)
+            if not pre_ok:
+                yield False, pre_msg, {}
+                return
+            prep: dict[str, Any] = {"agent": ag, "target": slot_user.lower(), "prev": prev_u.lower()}
+            if ag == "agy":
+                # codex / claude 的目标凭据还要核验恢复区，仍由正式切号流程读取
+                prep["target_secret"] = target_secret
+            saved_ok, saved_err = self._save_departing_slot(ag, prev_u, slot_user, slots, prep)
+            if not saved_ok:
+                yield False, saved_err, {}
+                return
+            try:
+                yield True, "", prep
+            finally:
+                prep.clear()
+
+    def switch_account(
+        self, target: str, agent: str = "agy", *, prepared: dict[str, Any] | None = None
+    ) -> tuple[bool, str]:
         ag = normalize_agent_id(agent)
         email = target.strip()
         email_low = email.lower()
@@ -3965,7 +4247,20 @@ class NativeProvider(AccountProvider):
                 or ""
             ).strip()
 
-            with _multi_slot_file_lock(ag, ["__live__", prev_u_pre, slot_user_pre], wait_sec=5.0) as got_lock:
+            # prepared 与本次切号完全对应时，槽位锁已由 prepare_switch 持有（flock 不可重入，不能再取一次）
+            prep: dict[str, Any] = {}
+            if prepared:
+                if (prepared.get("agent"), prepared.get("target"), prepared.get("prev")) != (
+                    ag, slot_user_pre.lower(), prev_u_pre.lower()
+                ):
+                    return False, "账号激活状态并发变更，请稍后几秒后重试。"
+                prep = prepared
+            lock_ctx = (
+                nullcontext(True)
+                if prep
+                else _multi_slot_file_lock(ag, ["__live__", prev_u_pre, slot_user_pre], wait_sec=SLOT_LOCK_SWITCH_WAIT_SEC)
+            )
+            with lock_ctx as got_lock:
                 if not got_lock:
                     return False, f"账号 {slot_user_pre} 当前正在执行额度刷新或切号，请等待几秒后重试。"
 
@@ -3990,12 +4285,17 @@ class NativeProvider(AccountProvider):
                         continue
                     return False, "账号激活状态并发变更，请稍后几秒后重试。"
 
-                ok, secret_val, _, _, _ = _resolve_slot_secret_with_recovery(
-                    ag,
-                    slot_user,
-                    slot,
-                    allow_rotate_recovery=(prev_active_u.lower() != slot_user.lower()),
-                )
+                if prep.get("target_secret"):
+                    ok, secret_val = True, str(prep["target_secret"])
+                else:
+                    ok, secret_val, _, _, _ = _resolve_slot_secret_with_recovery(
+                        ag,
+                        slot_user,
+                        slot,
+                        allow_rotate_recovery=(prev_active_u.lower() != slot_user.lower()),
+                    )
+                if _is_keychain_unavailable(ok, secret_val):
+                    return False, re.sub(r"^\[BUSY\]\s*", "", secret_val)
                 if not ok or not secret_val:
                     if secret_val and (
                         "恢复区" in secret_val
@@ -4016,73 +4316,14 @@ class NativeProvider(AccountProvider):
                         return False, fmt_err_sw
                     secret_val = dec_cp_sw
 
-                # 切离原本地槽位前：仅在严格验证本机当前凭据确实归属原账号（且空间一致）时才写回原槽位；
-                # 若确属原账号且凭据已续期更新，但写回 Keychain 失败，必须 fail-closed 中止切号以防覆盖丢失唯一有效新令牌！
-                if prev_active_u and prev_active_u.lower() != slot_user.lower() and ag in ("agy", "codex", "claude"):
-                    prev_slot = next((s for s in slots if str(s.get("user") or "").strip().lower() == prev_active_u.lower()), None)
-                    if prev_slot and prev_slot.get("has_keychain_slot"):
-                        p_svc = _slot_keychain_service(prev_active_u, ag)
-                        p_acc_name = str(prev_slot.get("user") or prev_active_u)
-                        ok_prev_kc, prev_slot_raw = _read_keychain_secret(p_svc, p_acc_name)
-                        ok_live_prev, live_prev_sec = _read_live_credential(ag)
-                        if ok_prev_kc and prev_slot_raw and ok_live_prev and live_prev_sec:
-                            should_sync_prev = False
-                            sync_payload = live_prev_sec
-                            sync_cl_uid = ""
-                            sync_cl_org = ""
-                            if ag == "codex":
-                                should_sync_prev = _is_same_codex_account_identity(live_prev_sec, prev_slot_raw, slot_user=p_acc_name)
-                            elif ag == "agy":
-                                p_agy_em = detect_live_agy_email().strip().lower()
-                                should_sync_prev = bool(p_agy_em and p_agy_em == prev_active_u.lower())
-                            elif ag == "claude":
-                                sync_payload = _strip_claude_mcp_for_slot(live_prev_sec)
-                                cl_v, _cl_em, sync_cl_uid, sync_cl_org = _verify_claude_live_matches_slot(
-                                    live_prev_sec,
-                                    prev_slot_raw,
-                                    slot_user=p_acc_name,
-                                    slot_meta=prev_slot,
-                                    allow_network=True,
-                                )
-                                if cl_v == "same":
-                                    should_sync_prev = True
-                                elif cl_v == "unknown" and sync_payload != prev_slot_raw:
-                                    # 离线或接口不可达导致无法证明/证伪身份，且本机令牌已变更：覆盖前必须先安全备份到恢复区，备份失败则中止切号！
-                                    rec_sw_svc = _recovery_keychain_service("claude", p_acc_name)
-                                    rec_sw_ok, rec_sw_err = _write_keychain_secret(rec_sw_svc, p_acc_name, sync_payload)
-                                    if not rec_sw_ok:
-                                        return (
-                                            False,
-                                            f"离线切号前备份原 Claude 账号 {p_acc_name} 当前凭据至恢复区失败（{rec_sw_err}），为防止登录令牌丢失已中止切号。",
-                                        )
-                            if should_sync_prev and sync_payload != prev_slot_raw:
-                                sync_ok, sync_err = _write_keychain_secret(p_svc, p_acc_name, sync_payload)
-                                if not sync_ok:
-                                    return (
-                                        False,
-                                        f"保存原活跃账号 {p_acc_name} 最新续期凭据失败（{sync_err}），为防止登录令牌丢失已中止切号。",
-                                    )
-                                if ag in ("codex", "claude"):
-                                    _delete_keychain_secret(_recovery_keychain_service(ag, p_acc_name), p_acc_name)
-                                new_prev_fp = _credential_stable_fingerprint(ag, sync_payload)
-
-                                def _sync_prev_fp(c_p: dict[str, Any]) -> None:
-                                    for slot_item in c_p.get("standalone_slots") or []:
-                                        if (
-                                            normalize_agent_id(slot_item.get("cli_agent") or "agy") == ag
-                                            and str(slot_item.get("user") or "").strip().lower() == prev_active_u.lower()
-                                        ):
-                                            slot_item["cred_fingerprint"] = new_prev_fp
-                                            if sync_cl_uid:
-                                                slot_item["claude_account_uuid"] = sync_cl_uid
-                                            if sync_cl_org:
-                                                slot_item["claude_org_uuid"] = sync_cl_org
-
-                                ui_config.update_ui_config_atomic(_sync_prev_fp)
+                saved_ok, saved_err = self._save_departing_slot(ag, prev_active_u, slot_user, slots, prep)
+                if not saved_ok:
+                    return False, saved_err
 
                 # 切号前后强制清空 3 秒实时额度缓存，杜绝前一个账号的额度在切号后被误写入新账号
                 self.invalidate_recent_usage_cache()
-                w_ok, w_err = _write_live_credential(ag, secret_val)
+                live_known = str(prep.get("live_raw") or "") if prep.get("agent") else ""
+                w_ok, w_err = _write_live_credential(ag, secret_val, **({"known_live": live_known} if live_known else {}))
                 if not w_ok:
                     return False, f"写入 {ag.upper()} 官方登录槽位失败：{w_err}"
                 self.invalidate_recent_usage_cache()

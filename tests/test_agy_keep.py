@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -939,6 +940,323 @@ class TestMultiCliAdaptersAndIsolation(unittest.TestCase):
         self.assertEqual(_classify_switch_failure("槽位 test@gmail.com 未保存 Keychain 凭据")[0], "credential")
         self.assertEqual(_classify_switch_failure("该本地账号凭据已失效")[0], "credential")
 
+    def test_slow_keychain_is_not_treated_as_missing_credential(self) -> None:
+        """复现 2026-12-27 事故：登录钥匙串变慢（单次读 6~8 秒）→ 不得误报「未保存凭据」、不得隔离账号、不得改动任何凭据。"""
+        from unittest import mock
+        from core.providers import native as native_mod
+        from core.server import _classify_switch_failure
+
+        slow = (False, "读取 macOS 钥匙串超时（25 秒）")
+        self.assertGreaterEqual(native_mod.KEYCHAIN_READ_TIMEOUT_SEC, 20)
+        self.assertTrue(native_mod._is_keychain_unavailable(*slow))
+        self.assertFalse(native_mod._is_keychain_unavailable(False, "未找到 Keychain 条目"))
+        self.assertFalse(native_mod._is_keychain_unavailable(True, "超时"))
+
+        old_state, old_inst = engine.STATE_ROOT, engine.INSTANCES_DIR
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                engine.STATE_ROOT = Path(tmp) / "state"
+                engine.INSTANCES_DIR = engine.STATE_ROOT / "instances"
+                engine.ensure_state_dirs()
+                ui_config.update_ui_config_atomic(lambda c: (
+                    c.__setitem__("standalone_slots", [
+                        {"user": "a@gmail.com", "cli_agent": "agy", "has_keychain_slot": True, "detected_tier": "Pro"},
+                        {"user": "b@gmail.com", "cli_agent": "agy", "has_keychain_slot": True, "detected_tier": "Pro"},
+                    ]),
+                    c.__setitem__("standalone_active_users", {"agy": "a@gmail.com"}),
+                ))
+                np = native_mod.NativeProvider()
+                b_svc = native_mod._slot_keychain_service("b@gmail.com", "agy")
+                with (
+                    mock.patch.object(native_mod, "_read_keychain_secret", return_value=slow) as read_kc,
+                    mock.patch.object(native_mod, "_write_keychain_secret") as write_kc,
+                    mock.patch.object(native_mod, "_delete_keychain_secret") as del_kc,
+                    mock.patch.object(native_mod, "_atomic_write_secret_file") as write_file,
+                    mock.patch.object(native_mod.NativeProvider, "_current_live_agy_identity", return_value="live-fp"),
+                ):
+                    # 1. 预检与切号：说清是钥匙串问题，且判为瞬时故障不隔离
+                    for ok, msg in (np.preflight_slot_secret("b@gmail.com"), np.switch_account("b@gmail.com")):
+                        self.assertFalse(ok)
+                        self.assertIn("钥匙串暂时读不到", msg)
+                        self.assertNotIn("未保存", msg)
+                        self.assertIsNone(_classify_switch_failure(msg))
+                    # 2. 后台查额：按 [BUSY] 跳过，不把账号标成「读取异常」
+                    ok, msg = np.refresh_quota("agy", "b@gmail.com")
+                    self.assertFalse(ok)
+                    self.assertTrue(msg.startswith("[BUSY]"), msg)
+                    slot_b = next(s for s in ui_config.load_ui_config()["standalone_slots"] if s["user"] == "b@gmail.com")
+                    self.assertFalse(slot_b.get("read_error"))
+                    # 3. 添加新账号：读不到当前登录就无法暂存，必须中止而不是清空
+                    self.assertFalse(np.begin_add_new_account("agy")[0])
+                    self.assertFalse(np.begin_add_new_account("claude")[0])
+                    self.assertFalse(np.cancel_add_new_account("agy")[0])
+                    # 3b. 新用户首次录入（填邮箱/留空两种）：提示钥匙串原因，而不是让已登录的人重新登录
+                    for ag_new in ("agy", "claude"):
+                        for em_new in ("new@gmail.com", ""):
+                            with mock.patch.object(native_mod, "detect_live_agy_email", return_value=""):
+                                ok, msg, _ = np.save_current_slot(em_new, agent=ag_new)
+                            self.assertFalse(ok)
+                            self.assertIn("钥匙串暂时读不到", msg)
+                    with mock.patch.object(native_mod, "_find_keychain_item_status", return_value=("error", "")):
+                        self.assertTrue(np._has_live_login_non_interactive("claude"))
+                    # 4. 目标读得到、原账号读不到：中止切号，避免丢掉原账号已续期的凭据
+                    read_kc.return_value = None
+                    read_kc.side_effect = lambda s, a="": (True, "secret-b") if s == b_svc else slow
+                    ok, msg = np.switch_account("b@gmail.com")
+                    self.assertFalse(ok)
+                    self.assertIn("钥匙串暂时读不到", msg)
+                    write_kc.assert_not_called()
+                    del_kc.assert_not_called()
+                    write_file.assert_not_called()
+                # 5. 真的不存在时仍按凭据缺失处理
+                with mock.patch.object(native_mod, "_read_keychain_secret", return_value=(False, "未找到 Keychain 条目")):
+                    ok, msg = np.preflight_slot_secret("b@gmail.com")
+                    self.assertFalse(ok)
+                    self.assertEqual(_classify_switch_failure(msg)[0], "credential")
+                self.assertIsNone(_classify_switch_failure(
+                    "the keychain holding this Claude account's sign-in couldn't be read (out of reach from this session, or locked)"
+                ))
+                # 5b. 长凭据分段写入超时：必须清理已写入的新分段，不留无主残留
+                with (
+                    mock.patch.object(native_mod, "_read_single_keychain_raw", return_value=(False, "未找到 Keychain 条目")),
+                    mock.patch.object(native_mod.subprocess, "run", side_effect=subprocess.TimeoutExpired("security", 1)),
+                    mock.patch.object(native_mod, "_delete_single_keychain_item") as del_one,
+                ):
+                    self.assertFalse(native_mod._write_keychain_secret("agy-keep.slot.x", "b@gmail.com", "K" * 9000)[0])
+                    self.assertGreaterEqual(del_one.call_count, 2)
+                # 6. 写入前读不到旧值：不执行写入命令
+                with (
+                    mock.patch.object(native_mod, "_read_single_keychain_raw", return_value=slow),
+                    mock.patch.object(native_mod.subprocess, "run") as run,
+                ):
+                    self.assertFalse(native_mod._write_keychain_secret("agy-keep.slot.x", "b@gmail.com", "v")[0])
+                    self.assertFalse(native_mod._write_keychain_secret("gemini", "antigravity", "v")[0])
+                    run.assert_not_called()
+            finally:
+                engine.STATE_ROOT, engine.INSTANCES_DIR = old_state, old_inst
+
+    def test_switch_does_slow_work_before_pausing_terminals(self) -> None:
+        """复现 2026-12-27 切号卡 149 秒：慢速钥匙串读取与额度刷新不得发生在终端暂停期间；凭据保护不得因此放松。"""
+        from unittest import mock
+        from core import server as server_mod
+        from core.providers import native as native_mod
+
+        old_state, old_inst = engine.STATE_ROOT, engine.INSTANCES_DIR
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                engine.STATE_ROOT = Path(tmp) / "state"
+                engine.INSTANCES_DIR = engine.STATE_ROOT / "instances"
+                engine.ensure_state_dirs()
+                ui_config.update_ui_config_atomic(lambda c: (
+                    c.__setitem__("standalone_slots", [
+                        {"user": "a@gmail.com", "cli_agent": "agy", "has_keychain_slot": True, "updated_at": 1.0},
+                        {"user": "b@gmail.com", "cli_agent": "agy", "has_keychain_slot": True, "updated_at": 1.0},
+                    ]),
+                    c.__setitem__("standalone_active_users", {"agy": "a@gmail.com"}),
+                ))
+                a_svc = native_mod._slot_keychain_service("a@gmail.com", "agy")
+                b_svc = native_mod._slot_keychain_service("b@gmail.com", "agy")
+
+                for live_changes in (False, True):
+                    ui_config.update_ui_config_atomic(lambda c: c["standalone_active_users"].__setitem__("agy", "a@gmail.com"))
+                    store = {a_svc: "old-a", b_svc: "secret-b"}
+                    events: list[str] = []
+                    live = {"v": "live-a1"}
+                    after = threading.Event()
+
+                    def _read(svc_name, acct=""):
+                        events.append("read-target" if svc_name == b_svc else "read-prev")
+                        return True, store[svc_name]
+
+                    def _write(svc_name, acct, val, **_k):
+                        events.append("save-prev")
+                        store[svc_name] = val
+                        return True, "ok"
+
+                    def _pause(agent="agy"):
+                        events.append("PAUSE")
+                        if live_changes:
+                            live["v"] = "live-a2"
+                        # 暂停期间槽位锁仍被持有：后台查额必须立刻让路
+                        with native_mod._slot_file_lock("agy", "b@gmail.com", wait_sec=0.0) as got:
+                            self.assertFalse(got)
+                        self.assertTrue(svc._switch_window)
+                        return 1, [{"wrap_pid": 1}]
+
+                    def _refresh(ag, user=None, **_k):
+                        with native_mod._slot_file_lock("agy", user, wait_sec=0.0) as got:
+                            events.append(f"refresh:{user}:{got}")
+                        if user == "a@gmail.com":
+                            after.set()
+                        return True, "ok"
+
+                    svc = server_mod.AgyKeepStateService.__new__(server_mod.AgyKeepStateService)
+                    svc._op_lock, svc._procs_lock = threading.Lock(), threading.Lock()
+                    svc._auto_switch_lock, svc._accounts_lock = threading.Lock(), threading.Lock()
+                    svc._switch_quarantine, svc._last_auto_switch_at, svc._recently_switched_from = {}, {}, {}
+                    svc._cached_accounts_by_agent = {"agy": []}
+                    svc._busy = False
+                    svc._merge_hybrid_accounts = lambda *_a: [{"user": "a@gmail.com", "active": True, "source": "native"}]
+                    logs: list[tuple] = []
+                    svc._add_log = lambda *a, **k: logs.append(a)
+                    for name in ("_progress_begin", "_progress_mark", "_progress_end", "_invalidate_accounts_cache",
+                                 "_invalidate_procs_cache", "_bump_state_rev", "_trigger_accounts_refresh_async",
+                                 "_clear_switch_quarantine", "_build_log_sessions"):
+                        setattr(svc, name, lambda *a, **k: None)
+                    prov = mock.Mock(supports_direct_switch=True)
+                    prov.name = "native"
+                    svc._resolve_provider = lambda cfg: prov
+                    with (
+                        mock.patch.object(engine, "load_live_instances", return_value=[{"wrap_pid": 1, "state": "running"}]),
+                        mock.patch.object(engine, "get_unmanaged_processes", return_value=[]),
+                        mock.patch.object(engine, "list_live_processes_checked", return_value=(True, [])),
+                        mock.patch.object(engine, "filter_switch_blocking_processes", return_value=[]),
+                        mock.patch.object(engine, "pause_all_instances", side_effect=_pause),
+                        mock.patch.object(engine, "wake_all_instances", side_effect=lambda *a, **k: events.append("WAKE")),
+                        mock.patch.object(native_mod, "_read_keychain_secret", side_effect=_read),
+                        mock.patch.object(native_mod, "_write_keychain_secret", side_effect=_write),
+                        mock.patch.object(native_mod, "_read_live_credential", side_effect=lambda *_a, **_k: (events.append("read-live"), (True, live["v"]))[1]),
+                        mock.patch.object(native_mod, "_write_live_credential", side_effect=lambda ag, v, **_k: (events.append(f"write-live:{v}"), (True, "ok"))[1]),
+                        mock.patch.object(native_mod, "_agy_live_stamp", side_effect=lambda: live["v"]),
+                        mock.patch.object(native_mod, "detect_live_agy_email", return_value="a@gmail.com"),
+                        mock.patch.object(native_mod, "sync_magpie_agy_switch_timeline"),
+                        mock.patch.object(server_mod, "_call_native_refresh_quota", side_effect=_refresh),
+                    ):
+                        code, res = svc.switch_account("b@gmail.com", agent="agy")
+                        self.assertEqual(code, 200, res)
+                        self.assertTrue(after.wait(5))
+                    before = events[: events.index("PAUSE")]
+                    paused = events[events.index("PAUSE") + 1 : events.index("WAKE")]
+                    self.assertEqual(before, ["read-target", "read-prev", "read-live", "save-prev"])
+                    # 登录没变：暂停期间只剩写入；登录在此期间续期过：重新读取并补存后才写入
+                    self.assertEqual(paused, (["read-live", "save-prev"] if live_changes else []) + ["write-live:secret-b"])
+                    self.assertEqual(store[a_svc], live["v"])
+                    self.assertEqual(
+                        [e for e in events if e.startswith("refresh")], ["refresh:b@gmail.com:True", "refresh:a@gmail.com:True"]
+                    )
+                    self.assertFalse(svc._switch_window)
+                    self.assertFalse(svc._busy)
+                    self.assertIn("终端暂停", logs[-1][3])
+
+                # 版本戳：条目刚被改过、查询失败时必须返回空串，退回完整读取
+                fresh = time.strftime("%Y%m%d%H%M%S", time.gmtime())
+                tok = Path(tmp) / "tok"
+                tok.write_text("t1")
+                with (
+                    mock.patch.object(native_mod, "AGY_OAUTH_TOKEN_FILE", tok),
+                    mock.patch.object(native_mod, "_agy_unified_paths", return_value=(Path(tmp) / "x", Path(tmp) / "y", Path(tmp) / "z")),
+                    mock.patch.object(native_mod.subprocess, "run") as run,
+                ):
+                    def _meta(mdat, rc=0):
+                        return subprocess.CompletedProcess([], rc, f'    "mdat"<timedate>=0x3230  "{mdat}Z\\000"\n', "")
+                    run.return_value = _meta("20260101000000")
+                    first = native_mod._agy_live_stamp()
+                    self.assertTrue(first)
+                    self.assertEqual(first, native_mod._agy_live_stamp())
+                    tok.write_text("t2")
+                    self.assertNotEqual(first, native_mod._agy_live_stamp())
+                    for bad in (_meta(fresh), _meta("20260101000000", rc=1), _meta("")):
+                        run.return_value = bad
+                        self.assertEqual(native_mod._agy_live_stamp(), "")
+                    self.assertNotIn("-w", run.call_args.args[0])
+
+                # 切号窗口内不重读账号列表
+                svc2 = server_mod.AgyKeepStateService.__new__(server_mod.AgyKeepStateService)
+                svc2._cached_accounts_by_agent = {"agy": []}
+                svc2._switch_window = True
+                svc2._trigger_accounts_refresh_async()  # 若未让路会因缺少 _accounts_lock 抛错
+                # 准备信息与当前状态不符时必须拒绝，不得凭旧信息写入
+                ok, msg = native_mod.NativeProvider().switch_account(
+                    "a@gmail.com", prepared={"agent": "agy", "target": "b@gmail.com", "prev": "b@gmail.com"}
+                )
+                self.assertFalse(ok)
+                self.assertIn("并发变更", msg)
+            finally:
+                engine.STATE_ROOT, engine.INSTANCES_DIR = old_state, old_inst
+
+    def test_cli_switch_prepares_before_pausing(self) -> None:
+        """命令行切号与控制台同一顺序：先准备凭据再暂停终端；准备失败时一个终端都不暂停。"""
+        import io
+        from unittest import mock
+        import agy_keep as cli_mod
+        from core import providers as providers_mod
+        from core.providers.native import NativeProvider
+
+        for pre_ok in (True, False):
+            events: list[str] = []
+
+            @contextlib.contextmanager
+            def _prepare(_self, target, agent="agy"):
+                events.append("prepare")
+                yield (True, "", {"agent": agent}) if pre_ok else (False, "钥匙串暂时读不到", {})
+                events.append("release")
+
+            def _switch(_self, target, agent="agy", *, prepared=None):
+                events.append(f"switch:{bool(prepared)}")
+                return True, "ok"
+
+            with (
+                mock.patch.object(providers_mod, "get_provider", return_value=NativeProvider()),
+                mock.patch.object(NativeProvider, "list_accounts", return_value=[]),
+                mock.patch.object(NativeProvider, "get_active_account", return_value=None, create=True),
+                mock.patch.object(NativeProvider, "prepare_switch", _prepare),
+                mock.patch.object(NativeProvider, "switch_account", _switch),
+                mock.patch.object(engine, "load_live_instances", return_value=[{"wrap_pid": 1}]),
+                mock.patch.object(engine, "read_switch_state", return_value={"generation": 1}),
+                mock.patch.object(engine, "write_switch_state"),
+                mock.patch.object(engine, "list_live_processes_checked", return_value=(True, [])),
+                mock.patch.object(engine, "pause_all_instances", side_effect=lambda *a, **k: (events.append("pause"), (1, [{}]))[1]),
+                mock.patch.object(engine, "wake_all_instances", side_effect=lambda *a, **k: events.append("wake")),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                code = cli_mod.run_keep(["b@gmail.com"])
+            self.assertEqual(code, 0 if pre_ok else 1)
+            self.assertEqual(events, ["prepare", "pause", "switch:True", "wake", "release"] if pre_ok else ["prepare", "release"])
+
+    def test_switch_preflight_failure_never_pauses_terminals(self) -> None:
+        """目标凭据读不出来时必须在暂停终端之前返回。"""
+        from unittest import mock
+        from core import server as server_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_state, old_inst = engine.STATE_ROOT, engine.INSTANCES_DIR
+            try:
+                engine.STATE_ROOT = Path(tmp) / "state"
+                engine.INSTANCES_DIR = engine.STATE_ROOT / "instances"
+                engine.ensure_state_dirs()
+                svc = server_mod.AgyKeepStateService.__new__(server_mod.AgyKeepStateService)
+                svc._op_lock = threading.Lock()
+                svc._procs_lock = threading.Lock()
+                svc._auto_switch_lock = threading.Lock()
+                svc._switch_quarantine = {}
+                svc._cached_accounts_by_agent = {"agy": []}
+                svc._busy = False
+                logs: list[tuple] = []
+                svc._add_log = lambda *a, **k: logs.append(a)
+                for name in ("_progress_begin", "_progress_mark", "_progress_end", "_invalidate_accounts_cache", "_invalidate_procs_cache", "_bump_state_rev"):
+                    setattr(svc, name, lambda *a, **k: None)
+                prov = mock.Mock(supports_direct_switch=True)
+                prov.name = "native"
+                svc._resolve_provider = lambda cfg: prov
+                msg = "钥匙串暂时读不到 b@gmail.com 的登录凭据（读取 macOS 钥匙串超时（25 秒））"
+                with (
+                    mock.patch.object(engine, "load_live_instances", return_value=[{"wrap_pid": 1, "state": "running"}]),
+                    mock.patch.object(engine, "get_unmanaged_processes", return_value=[]),
+                    mock.patch.object(engine, "pause_all_instances") as pause,
+                    mock.patch.object(engine, "wake_all_instances") as wake,
+                    mock.patch.object(server_mod.NativeProvider, "prepare_switch", return_value=contextlib.nullcontext((False, msg, {}))),
+                ):
+                    code, res = svc.switch_account("b@gmail.com", agent="agy")
+                self.assertEqual(code, 500)
+                self.assertFalse(res["quarantined"])
+                self.assertEqual(svc._switch_quarantine, {})
+                pause.assert_not_called()
+                wake.assert_not_called()
+                prov.switch_account.assert_not_called()
+                self.assertIn("未打断终端", logs[-1][2])
+            finally:
+                engine.STATE_ROOT, engine.INSTANCES_DIR = old_state, old_inst
+
     def test_extra_brand_adapters_and_api_key_slots(self) -> None:
         from unittest import mock
         from core.adapters import AGENT_ORDER, get_adapter, normalize_agent_id
@@ -1443,13 +1761,14 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
 
                 # 切到独立槽位账号 → 自动路由至 NativeProvider.switch_account
                 native_calls: list[tuple[str, str]] = []
-                def _fake_native_switch(self_np, target, agent="agy"):
+                def _fake_native_switch(self_np, target, agent="agy", prepared=None):
                     native_calls.append((target, agent))
                     ui_config.update_ui_config_atomic(lambda c: c["standalone_active_users"].__setitem__(agent, target))
                     return True, f"已切换到独立槽位 {target}"
 
                 with mock.patch.object(engine, "load_live_instances", return_value=[]), \
                      mock.patch.object(engine, "list_live_processes", return_value=[]), \
+                     mock.patch.object(native_mod.NativeProvider, "prepare_switch", side_effect=lambda *_a, **_k: contextlib.nullcontext((True, "", {"agent": "agy"}))), \
                      mock.patch.object(native_mod.NativeProvider, "switch_account", _fake_native_switch):
                     code1, res1 = svc.switch_account(target="extra@example.com", agent="agy")
                     self.assertEqual(code1, 200, f"混合池切到独立槽位失败：{res1}")
@@ -10268,7 +10587,7 @@ class TestPhase14AllClientHubAndGeminiDualChannels(unittest.TestCase):
         from core import gemini_channels
 
         gw, sent = self._make_ext_gateway(allowed_projects=["dir:/tmp/proj_alpha"])
-        bdir = Path(self._tmp.name) / "ai-prompt" / ".bridge"
+        bdir = Path(self._tmp.name) / "shared-bridge" / ".bridge"
         # 预先放一个含点号 req_id 的模拟上次崩溃残留 .inflight 文件
         (bdir / ".inflight").mkdir(parents=True, exist_ok=True)
         (bdir / ".inflight" / "orphan.v1.9999.abcd1234.json").write_text('{"id":"orphan.v1","target":"#K87","message":"old"}', encoding="utf-8")
@@ -10372,6 +10691,270 @@ class TestPhase14AllClientHubAndGeminiDualChannels(unittest.TestCase):
         finally:
             w1.stop()
             w2.stop()
+
+    def test_bridge_v2_protocol_unification_fifo_queue_no_hardcoding_and_federation_origin(self) -> None:
+        from core import gemini_channels
+
+        # 1) 零硬编码个人路径：default_bridge_dir 必须为空，未选目录直接 start 必须返回 BRIDGE_DIR_REQUIRED
+        self.assertEqual(ui_config.default_bridge_dir(), "")
+        pub_def = ui_config.public_ai_access(ui_config.DEFAULT_CONFIG, client_is_local=True)
+        self.assertFalse(pub_def["bridge_enabled"])
+        self.assertEqual(pub_def["bridge_dir"], "")
+
+        srv, admin_tok, svc = server.create_http_server(host="127.0.0.1", port=0, allow_lan=False)
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            import http.client
+
+            mp = srv.server_address[1]
+            def mpost(path: str, payload: dict[str, Any]):
+                c = http.client.HTTPConnection("127.0.0.1", mp, timeout=8)
+                try:
+                    c.request(
+                        "POST",
+                        path,
+                        body=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-AgyKeep-Token": admin_tok},
+                    )
+                    r = c.getresponse()
+                    return r.status, json.loads(r.read().decode("utf-8", errors="replace"))
+                finally:
+                    c.close()
+
+            st_m, _ = mpost("/api/config", {"ai_access": {"mode": "all_agent_bus", "external_allowed_projects": ["dir:/tmp/proj_alpha"]}})
+            self.assertEqual(st_m, 200)
+            st_req, body_req = mpost("/api/ai/bridge", {"action": "start"})
+            self.assertEqual(st_req, 400, body_req)
+            self.assertEqual(body_req.get("code"), "BRIDGE_DIR_REQUIRED")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            svc.shutdown_background_tasks()
+
+        # 2) 双向 JSON 解析 + 统一响应字段 + 默认仅写 outbox/<req_id>.json + if_busy=queue 排队 & 硬红线拒排
+        gw, sent = self._make_ext_gateway(allowed_projects=["dir:/tmp/proj_alpha"])
+        # 先预授权免 confirm，方便直测队列与双格式
+        cfg_cur = ui_config.load_ui_config()
+        cfg_cur["ai_access"]["external_require_confirm"] = False
+        ui_config.save_ui_config(cfg_cur)
+
+        bdir = Path(self._tmp.name) / "v2-bridge" / ".bridge"
+        w = gemini_channels.FolderBridgeWatcher(gw, settle_sec=0.05, reply_wait_sec=12.0)
+        try:
+            w.start(bdir)
+            deadline = time.time() + 3.0
+            while time.time() < deadline and w.public_status(client_is_local=True)["role"] != "leader":
+                time.sleep(0.05)
+            self.assertEqual(w.public_status(client_is_local=True)["role"], "leader")
+            cs_doc = json.loads((bdir / ".consumer_status.json").read_text(encoding="utf-8"))
+            self.assertEqual(cs_doc["schema"], "bridge.v2")
+            self.assertEqual(cs_doc["consumer"], "shellkeep")
+
+            # (a) Agux 风格 status / inspect / notify（不等待回复，唯一写 outbox/<id>.json）
+            (bdir / "inbox" / "v2_status.json").write_text(json.dumps({"id": "v2_status", "action": "status"}), encoding="utf-8")
+            (bdir / "inbox" / "v2_notify.json").write_text(
+                json.dumps({"id": "v2_notify", "action": "notify", "target": "#K87", "body": "单向通知测试"}),
+                encoding="utf-8",
+            )
+            # (b) 显式要求 reply_ext=".reply.json" 时按需镜像
+            (bdir / "inbox" / "v2_mirror.json").write_text(
+                json.dumps({"req_id": "v2_mirror", "action": "inspect", "target": "#K87", "reply_ext": ".reply.json"}),
+                encoding="utf-8",
+            )
+
+            deadline = time.time() + 4.0
+            while time.time() < deadline:
+                if (
+                    (bdir / "outbox" / "v2_status.json").exists()
+                    and (bdir / "outbox" / "v2_notify.json").exists()
+                    and (bdir / "outbox" / "v2_mirror.json").exists()
+                    and (bdir / "outbox" / "v2_mirror.reply.json").exists()
+                ):
+                    n_doc = json.loads((bdir / "outbox" / "v2_notify.json").read_text(encoding="utf-8"))
+                    if n_doc.get("status") == "delivered":
+                        break
+                time.sleep(0.05)
+
+            st_doc = json.loads((bdir / "outbox" / "v2_status.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_doc["schema"], "bridge.v2")
+            self.assertEqual(st_doc["id"], "v2_status")
+            self.assertEqual(st_doc["req_id"], "v2_status")
+            self.assertEqual(st_doc["consumer"], "shellkeep")
+            self.assertFalse((bdir / "outbox" / "v2_status.reply.json").exists(), "默认绝不双写 .reply.json")
+            self.assertTrue((bdir / "outbox" / "v2_mirror.reply.json").exists(), "显式 reply_ext 时才镜像")
+
+            n_doc = json.loads((bdir / "outbox" / "v2_notify.json").read_text(encoding="utf-8"))
+            self.assertTrue(n_doc["ok"])
+            self.assertEqual(n_doc["status"], "delivered")
+            self.assertEqual(len(sent), 1)
+
+            # (c) if_busy=queue：目标先忙碌，进入 queued；随后转 idle 自动投递；未授权项目即刻拒排（防枚举返 NOT_FOUND）
+            orig_deliver = gw._deliver_bus_doorbell_local
+            busy_flag = {"busy": True}
+            def _busy_then_ok_deliver(target_inst, doorbell):
+                if busy_flag["busy"]:
+                    return False, "mock", "TARGET_BUSY", "目标正在执行工具命令，请稍后再试。"
+                return orig_deliver(target_inst, doorbell)
+            gw._deliver_bus_doorbell_local = _busy_then_ok_deliver  # type: ignore[method-assign]
+            try:
+                (bdir / "inbox" / "v2_queue.json").write_text(
+                    json.dumps({"id": "v2_queue", "action": "notify", "target": "#K87", "body": "排队消息", "if_busy": "queue", "wait_sec": 8}),
+                    encoding="utf-8",
+                )
+                (bdir / "inbox" / "v2_deny.json").write_text(
+                    json.dumps({"id": "v2_deny", "action": "consult", "target": "#K88", "body": "越权不许排队", "if_busy": "queue", "wait_sec": 8}),
+                    encoding="utf-8",
+                )
+                # 未授权 #K88 必须立刻失败返回 NOT_FOUND（防枚举隐藏未授权项目），绝不排队
+                deadline = time.time() + 3.0
+                deny_doc: dict[str, Any] = {}
+                while time.time() < deadline:
+                    if (bdir / "outbox" / "v2_deny.json").exists():
+                        deny_doc = json.loads((bdir / "outbox" / "v2_deny.json").read_text(encoding="utf-8"))
+                        if deny_doc.get("status") == "failed":
+                            break
+                    time.sleep(0.05)
+                self.assertEqual(deny_doc.get("code"), "NOT_FOUND", deny_doc)
+                self.assertEqual(deny_doc.get("error_code"), "NOT_FOUND")
+
+                # 等待 v2_queue 进入 queued 状态后释放忙碌
+                deadline = time.time() + 3.0
+                q_seen_queued = False
+                while time.time() < deadline:
+                    if (bdir / "outbox" / "v2_queue.json").exists():
+                        q_doc = json.loads((bdir / "outbox" / "v2_queue.json").read_text(encoding="utf-8"))
+                        if q_doc.get("status") == "queued":
+                            q_seen_queued = True
+                            break
+                    time.sleep(0.05)
+                self.assertTrue(q_seen_queued, "目标忙碌时 if_busy=queue 必须先写 status=queued")
+
+                busy_flag["busy"] = False
+                deadline = time.time() + 4.0
+                q_delivered = False
+                while time.time() < deadline:
+                    q_doc = json.loads((bdir / "outbox" / "v2_queue.json").read_text(encoding="utf-8"))
+                    if q_doc.get("status") == "delivered":
+                        q_delivered = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(q_delivered, "目标转 idle 后排队消息必须自动投递成功")
+            finally:
+                gw._deliver_bus_doorbell_local = orig_deliver  # type: ignore[method-assign]
+
+            # (d) 联邦入站携带 origin_kind="folder_bridge" 必须按外部桥接严格校验项目白名单（隐藏未授权 #K88 返回 NOT_FOUND）
+            fed_denied = gw.handle_federated_bus_request(
+                "send",
+                {
+                    "origin_kind": "folder_bridge",
+                    "sender": {"project": "agux", "label": "Agux Bridge"},
+                    "target": "#K88",
+                    "text": "来自 Agux 桥接的越权测试",
+                    "expect_reply": False,
+                },
+            )
+            self.assertFalse(fed_denied.get("ok"))
+            self.assertIn(fed_denied.get("code"), ("NOT_FOUND", "EXTERNAL_PROJECT_NOT_ALLOWED"))
+        finally:
+            w.stop()
+
+    def test_bridge_pause_resume_preserves_inbox_wakes_heartbeat_and_path_dedup(self) -> None:
+        from core import gemini_channels
+
+        # 1) normalize_bridge_dir 单一真源防呆（父目录 / .bridge / .bridge/.bridge / .bridge/inbox / 根目录）
+        self.assertEqual(ui_config.normalize_bridge_dir("/tmp/demo_share"), "/tmp/demo_share/.bridge")
+        self.assertEqual(ui_config.normalize_bridge_dir("/tmp/demo_share/.bridge"), "/tmp/demo_share/.bridge")
+        self.assertEqual(ui_config.normalize_bridge_dir("/tmp/demo_share/.bridge/.bridge/.bridge"), "/tmp/demo_share/.bridge")
+        self.assertEqual(ui_config.normalize_bridge_dir("/tmp/demo_share/.bridge/inbox"), "/tmp/demo_share/.bridge")
+        self.assertEqual(ui_config.normalize_bridge_dir("/"), "")
+        self.assertEqual(ui_config.normalize_bridge_dir(""), "")
+
+        # 2) 暂停 -> 丢积压请求进 inbox/ -> 恢复：2 秒内刷新心跳并消费积压请求，绝不永久判死
+        gw, sent = self._make_ext_gateway(allowed_projects=["dir:/tmp/proj_alpha"])
+        cfg_cur = ui_config.load_ui_config()
+        cfg_cur["ai_access"]["external_require_confirm"] = False
+        bdir = Path(self._tmp.name) / "pause-resume-e2e" / ".bridge"
+        cfg_cur["ai_access"]["bridge_enabled"] = True
+        cfg_cur["ai_access"]["bridge_dir"] = str(bdir)
+        ui_config.save_ui_config(cfg_cur)
+
+        svc = server.AgyKeepStateService()
+        svc.ai_gateway = gw
+        svc.folder_bridge = gemini_channels.FolderBridgeWatcher(gw, service=svc, settle_sec=0.05, reply_wait_sec=10.0)
+        try:
+            res_s = svc.folder_bridge.start(bdir)
+            self.assertTrue(res_s["ok"], res_s)
+            deadline = time.time() + 3.0
+            while time.time() < deadline and svc.folder_bridge.public_status(client_is_local=True)["role"] != "leader":
+                time.sleep(0.05)
+            self.assertEqual(svc.folder_bridge.public_status(client_is_local=True)["role"], "leader")
+
+            # (a) 点击「暂停」-> status.json 刷出 bus_halted=True
+            svc.on_ai_bus_halt_changed(True, reason="test_pause")
+            deadline = time.time() + 2.0
+            halted_seen = False
+            while time.time() < deadline:
+                if (bdir / "status.json").exists():
+                    sdoc = json.loads((bdir / "status.json").read_text(encoding="utf-8"))
+                    if sdoc.get("bus_halted") is True:
+                        halted_seen = True
+                        break
+                time.sleep(0.05)
+            self.assertTrue(halted_seen, "暂停后 status.json 必须立即反映 bus_halted=True")
+            paused_ts = float(json.loads((bdir / "status.json").read_text(encoding="utf-8")).get("updated_at") or 0.0)
+
+            # (b) 暂停期间往 inbox/ 投递一条请求：必须原位保留、绝不吃掉判死
+            backlog_file = bdir / "inbox" / "paused_backlog.json"
+            backlog_file.write_text(
+                json.dumps({"id": "paused_backlog", "action": "notify", "target": "#K87", "body": "暂停期间积压请求"}),
+                encoding="utf-8",
+            )
+            time.sleep(0.45)
+            self.assertTrue(backlog_file.exists(), "暂停期间 inbox/ 请求必须原位保留不得被误消费丢弃")
+            self.assertFalse((bdir / "outbox" / "paused_backlog.json").exists())
+
+            # (c) 点击「恢复」-> 2 秒内心跳恢复刷新且积压请求被自动消费写入 outbox/
+            t_res = time.monotonic()
+            svc.on_ai_bus_halt_changed(False, reason="test_resume")
+            deadline = time.time() + 2.5
+            out_ok = False
+            while time.time() < deadline:
+                out_p = bdir / "outbox" / "paused_backlog.json"
+                if out_p.exists():
+                    od = json.loads(out_p.read_text(encoding="utf-8"))
+                    if od.get("ok") and od.get("status") == "delivered":
+                        out_ok = True
+                        break
+                time.sleep(0.05)
+            resume_elapsed = time.monotonic() - t_res
+            self.assertTrue(out_ok, f"恢复后 2 秒内必须消费积压请求（elapsed={resume_elapsed:.2f}s）")
+            self.assertLessEqual(resume_elapsed, 2.5)
+            resumed_sdoc = json.loads((bdir / "status.json").read_text(encoding="utf-8"))
+            self.assertFalse(resumed_sdoc.get("bus_halted"))
+            self.assertGreaterEqual(float(resumed_sdoc.get("updated_at") or 0.0), paused_ts)
+
+            # 3) 总状态单一真源聚合校验：mode=off 但已连 3 工具绝不误报笼统的「已关闭」
+            ov_off_conn = svc.compute_ai_overall_state(
+                cfg={"ai_access": {"mode": "off"}},
+                clients_summary={"connected_count": 3, "installed_count": 5},
+                bridge_status={"enabled": False, "role": "stopped", "error": ""},
+                tunnel_status={"running": False, "pending_auth_requests": [], "error": ""},
+                pending_confirms=[],
+            )
+            self.assertEqual(ov_off_conn["state"], "mode_off_connected")
+            self.assertIn("权限未开", ov_off_conn["badge_label"])
+            self.assertIn("3", ov_off_conn["badge_label"])
+
+            # 4) 前端底部一级入口 + 5 独立平铺 Tab 契约校验（无折叠套娃）
+            idx_html = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+            for marker in ("id=\"navAiHubBtn\"", "id=\"view-ai-hub\"", "data-ai-tab=\"clients\"", "data-ai-tab=\"bridge\"", "data-ai-tab=\"permissions\"", "data-ai-tab=\"activity\"", "data-ai-tab=\"advanced\""):
+                self.assertIn(marker, idx_html)
+            self.assertNotIn("class=\"ai-adv-details\"", idx_html, "高级设置与全局规则已拆为独立 Tab，不得保留折叠套娃")
+            self.assertNotIn("class=\"ai-ext-collapse", idx_html, "远程与桥接已拆为独立 Tab，不得保留底部折叠套娃")
+        finally:
+            svc.folder_bridge.stop()
+            svc.shutdown_background_tasks()
 
 
 if __name__ == "__main__":

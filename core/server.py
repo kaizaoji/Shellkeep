@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import ExitStack
 import fcntl
 import gzip
 import hashlib
@@ -58,6 +59,7 @@ from .providers.native import (
     _isolated_agy_env,
     _read_isolated_agy_credential,
     _read_keychain_secret,
+    _is_keychain_unavailable,
     _read_live_credential,
     cleanup_private_temp_dir,
     detect_live_agy_email,
@@ -627,6 +629,7 @@ _SWITCH_CREDENTIAL_MARKERS = (
     "no such account",
     "credential",
     "未保存 keychain",
+    "未保存本机 keychain",
     "凭据已失效",
     "凭据损坏",
     "凭据格式",
@@ -636,6 +639,11 @@ _SWITCH_CREDENTIAL_MARKERS = (
 )
 # 与目标账号无关的瞬时阻塞（生成中、残留进程、未纳管阻塞、超时），不隔离账号
 _SWITCH_TRANSIENT_MARKERS = (
+    "钥匙串暂时读不到",
+    "out of reach from this session",  # Magpie 对钥匙串锁定/过慢的提示
+    "钥匙串异常",
+    "正在执行额度刷新",
+    "并发变更",
     "middle of a turn",
     "once it has finished",
     "(pid ",
@@ -824,6 +832,8 @@ def _fallback_open_app(candidates: list[str], app_label: str, *, only_running: b
 
 class AgyKeepStateService:
     """封装本地控制台的全部真实状态查询、配置持久化、互斥切号与结构化日志。"""
+
+    _switch_window = False  # 切号从准备到恢复终端的时间窗，期间后台刷新一律让路
 
     def __init__(
         self,
@@ -1226,19 +1236,20 @@ class AgyKeepStateService:
                         stash_svc = STASH_KEYCHAIN_SERVICE if ag_chk == "agy" else f"{STASH_KEYCHAIN_SERVICE}.{ag_chk}"
                         has_st, st_val = _read_keychain_secret(stash_svc, STASH_KEYCHAIN_ACCOUNT)
                         if has_st and st_val:
-                            has_live, _ = _read_live_credential(ag_chk)
-                            if not has_live:
+                            has_live, live_reason = _read_live_credential(ag_chk)
+                            # 钥匙串暂时读不到时不能断定「无登录态」，否则会用旧暂存覆盖当前账号
+                            if not has_live and not _is_keychain_unavailable(has_live, live_reason):
                                 ok_rec, msg_rec = NativeProvider().cancel_add_new_account(agent=ag_chk)
                                 if ok_rec:
                                     self._add_log("account", "info", f"启动自愈还原 {ag_chk.upper()} 暂存凭据", msg_rec)
             except Exception:
                 pass
 
-            # 若已开启纯本地 .bridge/ 文件夹桥接，服务启动时自动挂载监听（与 Agux 通过 .consumer.lock 零冲突协同）
+            # 仅当用户显式开启本地 .bridge/ 文件夹桥接且配置了目录时，服务启动时才自动挂载监听（与 Agux 通过 .consumer.lock 零冲突协同）
             try:
                 ai_cfg_boot = ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access"))
-                if ai_cfg_boot.get("bridge_enabled"):
-                    bdir = str(ai_cfg_boot.get("bridge_dir") or ui_config.default_bridge_dir())
+                bdir = str(ai_cfg_boot.get("bridge_dir") or "").strip()
+                if ai_cfg_boot.get("bridge_enabled") and bdir:
                     self.folder_bridge.start(bdir)
             except Exception:
                 pass
@@ -2181,6 +2192,9 @@ class AgyKeepStateService:
             pass
 
     def _trigger_accounts_refresh_async(self) -> None:
+        # 切号期间不重读账号列表（每次都要排队读钥匙串）；恢复终端后会统一触发一次
+        if self._switch_window and self._cached_accounts_by_agent:
+            return
         with self._accounts_lock:
             if self._accounts_refreshing:
                 self._accounts_refresh_pending = True
@@ -2684,14 +2698,104 @@ class AgyKeepStateService:
             "ai_access": ui_config.public_ai_access(cfg, client_is_local=bool(client_is_local)),
             "ai_bus": self.ai_gateway.bus.ui_summary(
                 include_bodies=bool(client_is_local),
-                limit=(8 if not include_logs else 40),
+                limit=40,
             ),
-            "pending_ai_confirms": self.ai_gateway.pending_confirms_public(include_bodies=bool(client_is_local)),
+            "pending_ai_confirms": (pend_confirms := self.ai_gateway.pending_confirms_public(include_bodies=bool(client_is_local))),
             "last_ai_send_flash": dict(self.ai_gateway.last_flash) if self.ai_gateway.last_flash else None,
-            "ai_clients_summary": self.get_ai_clients_summary_cached(),
-            "gemini_bridge": self.folder_bridge.public_status(client_is_local=bool(client_is_local)),
-            "gemini_tunnel": self.gemini_tunnel.public_status(client_is_local=bool(client_is_local)),
+            "ai_clients_summary": (cli_sum := self.get_ai_clients_summary_cached()),
+            "gemini_bridge": (br_pub := self.folder_bridge.public_status(client_is_local=bool(client_is_local))),
+            "gemini_tunnel": (tun_pub := self.gemini_tunnel.public_status(client_is_local=bool(client_is_local))),
+            "ai_overall_state": self.compute_ai_overall_state(
+                cfg=cfg,
+                clients_summary=cli_sum,
+                bridge_status=br_pub,
+                tunnel_status=tun_pub,
+                pending_confirms=pend_confirms,
+            ),
         }
+
+    def compute_ai_overall_state(
+        self,
+        *,
+        cfg: dict[str, Any],
+        clients_summary: dict[str, Any],
+        bridge_status: dict[str, Any],
+        tunnel_status: dict[str, Any],
+        pending_confirms: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """AI 接入中心总状态聚合单一真源（顶栏胶囊、底部角标、页面标题、设置页与菜单栏共用）。"""
+        aa = ui_config.normalize_ai_access(cfg.get("ai_access"))
+        mode = str(aa.get("mode") or "off")
+        halted = bool(self.ai_gateway.bus.is_halted())
+        br_enabled = bool(bridge_status.get("enabled"))
+        br_err = str(bridge_status.get("error") or "").strip()
+        tun_running = bool(tunnel_status.get("running"))
+        tun_err = str(tunnel_status.get("error") or "").strip()
+        pending_auths = len(tunnel_status.get("pending_auth_requests") or [])
+        pending_total = len(pending_confirms or []) + pending_auths
+        conn_n = int((clients_summary or {}).get("connected_count") or 0)
+        inst_n = int((clients_summary or {}).get("installed_count") or 0)
+
+        mode_labels = {
+            "off": ("已关闭", "AI 接入 · 关闭"),
+            "read_only": ("只读", "AI 接入 · 只读"),
+            "same_project_send": ("仅同项目", "AI 接入 · 仅同项目"),
+            "all_agent_bus": ("跨项目全互通", "AI 接入 · 全互通"),
+        }
+        if halted:
+            state_key, badge_label, top_label = "halted", "已暂停", "AI 通信 · 已暂停"
+        elif br_err or tun_err:
+            state_key, badge_label, top_label = "error", "通道异常", "AI 接入 · 需处理"
+        elif mode == "off" and (br_enabled or tun_running or conn_n > 0):
+            if conn_n > 0:
+                state_key = "mode_off_connected"
+                badge_label = f"权限未开 · 已连 {conn_n} 工具"
+                top_label = "AI 接入 · 待授权"
+            else:
+                state_key = "mode_off_connected"
+                badge_label = "权限未开 · 通道待同步"
+                top_label = "AI 接入 · 待授权"
+        elif mode == "read_only" and br_enabled:
+            state_key, badge_label, top_label = "read_only", "只读 · 桥接仅查看", "AI 接入 · 只读"
+        else:
+            badge_label, top_label = mode_labels.get(mode, ("已关闭", "AI 接入 · 关闭"))
+            state_key = mode
+
+        return {
+            "state": state_key,
+            "mode": mode,
+            "halted": halted,
+            "badge_label": badge_label,
+            "top_label": top_label,
+            "pending_total": pending_total,
+            "pending_confirms": len(pending_confirms or []),
+            "pending_auths": pending_auths,
+            "connected_count": conn_n,
+            "installed_count": inst_n,
+            "bridge_enabled": br_enabled,
+            "bridge_role": str(bridge_status.get("role") or "stopped"),
+            "tunnel_running": tun_running,
+            "has_error": bool(br_err or tun_err),
+        }
+
+    def on_ai_bus_halt_changed(self, want_halt: bool, reason: str = "") -> dict[str, Any]:
+        """暂停/恢复 AI 通信总线时同步联动本地文件夹桥接：
+        - 暂停：立即唤醒桥接把 status.json 刷成 bus_halted=True，inbox/ 积压文件原位保留不丢单；
+        - 恢复：若桥接已启用且配置了目录，立即检查线程存活并重拉/重拿锁 + 毫秒级唤醒，2 秒内刷新心跳并补扫消费 inbox/ 积压。"""
+        res_h = self.ai_gateway.bus.set_halted(want_halt, reason=reason)
+        try:
+            aa = ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access"))
+            if want_halt:
+                if self.folder_bridge.public_status(client_is_local=True).get("alive"):
+                    self.folder_bridge.wake(force_refresh=True)
+            else:
+                bdir = str(aa.get("bridge_dir") or "").strip()
+                if aa.get("mode") != "off" and aa.get("bridge_enabled") and bdir:
+                    self.folder_bridge.kick_resume(bdir)
+        except Exception:
+            pass
+        self._bump_state_rev()
+        return {**res_h, "bridge": self.folder_bridge.public_status(client_is_local=True)}
 
     def _get_disk_stamps_fast(self) -> tuple[Any, Any, str, Any, Any]:
         """将跨进程外部磁盘修改探测合并在 250ms 窗口内（进程内一切变更通过 _bump_state_rev 0ms 即刻清空缓存）。"""
@@ -3058,8 +3162,18 @@ class AgyKeepStateService:
                 if "bridge_dir" in patch_ai and isinstance(patch_ai["bridge_dir"], str):
                     raw_bd = patch_ai["bridge_dir"].strip()
                     if raw_bd:
-                        cur_ai["bridge_dir"] = os.path.expanduser(raw_bd)
-                        changes.append("更新本地桥接目录")
+                        norm_bd = ui_config.normalize_bridge_dir(raw_bd)
+                        if norm_bd:
+                            cur_ai["bridge_dir"] = norm_bd
+                            changes.append("更新本地桥接目录")
+                    else:
+                        cur_ai["bridge_dir"] = ""
+                        cur_ai["bridge_enabled"] = False
+                        changes.append("清空本地桥接目录并关闭桥接")
+                # 切到「关闭」档位时自动停掉本地桥接开关（保留目录路径不丢），杜绝权限关闭与通道绿灯分裂
+                if "mode" in patch_ai and cur_ai.get("mode") == "off" and cur_ai.get("bridge_enabled"):
+                    cur_ai["bridge_enabled"] = False
+                    changes.append("随档位关闭已自动暂停本地文件夹桥接")
                 if "tunnel_mode" in patch_ai and str(patch_ai["tunnel_mode"]) in ("quick", "named"):
                     cur_ai["tunnel_mode"] = str(patch_ai["tunnel_mode"])
                 if "tunnel_custom_domain" in patch_ai and isinstance(patch_ai["tunnel_custom_domain"], str):
@@ -3084,12 +3198,15 @@ class AgyKeepStateService:
         if isinstance(body.get("ai_access"), dict):
             patch_ai_post = body["ai_access"]
             saved_ai = ui_config.normalize_ai_access(saved.get("ai_access"))
-            if "bridge_enabled" in patch_ai_post or "bridge_dir" in patch_ai_post:
+            if "bridge_enabled" in patch_ai_post or "bridge_dir" in patch_ai_post or "mode" in patch_ai_post:
                 try:
-                    if saved_ai.get("bridge_enabled"):
-                        self.folder_bridge.start(str(saved_ai.get("bridge_dir") or ui_config.default_bridge_dir()))
+                    saved_bdir = str(saved_ai.get("bridge_dir") or "").strip()
+                    if saved_ai.get("mode") != "off" and saved_ai.get("bridge_enabled") and saved_bdir:
+                        self.folder_bridge.start(saved_bdir)
                     else:
                         self.folder_bridge.stop()
+                        if saved_ai.get("mode") == "off" and self.gemini_tunnel.public_status().get("running"):
+                            self.gemini_tunnel.stop_tunnel(keep_grants=True)
                 except Exception:
                     pass
         if invalidate_accounts:
@@ -3298,9 +3415,13 @@ class AgyKeepStateService:
         paused_any = False
         base_gen = 0
         t0 = time.time()
+        paused_at = 0.0
         steps: list[dict[str, Any]] = []
+        prep_guard = ExitStack()  # 持有切号准备阶段的槽位锁，写入完成或任何中止路径都必须释放
+        prepared: dict[str, Any] = {}
         try:
             self._busy = True
+            self._switch_window = True
             base_gen = int(engine.read_switch_state(ag).get("generation") or 0)
             lbl = adapter.short_label
             self._progress_begin(progress_id, "switch", [
@@ -3473,11 +3594,52 @@ class AgyKeepStateService:
                 if not verified_target:
                     return 502, {"ok": False, "error": f"实时复核 {adapter.short_label} 备选账号额度未通过或已超时，已安全中止智能切号。"}
                 target = verified_target
+            # 1b. 暂停终端前先确定切号路由并试读目标凭据：读不出来就直接返回，不打断任何正在运行的终端
+            cached_ag_list = (self._cached_accounts_by_agent or {}).get(ag)
+            if not cached_ag_list and provider.name == "magpie":
+                try:
+                    cached_ag_list = provider.list_accounts(ag)
+                except Exception:
+                    cached_ag_list = []
+            magpie_known = {
+                str(a.get("user") or "").strip().lower()
+                for a in (cached_ag_list or [])
+                if a.get("source") != "native"
+            }
+            standalone_known = {
+                str(s.get("user") or "").strip().lower()
+                for s in (cfg.get("standalone_slots") or [])
+                if normalize_agent_id(s.get("cli_agent") or "agy") == ag
+            }
+            target_low = target.strip().lower()
+            target_mp_entry = next(
+                (
+                    a
+                    for a in (cached_ag_list or [])
+                    if a.get("source") != "native" and str(a.get("user") or "").strip().lower() == target_low
+                ),
+                None,
+            )
+            use_standalone_switch = (
+                provider.name == "magpie"
+                and target_low in standalone_known
+                and (target_low not in magpie_known or bool(target_mp_entry and target_mp_entry.get("lapsed")))
+            )
+            if use_standalone_switch or provider.name == "native":
+                self._progress_mark(0, "running", "准备账号凭据（终端仍在正常工作）…")
+                pre_ok, pre_msg, prepared = prep_guard.enter_context(NativeProvider().prepare_switch(target, agent=ag))
+                if not pre_ok:
+                    steps.append({"label": "1b. 核对目标账号凭据", "status": "error", "detail": pre_msg})
+                    self._add_log("switch", "error", f"{adapter.short_label} 切换至 {target} 失败（未打断终端）", pre_msg, duration_ms=int((time.time() - t0) * 1000), steps=steps)
+                    quarantined = self._quarantine_switch_target(ag, str(target or ""), pre_msg)
+                    return 500, {"ok": False, "error": pre_msg, "quarantined": quarantined}
+                self._progress_mark(0, "ok", f"{len(instances)} 个受管终端")
             self._progress_mark(1, "running")
 
             # 2. 仅暂停当前 CLI 受管终端并备份快照（先置 paused_any 防止异常时已发 SIGUSR1 的终端无人唤醒）
             if instances:
                 paused_any = True
+                paused_at = time.time()
                 base_gen, instances = engine.pause_all_instances(agent=ag)
                 steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"已暂停 {len(instances)} 个 {adapter.short_label} 终端并写入快照"})
             else:
@@ -3577,36 +3739,6 @@ class AgyKeepStateService:
             # 3. 执行切号（混合池按账号来源自动路由：独立槽位走 NativeProvider，其余走当前 provider）
             self._progress_mark(2, "running")
             engine.write_switch_state("switching", base_gen, reason=f"ui_switch:{ag}:{target}", agent=ag)
-            cached_ag_list = (self._cached_accounts_by_agent or {}).get(ag)
-            if not cached_ag_list and provider.name == "magpie":
-                try:
-                    cached_ag_list = provider.list_accounts(ag)
-                except Exception:
-                    cached_ag_list = []
-            magpie_known = {
-                str(a.get("user") or "").strip().lower()
-                for a in (cached_ag_list or [])
-                if a.get("source") != "native"
-            }
-            standalone_known = {
-                str(s.get("user") or "").strip().lower()
-                for s in (cfg.get("standalone_slots") or [])
-                if normalize_agent_id(s.get("cli_agent") or "agy") == ag
-            }
-            target_low = target.strip().lower()
-            target_mp_entry = next(
-                (
-                    a
-                    for a in (cached_ag_list or [])
-                    if a.get("source") != "native" and str(a.get("user") or "").strip().lower() == target_low
-                ),
-                None,
-            )
-            use_standalone_switch = (
-                provider.name == "magpie"
-                and target_low in standalone_known
-                and (target_low not in magpie_known or bool(target_mp_entry and target_mp_entry.get("lapsed")))
-            )
             # 记录切号前活跃账号（用于防乒乓 + 离开本地槽位前落盘最新额度）
             prev_active_user = ""
             prev_active_is_native = False
@@ -3618,33 +3750,31 @@ class AgyKeepStateService:
                     prev_active_is_native = prev_act.get("source") == "native"
             except Exception:
                 pass
+            # 离开的本地槽位额度较旧时需要重读一次，避免残留的旧 100% 误导后续选号；
+            # 单次约 1 分钟，因此放到终端恢复之后执行（切走后 10 分钟内本就禁止自动切回，不会误选）
+            refresh_prev_after = False
             if (
                 prev_active_is_native
                 and prev_active_user
                 and prev_active_user.lower() != target_low
                 and ag in ("agy", "codex", "claude", "copilot")
             ):
-                # 离开当前本地独立槽位前若额度快照较旧，先刷新落盘一次，防止残留旧 100% 导致后续误切回
-                try:
-                    prev_slot = next(
-                        (
-                            s
-                            for s in (cfg.get("standalone_slots") or [])
-                            if normalize_agent_id(s.get("cli_agent") or "agy") == ag
-                            and str(s.get("user") or "").strip().lower() == prev_active_user.lower()
-                        ),
-                        None,
-                    )
-                    if prev_slot and (time.time() - float(prev_slot.get("updated_at") or 0.0)) > 45.0:
-                        _call_native_refresh_quota(
-                            ag,
-                            prev_active_user,
-                            also_in_magpie=(prev_active_user.lower() in magpie_known),
-                        )
-                except Exception:
-                    pass
+                prev_slot = next(
+                    (
+                        s
+                        for s in (cfg.get("standalone_slots") or [])
+                        if normalize_agent_id(s.get("cli_agent") or "agy") == ag
+                        and str(s.get("user") or "").strip().lower() == prev_active_user.lower()
+                    ),
+                    None,
+                )
+                refresh_prev_after = bool(
+                    prev_slot and (time.time() - float(prev_slot.get("updated_at") or 0.0)) > 45.0
+                )
 
-            if use_standalone_switch:
+            if prepared:
+                ok, msg = NativeProvider().switch_account(target, agent=ag, prepared=prepared)
+            elif use_standalone_switch:
                 ok, msg = NativeProvider().switch_account(target, agent=ag)
             else:
                 # 刚暂停完 AGY 终端后给 language_server / presence 锁留 1s 释放缓冲，减少首次撞 middle of a turn
@@ -3749,6 +3879,9 @@ class AgyKeepStateService:
             if paused_any:
                 engine.wake_all_instances(base_gen + 1, reason="ui_switch_complete", agent=ag)
                 paused_any = False
+            paused_ms = max(1, int((time.time() - paused_at) * 1000)) if paused_at else 0
+            prep_guard.close()  # 先释放槽位锁，后面的额度重读才拿得到
+            self._switch_window = False
             self._progress_mark(3, "ok", f"已恢复 {len(instances)} 个终端")
             succeeded = True
             steps.append({"label": "4. 原位恢复全部终端", "status": "ok", "detail": f"已按当前恢复预设唤醒 {len(instances)} 个 {adapter.short_label} 终端"})
@@ -3761,19 +3894,23 @@ class AgyKeepStateService:
                 self._last_auto_switch_at[ag] = now_done
                 if prev_active_user and prev_active_user != target:
                     self._recently_switched_from[f"{ag}:{prev_active_user}"] = now_done
+            refresh_after: list[str] = []
             if (use_standalone_switch or provider.name == "native") and ag in ("agy", "codex", "claude", "copilot"):
-                def _refresh_new_native_slot(
-                    new_ag: str = ag,
-                    new_target: str = str(target or ""),
-                    in_mp: bool = (target_low in magpie_known),
-                ) -> None:
-                    try:
-                        _call_native_refresh_quota(new_ag, new_target or None, also_in_magpie=in_mp)
-                        self._invalidate_accounts_cache(drop_data=False)
-                        self._trigger_accounts_refresh_async()
-                    except Exception:
-                        pass
-                threading.Thread(target=_refresh_new_native_slot, daemon=True).start()
+                refresh_after.append(str(target or ""))
+            if refresh_prev_after:
+                refresh_after.append(prev_active_user)
+            if refresh_after:
+                def _refresh_after_switch(sw_ag: str = ag, users: tuple[str, ...] = tuple(refresh_after)) -> None:
+                    for u_after in users:
+                        try:
+                            _call_native_refresh_quota(
+                                sw_ag, u_after or None, also_in_magpie=(u_after.strip().lower() in magpie_known)
+                            )
+                            self._invalidate_accounts_cache(drop_data=False)
+                            self._trigger_accounts_refresh_async()
+                        except Exception:
+                            pass
+                threading.Thread(target=_refresh_after_switch, daemon=True).start()
 
             # 乐观更新内存缓存中的 active 标记，避免切号后页面在后台刷新完成前短暂空白
             with self._accounts_lock:
@@ -3785,7 +3922,7 @@ class AgyKeepStateService:
             self._invalidate_accounts_cache(drop_data=False)
             self._trigger_accounts_refresh_async()
             ms = int((time.time() - t0) * 1000)
-            self._add_log("switch", "ok", f"{adapter.short_label} 切号成功 → {target}", f"已无损恢复 {len(instances)} 个终端", duration_ms=ms, steps=steps, sessions=self._build_log_sessions(instances))
+            self._add_log("switch", "ok", f"{adapter.short_label} 切号成功 → {target}", f"已无损恢复 {len(instances)} 个终端" + (f"（终端暂停 {max(1, round(paused_ms / 1000))} 秒）" if paused_ms else ""), duration_ms=ms, steps=steps, sessions=self._build_log_sessions(instances))
             return 200, {"ok": True, "agent": ag, "target": target, "message": f"已将 {adapter.short_label} 切换到 {target} 并原位恢复 {len(instances)} 个终端。", "steps": steps}
         finally:
             try:
@@ -3802,6 +3939,8 @@ class AgyKeepStateService:
                 self._progress_end(succeeded)
                 self._invalidate_procs_cache()
             finally:
+                prep_guard.close()
+                self._switch_window = False
                 self._busy = False
                 self._op_lock.release()
 
@@ -5641,23 +5780,64 @@ class AgyKeepStateService:
         action = str(body.get("action") or "status").strip().lower()
         if action == "status":
             return 200, {"ok": True, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+        if action == "pick_dir":
+            if sys.platform != "darwin":
+                return 400, {"ok": False, "code": "PICK_DIR_UNSUPPORTED", "error": "仅支持在 macOS 本机调用文件夹选择器。"}
+            try:
+                proc = subprocess.run(
+                    [
+                        "osascript",
+                        "-e",
+                        'POSIX path of (choose folder with prompt "选择用于本地 AI 桥接的共享文件夹")',
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return 400, {"ok": False, "code": "PICK_DIR_FAILED", "error": f"打开文件夹选择器失败：{exc}"}
+            if proc.returncode != 0:
+                return 200, {"ok": True, "cancelled": True, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+            picked = (proc.stdout or "").strip().rstrip("/")
+            if not picked:
+                return 200, {"ok": True, "cancelled": True, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+            bridge_target = ui_config.normalize_bridge_dir(picked)
+            if not bridge_target:
+                return 400, {"ok": False, "code": "BRIDGE_DIR_INVALID", "error": "所选路径无效或过长，请换一个文件夹。", "bridge": self.folder_bridge.public_status(client_is_local=True)}
+            def _mut_pick(cfg: dict[str, Any]) -> None:
+                cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
+                cur_ai["bridge_dir"] = bridge_target
+                cfg["ai_access"] = cur_ai
+            saved = ui_config.update_ui_config_atomic(_mut_pick)
+            saved_ai = ui_config.normalize_ai_access(saved.get("ai_access"))
+            if saved_ai.get("bridge_enabled"):
+                res_s = self.folder_bridge.start(bridge_target)
+                if not res_s.get("ok"):
+                    return 400, {**res_s, "bridge_dir": bridge_target, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+            self._bump_state_rev()
+            return 200, {"ok": True, "cancelled": False, "bridge_dir": bridge_target, "bridge": self.folder_bridge.public_status(client_is_local=True), "message": f"已选择桥接目录：{bridge_target}"}
         if action == "set_dir":
             raw_dir = str(body.get("bridge_dir") or "").strip()
-            if not raw_dir:
-                raw_dir = ui_config.default_bridge_dir()
-            exp_dir = os.path.expanduser(raw_dir)
+            exp_dir = ui_config.normalize_bridge_dir(raw_dir) if raw_dir else ""
+            if raw_dir and not exp_dir:
+                return 400, {"ok": False, "code": "BRIDGE_DIR_INVALID", "error": "目录路径无效或过长，请重新填写。", "bridge": self.folder_bridge.public_status(client_is_local=True)}
             def _mut_dir(cfg: dict[str, Any]) -> None:
                 cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
                 cur_ai["bridge_dir"] = exp_dir
+                if not exp_dir:
+                    cur_ai["bridge_enabled"] = False
                 cfg["ai_access"] = cur_ai
             saved = ui_config.update_ui_config_atomic(_mut_dir)
             saved_ai = ui_config.normalize_ai_access(saved.get("ai_access"))
-            if saved_ai.get("bridge_enabled"):
+            if not exp_dir:
+                self.folder_bridge.stop()
+            elif saved_ai.get("bridge_enabled"):
                 res_s = self.folder_bridge.start(exp_dir)
                 if not res_s.get("ok"):
                     return 400, {**res_s, "bridge": self.folder_bridge.public_status(client_is_local=True)}
             self._bump_state_rev()
-            return 200, {"ok": True, "bridge_dir": exp_dir, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+            return 200, {"ok": True, "bridge_dir": exp_dir, "bridge": self.folder_bridge.public_status(client_is_local=True), "message": ("已保存桥接目录" if exp_dir else "已清空桥接目录并停止监听")}
         if action == "start":
             raw_dir = str(body.get("bridge_dir") or "").strip()
             cur_ai0 = ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access"))
@@ -5665,10 +5845,17 @@ class AgyKeepStateService:
                 return 400, {
                     "ok": False,
                     "code": "MODE_REQUIRED",
-                    "error": "当前 AI 接入档位为「关闭」，请先在「权限与记录」中选择「只读」或「跨项目全互通」后再开启本地桥接。",
+                    "error": "当前 AI 接入档位为「关闭」，请先在「项目权限」中选择「只读」或「跨项目全互通」后再开启本地桥接。",
                     "bridge": self.folder_bridge.public_status(client_is_local=True),
                 }
-            target_dir = os.path.expanduser(raw_dir) if raw_dir else str(cur_ai0.get("bridge_dir") or ui_config.default_bridge_dir())
+            target_dir = ui_config.normalize_bridge_dir(raw_dir) if raw_dir else str(cur_ai0.get("bridge_dir") or "").strip()
+            if not target_dir:
+                return 400, {
+                    "ok": False,
+                    "code": "BRIDGE_DIR_REQUIRED",
+                    "error": "请先选择或填写本地桥接目录后再开启本地文件夹桥接。",
+                    "bridge": self.folder_bridge.public_status(client_is_local=True),
+                }
             res = self.folder_bridge.start(target_dir)
             if not res.get("ok"):
                 return 400, {**res, "bridge": self.folder_bridge.public_status(client_is_local=True)}
@@ -5701,7 +5888,7 @@ class AgyKeepStateService:
                 return 400, {
                     "ok": False,
                     "code": "MODE_REQUIRED",
-                    "error": "当前 AI 接入档位为「关闭」，请先在「权限与记录」中选择「只读」或「跨项目全互通」后再开启在线连接。",
+                    "error": "当前 AI 接入档位为「关闭」，请先在「项目权限」中选择「只读」或「跨项目全互通」后再开启在线连接。",
                     "tunnel": self.gemini_tunnel.public_status(client_is_local=True),
                 }
             mode = str(body.get("mode") or "quick").strip().lower()
@@ -6870,6 +7057,9 @@ class AgyKeepStateService:
             try:
                 for idx, (user, is_native_target) in enumerate(users):
                     ukey_low = f"{ag}:{user.lower()}"
+                    # 切号期间让路：钥匙串由系统全局排队，继续刷新会拖长切号并锁住目标账号
+                    while self._switch_window and not self._bg_stop_event.wait(0.5):
+                        pass
                     if self._bg_stop_event.is_set() or getattr(self, "_stopping", False):
                         skip_cnt += 1
                         _mark_batch_item(idx, "skipped", "shutdown")
@@ -7291,7 +7481,7 @@ def create_http_server(
                 if self.headers.get(hdr_name):
                     self._send_json(
                         HTTPStatus.FORBIDDEN,
-                        {"ok": False, "code": "PROXY_BLOCKED", "error": "管理端口禁止经公网隧道或反向代理暴露，请使用专用 Gemini 隧道端口。"},
+                        {"ok": False, "code": "PROXY_BLOCKED", "error": "管理端口禁止经公网隧道或反向代理暴露，请使用专用远程 HTTPS MCP 隧道端口。"},
                     )
                     return False
 
@@ -7741,7 +7931,7 @@ def create_http_server(
                 if not want_halt and not is_loopback_client(str(self.client_address[0])):
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "code": "LOCAL_ONLY", "error": "恢复 AI 通信只能在这台电脑本机操作。"})
                     return
-                res_h = service.ai_gateway.bus.set_halted(want_halt, reason=str(body.get("reason") or ""))
+                res_h = service.on_ai_bus_halt_changed(want_halt, reason=str(body.get("reason") or ""))
                 self._send_json(200, res_h)
                 return
             if path == "/api/ai/thread-stop":

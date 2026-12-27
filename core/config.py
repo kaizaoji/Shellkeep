@@ -104,11 +104,37 @@ RISK_LABELS = {
 }
 
 def default_bridge_dir(home: Path | None = None) -> str:
-    base = home or Path.home()
-    preferred_parent = base / "Desktop" / "DeskTop" / "ai-prompt"
-    if preferred_parent.is_dir():
-        return str(preferred_parent / ".bridge")
-    return str(base / "AI-Bridge" / ".bridge")
+    """本地文件夹桥接默认留空，严禁硬编码个人目录或自动创建监听目录。"""
+    return ""
+
+
+def normalize_bridge_dir(raw_path: Any) -> str:
+    """规范化本地文件夹桥接目录（单一真源）：
+    - 无论用户选的是父目录、已有的 `.bridge` 目录、还是 `.bridge/inbox` 等子目录，都智能归一到单一 `<parent>/.bridge`；
+    - 折叠连续重复的 `/.bridge/.bridge` 杜绝套娃；
+    - 拒绝根目录 `/` 或超长路径（>360 字符），绝不中途截断破坏目录名。"""
+    s = str(raw_path or "").strip()
+    if not s:
+        return ""
+    try:
+        expanded = os.path.abspath(os.path.expanduser(s))
+    except OSError:
+        return ""
+    p = Path(expanded)
+    if p == p.parent:
+        return ""
+    # 若用户误选了 .bridge 下的一级队列子目录，自动回退到 .bridge
+    if p.name in ("inbox", "outbox", "processed", ".inflight", ".state", "requests", "responses") and p.parent.name == ".bridge":
+        p = p.parent
+    # 折叠末尾连续重复的 .bridge/.bridge
+    while p.name == ".bridge" and p.parent.name == ".bridge":
+        p = p.parent
+    if p.name != ".bridge":
+        p = p / ".bridge"
+    norm = str(p)
+    if len(norm) > 360:
+        return ""
+    return norm
 
 
 def is_tcc_protected_bridge_path(raw_path: str, home: Path | None = None) -> bool:
@@ -222,14 +248,7 @@ def normalize_ai_access(raw: Any) -> dict[str, Any]:
         max_hops = max(1, min(10, int(raw_hops))) if not isinstance(raw_hops, bool) else 6
     except (TypeError, ValueError):
         max_hops = 6
-    raw_bridge_dir = str(src.get("bridge_dir") or "").strip()
-    if raw_bridge_dir:
-        try:
-            norm_bridge_dir = os.path.abspath(os.path.expanduser(raw_bridge_dir))[:360]
-        except OSError:
-            norm_bridge_dir = ""
-    else:
-        norm_bridge_dir = ""
+    norm_bridge_dir = normalize_bridge_dir(src.get("bridge_dir"))
     t_mode = str(src.get("tunnel_mode") or "quick").strip().lower()
     if t_mode not in TUNNEL_MODES:
         t_mode = "quick"
@@ -495,7 +514,7 @@ def sanitize_config_for_response(cfg: dict[str, Any], *, client_is_local: bool =
 def public_ai_access(cfg: dict[str, Any], *, client_is_local: bool = False) -> dict[str, Any]:
     """对外（HTTP 响应 / 页面）展示的 AI 接入摘要，绝不含明文 ai_token 或隧道凭据；非本机来源隐藏本机路径与自定义域名。"""
     aa = normalize_ai_access(cfg.get("ai_access"))
-    eff_bridge_dir = aa["bridge_dir"] or default_bridge_dir()
+    eff_bridge_dir = aa["bridge_dir"]
     return {
         "mode": aa["mode"],
         "require_first_send_confirm": aa["require_first_send_confirm"],

@@ -636,7 +636,10 @@ def run_keep(argv: list[str]) -> int:
 
         return serve_ui(port=port, open_browser=open_browser, lan=lan, parent_pid=parent_pid)
 
+    from contextlib import ExitStack
+
     from core.providers import get_provider
+    from core.providers.native import NativeProvider
 
     provider = get_provider()
     pick_mode = "--pick" in argv or "-p" in argv
@@ -668,7 +671,15 @@ def run_keep(argv: list[str]) -> int:
     print(f"准备切号：当前检测到 {len(instances)} 个受管 agy-wrap 终端（后端：{provider.display_name}）。")
 
     paused_any = False
+    prep_guard = ExitStack()  # 持有槽位锁直到切号写入结束
+    prepared: dict = {}
     try:
+        if target_account and not gui_mode and isinstance(provider, NativeProvider):
+            print("正在准备账号凭据（终端仍在正常工作）...")
+            pre_ok, pre_msg, prepared = prep_guard.enter_context(provider.prepare_switch(target_account))
+            if not pre_ok:
+                print(f"{pre_msg}\n未暂停任何终端。")
+                return 1
         if instances:
             base_gen, instances = engine.pause_all_instances()
             paused_any = True
@@ -708,7 +719,11 @@ def run_keep(argv: list[str]) -> int:
         else:
             assert target_account is not None
             print(f"正在切换到账号：{target_account} ...")
-            ok, msg = provider.switch_account(target_account)
+            ok, msg = (
+                provider.switch_account(target_account, prepared=prepared)
+                if prepared
+                else provider.switch_account(target_account)
+            )
             if not ok:
                 print(msg)
                 print("正在自动恢复已暂停的终端...")
@@ -721,6 +736,7 @@ def run_keep(argv: list[str]) -> int:
     finally:
         if paused_any:
             engine.wake_all_instances(base_gen + 1, reason="switch_complete")
+        prep_guard.close()
 
 
 def render_shell_init() -> str:

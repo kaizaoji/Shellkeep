@@ -73,6 +73,7 @@ python3 brand/build_brand.py               # 重新生成全套品牌图标（�
 
 ## 界面与接口约定
 - 切号 / 升级的进度是真实分步进度：前端生成 `progress_id` 随请求发出，请求进行中轮询 `GET /api/progress`；服务端在每步开始 / 结束时调 `_progress_mark`，结束时 `_progress_end` 把没跑完的步骤标为失败 / 跳过。新增步骤要同步改前后端的步骤列表。
+- 切号顺序固定为「先准备、后暂停」：`NativeProvider.prepare_switch` 在终端仍工作时完成等锁、读目标凭据、保存原账号，并持有槽位锁；暂停后 `switch_account(prepared=...)` 只复核版本戳并写入。暂停期间禁止新增钥匙串读取、额度刷新或联网；切号窗口（`_switch_window`）内后台刷新必须让路。控制台与命令行入口同样遵守。
 - 菜单栏数字与控制台顶部胶囊同一口径：只算当前工具（`active_agent`）的未纳管进程，其他工具的只进悬停提示。
 - 日志里的邮箱按「显示账号」开关脱敏（`maskEmailsInText`），复制和导出 TXT 同样遵守。
 - `magpie accounts --json` 只返回 Magpie 缓存的上次读数；要真正重读额度得调 `magpie quota refresh <agy-cli|codex|claude> [账号]`（约 10 秒）。「刷新全部」对当前工具调它，单账号「刷新」走 `POST /api/accounts/refresh-quota`（只接受列表里已有的账号，每个账号 30 秒冷却）。

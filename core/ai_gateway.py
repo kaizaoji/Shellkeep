@@ -1301,7 +1301,7 @@ class AiGateway:
         if blocked_hidden:
             res["blocked_projects_count"] = blocked_hidden
         if is_strict_ext and not self._effective_external_allowed_projects(caller, access):
-            res["hint"] = "当前尚未在 ShellKeep「AI 接入中心 → Gemini」勾选允许访问的项目，请先勾选项目后再重试。"
+            res["hint"] = "当前尚未在 ShellKeep「AI 接入中心 → 远程与桥接」勾选允许访问的项目，请先勾选项目后再重试。"
             res["recently_disconnected_count"] = 0
             return res
         try:
@@ -2412,13 +2412,13 @@ class AiGateway:
                 consumed_ref = True
                 raise GatewayError(
                     "EXTERNAL_PROJECT_NOT_ALLOWED",
-                    "目标终端所属项目尚未对外部通道开放，请在 ShellKeep「AI 接入中心 → Gemini」中勾选该项目。",
+                    "目标终端所属项目尚未对外部通道开放，请在 ShellKeep「AI 接入中心 → 远程与桥接」中勾选该项目。",
                 )
             if is_strict_ext and self._is_danger_target_inst(target_inst) and not access.get("external_allow_danger_targets"):
                 consumed_ref = True
                 raise GatewayError(
                     "DANGER_TARGET_BLOCKED",
-                    "目标终端运行在高危免审批模式（--dangerously-skip-permissions），默认禁止远程/文件夹通道直接投递；如确需放行，请在「权限与记录」中手动开启。",
+                    "目标终端运行在高危免审批模式（--dangerously-skip-permissions），默认禁止远程/文件夹通道直接投递；如确需放行，请在「AI 接入中心 → 高级与全局规则」中手动开启。",
                 )
 
             is_cross_project = bool(is_ext or (tgt_proj_key != str(caller.get("project_key") or "")))
@@ -2983,7 +2983,13 @@ class AiGateway:
         if action == "send":
             sender_raw = body.get("sender") if isinstance(body.get("sender"), dict) else {}
             orig_p = body.get("origin_principal") if isinstance(body.get("origin_principal"), dict) else {}
-            orig_kind = str(orig_p.get("kind") or sender_raw.get("principal_kind") or "").strip()
+            orig_kind = str(
+                body.get("origin_kind")
+                or orig_p.get("kind")
+                or sender_raw.get("origin_kind")
+                or sender_raw.get("principal_kind")
+                or ""
+            ).strip()
             req_sender_ep = str(sender_raw.get("endpoint_id") or "").strip()
             agux_eps = ai_bus.load_agux_federated_endpoints()
             matched_agux_ep = next((e for e in agux_eps if str(e.get("endpoint_id") or "") == req_sender_ep), None) if req_sender_ep else None

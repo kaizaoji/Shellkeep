@@ -832,7 +832,7 @@
       return `<div class="fresh-note expired">Magpie 提示这个账号的登录已过期${ago ? `（额度更新于 ${esc(ago)}）` : ''}，建议在终端运行 ${esc(acc.relogin_command || 'magpie 重新登录')} 用这个账号重新登录。</div>`;
     }
     if (readErr) {
-      return `<div class="fresh-note expired">额度读取异常：${esc(readErr)}</div>`;
+      return `<div class="fresh-note expired">额度读取异常：${esc(maskEmailsInText(readErr))}</div>`;
     }
     const t = new Date(readAt).getTime();
     if (acc.auto_refresh_enabled !== false && readAt && !isNaN(t) && Date.now() - t > 2 * 3600 * 1000) {
@@ -2048,7 +2048,8 @@
     const finishProgress = trackProgress ? beginPopProgress(progressId, path === '/api/upgrade') : null;
     if (!trackProgress) showToast('正在执行…');
     try {
-      const r = await api(path, 'POST', reqBody);
+      // 切号/升级要等终端暂停和钥匙串读写，慢时可达 1 分钟以上；沿用默认 15 秒会在后台仍在执行时误报失败
+      const r = await api(path, 'POST', reqBody, trackProgress ? 240000 : 15000);
       if (trackProgress) hideSwitchBlock();
       if (path === '/api/switch' && statusData) {
         const switchedTarget = String((r && r.target) || (body && body.target) || '').trim();

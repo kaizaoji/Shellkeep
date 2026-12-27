@@ -1,14 +1,15 @@
-"""ShellKeep × Gemini 双通道引擎（零第三方依赖，纯 Python 3.11+ 标准库）：
+"""ShellKeep 外部 AI 双通道引擎（零第三方依赖，纯 Python 3.11+ 标准库）：
 
-1. 通道 A · `GeminiOAuthTunnelManager`：
+1. 通道 A · `GeminiOAuthTunnelManager`（标准远程 HTTPS OAuth 2.1 MCP 连接器）：
    - 物理端口硬隔离：独立 `McpPublicTunnelServer` 仅监听回环随机专用端口，绝对不注册任何 `/api/*` 管理接口或控制台网页；
    - 标准 OAuth 2.1（PKCE `S256`）+ RFC 7591 动态客户端注册（DCR）+ RFC 9728 / RFC 8414 元数据 + 无状态 Streamable HTTP `POST /mcp`；
    - 5 分钟配对窗口 + 单请求 6 位一次性配对码（仅本机控制台可见，单请求 5 次/窗口 20 次上限）+ 本机二次点击「允许」防钓鱼；
    - 1 小时访问令牌 + 自动轮换刷新令牌（磁盘 0600 仅存 SHA-256 哈希）；急停时返回 `503` 不杀隧道保持临时域名稳定。
-2. 通道 B · `FolderBridgeWatcher`：
-   - 纯本地免网 `.bridge/` 共享目录收发队列（同时兼容 `inbox/`+`outbox/` 与 `requests/`+`responses/`）；
-   - 与 Agux 共用永不 unlink/replace 的 `.consumer.lock`（POSIX `flock(LOCK_EX|LOCK_NB)`）实现零冲突单消费者选举与故障自动接管；
-   - `dir_fd` + `O_NOFOLLOW | O_NONBLOCK` + 属主/硬链接/32KB 校验 + 写稳防抖 + 持久化 `(req_id, sha256)` 幂等 + 先原子认领至 `.inflight/` 再投递 + 后台最长 180 秒异步等回复并写 `LATEST_REPLY.md`。
+2. 通道 B · `FolderBridgeWatcher`（通用本地 `.bridge/` 共享文件夹桥接，统一协议 `bridge.v2`）：
+   - 纯本地免网 `.bridge/` 共享目录收发队列（默认关闭且路径留空，仅用户手动选定目录并开启后才创建监听）；
+   - 与 Agux 共用永不 unlink/replace 的 `.consumer.lock`（`O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC` + `flock(LOCK_EX|LOCK_NB)` + `fstat==lstat` inode 校验）实现零冲突单消费者选主与故障 2 秒内自动接管；
+   - 双向请求 JSON 全兼容（`id`/`req_id`、`body`/`text`/`message`/`prompt`、`consult`/`ask_terminal`/`notify`/`status`/`inspect`/`wait`/`read`/`reply`、`if_busy=queue` 按目标 FIFO 排队 + 共享 deadline）；
+   - 统一唯一落盘 `outbox/<req_id>.json`（含 `schema: "bridge.v2"` 与双向字段别名）+ 原子更新 `LATEST_REPLY.md`。
 """
 
 from __future__ import annotations
@@ -232,7 +233,7 @@ class GeminiOAuthTunnelManager:
             self._pairing_until = time.time() + max(60.0, min(600.0, float(duration_sec)))
             self._pairing_window_fails = 0
         self._bump()
-        self._log("info", "开启 Gemini 配对窗口", "已开放 5 分钟 OAuth 配对窗口，请在 Gemini 连接器完成添加并在本机核对确认。")
+        self._log("info", "开启远程连接器配对窗口", "已开放 5 分钟 OAuth 配对窗口，请在远程连接器完成添加并在本机核对确认。")
         return self.public_status(client_is_local=True)
 
     def disarm_pairing(self) -> dict[str, Any]:
@@ -256,7 +257,7 @@ class GeminiOAuthTunnelManager:
                 req["denied"] = True
                 req["local_approved"] = False
         self._bump()
-        self._log("ok" if allow else "warn", "Gemini 连接器配对决定", f"{'已批准' if allow else '已拒绝'} {req.get('client_name')}（{req.get('redirect_host')}）")
+        self._log("ok" if allow else "warn", "远程连接器配对决定", f"{'已批准' if allow else '已拒绝'} {req.get('client_name')}（{req.get('redirect_host')}）")
         return {"ok": True, "approved": allow, "status": self.public_status(client_is_local=True)}
 
     def revoke_all(self, *, client_id: str = "") -> dict[str, Any]:
@@ -275,7 +276,7 @@ class GeminiOAuthTunnelManager:
             self._persist_locked()
         self.gateway.revoke_external_grants(principal_kind="remote_oauth_mcp")
         self._bump()
-        self._log("warn", "撤销 Gemini 远程授权", "已撤销全部远程 OAuth 访问令牌并清理在途确认记录。")
+        self._log("warn", "撤销远程连接器授权", "已撤销全部远程 OAuth 访问令牌并清理在途确认记录。")
         return {"ok": True, "status": self.public_status(client_is_local=True)}
 
     # ---------- 专用端口 HTTP 服务器（物理隔离：无任何管理接口） ----------
@@ -545,7 +546,7 @@ class GeminiOAuthTunnelManager:
             self._ensure_loaded_locked()
             self._prune_ephemeral_locked()
             if not self._is_pairing_armed_locked():
-                return 403, {"error": "registration_closed", "error_description": "请在 ShellKeep「AI 接入中心 → Gemini」先点击开启 5 分钟配对窗口。"}
+                return 403, {"error": "registration_closed", "error_description": "请在 ShellKeep「AI 接入中心 → 远程与桥接」先点击开启 5 分钟配对窗口。"}
             raw_uris = body.get("redirect_uris")
             if not isinstance(raw_uris, list) or not raw_uris or len(raw_uris) > 8:
                 return 400, {"error": "invalid_redirect_uri", "error_description": "redirect_uris 必须为非空数组"}
@@ -558,7 +559,7 @@ class GeminiOAuthTunnelManager:
             auth_method = str(body.get("token_endpoint_auth_method") or "client_secret_basic").strip()
             if auth_method not in ("none", "client_secret_post", "client_secret_basic"):
                 auth_method = "client_secret_basic"
-            cname = ai_gateway.clean_display_text(body.get("client_name") or "Gemini", 48)
+            cname = ai_gateway.clean_display_text(body.get("client_name") or "远程连接器", 48)
             cid = "skc_" + secrets.token_urlsafe(12)
             csecret = "" if auth_method == "none" else ("sks_" + secrets.token_urlsafe(24))
             now = int(time.time())
@@ -603,10 +604,10 @@ class GeminiOAuthTunnelManager:
             self._ensure_loaded_locked()
             self._prune_ephemeral_locked()
             if not self._is_pairing_armed_locked():
-                return 403, self._render_simple_page("配对窗口未开启", "请先在 Mac 上的 ShellKeep「AI 接入中心 → Gemini」点击「开启 5 分钟配对」，然后刷新本页。"), {}
+                return 403, self._render_simple_page("配对窗口未开启", "请先在 Mac 上的 ShellKeep「AI 接入中心 → 远程与桥接」点击「开启 5 分钟配对」，然后刷新本页。"), {}
             client = self._lookup_client_locked(client_id)
             if client is None:
-                return 400, self._render_simple_page("未知客户端", "client_id 未注册或配对已过期，请在 Gemini 重新发起添加。"), {}
+                return 400, self._render_simple_page("未知客户端", "client_id 未注册或配对已过期，请在外部连接器重新发起添加。"), {}
             if redirect_uri not in (client.get("redirect_uris") or []):
                 return 400, self._render_simple_page("回调地址不匹配", "redirect_uri 与注册记录不一致，已拦截。"), {}
             if response_type != "code" or ch_method != "S256" or len(challenge) < 32:
@@ -619,7 +620,7 @@ class GeminiOAuthTunnelManager:
             self._auth_requests[req_id] = {
                 "req_id": req_id,
                 "client_id": client_id,
-                "client_name": client.get("client_name") or "Gemini",
+                "client_name": client.get("client_name") or "远程连接器",
                 "redirect_uri": redirect_uri,
                 "redirect_host": r_host,
                 "state": state,
@@ -640,7 +641,7 @@ class GeminiOAuthTunnelManager:
 
         self._bump()
         cookie = f"sk_oauth_csrf={csrf_tok}; HttpOnly; SameSite=Lax; Path=/oauth/authorize" + ("; Secure" if origin.startswith("https://") else "")
-        cname_h = html_lib.escape(str(client.get("client_name") or "Gemini"))
+        cname_h = html_lib.escape(str(client.get("client_name") or "远程连接器"))
         host_h = html_lib.escape(r_host)
         html_page = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ShellKeep 授权配对</title>
@@ -673,7 +674,7 @@ button{{width:100%;margin-top:14px;padding:12px;border-radius:12px;border:0;back
             self._persist_locked()
         self._auth_codes[code] = {
             "client_id": cid,
-            "client_name": req.get("client_name") or "Gemini",
+            "client_name": req.get("client_name") or "远程连接器",
             "redirect_uri": req["redirect_uri"],
             "code_challenge": req["code_challenge"],
             "resource": req.get("resource") or f"{origin}/mcp",
@@ -831,7 +832,7 @@ setTimeout(poll,700);
                 return 400, {"error": "unsupported_grant_type"}
 
         self._bump()
-        self._log("ok", "Gemini 远程连接器已授权", f"已为 {log_name} 签发 OAuth 2.1 访问令牌（1 小时有效，支持自动续期）。")
+        self._log("ok", "远程连接器已授权", f"已为 {log_name} 签发 OAuth 2.1 访问令牌（1 小时有效，支持自动续期）。")
         return status_t, resp_t
 
     def _mint_token_pair_locked(self, client: dict[str, Any], resource: str, now: float) -> tuple[int, dict[str, Any], str]:
@@ -839,7 +840,7 @@ setTimeout(poll,700);
         refresh_tok = "sk_rt_" + secrets.token_urlsafe(32)
         grant_id = "gr_" + secrets.token_hex(6)
         cid = str(client["client_id"])
-        cname = str(client.get("client_name") or "Gemini")
+        cname = str(client.get("client_name") or "远程连接器")
         self._access_tokens[_sha256_hex(access_tok)] = {
             "grant_id": grant_id,
             "client_id": cid,
@@ -892,7 +893,7 @@ setTimeout(poll,700);
         if not is_req:
             return 202, None
 
-        cname = str(grant.get("client_name") or "Gemini")
+        cname = str(grant.get("client_name") or "远程连接器")
         caller = ai_gateway.make_external_principal(
             kind="remote_oauth_mcp",
             principal_id=str(grant.get("client_id") or "gemini"),
@@ -1060,7 +1061,7 @@ setTimeout(poll,700);
             if eff_mode == "named" and self._cf_proc is proc and proc.poll() is None:
                 self._tunnel_state = "running"
             st = self.public_status(client_is_local=True)
-        self._log("ok" if st["running"] else "warn", "启动 Gemini 远程 HTTPS MCP 隧道", st.get("mcp_url") or st.get("error") or "等待分配公网地址")
+        self._log("ok" if st["running"] else "warn", "启动远程 HTTPS MCP 隧道", st.get("mcp_url") or st.get("error") or "等待分配公网地址")
         return {"ok": True, **st}
 
     def stop_tunnel(self, *, keep_grants: bool = True) -> dict[str, Any]:
@@ -1118,7 +1119,7 @@ setTimeout(poll,700);
                         continue
                     pending_auths.append({
                         "req_id": rid,
-                        "client_name": r.get("client_name") or "Gemini",
+                        "client_name": r.get("client_name") or "远程连接器",
                         "redirect_host": r.get("redirect_host") or "",
                         "pin": str(r.get("pin") or ""),
                         "pin_verified": bool(r.get("pin_verified")),
@@ -1133,7 +1134,7 @@ setTimeout(poll,700);
                 )
                 grants_pub.append({
                     "client_id": cid,
-                    "client_name": cobj.get("client_name") or "Gemini",
+                    "client_name": cobj.get("client_name") or "远程连接器",
                     "last_used_at": last_used,
                 })
             return {
@@ -1157,8 +1158,8 @@ setTimeout(poll,700);
 # =====================================================================
 
 class FolderBridgeWatcher:
-    """监听共享目录（默认 `/Users/macgpt/Desktop/DeskTop/ai-prompt/.bridge/`），
-    通过永不替换的 `.consumer.lock`（POSIX `flock`）与 Agux 零冲突选主，支持 `inbox/`+`outbox/` 与 `requests/`+`responses/`。"""
+    """监听用户选定的本地共享目录（`.bridge/`），
+    通过永不替换的 `.consumer.lock`（`O_CLOEXEC` + `flock` + inode 校验）与 Agux 零冲突选主，执行统一协议 `bridge.v2`。"""
 
     def __init__(
         self,
@@ -1173,13 +1174,17 @@ class FolderBridgeWatcher:
         self.settle_sec = float(settle_sec)
         self.reply_wait_sec = float(reply_wait_sec)
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
         self._stop_ev = threading.Event()
+        self._wake_ev = threading.Event()
+        self._force_refresh: bool = False
         self._thread: threading.Thread | None = None
         self._bridge_dir: Path | None = None
         self._lock_fd: int | None = None
         self._role: str = "stopped"  # stopped | leader | standby | error
         self._peer_consumer: str = ""
         self._last_error: str = ""
+        self._last_heartbeat_at: float = 0.0
         self._last_request_at: float = 0.0
         self._last_reply_at: float = 0.0
         self._processed_count: int = 0
@@ -1188,6 +1193,7 @@ class FolderBridgeWatcher:
         self._seen_file_map: dict[str, dict[str, Any]] = {}
         self._inflight_req_ids: set[str] = set()
         self._workers: set[threading.Thread] = set()
+        self._target_locks: dict[str, threading.Lock] = {}
 
     def _bump(self) -> None:
         if self.service is not None and hasattr(self.service, "_bump_state_rev"):
@@ -1204,37 +1210,47 @@ class FolderBridgeWatcher:
                 pass
 
     def start(self, bridge_dir: str | Path) -> dict[str, Any]:
-        target = Path(os.path.abspath(os.path.expanduser(str(bridge_dir)))).resolve()
-        with self._lock:
-            if self._thread is not None and self._thread.is_alive() and self._bridge_dir == target and self._role in ("leader", "standby"):
-                return {"ok": True, **self.public_status(client_is_local=True)}
-        self.stop()
-        gen_stop = threading.Event()
-        with self._lock:
-            self._bridge_dir = target
-            self._stop_ev = gen_stop
-            self._last_error = ""
-            self._last_status_sig = ""
-            self._file_stability.clear()
-            self._seen_file_map.clear()
-            self._inflight_req_ids.clear()
-            self._role = "starting"
-            self._thread = threading.Thread(target=self._run_loop, args=(gen_stop,), name="shellkeep-folder-bridge", daemon=True)
-            self._thread.start()
-        # 等待首轮锁检测完成（最多 1s）
-        for _ in range(20):
+        norm_s = ui_config.normalize_bridge_dir(str(bridge_dir))
+        if not norm_s:
+            return {"ok": False, "code": "BRIDGE_DIR_INVALID", "error": "本地桥接目录路径无效，请重新选择有效文件夹。", **self.public_status(client_is_local=True)}
+        target = Path(norm_s).resolve()
+        with self._lifecycle_lock:
             with self._lock:
-                if self._role in ("leader", "standby", "error"):
-                    break
-            time.sleep(0.05)
+                if self._thread is not None and self._thread.is_alive() and self._bridge_dir == target and self._role in ("leader", "standby"):
+                    self._force_refresh = True
+                    self._wake_ev.set()
+                    return {"ok": True, **self.public_status(client_is_local=True)}
+            self._stop_unlocked()
+            gen_stop = threading.Event()
+            gen_wake = threading.Event()
+            with self._lock:
+                self._bridge_dir = target
+                self._stop_ev = gen_stop
+                self._wake_ev = gen_wake
+                self._force_refresh = True
+                self._last_error = ""
+                self._last_status_sig = ""
+                self._file_stability.clear()
+                self._seen_file_map.clear()
+                self._inflight_req_ids.clear()
+                self._role = "starting"
+                self._thread = threading.Thread(target=self._run_loop, args=(gen_stop, gen_wake), name="shellkeep-folder-bridge", daemon=True)
+                self._thread.start()
+            # 等待首轮锁检测完成（最多 1s）
+            for _ in range(20):
+                with self._lock:
+                    if self._role in ("leader", "standby", "error"):
+                        break
+                time.sleep(0.05)
         self._bump()
         st = self.public_status(client_is_local=True)
         if st.get("role") == "error":
             return {"ok": False, "error": st.get("error") or "无法初始化本地文件夹桥接目录。", **st}
         return {"ok": True, **st}
 
-    def stop(self) -> dict[str, Any]:
+    def _stop_unlocked(self) -> None:
         self._stop_ev.set()
+        self._wake_ev.set()
         t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=3.0)
@@ -1249,8 +1265,39 @@ class FolderBridgeWatcher:
             self._thread = None
             self._role = "stopped"
             self._peer_consumer = ""
+
+    def stop(self) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            self._stop_unlocked()
         self._bump()
         return {"ok": True, **self.public_status(client_is_local=True)}
+
+    def wake(self, *, force_refresh: bool = True) -> None:
+        """毫秒级唤醒监听线程（仅设置标志与事件，由监听线程自行刷新，杜绝跨线程字典竞态）。"""
+        with self._lock:
+            if force_refresh:
+                self._force_refresh = True
+            self._wake_ev.set()
+
+    def kick_resume(self, bridge_dir: str | Path | None = None) -> dict[str, Any]:
+        """总线从暂停恢复时调用：若监听线程已死/停止/异常或目录不一致则重新拉起并抢锁；
+        若仍在运行则毫秒级唤醒并强制重刷 status.json 与立即补扫 inbox/ 积压请求。"""
+        want_dir = ui_config.normalize_bridge_dir(str(bridge_dir)) if bridge_dir else ""
+        with self._lifecycle_lock:
+            with self._lock:
+                alive = bool(self._thread is not None and self._thread.is_alive())
+                cur_dir = self._bridge_dir
+                cur_role = self._role
+            target_dir = Path(want_dir).resolve() if want_dir else cur_dir
+            if target_dir is None:
+                return {"ok": False, "error": "未配置桥接目录", **self.public_status(client_is_local=True)}
+            if alive and cur_dir == target_dir and cur_role in ("leader", "standby"):
+                with self._lock:
+                    self._force_refresh = True
+                    self._wake_ev.set()
+                return {"ok": True, "restarted": False, **self.public_status(client_is_local=True)}
+        res = self.start(target_dir)
+        return {**res, "restarted": True}
 
     def _release_lock_locked(self) -> None:
         if self._lock_fd is not None:
@@ -1272,7 +1319,7 @@ class FolderBridgeWatcher:
             for sub in ("inbox", "outbox", ".inflight", "processed", ".state"):
                 (root / sub).mkdir(exist_ok=True)
             lock_p = root / ".consumer.lock"
-            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             fd = os.open(str(lock_p), flags, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1281,6 +1328,21 @@ class FolderBridgeWatcher:
                 if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
                     return False
                 raise
+            # 抢锁后严格校对 fstat == lstat (st_dev, st_ino)，防异常替换锁文件引发双消费者
+            try:
+                st_fd = os.fstat(fd)
+                st_path = os.lstat(lock_p)
+                if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino) or stat.S_ISLNK(st_path.st_mode):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                    return False
+            except OSError:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(fd)
+                return False
             self._lock_fd = fd
             self._write_consumer_status(root, "shellkeep")
             self._write_readme(root)
@@ -1330,7 +1392,7 @@ class FolderBridgeWatcher:
 
     def _write_consumer_status(self, root: Path, consumer_name: str) -> None:
         doc = {
-            "schema": "shellkeep.bridge.v1",
+            "schema": "bridge.v2",
             "consumer": consumer_name,
             "pid": os.getpid(),
             "updated_at": round(time.time(), 3),
@@ -1350,24 +1412,27 @@ class FolderBridgeWatcher:
         return "其他守护进程（如 Agux）"
 
     def _write_readme(self, root: Path) -> None:
-        readme = """# ShellKeep × Agux 本地 AI 会商桥接目录（.bridge）
+        readme = """# ShellKeep × Agux 本地 AI 会商桥接目录（.bridge · 协议 bridge.v2）
 
-你（Gemini / 本地文件夹助手）可以通过读写本目录与本机终端里的 AI Agent（如 `#K87`、Claude Code、Codex、AGY、Pi）双向通信：
+任何支持本地目录读写的桌面 AI 客户端或脚本，都可以通过本目录与本机终端里的 AI Agent（如 `#K87`、Claude Code、Codex、AGY、Pi 及 Agux 会话）双向通信：
 
-1. **查看在线终端**：先读 `status.json`（只含用户已授权的项目；若 `updated_at` 超过 60 秒未更新，请提醒用户打开 ShellKeep / Agux）。
-2. **发起提问**：在 `inbox/` 新建一个 JSON 文件（如 `inbox/req_001.json`）：
+1. **查看在线终端**：先读 `status.json`（只含用户已授权的项目；若 `updated_at` 超过 60 秒未更新，请提醒用户确认 ShellKeep / Agux 桥接已开启）。
+2. **发起提问或通知**：在 `inbox/` 新建一个 JSON 文件（如 `inbox/req_001.json`），兼容两种写法：
    ```json
    {
      "req_id": "req_001",
      "action": "ask_terminal",
      "target": "#K87",
-     "text": "请帮我核查一下当前分支的构建状态并回复摘要"
+     "text": "请帮我核查当前分支的构建状态并回复摘要",
+     "if_busy": "reject",
+     "wait_sec": 60
    }
    ```
+   也兼容 `id` / `body` / `message` / `prompt`，动作支持 `consult` / `ask_terminal` / `notify` / `send` / `list` / `status` / `inspect` / `resolve` / `wait` / `read` / `reply`；目标忙碌时可传 `"if_busy": "queue"` 按目标串行排队。
 3. **查看回复**：
-   - 结果会写入 `outbox/<req_id>.json`，最新一条已完成回复同时镜像到单文件 `LATEST_REPLY.md`。
-   - 若 `outbox/<req_id>.json` 中 `status` 为 `waiting_reply` / `held_confirm`，**切勿连续循环重读**！请先告知用户已发出，待用户说「查看回复」后再读 `LATEST_REPLY.md` 或 `outbox/<req_id>.json`。
-4. **安全说明**：首次联系某个终端需用户在 ShellKeep 窗口点一次「允许」；仅限授权项目，绝不触碰裸 Shell。
+   - 结果统一写入 `outbox/<req_id>.json`，最新一条已完成回复同时镜像到单文件 `LATEST_REPLY.md`。
+   - 若 `outbox/<req_id>.json` 中 `status` 为 `waiting_reply` / `queued` / `held_confirm`，**切勿连续循环重读**！请先告知用户已发出，待用户说「查看回复」后再读 `LATEST_REPLY.md` 或 `outbox/<req_id>.json`。
+4. **安全说明**：首次联系某个终端需用户在宿主机确认；仅限已授权项目，绝不触碰普通 Shell。
 """
         try:
             self._atomic_write_text(root / "README.md", readme, mode=0o644)
@@ -1378,42 +1443,59 @@ class FolderBridgeWatcher:
         return ai_gateway.make_external_principal(
             kind="folder_bridge",
             principal_id="local_folder",
-            display_label="本地文件夹 (未验证来源)",
+            display_label="本地文件夹桥接",
             transport="folder_bridge",
-            client_key="gemini_folder_bridge",
+            client_key="local_folder_bridge",
         )
 
-    def _refresh_status_snapshot(self, root: Path) -> None:
+    def _refresh_status_snapshot(self, root: Path, *, force: bool = False, force_halted_fallback: bool = False) -> None:
         caller = self._bridge_principal()
+        bus_halted = bool(self.gateway.bus.is_halted())
+        lst: dict[str, Any] | None = None
         try:
             lst = self.gateway.list_terminals(caller, scope="all")
         except Exception:
-            return
+            if not force_halted_fallback:
+                return
+            lst = {
+                "mode": ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access")).get("mode") or "off",
+                "bus_halted": bus_halted,
+                "terminals": [],
+            }
         now_ts = round(time.time(), 1)
         terms = lst.get("terminals") if isinstance(lst.get("terminals"), list) else []
-        compact_sig = json.dumps([lst.get("mode"), lst.get("bus_halted"), terms], ensure_ascii=False, sort_keys=True)
-        if compact_sig == self._last_status_sig and (root / "status.json").is_file():
-            # 每 30 秒心跳刷新一次 updated_at
+        eff_halted = bool(lst.get("bus_halted") or bus_halted)
+        compact_sig = json.dumps([lst.get("mode"), eff_halted, terms], ensure_ascii=False, sort_keys=True)
+        if not force and compact_sig == self._last_status_sig and (root / "status.json").is_file():
+            # 每 15 秒心跳刷新一次 updated_at
             try:
-                if (time.time() - (root / "status.json").stat().st_mtime) < 30.0:
+                if (time.time() - (root / "status.json").stat().st_mtime) < 15.0:
                     return
             except OSError:
                 pass
         self._last_status_sig = compact_sig
         snap = {
-            "schema": "shellkeep.bridge.v1",
+            "schema": "bridge.v2",
+            "protocol": "bridge.v2",
             "daemon_online": True,
             "active_consumer": "shellkeep",
+            "consumer": "shellkeep",
             "mode": lst.get("mode"),
-            "bus_halted": bool(lst.get("bus_halted")),
+            "bus_halted": eff_halted,
             "updated_at": now_ts,
             "terminals": terms,
-            "hint": lst.get("hint") or "在 inbox/<req_id>.json 写入 JSON 请求，结果见 outbox/<req_id>.json 或 LATEST_REPLY.md。",
+            "hint": (
+                "当前 AI 通信已暂停：inbox/ 新请求将原位保留，点击「恢复通信」后自动补扫执行。"
+                if eff_halted
+                else (lst.get("hint") or "在 inbox/<req_id>.json 写入 JSON 请求，结果见 outbox/<req_id>.json 或 LATEST_REPLY.md。")
+            ),
         }
         payload = json.dumps(snap, ensure_ascii=False, indent=2) + "\n"
         try:
             self._atomic_write_text(root / "status.json", payload, mode=0o644)
             self._atomic_write_text(root / "terminals.json", payload, mode=0o644)
+            with self._lock:
+                self._last_heartbeat_at = time.time()
         except OSError:
             pass
 
@@ -1480,11 +1562,47 @@ class FolderBridgeWatcher:
                 except OSError:
                     pass
 
-    def _write_outbox_response(self, root: Path, req_id: str, data: dict[str, Any], *, also_responses_dir: bool = False) -> bool:
+    @staticmethod
+    def _normalize_v2_response(req_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        doc = dict(data)
+        doc["schema"] = "bridge.v2"
+        doc["consumer"] = str(doc.get("consumer") or "shellkeep")
+        doc["id"] = str(doc.get("id") or req_id)
+        doc["req_id"] = str(doc.get("req_id") or req_id)
+        code = str(doc.get("code") or doc.get("error_code") or "").strip()
+        if code:
+            doc["code"] = code
+            doc["error_code"] = code
+        err = str(doc.get("error") or "").strip()
+        msg = str(doc.get("message") or "").strip()
+        if err and not msg:
+            doc["message"] = err
+        elif msg and not err and doc.get("ok") is False:
+            doc["error"] = msg
+        rep = str(doc.get("reply_text") or doc.get("reply") or "")
+        if rep:
+            doc["reply_text"] = rep
+            doc["reply"] = rep
+        if "updated_at" not in doc:
+            doc["updated_at"] = round(time.time(), 3)
+        return doc
+
+    def _write_outbox_response(
+        self,
+        root: Path,
+        req_id: str,
+        data: dict[str, Any],
+        *,
+        also_responses_dir: bool = False,
+        reply_ext: str = "",
+    ) -> bool:
         safe_id = req_id if _REQ_ID_RE.match(req_id) else "invalid_req"
-        text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        norm = self._normalize_v2_response(safe_id, data)
+        text = json.dumps(norm, ensure_ascii=False, indent=2) + "\n"
         try:
             self._atomic_write_text(root / "outbox" / f"{safe_id}.json", text, mode=0o644)
+            if reply_ext == ".reply.json":
+                self._atomic_write_text(root / "outbox" / f"{safe_id}.reply.json", text, mode=0o644)
             if also_responses_dir or (root / "responses").is_dir():
                 self._atomic_write_text(root / "responses" / f"{safe_id}.json", text, mode=0o644)
             return True
@@ -1521,30 +1639,70 @@ class FolderBridgeWatcher:
         req_id = str(obj.get("req_id") or obj.get("id") or fallback_stem).strip()
         if not _REQ_ID_RE.match(req_id):
             return None, "req_id 只允许字母、数字、点、下划线和连字符（≤64 字符）"
-        action = str(obj.get("action") or obj.get("tool") or obj.get("op") or "").strip().lower()
+        raw_action = str(obj.get("action") or obj.get("tool") or obj.get("op") or "").strip().lower()
         target = str(obj.get("target") or obj.get("locator") or "").strip()
-        text = str(obj.get("text") or obj.get("message") or obj.get("prompt") or "").strip()
-        if not action:
-            action = "ask_terminal" if (target or text) else "list_terminals"
-        if action in ("ask", "send", "ask_terminal", "send_to_terminal"):
+        text = str(obj.get("body") or obj.get("text") or obj.get("message") or obj.get("prompt") or "").strip()
+        if not raw_action:
+            raw_action = "ask_terminal" if (target or text) else "list_terminals"
+
+        has_explicit_expect = "expect_reply" in obj and isinstance(obj.get("expect_reply"), bool)
+        if raw_action in ("consult", "ask", "ask_terminal"):
             action = "ask_terminal"
-        elif action in ("list", "list_terminals", "terminals"):
+            expect_reply = bool(obj.get("expect_reply")) if has_explicit_expect else True
+        elif raw_action in ("notify", "send", "send_to_terminal"):
+            action = "ask_terminal"
+            expect_reply = bool(obj.get("expect_reply")) if has_explicit_expect else False
+        elif raw_action in ("list", "list_terminals", "terminals", "status"):
             action = "list_terminals"
-        elif action in ("wait", "wait_for_reply"):
-            action = "wait_for_reply"
-        elif action in ("resolve", "resolve_target"):
+            expect_reply = False
+        elif raw_action in ("inspect", "resolve", "resolve_target"):
             action = "resolve_target"
+            expect_reply = False
+        elif raw_action in ("wait", "wait_for_reply"):
+            action = "wait_for_reply"
+            expect_reply = False
+        elif raw_action in ("read", "read_message"):
+            action = "read_message"
+            expect_reply = False
+        elif raw_action in ("reply", "reply_message", "reply_terminal"):
+            action = "reply_message"
+            expect_reply = False
         else:
-            return None, f"不支持的 action：{action}（支持 ask_terminal / list_terminals / wait_for_reply / resolve_target）"
+            return None, (
+                f"不支持的 action：{raw_action}"
+                "（支持 consult/ask_terminal/notify/send/list/status/inspect/resolve/wait/read/reply）"
+            )
+
+        if_busy = str(obj.get("if_busy") or "reject").strip().lower()
+        if if_busy not in ("reject", "queue"):
+            if_busy = "reject"
+
+        raw_wait = obj.get("wait_sec") if obj.get("wait_sec") is not None else obj.get("timeout_seconds")
+        wait_sec: float | None = None
+        if raw_wait is not None and not isinstance(raw_wait, bool):
+            try:
+                wait_sec = max(5.0, min(_BRIDGE_REPLY_MAX_WAIT_SEC, float(raw_wait)))
+            except (TypeError, ValueError):
+                wait_sec = None
+
+        reply_ext = str(obj.get("reply_ext") or "").strip()
+        if reply_ext not in ("", ".reply.json"):
+            reply_ext = ""
+
         return {
             "req_id": req_id,
             "action": action,
+            "raw_action": raw_action,
             "target": target,
             "project": str(obj.get("project") or "").strip(),
             "agent": str(obj.get("agent") or "").strip(),
             "text": text,
             "msg_id": str(obj.get("msg_id") or "").strip(),
-            "expect_reply": bool(obj.get("expect_reply", True)),
+            "expect_reply": expect_reply,
+            "if_busy": if_busy,
+            "wait_sec": wait_sec,
+            "final": bool(obj.get("final", True)),
+            "reply_ext": reply_ext,
             "reason": str(obj.get("reason") or "folder_bridge").strip()[:60],
         }, ""
 
@@ -1592,7 +1750,9 @@ class FolderBridgeWatcher:
                 except OSError:
                     pass
 
-    def _scan_inbox_once(self, root: Path) -> None:
+    def _scan_inbox_once(self, root: Path, *, immediate: bool = False) -> None:
+        if self.gateway.bus.is_halted():
+            return
         now = time.monotonic()
         scan_dirs: list[tuple[Path, bool]] = [(root / "inbox", False)]
         if (root / "requests").is_dir() and not (root / "requests").is_symlink():
@@ -1607,6 +1767,8 @@ class FolderBridgeWatcher:
             except OSError:
                 continue
             for entry in entries[:32]:
+                if self.gateway.bus.is_halted():
+                    return
                 name = entry.name
                 if name.startswith(".") or not name.lower().endswith((".json", ".md", ".txt")):
                     continue
@@ -1618,7 +1780,11 @@ class FolderBridgeWatcher:
                     continue
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                     continue
-                # 写稳防抖：确保 GUI 客户端已完成写入而非半截文件
+                # 写稳防抖：确保 GUI 客户端已完成写入而非半截文件；若刚从暂停恢复且文件 mtime 已静置超过 settle_sec，直接免等立即消费
+                if immediate and (time.time() - st.st_mtime) >= max(0.25, self.settle_sec):
+                    self._file_stability.pop(fkey, None)
+                    self._consume_one_file(root, q_dir, name, is_compat_req=is_compat_req)
+                    continue
                 prev = self._file_stability.get(fkey)
                 if prev is None or prev[0] != st.st_size or prev[1] != st.st_mtime_ns:
                     self._file_stability[fkey] = (st.st_size, st.st_mtime_ns, now)
@@ -1633,7 +1799,7 @@ class FolderBridgeWatcher:
                 self._file_stability.pop(old_k, None)
 
     def _consume_one_file(self, root: Path, q_dir: Path, fname: str, *, is_compat_req: bool = False) -> None:
-        if self._stop_ev.is_set():
+        if self._stop_ev.is_set() or self.gateway.bus.is_halted():
             return
         stem = Path(fname).stem
         # 消除防抖后与认领间的 TOCTOU 竞态：先对源路径校验非软链/常规文件后立刻原子 rename 至 .inflight/，再从私有认领文件安全读取解析
@@ -1732,6 +1898,17 @@ class FolderBridgeWatcher:
             self._workers.add(t)
         t.start()
 
+    def _get_target_lock(self, req: dict[str, Any]) -> threading.Lock:
+        raw_k = str(req.get("target") or f"{req.get('project') or ''}:{req.get('agent') or ''}").strip().lower() or "__default__"
+        with self._lock:
+            lk = self._target_locks.get(raw_k)
+            if lk is None:
+                if len(self._target_locks) > 128:
+                    self._target_locks = {k: v for k, v in self._target_locks.items() if v.locked()}
+                lk = threading.Lock()
+                self._target_locks[raw_k] = lk
+            return lk
+
     def _execute_claimed_request(
         self,
         root: Path,
@@ -1743,14 +1920,34 @@ class FolderBridgeWatcher:
     ) -> None:
         ev = stop_ev or self._stop_ev
         req_id = req["req_id"]
+        reply_ext = str(req.get("reply_ext") or "")
+        wait_budget = float(req.get("wait_sec") or self.reply_wait_sec)
+        deadline_m = time.monotonic() + wait_budget
         caller = self._bridge_principal()
-        ai_gateway.record_client_seen("gemini_folder_bridge", client_name="本地文件夹桥接", transport="folder_bridge")
+        ai_gateway.record_client_seen("local_folder_bridge", client_name="本地文件夹桥接", transport="folder_bridge")
+
+        def _write(doc: dict[str, Any]) -> bool:
+            return self._write_outbox_response(
+                root,
+                req_id,
+                doc,
+                also_responses_dir=is_compat_req,
+                reply_ext=reply_ext,
+            )
+
         try:
             action = req["action"]
             if action == "list_terminals":
                 res = self.gateway.list_terminals(caller, scope="all", project=req["project"], agent=req["agent"])
-                out_doc = {**res, "req_id": req_id, "status": "completed", "updated_at": round(time.time(), 3)}
-                self._write_outbox_response(root, req_id, out_doc, also_responses_dir=is_compat_req)
+                out_doc = {
+                    **res,
+                    "req_id": req_id,
+                    "status": "completed",
+                    "bridge_role": self._role,
+                    "active_consumer": "shellkeep",
+                    "updated_at": round(time.time(), 3),
+                }
+                _write(out_doc)
                 self._mark_done(root, inflight_path, req_id, payload_hash)
                 return
 
@@ -1762,38 +1959,148 @@ class FolderBridgeWatcher:
                     locator=req["target"],
                 )
                 out_doc = {**res, "req_id": req_id, "status": "completed", "updated_at": round(time.time(), 3)}
-                self._write_outbox_response(root, req_id, out_doc, also_responses_dir=is_compat_req)
+                _write(out_doc)
                 self._mark_done(root, inflight_path, req_id, payload_hash)
                 return
 
             if action == "wait_for_reply":
-                res = self.gateway.wait_for_reply(req["msg_id"], wait_sec=15.0, caller=caller)
+                res = self.gateway.wait_for_reply(req["msg_id"], wait_sec=min(15.0, wait_budget), caller=caller)
                 out_doc = {**res, "req_id": req_id, "updated_at": round(time.time(), 3)}
-                self._write_outbox_response(root, req_id, out_doc, also_responses_dir=is_compat_req)
+                _write(out_doc)
                 self._mark_done(root, inflight_path, req_id, payload_hash)
                 return
 
-            # ask_terminal：先写入受理中状态，投递后后台异步等待最多 180 秒
-            self._write_outbox_response(root, req_id, {
-                "ok": True,
-                "req_id": req_id,
-                "status": "delivering",
-                "ai_instruction": "请求已受理正在投递。切勿连续循环重读本文件！",
-                "updated_at": round(time.time(), 3),
-            }, also_responses_dir=is_compat_req)
+            if action == "read_message":
+                res = self.gateway.read_message(req["msg_id"], caller=caller)
+                out_doc = {**res, "req_id": req_id, "status": "completed" if res.get("ok") else "failed", "updated_at": round(time.time(), 3)}
+                _write(out_doc)
+                self._mark_done(root, inflight_path, req_id, payload_hash)
+                return
 
-            idem_key = f"bridge:{req_id}:{payload_hash[:16]}"
-            ask_res = self.gateway.ask_terminal(
-                target=req["target"],
-                project=req["project"],
-                agent=req["agent"],
-                text=req["text"],
-                reason=req["reason"],
-                expect_reply=req["expect_reply"],
-                wait_sec=0,
-                idempotency_key=idem_key,
-                caller=caller,
-            )
+            if action == "reply_message":
+                res = self.gateway.reply_terminal(req["msg_id"], req["text"], final=bool(req.get("final", True)), caller=caller)
+                out_doc = {**res, "req_id": req_id, "status": "replied" if res.get("ok") else "failed", "updated_at": round(time.time(), 3)}
+                _write(out_doc)
+                self._mark_done(root, inflight_path, req_id, payload_hash)
+                return
+
+            # ask_terminal：按 target 建单目标 FIFO 互斥锁，避免同目标并发抢投；支持 if_busy=queue 串行排队
+            if_busy = str(req.get("if_busy") or "reject")
+            target_lock = self._get_target_lock(req)
+            if if_busy == "queue" and target_lock.locked():
+                _write({
+                    "ok": True,
+                    "req_id": req_id,
+                    "status": "queued",
+                    "ai_instruction": "同目标已有前序消息处理中，已加入排队，切勿重复创建新请求。",
+                    "updated_at": round(time.time(), 3),
+                })
+
+            acquired = False
+            while not ev.is_set():
+                if target_lock.acquire(timeout=0.35):
+                    acquired = True
+                    break
+                if if_busy != "queue" or time.monotonic() >= deadline_m:
+                    break
+            if ev.is_set():
+                if acquired:
+                    target_lock.release()
+                return
+            if not acquired:
+                _write({
+                    "ok": False,
+                    "req_id": req_id,
+                    "status": "failed",
+                    "code": "TARGET_BUSY_TIMEOUT" if if_busy == "queue" else "TARGET_BUSY",
+                    "error": "等待同目标前序消息排队超时，目标仍处于忙碌状态。" if if_busy == "queue" else "目标终端当前正忙，请稍后重试或设置 if_busy=queue。",
+                    "updated_at": round(time.time(), 3),
+                })
+                self._mark_done(root, inflight_path, req_id, payload_hash)
+                return
+
+            try:
+                _write({
+                    "ok": True,
+                    "req_id": req_id,
+                    "status": "delivering",
+                    "ai_instruction": "请求已受理正在投递。切勿连续循环重读本文件！",
+                    "updated_at": round(time.time(), 3),
+                })
+
+                idem_key = f"bridge:{req_id}:{payload_hash[:16]}"
+                queued_notified = False
+                requeued_on_halt = False
+                while True:
+                    # 投递前二次校验急停：若认领后恰好被点「暂停」，绝不记入 seen.json 永久判死，而是原子退回 inbox/ 等恢复后自动消费
+                    if self.gateway.bus.is_halted():
+                        requeued_on_halt = True
+                        break
+                    ask_res = self.gateway.ask_terminal(
+                        target=req["target"],
+                        project=req["project"],
+                        agent=req["agent"],
+                        text=req["text"],
+                        reason=req["reason"],
+                        expect_reply=req["expect_reply"],
+                        wait_sec=0,
+                        idempotency_key=idem_key,
+                        caller=caller,
+                    )
+                    if ask_res.get("ok"):
+                        break
+                    code_try = str(ask_res.get("code") or "DELIVERY_FAILED")
+                    if code_try == "BUS_HALTED":
+                        requeued_on_halt = True
+                        break
+                    # 硬红线：仅允许对 TARGET_BUSY 排队，绝不对裸 Shell / 后台挂死 / 权限拒绝排队
+                    if if_busy == "queue" and code_try == "TARGET_BUSY":
+                        rem = deadline_m - time.monotonic()
+                        if rem <= 0.5:
+                            ask_res = {
+                                **ask_res,
+                                "ok": False,
+                                "code": "TARGET_BUSY_TIMEOUT",
+                                "error": f"目标终端持续忙碌，排队等待超过 {int(wait_budget)} 秒仍未空闲。",
+                            }
+                            break
+                        if not queued_notified:
+                            queued_notified = True
+                            _write({
+                                "ok": True,
+                                "req_id": req_id,
+                                "status": "queued",
+                                "code": "TARGET_BUSY",
+                                "message": "目标终端当前正忙，已自动排队等待其空闲后投递。",
+                                "ai_instruction": "请求正在排队等待目标空闲，切勿重复创建新请求或连续循环重读。",
+                                "updated_at": round(time.time(), 3),
+                            })
+                        if ev.wait(min(1.5, rem)):
+                            return
+                        continue
+                    break
+            finally:
+                target_lock.release()
+
+            if requeued_on_halt:
+                # 暂停期间尚未真正投递：退回原收件队列且不写入 seen.json，恢复后自动补扫执行
+                restore_dir = root / ("requests" if is_compat_req else "inbox")
+                restore_path = restore_dir / f"{req_id}.json"
+                try:
+                    if inflight_path.exists() and not restore_path.exists():
+                        os.replace(inflight_path, restore_path)
+                except OSError:
+                    pass
+                _write({
+                    "ok": True,
+                    "req_id": req_id,
+                    "status": "paused",
+                    "code": "BUS_HALTED",
+                    "message": "AI 通信已暂停，请求已保留在收件队列，点击「恢复通信」后将自动执行。",
+                    "ai_instruction": "当前已暂停，请待用户点击恢复后查看结果，切勿重复创建新请求。",
+                    "updated_at": round(time.time(), 3),
+                })
+                return
 
             if not ask_res.get("ok"):
                 code = str(ask_res.get("code") or "DELIVERY_FAILED")
@@ -1809,8 +2116,7 @@ class FolderBridgeWatcher:
                     ),
                     "updated_at": round(time.time(), 3),
                 }
-                self._write_outbox_response(root, req_id, out_doc, also_responses_dir=is_compat_req)
-                # 如果是首次确认暂扣，后台继续等待用户点击允许并随后拿回复
+                _write(out_doc)
                 msg_id_held = str(ask_res.get("msg_id") or "")
                 if not (is_confirm and msg_id_held and req["expect_reply"]):
                     self._mark_done(root, inflight_path, req_id, payload_hash)
@@ -1824,27 +2130,28 @@ class FolderBridgeWatcher:
                 if ask_res.get("replied") or not req["expect_reply"]:
                     reply_txt = str(ask_res.get("reply_text") or "")
                     out_doc = {**ask_res, "req_id": req_id, "status": "replied" if ask_res.get("replied") else "delivered", "updated_at": round(time.time(), 3)}
-                    self._write_outbox_response(root, req_id, out_doc, also_responses_dir=is_compat_req)
+                    _write(out_doc)
                     if reply_txt:
                         self._write_latest_reply_md(root, req_id, target_lbl, reply_txt, "replied")
                         with self._lock:
                             self._last_reply_at = time.time()
                     self._mark_done(root, inflight_path, req_id, payload_hash)
                     return
-                self._write_outbox_response(root, req_id, {
+                _write({
                     **ask_res,
                     "req_id": req_id,
                     "status": "waiting_reply",
                     "elapsed_sec": 0,
                     "ai_instruction": f"已送达目标终端 {target_lbl}（msg_id={msg_id}）。禁止连续循环重读本文件！请先告知用户请求已发出，待用户说「查看回复」后再读取 LATEST_REPLY.md 或 outbox/{req_id}.json。",
                     "updated_at": round(time.time(), 3),
-                }, also_responses_dir=is_compat_req)
+                })
 
-            # 异步后台持续等待回复（最高 reply_wait_sec 秒，按 1 秒切片响应停机信号，确保 stop() 在释放锁前干净退出）
+            # 异步后台持续等待回复（遵循共享 deadline_m，按 1 秒切片响应停机信号）
             t_start = time.monotonic()
             last_hb = t_start
-            while not ev.is_set() and (time.monotonic() - t_start) < self.reply_wait_sec:
-                w_res = self.gateway.wait_for_reply(msg_id, wait_sec=min(1.0, max(0.2, self.reply_wait_sec - (time.monotonic() - t_start))), caller=caller)
+            while not ev.is_set() and time.monotonic() < deadline_m:
+                rem_w = max(0.2, deadline_m - time.monotonic())
+                w_res = self.gateway.wait_for_reply(msg_id, wait_sec=min(1.0, rem_w), caller=caller)
                 elapsed = round(time.monotonic() - t_start, 1)
                 if w_res.get("ok") and w_res.get("replied"):
                     reply_txt = str(w_res.get("reply_text") or "")
@@ -1855,38 +2162,38 @@ class FolderBridgeWatcher:
                         "elapsed_sec": elapsed,
                         "updated_at": round(time.time(), 3),
                     }
-                    self._write_outbox_response(root, req_id, out_doc, also_responses_dir=is_compat_req)
+                    _write(out_doc)
                     self._write_latest_reply_md(root, req_id, target_lbl, reply_txt, "replied")
                     with self._lock:
                         self._last_reply_at = time.time()
                     self._mark_done(root, inflight_path, req_id, payload_hash)
                     return
                 if not w_res.get("ok") and w_res.get("code") in ("BUS_HALTED", "MESSAGE_NOT_FOUND", "FORBIDDEN_RECIPIENT"):
-                    self._write_outbox_response(root, req_id, {
+                    _write({
                         **w_res,
                         "req_id": req_id,
                         "status": "failed",
                         "elapsed_sec": elapsed,
                         "updated_at": round(time.time(), 3),
-                    }, also_responses_dir=is_compat_req)
+                    })
                     self._mark_done(root, inflight_path, req_id, payload_hash)
                     return
                 st_cur = str(w_res.get("status") or "waiting_reply")
                 if st_cur in ("failed", "interrupted"):
-                    self._write_outbox_response(root, req_id, {
+                    _write({
                         **w_res,
                         "ok": False,
                         "req_id": req_id,
                         "status": st_cur,
                         "elapsed_sec": elapsed,
                         "updated_at": round(time.time(), 3),
-                    }, also_responses_dir=is_compat_req)
+                    })
                     self._mark_done(root, inflight_path, req_id, payload_hash)
                     return
                 now_m = time.monotonic()
                 if (now_m - last_hb) >= 10.0:
                     last_hb = now_m
-                    self._write_outbox_response(root, req_id, {
+                    _write({
                         "ok": True,
                         "req_id": req_id,
                         "msg_id": msg_id,
@@ -1894,29 +2201,29 @@ class FolderBridgeWatcher:
                         "elapsed_sec": elapsed,
                         "ai_instruction": f"仍在等待 {target_lbl} 回复（已耗时 {int(elapsed)}s，msg_id={msg_id}）。禁止连续循环重读本文件！",
                         "updated_at": round(time.time(), 3),
-                    }, also_responses_dir=is_compat_req)
+                    })
             if ev.is_set():
                 return
 
-            self._write_outbox_response(root, req_id, {
+            _write({
                 "ok": False,
                 "req_id": req_id,
                 "msg_id": msg_id,
                 "status": "timeout",
                 "code": "REPLY_TIMEOUT",
-                "error": f"等待目标终端回复超过 {int(self.reply_wait_sec)} 秒，可稍后发送 action=wait_for_reply 查询 msg_id={msg_id}。",
+                "error": f"等待目标终端回复超过 {int(wait_budget)} 秒，可稍后发送 action=wait_for_reply 查询 msg_id={msg_id}。",
                 "updated_at": round(time.time(), 3),
-            }, also_responses_dir=is_compat_req)
+            })
             self._mark_done(root, inflight_path, req_id, payload_hash)
         except Exception as exc:
-            self._write_outbox_response(root, req_id, {
+            _write({
                 "ok": False,
                 "req_id": req_id,
                 "status": "failed",
                 "code": "INTERNAL_ERROR",
                 "error": str(exc)[:200],
                 "updated_at": round(time.time(), 3),
-            }, also_responses_dir=is_compat_req)
+            })
             self._mark_done(root, inflight_path, req_id, payload_hash)
         finally:
             with self._lock:
@@ -1933,34 +2240,54 @@ class FolderBridgeWatcher:
             pass
         self._bump()
 
-    def _run_loop(self, stop_ev: threading.Event | None = None) -> None:
+    def _run_loop(self, stop_ev: threading.Event | None = None, wake_ev: threading.Event | None = None) -> None:
         ev = stop_ev or self._stop_ev
+        wev = wake_ev or self._wake_ev
         last_cleanup = 0.0
         while not ev.is_set():
+            wev.clear()
+            if ev.is_set():
+                break
             root = self._bridge_dir
             if root is None:
                 break
-            got_lock = self._try_acquire_leader(root)
-            if not got_lock:
+            try:
                 with self._lock:
-                    if self._role != "error":
-                        self._role = "standby"
-                        self._peer_consumer = self._read_peer_consumer(root)
-                ev.wait(2.0)
-                continue
-            with self._lock:
-                if self._role != "leader":
-                    self._role = "leader"
-                    self._peer_consumer = ""
-                    self._last_error = ""
-                    self._bump()
-            self._refresh_status_snapshot(root)
-            self._scan_inbox_once(root)
-            now = time.time()
-            if now - last_cleanup > 600.0:
-                last_cleanup = now
-                self._cleanup_old_files(root)
-            ev.wait(0.6)
+                    want_force = bool(self._force_refresh)
+                    self._force_refresh = False
+                if want_force:
+                    self._last_status_sig = ""
+                    self._file_stability.clear()
+
+                got_lock = self._try_acquire_leader(root)
+                if not got_lock:
+                    with self._lock:
+                        if self._role != "error":
+                            self._role = "standby"
+                            self._peer_consumer = self._read_peer_consumer(root)
+                    wev.wait(2.0)
+                    continue
+                with self._lock:
+                    if self._role != "leader":
+                        self._role = "leader"
+                        self._peer_consumer = ""
+                        self._last_error = ""
+                        self._bump()
+                is_halted = bool(self.gateway.bus.is_halted())
+                self._refresh_status_snapshot(root, force=want_force, force_halted_fallback=is_halted)
+                if not is_halted:
+                    self._scan_inbox_once(root, immediate=want_force)
+                now = time.time()
+                if now - last_cleanup > 600.0:
+                    last_cleanup = now
+                    self._cleanup_old_files(root)
+                wev.wait(0.6)
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"本地桥接循环异常：{str(exc)[:180]}"
+                self._log("warn", "本地文件夹桥接异常已自动兜底", str(exc)[:200])
+                self._bump()
+                wev.wait(1.0)
 
     @staticmethod
     def _cleanup_old_files(root: Path) -> None:
@@ -1981,13 +2308,17 @@ class FolderBridgeWatcher:
     def public_status(self, *, client_is_local: bool = False) -> dict[str, Any]:
         with self._lock:
             bdir = str(self._bridge_dir) if self._bridge_dir else ""
+            alive = bool(self._thread is not None and self._thread.is_alive())
+            eff_role = self._role if alive else ("error" if self._role == "error" else "stopped")
             return {
-                "enabled": self._role in ("leader", "standby", "starting"),
-                "role": self._role,
-                "active_consumer": "shellkeep" if self._role == "leader" else (self._peer_consumer if self._role == "standby" else ""),
+                "enabled": alive and eff_role in ("leader", "standby", "starting"),
+                "alive": alive,
+                "role": eff_role,
+                "active_consumer": "shellkeep" if eff_role == "leader" else (self._peer_consumer if eff_role == "standby" else ""),
                 "bridge_dir": bdir if client_is_local else "",
                 "tcc_protected": (ui_config.is_tcc_protected_bridge_path(bdir) if bdir else False) if client_is_local else False,
                 "error": self._last_error,
+                "heartbeat_at": self._last_heartbeat_at,
                 "processed_count": self._processed_count,
                 "last_request_at": self._last_request_at,
                 "last_reply_at": self._last_reply_at,

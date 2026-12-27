@@ -71,6 +71,7 @@ class Layout:
     home: Path
     installed_app: Path = Path("/Applications/ShellKeep.app")
     verify_codesign: bool = True
+    projects_dir_override: Path | None = None
 
     @property
     def old_state(self) -> Path:
@@ -82,7 +83,17 @@ class Layout:
 
     @property
     def projects_dir(self) -> Path:
-        return self.home / "Desktop/DeskTop/Ai/Projects"
+        if self.projects_dir_override is not None:
+            return self.projects_dir_override
+        env_p = os.environ.get("SHELLKEEP_PROJECTS_DIR", "").strip()
+        if env_p:
+            return Path(env_p).expanduser()
+        script_parent = Path(__file__).resolve().parents[2]
+        try:
+            script_parent.relative_to(self.home)
+            return script_parent
+        except ValueError:
+            return self.home / "Projects"
 
     @property
     def old_project(self) -> Path:
