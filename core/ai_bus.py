@@ -52,6 +52,19 @@ IDEMPOTENCY_TTL_SEC = 300.0
 ATTEMPT_RATE_PER_MIN = 15
 DELIVERY_RATE_PER_MIN = 6
 PAIR_BUSY_BACKOFF_SEC = 3.0
+# 消息终态：进入后不再等待；收到迟到的真实回复时仍允许升级为 replied
+SETTLED_STATUSES = ("replied", "failed", "interrupted", "stopped")
+# 这些失败都发生在门铃提交之前，消息确定没有送达，因此同一幂等键允许重新发起
+RETRYABLE_UNDELIVERED_CODES = frozenset({
+    "TARGET_BUSY", "TARGET_BUSY_TIMEOUT", "BUSY", "USER_TYPING", "UNKNOWN_STATE", "AWAITING_APPROVAL",
+    "BUS_HALTED", "SEND_DISABLED", "QUEUE_CANCELLED", "DAEMON_RESTARTED",
+})
+
+
+def is_settled_record(rec: dict[str, Any]) -> bool:
+    """消息是否已有最终结果；单向通知没有回复，送达即为终态。"""
+    status = str(rec.get("status") or "")
+    return status in SETTLED_STATUSES or (status == "delivered" and not rec.get("expect_reply"))
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 _CTRL_KEEP_NL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
@@ -716,6 +729,114 @@ class AiBusEngine:
         self._delivery_bucket: dict[str, deque[float]] = {}
         self._pair_busy_until: dict[tuple[str, str], float] = {}
 
+        # 终态结算回调：持总线锁时只入队，释放锁后再按入队顺序派发，避免监听方写文件时占住总线锁
+        self._settlement_listeners: list[Callable[[dict[str, Any]], None]] = []
+        self._settlement_queue: deque[dict[str, Any]] = deque()
+        self._settlement_dispatch_lock = threading.RLock()
+        self._settlement_dispatching = False
+
+    # ---------- 终态结算 ----------
+    def add_settlement_listener(self, listener: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
+        """注册消息终态监听（replied / failed / interrupted，以及单向通知送达），参数为消息记录副本；返回注销函数。
+        监听方不得反向获取网关锁或总线锁。"""
+        with self._settlement_dispatch_lock:
+            if listener not in self._settlement_listeners:
+                self._settlement_listeners.append(listener)
+
+        def _remove() -> None:
+            with self._settlement_dispatch_lock:
+                if listener in self._settlement_listeners:
+                    self._settlement_listeners.remove(listener)
+
+        return _remove
+
+    def flush_settlements(self) -> None:
+        """派发已入队的终态事件；必须在释放总线锁与网关锁之后调用。
+        锁内只取出事件与监听器快照，回调（含写磁盘）一律在锁外执行。
+        同一时刻只有一个线程负责派发，其余线程入队后直接返回，由它继续取走，从而不持锁也能保持先后顺序。"""
+        with self._settlement_dispatch_lock:
+            if self._settlement_dispatching:
+                return
+            self._settlement_dispatching = True
+        drained = False
+        try:
+            while True:
+                events: list[dict[str, Any]] = []
+                with self._settlement_dispatch_lock:
+                    while self._settlement_queue:
+                        events.append(self._settlement_queue.popleft())
+                    if not events:
+                        # 判空与让出派发权必须在同一临界区，否则刚入队的事件会无人派发
+                        self._settlement_dispatching = False
+                        drained = True
+                        return
+                    listeners = list(self._settlement_listeners)
+                for rec in events:
+                    for listener in listeners:
+                        try:
+                            listener(dict(rec))
+                        except Exception as exc:
+                            self.gateway._log("warn", "AI 总线结算回调异常", str(exc)[:200])
+        finally:
+            if not drained:
+                with self._settlement_dispatch_lock:
+                    self._settlement_dispatching = False
+
+    def _queue_settlement_locked(self, rec: dict[str, Any]) -> None:
+        if is_settled_record(rec):
+            self._settlement_queue.append(dict(rec))
+
+    def _fail_record_locked(self, rec: dict[str, Any], code: str, detail: str) -> None:
+        rec["status"] = "failed"
+        rec["error_code"] = code
+        rec["error_detail"] = detail
+        self._queue_settlement_locked(rec)
+
+    def get_message(self, msg_id: str) -> dict[str, Any] | None:
+        """按编号取消息记录副本（仅供进程内部使用，不做调用方鉴权）。"""
+        with self._lock:
+            self._ensure_loaded_locked()
+            rec = self._messages.get(str(msg_id or ""))
+            return dict(rec) if rec is not None else None
+
+    def fail_held_message(self, msg_id: str, code: str, detail: str) -> bool:
+        """把仍在待确认的消息结算为失败并唤醒等待方；调用方负责随后 flush_settlements()。"""
+        with self._cond:
+            self._ensure_loaded_locked()
+            rec = self._messages.get(str(msg_id or ""))
+            if rec is None or rec.get("status") != "held_confirm":
+                return False
+            self._fail_record_locked(rec, code, detail)
+            self._persist_locked()
+            self._cond.notify_all()
+        return True
+
+    def _settle_orphan_holds_locked(self) -> int:
+        """待确认消息若没有对应的存活确认单（被清理或进程重启），就永远等不到用户点击，必须结算。"""
+        live_ids = self.gateway.live_confirm_msg_ids()
+        orphans = [r for mid, r in self._messages.items() if r.get("status") == "held_confirm" and mid not in live_ids]
+        for rec in orphans:
+            self._fail_record_locked(rec, "CONFIRM_TIMEOUT", "确认请求已失效（超时未处理或后台服务重启过），消息未送出，如仍需要请重新发送。")
+        return len(orphans)
+
+    def settle_orphan_holds(self) -> int:
+        with self._cond:
+            self._ensure_loaded_locked()
+            settled = self._settle_orphan_holds_locked()
+            if settled:
+                self._persist_locked()
+                self._cond.notify_all()
+        return settled
+
+    def seconds_since_endpoint_activity(self, endpoint_id: str) -> float | None:
+        """目标终端最近一次总线投递 / 读信 / 回复距今秒数；没有记录返回 None。"""
+        latest = 0.0
+        with self._lock:
+            for rec in self._messages.values():
+                if endpoint_id and str((rec.get("target") or {}).get("endpoint_id") or "") == endpoint_id:
+                    latest = max(latest, *(float(rec.get(k) or 0.0) for k in ("delivered_at", "read_at", "replied_at")))
+        return max(0.0, self.gateway.clock() - latest) if latest > 0 else None
+
     # ---------- 持久化信箱加载与落盘（0600，TTL 24h，上限 200 条） ----------
     def _mailbox_file(self) -> Path:
         return engine.STATE_ROOT / "bus_mailbox.json"
@@ -755,6 +876,18 @@ class AiBusEngine:
                 if age_w <= IDEMPOTENCY_TTL_SEC and str(idem_row["msg_id"]) in self._messages:
                     self._idempotency[str(idem_row["key"])] = (mono_now - age_w, str(idem_row["msg_id"]), now_wall - age_w)
         self._trim_locked(now_wall)
+        # 上个进程没走完的消息不会再有人推进：待确认的按超时结算，排队 / 投递中的按「未送出 / 结果未知」结算
+        recovered = self._settle_orphan_holds_locked()
+        for rec in self._messages.values():
+            if rec.get("status") in ("registered", "queued"):
+                self._fail_record_locked(rec, "DAEMON_RESTARTED", "后台服务重启时消息还在排队，未送出，请重新发送。")
+                recovered += 1
+            elif rec.get("status") == "delivering":
+                self._fail_record_locked(rec, "SEND_RESULT_UNKNOWN", "后台服务重启时消息正在投递，无法确认是否送达，请先查看目标终端。")
+                recovered += 1
+        if recovered:
+            self._persist_locked()
+            self._cond.notify_all()
 
     def _trim_locked(self, now_wall: float) -> None:
         for mid in [k for k, v in self._messages.items() if now_wall - float(v.get("created_at") or 0.0) > MAILBOX_TTL_SEC]:
@@ -829,8 +962,19 @@ class AiBusEngine:
                 return {"ok": False, "code": "THREAD_NOT_FOUND", "error": "未找到该 AI 对话线程。"}
             th["halted"] = bool(halted)
             th["updated_at"] = self.gateway.clock()
+            for rec in self._messages.values():
+                if str(rec.get("thread_id") or "") != tid:
+                    continue
+                if halted and not is_settled_record(rec):
+                    rec["stopped_from"] = str(rec.get("status") or "")
+                    self._fail_record_locked(rec, "THREAD_STOPPED", "该段 AI 对话已被用户在控制台手动停止。")
+                elif not halted and rec.get("error_code") == "THREAD_STOPPED" and rec.get("stopped_from") in ("delivered", "processing"):
+                    # 已送达的消息目标可能仍在处理，恢复线程后继续等它的回复；未送达的不自动重放
+                    rec["status"] = rec.pop("stopped_from")
+                    rec["error_code"] = rec["error_detail"] = ""
             self._persist_locked()
             self._cond.notify_all()
+        self.gateway.sweep_confirms()
         self.gateway._bump()
         return {"ok": True, "thread_id": tid, "halted": bool(halted)}
 
@@ -1164,12 +1308,20 @@ class AiBusEngine:
                 "active_chain": active_chain,
             }, None
 
-    def check_rate_and_backoff(self, sender_ep: str, target_ep: str, *, dry_run: bool = False) -> dict[str, Any] | None:
-        """双桶限流：尝试桶（15/min，不可退还）+ 成功投递桶（6/min）+ 同会话对 BUSY 3s 退避。"""
+    def check_rate_and_backoff(
+        self,
+        sender_ep: str,
+        target_ep: str,
+        *,
+        dry_run: bool = False,
+        skip_pair_backoff: bool = False,
+    ) -> dict[str, Any] | None:
+        """双桶限流：尝试桶（15/min，不可退还）+ 成功投递桶（6/min）+ 同会话对 BUSY 3s 退避。
+        排队模式由网关自己控制重试节奏，不受同会话对退避影响（skip_pair_backoff）。"""
         mono_now = self.gateway.mono()
         with self._lock:
             until = self._pair_busy_until.get((sender_ep, target_ep), 0.0)
-            if mono_now < until:
+            if mono_now < until and not skip_pair_backoff:
                 wait_left = round(until - mono_now, 1)
                 return {
                     "ok": False,
@@ -1260,7 +1412,7 @@ class AiBusEngine:
             "reply_to": reply_to,
             "active_chain": list(active_chain),
             "expect_reply": bool(expect_reply),
-            "status": status,  # registered -> held_confirm -> delivering -> delivered -> processing -> replied / failed / interrupted
+            "status": status,  # registered -> held_confirm -> delivering -> queued -> delivered -> processing -> replied / failed / interrupted
             "delivery_channel": "",
             "error_code": "",
             "error_detail": "",
@@ -1336,22 +1488,34 @@ class AiBusEngine:
             rec = self._messages.get(msg_id)
             if rec is None:
                 return None
-            was_held = rec.get("status") == "held_confirm"
-            if cursor is not None:
-                rec["cursor"] = cursor
-            # 防止延迟的自动推进把已完结的 replied 状态回退覆盖
-            if rec.get("status") != "replied" or status == "replied":
+            prev_status = str(rec.get("status") or "")
+            was_held = prev_status == "held_confirm"
+            before = (rec.get("status"), rec.get("error_code"), rec.get("reply_text"))
+            # 终态单调不可逆：并发迟到的 queued / delivering / delivered / processing 等只能补充投递元数据，
+            # 不能改动状态与已有结论。迟到的真实答复只走 record_reply 这一个入口升级
+            was_settled = prev_status in SETTLED_STATUSES
+            if not was_settled:
                 rec["status"] = status
+                if cursor is not None:
+                    rec["cursor"] = cursor
             if was_held and status == "delivering":
                 th_h = self._threads.get(str(rec.get("thread_id") or ""))
                 if th_h is not None:
                     th_h["total_msgs"] = int(th_h.get("total_msgs") or 0) + 1
-            if channel:
+            if channel and not (was_settled and rec.get("delivery_channel")):
                 rec["delivery_channel"] = channel
-            if error_code:
-                rec["error_code"] = error_code
-            if error_detail:
-                rec["error_detail"] = error_detail
+            if rec["status"] in ("delivered", "processing", "replied"):
+                rec["error_code"] = rec["error_detail"] = ""
+            elif was_settled:
+                # 同终态只补空缺，保留最早的失败原因（如用户停止对话）
+                if status == prev_status and not rec.get("error_code"):
+                    rec["error_code"] = error_code
+                    rec["error_detail"] = error_detail or rec.get("error_detail") or ""
+            else:
+                if error_code:
+                    rec["error_code"] = error_code
+                if error_detail:
+                    rec["error_detail"] = error_detail
             if status in ("delivered", "processing", "replied") and not rec.get("delivered_at"):
                 rec["delivered_at"] = round(now_wall, 3)
                 tgt_ep = str((rec.get("target") or {}).get("endpoint_id") or "")
@@ -1362,7 +1526,7 @@ class AiBusEngine:
                         "hop": int(rec["hop"]),
                         "at": now_wall,
                     }
-                    if rec.get("expect_reply") and status != "replied":
+                    if rec.get("expect_reply") and rec.get("status") not in SETTLED_STATUSES:
                         stack = self._active_inbound_stack.setdefault(tgt_ep, OrderedDict())
                         stack[msg_id] = {
                             "msg_id": msg_id,
@@ -1371,7 +1535,8 @@ class AiBusEngine:
                             "active_chain": list(rec.get("active_chain") or []),
                             "at": now_wall,
                         }
-            if direct_reply_text:
+            can_take_reply = not was_settled or (prev_status == "replied" and rec.get("reply_source") != "explicit_reply")
+            if direct_reply_text and can_take_reply:
                 clean_r = sanitize_outbound_reply(direct_reply_text)
                 rec["reply_text"] = clean_r
                 rec["reply_summary"] = re.sub(r"\s+", " ", clean_r)[:80]
@@ -1385,10 +1550,13 @@ class AiBusEngine:
                         stack.pop(msg_id, None)
                         if not stack:
                             self._active_inbound_stack.pop(tgt_ep, None)
+            if (rec.get("status"), rec.get("error_code"), rec.get("reply_text")) != before:
+                self._queue_settlement_locked(rec)
             self._persist_locked()
             self._cond.notify_all()
             out = dict(rec)
         self.gateway._bump()
+        self.flush_settlements()
         return out
 
     def _caller_matches_party(self, caller: dict[str, Any], party: dict[str, Any], *, allow_cli_tty: bool = True) -> bool:
@@ -1498,7 +1666,8 @@ class AiBusEngine:
             if not self._caller_matches_party(caller, rec.get("target") or {}):
                 return {"ok": False, "code": "FORBIDDEN_RECIPIENT", "error": "只有该消息的原始接收终端才能提交回复。"}
             # 单次完成幂等裁决：若已有 explicit_reply，则拒绝覆盖；若之前只有自动提取，显式回复可覆盖升级为精准回复
-            if rec.get("status") == "replied" and rec.get("reply_source") == "explicit_reply":
+            # 已有最终答复后，阶段性（final=False）回复不得把状态或正文倒退回处理中
+            if rec.get("status") == "replied" and (rec.get("reply_source") == "explicit_reply" or not final):
                 return {
                     "ok": True,
                     "already_replied": True,
@@ -1512,7 +1681,9 @@ class AiBusEngine:
             rec["reply_source"] = reply_source
             if final:
                 rec["status"] = "replied"
+                rec["error_code"] = rec["error_detail"] = ""
                 rec["replied_at"] = round(now_wall, 3)
+                self._queue_settlement_locked(rec)
                 tgt_ep = str((rec.get("target") or {}).get("endpoint_id") or "")
                 if tgt_ep:
                     stack = self._active_inbound_stack.get(tgt_ep)
@@ -1520,7 +1691,7 @@ class AiBusEngine:
                         stack.pop(mid, None)
                         if not stack:
                             self._active_inbound_stack.pop(tgt_ep, None)
-            else:
+            elif rec.get("status") not in SETTLED_STATUSES:
                 rec["status"] = "processing"
             sender_info = rec.get("sender") or {}
             if sender_info.get("owner_bus") == "agux" and not caller.get("_federated_bus"):
@@ -1531,6 +1702,7 @@ class AiBusEngine:
             target_lbl = f"{rec['target'].get('project')}/{rec['target'].get('agent')}#{rec['target'].get('short_id')}"
 
         self.gateway._bump()
+        self.flush_settlements()
         self.gateway._log(
             "ok",
             "AI 总线已回传答复",
@@ -1572,7 +1744,7 @@ class AiBusEngine:
                 return None
             snap = dict(rec)
 
-        if snap.get("status") in ("replied", "failed", "interrupted") or not snap.get("expect_reply"):
+        if snap.get("status") in SETTLED_STATUSES or not snap.get("expect_reply"):
             return snap
 
         # 1) 若目标在 Agux 侧，仅在允许远端轮询（wait_for_reply / status）时查询 Agux `bus.status`，避免 /api/status UI 线程阻塞
@@ -1659,7 +1831,7 @@ class AiBusEngine:
         if estate == "completed" and ext.get("text"):
             with self._cond:
                 cur = self._messages.get(msg_id)
-                if cur is not None and cur.get("status") != "replied":
+                if cur is not None and cur.get("status") not in SETTLED_STATUSES:
                     now_wall = self.gateway.clock()
                     clean_auto = sanitize_outbound_reply(ext["text"])
                     cur["reply_text"] = clean_auto
@@ -1674,12 +1846,14 @@ class AiBusEngine:
                             stack.pop(msg_id, None)
                             if not stack:
                                 self._active_inbound_stack.pop(tgt_ep, None)
+                    self._queue_settlement_locked(cur)
                     self._persist_locked()
                     self._cond.notify_all()
                     res_copy = dict(cur)
                 else:
                     res_copy = dict(cur) if cur else snap
             self.gateway._bump()
+            self.flush_settlements()
             return res_copy
         return snap
 
@@ -1720,6 +1894,10 @@ class AiBusEngine:
                 if self.is_halted():
                     return {"ok": False, "code": "BUS_HALTED", "error": "等待期间用户暂停了全部 AI 通信。", "msg_id": mid}
                 latest = self.try_auto_advance_message(mid)
+                if latest is not None and latest.get("status") == "held_confirm":
+                    # 等待期间确认单可能刚好到期：主动巡检，不依赖别的请求来触发
+                    self.gateway.sweep_confirms()
+                    latest = self.get_message(mid)
                 if latest is None:
                     return {"ok": False, "code": "MESSAGE_NOT_FOUND", "error": f"未找到消息 {mid}。"}
                 th = self._threads.get(str(latest.get("thread_id") or ""))
@@ -1743,7 +1921,7 @@ class AiBusEngine:
                             "short_id": latest["target"].get("short_id"),
                         },
                     }
-                if st_cur in ("failed", "interrupted"):
+                if st_cur in ("failed", "interrupted", "stopped"):
                     return {
                         "ok": False,
                         "code": str(latest.get("error_code") or "INTERRUPTED"),
@@ -1765,7 +1943,7 @@ class AiBusEngine:
                     }
                 with self._cond:
                     cur_in = self._messages.get(mid)
-                    if cur_in and cur_in.get("status") in ("replied", "failed", "interrupted"):
+                    if cur_in and cur_in.get("status") in SETTLED_STATUSES:
                         continue
                     self._cond.wait(timeout=min(0.45, rem))
         finally:
@@ -1780,6 +1958,7 @@ class AiBusEngine:
     # ---------- 控制台 / 菜单栏 UI 视图（局域网自动剥离正文防泄露） ----------
     def ui_summary(self, *, include_bodies: bool = True, limit: int = 40) -> dict[str, Any]:
         halt = self.halt_status()
+        pending_by_msg = {p["msg_id"]: p for p in self.gateway.list_pending_confirms(include_bodies=False) if p.get("msg_id")}
         with self._lock:
             self._ensure_loaded_locked()
             msgs_raw = list(self._messages.values())[-max(1, limit) :]
@@ -1847,6 +2026,11 @@ class AiBusEngine:
                 },
                 "reply_source": m.get("reply_source") or "",
             }
+            # 待确认消息附带确认单编号与倒计时，供「最近动态」行内直接允许 / 拒绝
+            pend = pending_by_msg.get(str(m.get("msg_id") or "")) or {} if st == "held_confirm" else {}
+            entry["confirm_id"] = str(pend.get("confirm_id") or "")
+            entry["expires_at"] = float(pend.get("expires_at") or 0.0)
+            entry["remaining_sec"] = int(pend.get("remaining_sec") or 0)
             if include_bodies:
                 entry["summary"] = m.get("summary") or ""
                 entry["body"] = m.get("body") or ""

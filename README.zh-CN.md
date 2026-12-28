@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/kaizaoji/Shellkeep?color=3f6ee8&label=Release)](https://github.com/kaizaoji/Shellkeep/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-115%20Passed-2e9549.svg)](#开发与测试)
+[![Tests](https://img.shields.io/badge/Tests-127%20Passed-2e9549.svg)](#开发与测试)
 [![macOS](https://img.shields.io/badge/macOS-13%2B-111827.svg)](#安装与使用)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20纯标准库-3776AB.svg)](#安装与使用)
 [![Website](https://img.shields.io/badge/Website-shellkeep.kaizaoji.com-2563eb.svg)](https://shellkeep.kaizaoji.com)
@@ -26,7 +26,7 @@
 ### 30 秒快速上手
 
 ```bash
-# 方式一：前往 Releases 下载 ShellKeep-v0.3.8-macOS.dmg 拖入 Applications 启动
+# 方式一：前往 Releases 下载 ShellKeep-v0.4.0-macOS.dmg 拖入 Applications 启动
 # 方式二：直接运行源码脚本（纯 Web 控制台，无需安装 DMG）
 git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
@@ -66,19 +66,21 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 
 ## 界面预览
 
-### 全新「AI 接入中心」：7 大本机客户端零 TCC 一键打通、官方 Gemini 双通道与跨项目 AI 直连总线（`ai_bus.v1`）
-全新升级极光浮岛 v2 三分页 **「AI 接入中心」**（`本机工具` / `Gemini` / `权限与记录`），底层融合纯标准库 Stdio + 本机回环 Streamable HTTP MCP（`shellkeep mcp` / `POST /mcp`）与透明内层伪终端总线（`WrapPtyBus`）。彻底打破跨项目墙与桌面客户端沙盒墙，让 **Antigravity (`agy`)**、**Claude Desktop**、**Claude Code**、**Codex**、**Pi**、**Gemini CLI**、**Cursor** 以及**官方 Gemini（Mac 桌面端 / 网页端 / 手机端）** 都能直连本机任意终端（**Terminal.app、iTerm2、iGhostVT、Ghostty、tmux、WezTerm、Agux**）双向提问并拿回答复：
+### 5 分页「AI 接入中心」：唯一总开关、无人值守直通与跨项目 AI 直连总线（`ai_bus.v1`）
+v0.4.0 的 **「AI 接入中心」** 分为 5 页（`客户端接入` / `远程与桥接` / `项目权限` / `最近动态` / `高级与全局规则`），底层融合纯标准库 Stdio + 本机回环 Streamable HTTP MCP（`shellkeep mcp` / `POST /mcp`）与透明内层伪终端总线（`WrapPtyBus`）。彻底打破跨项目墙与桌面客户端沙盒墙，让 **Antigravity (`agy`)**、**Claude Desktop**、**Claude Code**、**Codex**、**Pi**、**Gemini CLI**、**Cursor** 以及**官方 Gemini（Mac 桌面端 / 网页端 / 手机端）** 都能直连本机任意终端（**Terminal.app、iTerm2、iGhostVT、Ghostty、tmux、WezTerm、Agux**）双向提问并拿回答复：
+- **唯一总开关 + 三档权限**：一个「AI 通信总开关」加 `只读 / 仅同项目 / 全互通` 三档权限，统一管住所有入口。开启远程或桥接子通道时会一键原子同开总开关，通道启动失败则自动回滚到原状态。
+- **默认 100% 无人值守直通**：已勾选白名单的项目 **0 弹窗、0 挂起，空闲终端毫秒级直达**。需要把关时可开启「首次发送需本机确认」，在「最近动态」行内直接允许或拒绝；120 秒无人处理自动结算为 `CONFIRM_TIMEOUT`，后台重启遗留的待确认消息也会自动结算，零死锁。
 - **本机 7 大 AI 客户端零 TCC 一键自动打通与真实绿灯体检**：自动扫描并一键写入/修复免沙盒独立启动器（`~/.local/share/shellkeep/mcp_stdio_entry.py`，彻底消除 `~/Desktop` 软链触发的 macOS TCC 拦截），完整保留用户已有其他 MCP 服务与 Codex `[[array_table]]` 配置，ShellKeep 离线时自动降级连接 Agux（`127.0.0.1:18791/mcp`），区分「真实已连通 / 历史连通 / 等待重启 / 需要修复」绝不造假绿灯。
 - **官方 Gemini 双通道直连（远程 HTTPS OAuth 2.1 + 纯本地 `.bridge/` 文件夹桥接）**：
   - **通道 A · 在线 HTTPS 连接器**：独立回环专用端口（与 19527 管理面物理隔离）+ `cloudflared --protocol http2` 临时/固定域名隧道 + 标准 OAuth 2.1（PKCE `S256` + RFC 7591 DCR）+ 5 分钟配对窗 + 本机 6 位配对码 + 本机二次点「允许」，可直接填进 `gemini.google.com/customize/connectors`「+ Custom」。
-  - **通道 B · 纯本地免网 `.bridge/` 队列**：监听共享目录（`inbox/outbox` + `status.json` + `LATEST_REPLY.md`），让挂载了本地文件夹的 Gemini Mac 桌面端无需公网隧道即可秒级双向会商；与 **Agux** 共用 `.consumer.lock`（POSIX `flock`）零冲突选主，读写两端 `O_NOFOLLOW` 防软链逃逸，崩溃残留标为 `SEND_RESULT_UNKNOWN` 绝不重复敲回车。
-- **外部主体硬隔离与内核级防呆护栏**：Gemini 等外部通道默认 **0 项目白名单**（须在界面逐项勾选授权）、默认禁止向 `--dangerously-skip-permissions` 高危终端投递（`DANGER_TARGET_BLOCKED`）、强制首次本机全文审核确认且绝不自动摘取 JSONL 日志；`libproc` 内核前台进程组校验 100% 拦截裸 `bash/zsh/fish` 与 `vim/ssh/sudo`（`NOT_AGENT_FOREGROUND`），搭配 6 跳/10 条熔断、等待环死锁检测与顶栏/菜单栏**一键急停**（`BUS_HALTED`）。
+  - **通道 B · 纯本地免网 `.bridge/` 队列（协议 `bridge.v2`）**：监听共享目录（`inbox/outbox` + `status.json` + `LATEST_REPLY.md`），让挂载了本地文件夹的 Gemini Mac 桌面端无需公网隧道即可秒级双向会商。**迟到回复不丢**：即使首轮 `wait_sec` 超时返回 `REPLY_TIMEOUT`，目标终端稍后回复仍会自动原子覆盖 `outbox/<req_id>.json` 与 `LATEST_REPLY.md`；`if_busy="queue"` 可排队度过短暂忙碌或刚回完消息的过渡态。与 **Agux** 共用 `.consumer.lock`（POSIX `flock`）零冲突选主，读写两端 `O_NOFOLLOW` 防软链逃逸，崩溃残留标为 `SEND_RESULT_UNKNOWN` 绝不重复敲回车。
+- **外部主体硬隔离与内核级防呆护栏**：远程与桥接通道默认 **0 项目白名单**（须在界面逐项勾选授权），访问未放行项目时返回 `EXTERNAL_PROJECT_NOT_ALLOWED`，并点名 `blocked_project`、附上可用的 `candidates` 供 AI 自行纠正；默认禁止向 `--dangerously-skip-permissions` 高危终端投递（`DANGER_TARGET_BLOCKED`），且绝不自动摘取 JSONL 日志；`libproc` 内核前台进程组校验 100% 拦截裸 `bash/zsh/fish` 与 `vim/ssh/sudo`（`NOT_AGENT_FOREGROUND`），搭配 6 跳/10 条熔断、等待环死锁检测与顶栏/菜单栏**一键急停**（`BUS_HALTED`）。
 
 ![ShellKeep AI 接入中心](docs/screenshots/ai-mcp.png)
 
 > **使用提示 —— 10 秒打通本机全部 AI 客户端与官方 Gemini：**
-> 1. 点击顶栏 **「AI 接入」→「本机工具」→「一键全部打通」**（或终端运行 `shellkeep mcp-clients mount-all`），即可将 Antigravity、Claude Desktop、Claude Code、Codex、Pi、Gemini CLI、Cursor 全部切换至免沙盒启动器；
-> 2. 切到 **「Gemini」** 页勾选允许访问的项目，按需开启 **「本地文件夹」** 或 **「在线连接」**，即可让官方 Gemini 直接向本机 `#K` 终端提问并闭环拿回答复。
+> 1. 打开 **「AI 接入中心」→「客户端接入」→「一键全部打通」**（或终端运行 `shellkeep mcp-clients mount-all`），即可将 Antigravity、Claude Desktop、Claude Code、Codex、Pi、Gemini CLI、Cursor 全部切换至免沙盒启动器；
+> 2. 切到 **「远程与桥接」** 页勾选允许访问的项目，按需开启 **「本地文件夹」** 或 **「在线连接」**（总开关会一并打开），官方 Gemini 即可直接向本机 `#K` 终端提问并拿回答复，无需逐条确认。
 
 ### Web 控制台 · 混合账号池与自动切号策略
 原生桌面窗口与浏览器 Web 端（`http://127.0.0.1:19527`）共享同一套玻璃态界面。支持将 Magpie 账号与本地 Keychain 独立槽位融合为统一混合池，提供官方一致的小数精度额度、持久化最近刷新时间、逐账号批量刷新进度、按账号独立「自动刷新」开关（`0%`/近零账号自动休眠待重置）、低额度自动切号（`≤5% / ≤10% / ≤20%`）与坏号凭据自动隔离：
@@ -147,7 +149,7 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 
 ### 方式一：安装 macOS DMG 客户端（推荐）
 
-1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.3.8-macOS.dmg`**；
+1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.4.0-macOS.dmg`**；
 2. 双击打开 DMG，将 `ShellKeep.app` 拖入 `Applications` 文件夹；
 3. **首次打开提示**：由于开源构建未做 Apple 公证签名，首次打开请**右键点击 `ShellKeep.app` → 选择「打开」**（或在终端执行 `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`）；
 4. `ShellKeep.app` 内置了 ShellKeep 的 Python 源码运行时（调用本机已安装的 `python3`），首次启动会自动安装 `~/.local/bin/shellkeep` 并拉起本地 Web 服务（`127.0.0.1:19527`），同时提供桌面客户端、菜单栏弹窗与浏览器 Web 控制台。
@@ -167,7 +169,7 @@ shellkeep ui                     # 自动在浏览器打开 http://127.0.0.1:195
 ```bash
 bash macos-menubar/build_app.sh            # 仅编译本地 .app
 bash macos-menubar/build_app.sh --install  # 安装至 /Applications/ShellKeep.app
-bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.3.8-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.4.0-macOS.dmg
 ```
 
 ---
@@ -216,7 +218,7 @@ bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.3.8-macOS.
 python3 -m unittest discover -s tests -v
 ```
 
-全部 115 项单元与端到端测试均在临时隔离状态目录（`STATE_ROOT`）下配合 `DummyProvider` 运行，绝不读写真实账号凭据或打扰运行中的真实终端。欢迎提交 Issue 与 Pull Request！
+全部 127 项单元与端到端测试均在临时隔离状态目录（`STATE_ROOT`）下配合 `DummyProvider` 运行，绝不读写真实账号凭据或打扰运行中的真实终端。欢迎提交 Issue 与 Pull Request！
 
 ---
 

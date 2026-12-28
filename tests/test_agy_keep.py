@@ -6351,7 +6351,7 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
             with mock.patch.object(engine, "_LAST_PROC_GRAPH", {}), \
                  mock.patch.object(engine, "resolve_ighostvt_sid_map", return_value=({"/dev/ttys002": "80"}, [])):
                 self.assertEqual(call("/api/ai/whoami", headers=ai_h)[1]["code"], "AI_ACCESS_DISABLED")
-                code_cfg, res_cfg = call("/api/config", {"ai_access": {"mode": "same_project_send", "ai_token": "hack"}}, headers={"X-AgyKeep-Token": token})
+                code_cfg, res_cfg = call("/api/config", {"ai_access": {"mode": "same_project_send", "require_first_send_confirm": True, "ai_token": "hack"}}, headers={"X-AgyKeep-Token": token})
                 self.assertEqual(code_cfg, 200)
                 self.assertEqual(res_cfg["config"]["ai_access"]["mode"], "same_project_send")
                 self.assertEqual(ui_config.load_ui_config()["ai_access"]["ai_token"], ai_tok, "页面不能改写 AI 令牌")
@@ -7270,12 +7270,12 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         # 前端：AI 接入控件本机专用、确认按钮 finally 恢复、按 project_key 分组、stop_failed 独立失败态
         idx_html = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
         pop_html = (PROJECT_ROOT / "web" / "popover.html").read_text(encoding="utf-8")
-        self.assertIn('data-ai-mode="${val}" role="radio" aria-checked="${mode === val}" ${isRemote ? "disabled" : ""}', idx_html)
+        self.assertIn('data-ai-mode="${val}" role="radio" aria-checked="${mode === val}" ${isRemote || !aiEnabled() ? "disabled" : ""}', idx_html)
         self.assertIn("#confirmActionModal {\n      z-index: 120;\n    }", idx_html)
-        self.assertIn('class="switch-input local-only" data-ai-toggle="require_first_send_confirm"', idx_html)
+        self.assertIn('class="switch-input local-only" aria-label="${aiText("首次发送需本机确认","Require local approval on first send")}" data-ai-toggle="require_first_send_confirm"', idx_html)
         self.assertIn('class="switch-input local-only" data-ai-toggle="flash_on_send"', idx_html)
         self.assertIn("termProjHashOf", idx_html)
-        self.assertIn('bannerHost.dataset.sig = ""', idx_html)
+        self.assertIn("host.dataset.sig = sig", idx_html)
         self.assertIn("wrapEl.dataset.sig = ''", pop_html)
         self.assertIn("client_is_local === false", pop_html)
         self.assertIn("return 'failed'", pop_html)
@@ -10101,16 +10101,16 @@ class TestPhase14AllClientHubAndGeminiDualChannels(unittest.TestCase):
             os.environ["AGY_KEEP_STATE_DIR"] = self._orig_env_ak
         self._tmp.cleanup()
 
-    def _make_ext_gateway(self, *, allowed_projects: list[str] | None = None, allow_danger: bool = False):
+    def _make_ext_gateway(self, *, allowed_projects: list[str] | None = None, allow_danger: bool = False, require_confirm: bool = False):
         from core import ai_gateway, pty_bus
 
         ui_config.update_ui_config_atomic(
             lambda c: c["ai_access"].update(
                 {
                     "mode": "all_agent_bus",
-                    "require_first_send_confirm": False,
+                    "require_first_send_confirm": require_confirm,
                     "external_allowed_projects": list(allowed_projects or []),
-                    "external_require_confirm": True,
+                    "external_require_confirm": require_confirm,
                     "external_allow_danger_targets": allow_danger,
                     "max_hops": 6,
                 }
@@ -10179,7 +10179,7 @@ class TestPhase14AllClientHubAndGeminiDualChannels(unittest.TestCase):
         self.assertEqual(ai_gateway.classify_prompt_screen(screen_cn, "agy"), "IDLE")
 
         # 2) 默认 0 项目白名单：外部主体看不到任何终端与断开历史
-        gw, sent = self._make_ext_gateway(allowed_projects=[])
+        gw, sent = self._make_ext_gateway(allowed_projects=[], require_confirm=True)
         gem_a = ai_gateway.make_external_principal(
             kind="remote_oauth_mcp",
             principal_id="gem-client-a",
@@ -10200,9 +10200,9 @@ class TestPhase14AllClientHubAndGeminiDualChannels(unittest.TestCase):
         self.assertEqual(listed_empty.get("disconnected_sessions") or [], [])
         ask_denied = gw.ask_terminal(target="#K87", text="hello", caller=gem_a)
         self.assertFalse(ask_denied["ok"])
-        # 严格外部来源在候选筛选阶段即隐藏未授权项目，防止通过 #K 编号枚举未授权项目名
-        self.assertEqual(ask_denied["code"], "NOT_FOUND")
-        self.assertNotIn("proj_alpha", str(ask_denied.get("error") or ""))
+        # 严格外部来源在未放行项目时返回 EXTERNAL_PROJECT_NOT_ALLOWED 并附带 blocked_project
+        self.assertEqual(ask_denied["code"], "EXTERNAL_PROJECT_NOT_ALLOWED")
+        self.assertEqual(ask_denied.get("blocked_project"), "proj_alpha")
 
         # 3) 授权 proj_alpha 与 proj_danger：高危跳过权限终端仍被硬拦截
         ui_config.update_ui_config_atomic(
@@ -10586,7 +10586,7 @@ class TestPhase14AllClientHubAndGeminiDualChannels(unittest.TestCase):
     def test_folder_bridge_consumer_lock_security_crash_recovery_and_roundtrip(self) -> None:
         from core import gemini_channels
 
-        gw, sent = self._make_ext_gateway(allowed_projects=["dir:/tmp/proj_alpha"])
+        gw, sent = self._make_ext_gateway(allowed_projects=["dir:/tmp/proj_alpha"], require_confirm=True)
         bdir = Path(self._tmp.name) / "shared-bridge" / ".bridge"
         # 预先放一个含点号 req_id 的模拟上次崩溃残留 .inflight 文件
         (bdir / ".inflight").mkdir(parents=True, exist_ok=True)
@@ -10806,7 +10806,7 @@ class TestPhase14AllClientHubAndGeminiDualChannels(unittest.TestCase):
                     json.dumps({"id": "v2_deny", "action": "consult", "target": "#K88", "body": "越权不许排队", "if_busy": "queue", "wait_sec": 8}),
                     encoding="utf-8",
                 )
-                # 未授权 #K88 必须立刻失败返回 NOT_FOUND（防枚举隐藏未授权项目），绝不排队
+                # 未授权 #K88 必须立刻失败返回 EXTERNAL_PROJECT_NOT_ALLOWED，绝不排队
                 deadline = time.time() + 3.0
                 deny_doc: dict[str, Any] = {}
                 while time.time() < deadline:
@@ -10815,8 +10815,8 @@ class TestPhase14AllClientHubAndGeminiDualChannels(unittest.TestCase):
                         if deny_doc.get("status") == "failed":
                             break
                     time.sleep(0.05)
-                self.assertEqual(deny_doc.get("code"), "NOT_FOUND", deny_doc)
-                self.assertEqual(deny_doc.get("error_code"), "NOT_FOUND")
+                self.assertEqual(deny_doc.get("code"), "EXTERNAL_PROJECT_NOT_ALLOWED", deny_doc)
+                self.assertEqual(deny_doc.get("error_code"), "EXTERNAL_PROJECT_NOT_ALLOWED")
 
                 # 等待 v2_queue 进入 queued 状态后释放忙碌
                 deadline = time.time() + 3.0
@@ -10955,6 +10955,316 @@ class TestPhase14AllClientHubAndGeminiDualChannels(unittest.TestCase):
         finally:
             svc.folder_bridge.stop()
             svc.shutdown_background_tasks()
+
+
+    def test_unified_confirm_default_false_migration_and_unattended_passthrough(self) -> None:
+        """单一确认开关默认 False、向后兼容迁移，以及本机/桥接/远程连接器免确认直通。"""
+        from core import ai_gateway, gemini_channels
+
+        # 1) normalize_ai_access 默认 False；新字段优先于旧 external_require_confirm；缺失新字段时兜底迁移
+        d0 = ui_config.normalize_ai_access({})
+        self.assertFalse(d0["require_first_send_confirm"])
+        self.assertFalse(d0["external_require_confirm"])
+
+        d1 = ui_config.normalize_ai_access({"require_first_send_confirm": False, "external_require_confirm": True})
+        self.assertFalse(d1["require_first_send_confirm"])
+        self.assertFalse(d1["external_require_confirm"])
+
+        d2 = ui_config.normalize_ai_access({"require_first_send_confirm": True, "external_require_confirm": False})
+        self.assertTrue(d2["require_first_send_confirm"])
+        self.assertTrue(d2["external_require_confirm"])
+
+        d3 = ui_config.normalize_ai_access({"external_require_confirm": True})
+        self.assertTrue(d3["require_first_send_confirm"])
+        self.assertTrue(d3["external_require_confirm"])
+
+        # 2) 默认配置下，本机终端 / remote_oauth_mcp / folder_bridge 均无需确认直接投递
+        gw, sent = self._make_ext_gateway(allowed_projects=["dir:/tmp/proj_alpha"])
+        local_caller = {
+            "known": True,
+            "verified": True,
+            "project": "proj_alpha",
+            "project_key": "dir:/tmp/proj_alpha",
+            "agent": "codex",
+            "keep_id": "K99",
+            "wrap_pid": 9999,
+            "started_at_ms": 999,
+            "wrap_id": "9999:999",
+            "endpoint_id": "shellkeep:wrap:9999:999",
+        }
+        r_local = gw.ask_terminal(target="#K87", text="local hi", caller=local_caller, expect_reply=False, wait_sec=0)
+        self.assertTrue(r_local["ok"], r_local)
+
+        gem = ai_gateway.make_external_principal(
+            kind="remote_oauth_mcp",
+            principal_id="gem-zero",
+            display_label="Gemini",
+            transport="oauth_https",
+            grant_id="g-zero",
+        )
+        r_remote = gw.ask_terminal(target="#K87", text="remote hi", caller=gem, expect_reply=False, wait_sec=0)
+        self.assertTrue(r_remote["ok"], r_remote)
+
+        bdir = Path(self._tmp.name) / "zero-confirm-bridge" / ".bridge"
+        w = gemini_channels.FolderBridgeWatcher(gw, settle_sec=0.05, reply_wait_sec=1.0)
+        self.assertTrue(w.start(bdir)["ok"])
+        try:
+            (bdir / "inbox" / "z1.json").write_text(
+                json.dumps({"id": "z1", "action": "notify", "target": "#K87", "body": "bridge hi"}),
+                encoding="utf-8",
+            )
+            deadline = time.time() + 3.0
+            out_doc: dict[str, Any] = {}
+            while time.time() < deadline:
+                p = bdir / "outbox" / "z1.json"
+                if p.exists():
+                    out_doc = json.loads(p.read_text(encoding="utf-8"))
+                    if out_doc.get("status") == "delivered":
+                        break
+                time.sleep(0.05)
+            self.assertEqual(out_doc.get("status"), "delivered", out_doc)
+            self.assertEqual(len(sent), 3)
+        finally:
+            w.stop()
+
+    def test_confirm_timeout_120s_orphan_settlement_and_toggle_release(self) -> None:
+        """CONFIRM_TTL_SEC=120s、超时自动结算 CONFIRM_TIMEOUT、启动孤儿结算，以及关开关立即放行待确认。"""
+        from core import ai_gateway, server
+
+        self.assertEqual(ai_gateway.CONFIRM_TTL_SEC, 120.0)
+        gw, sent = self._make_ext_gateway(allowed_projects=["dir:/tmp/proj_alpha"], require_confirm=True)
+        gem = ai_gateway.make_external_principal(
+            kind="remote_oauth_mcp",
+            principal_id="gem-ttl",
+            display_label="Gemini",
+            transport="oauth_https",
+            grant_id="g-ttl",
+        )
+        fake_now = [1000.0]
+        gw.mono = lambda: fake_now[0]  # type: ignore[method-assign]
+
+        # 1) 120s 到期：sweep_confirms 原子结算为 failed / CONFIRM_TIMEOUT 并唤醒等待方
+        held = gw.ask_terminal(target="#K87", text="需要确认的消息", caller=gem, wait_sec=0)
+        self.assertEqual(held.get("code"), "CONFIRM_REQUIRED")
+        msg_id = held["msg_id"]
+        fake_now[0] = 1120.5
+        settled = gw.sweep_confirms()
+        self.assertGreaterEqual(settled, 1)
+        rec = gw.bus.get_message(msg_id)
+        self.assertEqual(rec["status"], "failed")
+        self.assertEqual(rec["error_code"], "CONFIRM_TIMEOUT")
+
+        # 2) 启动孤儿 held_confirm（无对应 _pending 确认单）：settle_orphan_holds / sweep_confirms 结算为 CONFIRM_TIMEOUT
+        orphan = gw.bus.register_message(
+            msg_id="m_orphan_test",
+            thread_id="th_orphan",
+            hop=1,
+            max_hops=6,
+            reply_to="",
+            active_chain=[],
+            sender={"endpoint_id": "ext:1", "project": "ext", "agent": "gemini", "keep_id": "EXT"},
+            target={"endpoint_id": "shellkeep:wrap:9101:1000", "project": "proj_alpha", "agent": "agy", "keep_id": "K87"},
+            body="orphan",
+            expect_reply=True,
+            status="held_confirm",
+        )
+        self.assertEqual(orphan["status"], "held_confirm")
+        gw.sweep_confirms()
+        rec_orphan = gw.bus.get_message(orphan["msg_id"])
+        self.assertEqual(rec_orphan["status"], "failed")
+        self.assertEqual(rec_orphan["error_code"], "CONFIRM_TIMEOUT")
+
+        # 3) 将 require_first_send_confirm 从 True 切为 False 时，自动放行仍挂起的确认单
+        held2 = gw.ask_terminal(target="#K87", text="关开关放行我", caller=gem, wait_sec=0)
+        self.assertEqual(held2.get("code"), "CONFIRM_REQUIRED")
+        svc = server.AgyKeepStateService()
+        svc.ai_gateway = gw
+        code_u, res_u = svc.update_config({"ai_access": {"require_first_send_confirm": False}})
+        self.assertEqual(code_u, 200)
+        self.assertGreaterEqual(int(res_u.get("released_confirms") or 0), 1)
+        self.assertEqual(len(sent), 1)
+
+    def test_late_reply_and_failed_settlement_async_overwrite_outbox_and_latest_reply_md(self) -> None:
+        """超 initial wait_sec (REPLY_TIMEOUT) 后，迟到回复与失败结算异步覆写 outbox/<req_id>.json 与 LATEST_REPLY.md。"""
+        from core import gemini_channels
+
+        gw, _ = self._make_ext_gateway(allowed_projects=["dir:/tmp/proj_alpha"], require_confirm=False)
+        bdir = Path(self._tmp.name) / "late-reply-bridge" / ".bridge"
+        w = gemini_channels.FolderBridgeWatcher(gw, settle_sec=0.05, reply_wait_sec=0.15)
+        self.assertTrue(w.start(bdir)["ok"])
+        try:
+            (bdir / "inbox" / "late_01.json").write_text(
+                json.dumps({"id": "late_01", "action": "consult", "target": "#K87", "body": "请查日志", "wait_sec": 0.15}),
+                encoding="utf-8",
+            )
+            out_file = bdir / "outbox" / "late_01.json"
+            deadline = time.time() + 3.0
+            first_doc: dict[str, Any] = {}
+            while time.time() < deadline:
+                if out_file.exists():
+                    first_doc = json.loads(out_file.read_text(encoding="utf-8"))
+                    if first_doc.get("msg_id") and first_doc.get("status") in ("waiting_reply", "timeout"):
+                        break
+                time.sleep(0.05)
+            msg_id = str(first_doc.get("msg_id") or "")
+            self.assertTrue(msg_id, first_doc)
+
+            # 模拟超时后迟到回传
+            target_ep = gw.bus._messages[msg_id]["target"]["endpoint_id"]
+            rep = gw.bus.record_reply(
+                msg_id,
+                "迟到但完整的排查结论",
+                caller={"known": True, "verified": True, "endpoint_id": target_ep},
+                final=True,
+            )
+            self.assertTrue(rep["ok"], rep)
+
+            deadline = time.time() + 3.0
+            final_doc: dict[str, Any] = {}
+            while time.time() < deadline:
+                final_doc = json.loads(out_file.read_text(encoding="utf-8"))
+                if final_doc.get("status") == "replied":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(final_doc.get("status"), "replied", final_doc)
+            self.assertIn("迟到但完整的排查结论", final_doc.get("reply_text") or "")
+            self.assertIn("迟到但完整的排查结论", (bdir / "LATEST_REPLY.md").read_text(encoding="utf-8"))
+        finally:
+            w.stop()
+
+    def test_api_ai_master_and_co_enable_master_atomic_start_and_rollback(self) -> None:
+        """POST /api/ai/master 记住 last_active_mode；bridge/tunnel 关总开关报 MODE_REQUIRED，co_enable_master 原子联动与失败回滚。"""
+        import http.client
+        from unittest import mock
+        from core import gemini_channels, server
+
+        httpd, token, svc = create_http_server(host="127.0.0.1", port=0, preferred_provider="native")
+        svc.ai_gateway, _ = self._make_ext_gateway(allowed_projects=["dir:/tmp/proj_alpha"])
+        svc.folder_bridge = gemini_channels.FolderBridgeWatcher(svc.ai_gateway, service=svc, settle_sec=0.05)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        def post(path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+            try:
+                conn.request(
+                    "POST",
+                    path,
+                    body=json.dumps(body).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-AgyKeep-Token": token},
+                )
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+
+        try:
+            # 1) 切到 same_project_send 后关闭总开关，再开启应恢复 same_project_send
+            c1, r1 = post("/api/ai/master", {"enabled": True, "mode": "same_project_send"})
+            self.assertEqual(c1, 200)
+            self.assertEqual(r1["mode"], "same_project_send")
+
+            c2, r2 = post("/api/ai/master", {"enabled": False})
+            self.assertEqual(c2, 200)
+            self.assertEqual(r2["mode"], "off")
+            self.assertFalse(r2["master_enabled"])
+
+            # 2) 总开关关闭时，bridge / tunnel 未带 co_enable_master 返回 400 MODE_REQUIRED
+            bdir = str(Path(self._tmp.name) / "master-bridge" / ".bridge")
+            cb, rb = post("/api/ai/bridge", {"action": "start", "bridge_dir": bdir})
+            self.assertEqual((cb, rb.get("code")), (400, "MODE_REQUIRED"))
+            ct, rt = post("/api/ai/tunnel", {"action": "start", "mode": "quick"})
+            self.assertEqual((ct, rt.get("code")), (400, "MODE_REQUIRED"))
+
+            # 3) co_enable_master=True 但子通道启动失败 -> 总开关与急停原子回滚
+            with mock.patch.object(svc.gemini_tunnel, "start_tunnel", return_value={"ok": False, "code": "MOCK_TUNNEL_FAIL", "error": "boom"}):
+                cf, rf = post("/api/ai/tunnel", {"action": "start", "mode": "quick", "co_enable_master": True})
+            self.assertEqual((cf, rf.get("code")), (400, "MOCK_TUNNEL_FAIL"))
+            self.assertEqual(ui_config.load_ui_config()["ai_access"]["mode"], "off")
+            self.assertTrue(svc.ai_gateway.bus.is_halted())
+
+            # 4) co_enable_master=True 且 bridge 启动成功 -> 原子开启总开关并恢复 last_active_mode
+            cs, rs = post("/api/ai/bridge", {"action": "start", "bridge_dir": bdir, "co_enable_master": True})
+            self.assertEqual(cs, 200, rs)
+            self.assertEqual(ui_config.load_ui_config()["ai_access"]["mode"], "same_project_send")
+            self.assertFalse(svc.ai_gateway.bus.is_halted())
+            self.assertTrue(rs["bridge"]["alive"])
+
+            # 5) 再调 /api/ai/master enabled=True (不带 mode) 也能正常保持/恢复
+            post("/api/ai/master", {"enabled": False})
+            c3, r3 = post("/api/ai/master", {"enabled": True})
+            self.assertEqual(c3, 200)
+            self.assertEqual(r3["mode"], "same_project_send")
+            self.assertTrue(r3["master_enabled"])
+        finally:
+            svc.folder_bridge.stop()
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_external_project_not_allowed_returns_blocked_project_and_hides_blocked_projects(self) -> None:
+        """未放行外部项目返回 EXTERNAL_PROJECT_NOT_ALLOWED + blocked_project；主动屏蔽的项目仍返 NOT_FOUND 不泄露。"""
+        from core import ai_gateway
+
+        gw, _ = self._make_ext_gateway(allowed_projects=["dir:/tmp/proj_alpha"])
+        gem = ai_gateway.make_external_principal(
+            kind="remote_oauth_mcp",
+            principal_id="gem-proj",
+            display_label="Gemini",
+            transport="oauth_https",
+            grant_id="g-proj",
+        )
+        # 未放行 proj_danger -> 返回 EXTERNAL_PROJECT_NOT_ALLOWED + blocked_project + 已放行 candidates
+        res = gw.ask_terminal(target="#K88", text="hi", caller=gem)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "EXTERNAL_PROJECT_NOT_ALLOWED")
+        self.assertEqual(res.get("blocked_project"), "proj_danger")
+        self.assertEqual([c["project"] for c in (res.get("candidates") or [])], ["proj_alpha"])
+
+        # 将 proj_danger 加入 blocked_projects 后，绝不泄露项目名，仍返 NOT_FOUND
+        ui_config.update_ui_config_atomic(lambda c: c["ai_access"].update({"blocked_projects": ["dir:/tmp/proj_danger"]}))
+        res_blk = gw.ask_terminal(target="#K88", text="hi", caller=gem)
+        self.assertFalse(res_blk["ok"])
+        self.assertEqual(res_blk["code"], "NOT_FOUND")
+        self.assertNotIn("proj_danger", json.dumps(res_blk, ensure_ascii=False))
+
+    def test_if_busy_queue_recovers_from_transient_unknown_state(self) -> None:
+        """if_busy='queue' 遇到刚结束一轮的短暂 UNKNOWN_STATE 时允许排队并在恢复 idle 后投递。"""
+        gw, sent = self._make_ext_gateway(allowed_projects=["dir:/tmp/proj_alpha"])
+        local_caller = {
+            "known": True,
+            "verified": True,
+            "project": "proj_alpha",
+            "project_key": "dir:/tmp/proj_alpha",
+            "agent": "codex",
+            "keep_id": "K99",
+            "wrap_pid": 9999,
+            "started_at_ms": 999,
+            "wrap_id": "9999:999",
+            "endpoint_id": "shellkeep:wrap:9999:999",
+        }
+        gw.activity_reader = lambda inst, cid: {"activity": "unknown", "idle_seconds": 1.0}  # type: ignore[method-assign]
+        orig_deliver = gw._deliver_bus_doorbell_local
+        attempts = {"n": 0}
+
+        def _flaky_deliver(target_inst, doorbell):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return False, "mock", "UNKNOWN_STATE", "提示符重绘中"
+            return orig_deliver(target_inst, doorbell)
+
+        gw._deliver_bus_doorbell_local = _flaky_deliver  # type: ignore[method-assign]
+        res = gw.ask_terminal(
+            target="#K87",
+            text="排队恢复测试",
+            caller=local_caller,
+            if_busy="queue",
+            expect_reply=False,
+            wait_sec=4.0,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertGreaterEqual(attempts["n"], 2)
+        self.assertEqual(len(sent), 1)
 
 
 if __name__ == "__main__":

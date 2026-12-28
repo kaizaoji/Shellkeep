@@ -2571,13 +2571,6 @@
     .badge-act-think { background: color-mix(in srgb, var(--week) 13%, transparent); color: var(--week); }
     .badge-act-tool { background: var(--green-soft); color: var(--green); }
 
-    .ai-confirm-banner {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      margin: 0 0 8px;
-    }
-    .ai-confirm-banner[hidden] { display: none; }
     .ai-confirm-item {
       display: flex;
       align-items: center;
@@ -4822,6 +4815,7 @@
 
 
     /* Toast */
+    #toast.warning { background:#853b08; color:#fff; }
     .toast {
       position: fixed;
       top: 18px;
@@ -5049,25 +5043,6 @@
     .footer-ai-btn[data-ai-state="all_agent_bus"] .footer-ai-dot { background: var(--green); box-shadow: 0 0 8px color-mix(in srgb, var(--green) 55%, transparent); }
     .footer-ai-btn[data-ai-state="halted"] { color: var(--red); background: var(--red-soft); border-color: color-mix(in srgb, var(--red) 42%, var(--line)); }
     .footer-ai-btn[data-ai-state="halted"] .footer-ai-dot { background: var(--red); box-shadow: none; }
-    .footer-ai-halt-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      height: 30px;
-      padding: 0 10px;
-      border-radius: 24px;
-      border: 1px solid var(--line);
-      background: var(--fog);
-      color: var(--secondary);
-      font-size: 11.5px;
-      font-weight: 600;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: background 0.16s var(--ease), color 0.16s var(--ease), border-color 0.16s var(--ease);
-    }
-    .footer-ai-halt-btn:hover { color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, var(--line)); background: var(--red-soft); }
-    .footer-ai-halt-btn.is-halted { color: var(--red); background: var(--red-soft); border-color: color-mix(in srgb, var(--red) 45%, var(--line)); }
-    .footer-ai-halt-btn.is-halted:hover { background: color-mix(in srgb, var(--red) 20%, var(--fog)); }
     .footer-ai-count {
       min-width: 16px;
       height: 16px;
@@ -5803,6 +5778,12 @@
       font-size: 12.5px;
       color: var(--ink);
     }
+    .ai-recent-summary::before {content:"▸";flex:none;font:16px/1 system-ui;color:var(--secondary);transition:transform .16s ease}
+    details[open] > .ai-recent-summary::before {transform:rotate(90deg)}
+    @media(prefers-reduced-motion:reduce){.ai-recent-summary::before{transition:none}}
+    .ai-recent-info {flex:1;min-width:0}
+    .ai-recent-info > span {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .ai-recent-reason {margin-top:3px;color:var(--secondary);font-size:12px}
     .ai-recent-summary::-webkit-details-marker { display: none; }
     .ai-recent-body {
       margin-top: 8px;
@@ -6047,6 +6028,7 @@
     #footerAiBtn[data-ai-state="mode_off_connected"] .footer-ai-dot { background:var(--amber); }
     #footerAiBtn[data-ai-state="error"] { color:var(--red); border-color:color-mix(in srgb, var(--red) 44%, var(--line)); }
     #footerAiBtn[data-ai-state="error"] .footer-ai-dot { background:var(--red); }
+    #footerAiBtn[data-ai-state="off"].is-current {border-color:var(--line-strong,color-mix(in srgb,var(--secondary) 38%,var(--line)));background:color-mix(in srgb,var(--secondary) 7%,transparent);box-shadow:none}
     #footerAiBtn.is-current { border-color:var(--accent); background:var(--active); box-shadow:0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent); }
     .terminal-island {
       color:var(--ink); background:var(--sink); border:1px solid var(--rim); padding:8px 16px;
@@ -6591,7 +6573,53 @@
     @container main (max-width:760px) {
       .scroll-hint { bottom:84px; }
     }
-</style>
+
+    #footerAiBtn .footer-ai-dot {background:var(--muted);box-shadow:none}
+    #footerAiBtn[data-ai-state="on"] .footer-ai-dot {background:var(--green)}
+    #footerAiBtn[data-ai-state="pending"] .footer-ai-dot {background:var(--amber)}
+    #aiTabActivityBadge.pending,#navAiCount.pending {background:#ffcb70;color:#502e00}
+    .ai-master,.ai-review-actions {display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600}
+    .ai-hub-toprow,.ai-hub-head-right,.ai-review-actions {flex-wrap:wrap}
+    .ai-note,.ai-review {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 12px;border-radius:10px;background:color-mix(in srgb,var(--amber) 12%,var(--fog));font-size:13px;line-height:1.5}
+    .ai-note>span,.ai-review>div {flex:1 1 180px;overflow-wrap:anywhere}
+    .ai-review {padding:16px;border-bottom:2px solid color-mix(in srgb,var(--amber) 55%,transparent)}
+    .ai-review time {font-variant-numeric:tabular-nums;color:var(--amber)}
+    #aiTabPermissions .ai-mode-seg {grid-template-columns:repeat(3,minmax(0,1fr))}
+    #aiTabBridge .ai-channel-card {padding:18px;gap:14px}
+    .bridge-path {display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:center}
+    .bridge-field {display:grid;min-width:0;cursor:text}
+    .bridge-field > * {grid-area:1/1}
+    .bridge-preview {z-index:1;min-width:0;padding:9px;font:13px/18px var(--font-mono);color:var(--ink);pointer-events:none;white-space:pre-wrap}
+    .bridge-preview span {display:inline-block;max-width:100%;overflow-wrap:anywhere;vertical-align:top}
+    .bridge-field:focus-within .bridge-preview {display:none}
+    #aiBridgeDirInput:not(:focus):not(:placeholder-shown) {color:transparent;-webkit-text-fill-color:transparent;height:100%!important}
+    .bridge-warning {border:1px solid color-mix(in srgb,var(--gold) 42%,var(--line))}
+    .bridge-warning svg {flex:none;color:var(--gold)}
+    #aiBridgeDirInput {width:100%;min-width:0;min-height:36px;height:auto;resize:none;overflow:hidden;overflow-wrap:anywhere;font:13px/18px var(--font-mono);padding:8px}
+    #view-ai-hub .pill-btn.primary {background:var(--accent);color:var(--on);box-shadow:none}
+    #view-ai-hub .switch-input:checked {background:#1476cb}
+    #view-ai-hub .pill-btn.neutral {background:var(--fog);border:1px solid var(--line);color:var(--ink)}
+    #view-ai-hub .pill-btn.neutral:hover {background:var(--hover)}
+    #view-ai-hub :is(.ai-hub-tab,.ai-mode-seg-btn,.mini-seg-btn) {color:var(--secondary)}
+    #view-ai-hub :is(.ai-hub-tab[aria-selected="true"],.ai-mode-seg-btn.active,.mini-seg-btn.active) {color:var(--ink);background:var(--active);box-shadow:none}
+    #view-ai-hub :is(.ai-hub-tab,.ai-mode-seg-btn,.mini-seg-btn,.pill-btn):focus-visible {outline:2px solid var(--accent);outline-offset:-2px}
+    #view-ai-hub .ai-review-actions time {color:var(--gold)}
+    #aiModalPublicPill[hidden] {display:none}
+    .ai-review + .ai-review,.ai-review + .ai-hub-group {margin-top:8px}
+    .ai-review>div>div {margin-top:4px;white-space:pre-wrap}
+    #view-ai-hub .ai-note {margin-bottom:8px}
+    #view-ai-hub .ai-channel-card .ai-note {margin:0}
+    #aiTabPermissions .ai-mode-seg-btn {white-space:normal;min-height:36px;height:auto}
+    #view-ai-hub .ai-channel-card .pill-btn {white-space:normal;height:auto}
+    #view-ai-hub .ai-channel-card .ai-note {color:var(--ink)}
+    #view-ai-hub .ai-channel-card .ai-note button {flex:none}
+    #view-ai-hub .ai-review,.ai-note {background:color-mix(in srgb,var(--gold) 12%,var(--fog))}
+    #view-ai-hub .ai-master {min-height:32px;cursor:pointer}
+    #view-ai-hub .ai-master input:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+    #aiTabBridge .ai-channel-actions {gap:8px;flex-wrap:wrap}
+    #aiTabBridge .pill-btn,.ai-note button,.ai-review button {min-height:32px}
+    @media(max-width:520px){.bridge-field{grid-column:1/-1}.bridge-path button:first-of-type{grid-column:2}}
+  </style>
 </head>
 <body>
   <div class="window-shell" id="windowShell">
@@ -6623,10 +6651,9 @@
       <div class="footer-actions">
         <button type="button" class="footer-ai-btn" id="footerAiBtn" data-ai-state="off" title="AI 接入（MCP）：点击查看和设置" aria-label="AI 接入设置">
           <span class="footer-ai-dot" aria-hidden="true"></span>
-          <span id="footerAiLabel">AI 接入 · 关闭</span>
+          <span id="footerAiLabel">AI 通信 · 已关闭</span>
           <span class="footer-ai-count" id="footerAiCount" hidden>0</span>
         </button>
-        <button type="button" class="footer-ai-halt-btn" id="footerAiHaltBtn" hidden title="一键暂停全部跨终端 AI 新消息投递">暂停通信</button>
         <button type="button" class="pill-btn primary xs" id="footerUpdateBadgeBtn" style="display:none; gap:5px; padding:4px 10px;" title="点击查看更新日志并一键自动升级">
           <svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="16 12 12 8 8 12"></polyline><line x1="12" y1="16" x2="12" y2="8"></line></svg>
           <span id="footerUpdateBadgeLabel">发现新版本</span>
@@ -6809,7 +6836,6 @@
             </div>
           </div>
 
-          <div class="ai-confirm-banner" id="aiConfirmBanner" role="alert" hidden></div>
 
           <div class="term-locate-bar" id="termLocateBar">
             <input type="search" class="term-locate-input" id="termSearchInput" aria-label="搜索终端" placeholder="快速定位终端：#K7 编号 / 项目名 / 备注 / 终端 / TTY / 会话 ID…" autocomplete="off" />
@@ -7077,13 +7103,12 @@
             <div class="ai-hub-title-left">
               <svg class="ui-icon md" style="color:var(--blue);flex-shrink:0;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="3"></rect><path d="M9 11v2"></path><path d="M15 11v2"></path><path d="M12 3v3"></path><path d="M2 12h2"></path><path d="M20 12h2"></path></svg>
               <h1 id="aiAccessModalTitle">AI 接入中心</h1>
-              <span class="ai-state-pill" id="aiModalStatePill">已关闭</span>
             </div>
             <div class="ai-hub-head-right">
-              <span class="ai-public-pill" id="aiModalPublicPill" data-pub="off">外部通道关闭</span>
+              <span class="ai-public-pill" id="aiModalPublicPill" data-pub="off"></span>
+              <label class="ai-master"><span id="aiMasterText"></span><input class="switch-input" id="aiMaster" type="checkbox" role="switch" disabled></label>
             </div>
           </div>
-          <div class="ai-hub-fixed-bar" id="aiModalPendingBar" hidden></div>
           <div class="ai-hub-tabs" id="aiModalTabBar" role="tablist" aria-label="AI 接入中心分页">
             <button type="button" class="ai-hub-tab" role="tab" id="aiTabBtnClients" data-ai-tab="clients" aria-selected="true" aria-controls="aiTabClients">
               <span>客户端接入</span><span class="ai-tab-badge" id="aiTabClientsBadge">0</span>
@@ -7101,6 +7126,7 @@
               <span>高级与全局规则</span>
             </button>
           </div>
+          <div class="ai-hub-fixed-bar" id="aiMasterNotice" hidden></div>
         </div>
         <div class="ai-hub-body" id="aiAccessModalBody">
           <div class="ai-hub-panel" id="aiTabClients" role="tabpanel" aria-labelledby="aiTabBtnClients"></div>
@@ -8385,7 +8411,7 @@
 
     // ========= 3. 前端运行时状态（全部业务数据来自真实 /api/status） =========
     const state = {
-      aiAccess: { mode: "off", require_first_send_confirm: true, flash_on_send: true, token_configured: true, mcp_command: "shellkeep mcp", external_allowed_projects: [], external_require_confirm: true, external_allow_danger_targets: false, bridge_enabled: false, bridge_dir: "", tunnel_mode: "quick", tunnel_custom_domain: "" },
+      aiAccess: { mode: "off", require_first_send_confirm: false, flash_on_send: true, token_configured: true, mcp_command: "shellkeep mcp", external_allowed_projects: [], external_allow_danger_targets: false, bridge_enabled: false, bridge_dir: "", tunnel_mode: "quick", tunnel_custom_domain: "" },
       aiClientsSummary: { installed_count: 0, connected_count: 0, configured_count: 0, needs_action_count: 0 },
       aiClientsData: null,
       aiClientsLoading: false,
@@ -9231,9 +9257,10 @@
     }
 
     let toastTimer = null;
-    function showToast(msg) {
+    function showToast(msg, tone = "") {
       const el = document.getElementById("toast");
       // 提示文案里夹带的邮箱（如额度读取失败原因）同样遵守「显示/隐藏账号」开关
+      el.classList.toggle("warning", tone === "warning");
       el.textContent = maskEmailsInText(msg);
       el.classList.add("show");
       clearTimeout(toastTimer);
@@ -11739,12 +11766,7 @@
         return hay.includes(q);
       });
       document.querySelector(".log-count").textContent = `${filteredMsgs.length} 条对话`;
-      const haltBanner = bus.halted
-        ? `<div class="amber-notice-row" style="border-radius:13px; margin-bottom:10px; justify-content:space-between; color:var(--red); background:var(--red-soft);">
-             <span><strong>AI 通信已急停</strong>：已停止投递新消息；正在运行的模型任务不会被强行打断。</span>
-             <button type="button" class="pill-btn primary xs local-only" data-ai-halt-toggle="resume">恢复通信</button>
-           </div>`
-        : "";
+      const haltBanner = aiEnabled() ? "" : `<div class="ai-note">${aiText("AI 通信已关闭","AI communication is off")}</div>`;
       if (!filteredMsgs.length) {
         container.innerHTML = haltBanner + `<div class="empty-state">暂无跨终端 AI 对话记录。开启「跨项目全互通」后，各终端与 Agux 间的问答和回执将实时展示在这里。</div>`;
         return;
@@ -11766,7 +11788,7 @@
         const r1 = `<span class="ai-bus-receipt ok">✓ 已登记 #${escapeHtml(m.msg_id || "")}</span>`;
         const r2 = m.delivered_at
           ? `<span class="ai-bus-receipt ok">✓ 已投递门铃（${escapeHtml(chLbl)}）</span>`
-          : (st === "failed" ? `<span class="ai-bus-receipt err">× 未送达：${escapeHtml(m.error_detail || m.error_code || "已拦截")}</span>` : `<span class="ai-bus-receipt">待确认/投递中</span>`);
+          : (st === "failed" ? `<span class="ai-bus-receipt err">× 未送达：${escapeHtml(maskEmailsInText(m.error_detail || aiStatusLabel(m)))}</span>` : `<span class="ai-bus-receipt">${escapeHtml(aiStatusLabel(m))}</span>`);
         const r3 = m.read_at || st === "processing" || st === "replied"
           ? `<span class="ai-bus-receipt ok">✓ 对方已接收处理</span>`
           : "";
@@ -11807,8 +11829,8 @@
         q,
         state.showAllEmails,
         state.showAllTermPrivacy,
-        Boolean(state.aiBus && state.aiBus.halted),
-        busMsgs.map(m => [m.msg_id, m.status, m.read_at, m.replied_at, m.thread_halted]),
+        aiEnabled(), currentLang,
+        busMsgs.map(m => [m.msg_id, m.status, m.error_code, m.read_at, m.replied_at, m.thread_halted]),
         Array.from(state.expandedLogIds || []),
         state.logs.length,
         state.logs[0] && state.logs[0].id,
@@ -11976,7 +11998,6 @@
 
     function renderAll() {
       renderTerminalIsland();
-      renderAiConfirmBanner();
       renderAiStateIndicators();
       if (state.activeView === "ai-hub") renderAiAccessSection();
       renderFooterEngine();
@@ -12195,12 +12216,13 @@
         state.instances = Array.isArray(data.instances) ? data.instances : [];
         state.unmanaged = Array.isArray(data.unmanaged) ? data.unmanaged : [];
         if (data.ai_access && typeof data.ai_access === "object") state.aiAccess = Object.assign({}, state.aiAccess, data.ai_access);
-        if (data.ai_bus && typeof data.ai_bus === "object") state.aiBus = data.ai_bus;
+        if (Array.isArray(data.recent_messages) || (data.ai_bus && typeof data.ai_bus === "object")) state.aiBus = {...data.ai_bus, messages: data.recent_messages ?? data.ai_bus?.recent_messages ?? data.ai_bus?.messages ?? []};
         if (data.ai_clients_summary && typeof data.ai_clients_summary === "object") state.aiClientsSummary = data.ai_clients_summary;
-        if (data.gemini_bridge && typeof data.gemini_bridge === "object") state.geminiBridge = data.gemini_bridge;
-        if (data.gemini_tunnel && typeof data.gemini_tunnel === "object") state.geminiTunnel = data.gemini_tunnel;
+        state.geminiBridge = {enabled:!!state.aiAccess.bridge_enabled, ...data.gemini_bridge};
+        const tunnel = data.gemini_channels?.tunnel ?? data.gemini_tunnel;
+        if (tunnel && typeof tunnel === "object") state.geminiTunnel = tunnel;
         if (data.ai_overall_state && typeof data.ai_overall_state === "object") state.aiOverallState = data.ai_overall_state;
-        state.pendingAiConfirms = Array.isArray(data.pending_ai_confirms) ? data.pending_ai_confirms : [];
+        state.pendingAiConfirms = collectAiApprovals(data);
         if (!state._deepLinkHandled) {
           state._deepLinkHandled = true;
           if (/[?&#]open=ai(?:&|$)/.test(location.search + location.hash)) {
@@ -12740,7 +12762,7 @@
 
     // 导航与快捷跳转
     document.querySelectorAll(".seg-btn").forEach(btn => {
-      btn.addEventListener("click", () => switchView(btn.dataset.view));
+      btn.addEventListener("click", () => btn.dataset.view === "ai-hub" ? openAiHubFromIndicator() : switchView(btn.dataset.view));
     });
     document.getElementById("dashAccViewSeg").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-dash-mode]");
@@ -13400,33 +13422,6 @@
       return `${proj}${agLbl ? "/" + agLbl : ""}${keep ? " " + keep : ""}`;
     }
 
-    function renderAiConfirmBanner() {
-      const host = document.getElementById("aiConfirmBanner");
-      if (!host) return;
-      const list = Array.isArray(state.pendingAiConfirms) ? state.pendingAiConfirms : [];
-      const sig = JSON.stringify([state.showAllTermPrivacy, list.map(c => [c.confirm_id, c.caller, c.target, c.message_summary])]);
-      if (host.dataset.sig === sig) return;
-      host.dataset.sig = sig;
-      if (!list.length) {
-        host.hidden = true;
-        host.innerHTML = "";
-        return;
-      }
-      host.hidden = false;
-      host.innerHTML = list.map(c => `
-        <div class="ai-confirm-item">
-          <div style="min-width:0;">
-            <span>${icon("alertCircle", "sm")} <strong>${escapeHtml(formatAiPartyLabel(c.caller))}</strong> 请求向 <strong>${escapeHtml(formatAiPartyLabel(c.target))}</strong> 发送消息</span>
-            ${c.message_summary ? `<span class="ai-confirm-msg-preview">${escapeHtml(c.message_summary)}</span>` : ""}
-          </div>
-          <span class="ai-confirm-actions">
-            <button type="button" class="pill-btn neutral xs local-only" data-ai-confirm="${escapeHtml(c.confirm_id)}" data-ai-decision="deny">拒绝</button>
-            <button type="button" class="pill-btn primary xs local-only" data-ai-confirm="${escapeHtml(c.confirm_id)}" data-ai-decision="allow">允许并送出</button>
-          </span>
-        </div>
-      `).join("");
-    }
-
     const AI_MCP_CLIENTS = [
       { key: "antigravity", name: "Antigravity (agy)", path: "~/.gemini/config/mcp_config.json" },
       { key: "claude_desktop", name: "Claude Desktop", path: "~/Library/Application Support/Claude/claude_desktop_config.json" },
@@ -13454,16 +13449,80 @@
       same_project_send: { label: "仅同项目", short: "仅同项目", desc: "仅允许同一项目内的受管空闲终端互相发送消息" },
       all_agent_bus: { label: "跨项目全互通", short: "全互通", desc: "本机全部已识别 AI 终端跨项目双向问答与回传，外部客户端受独立项目白名单约束" },
     };
+    const aiText = (zh, en) => currentLang === "en" ? en : zh;
     const AI_BUS_STATUS_ZH = {
-      held_confirm: "等待确认",
-      queued: "排队中",
-      delivered: "已送达",
-      processing: "处理中",
-      replied: "已回复",
-      failed: "失败",
-      interrupted: "已中断",
-      denied: "已拒绝",
+      held_confirm:"待确认", delivering:"投递中", waiting_reply:"等待回复", processing:"处理中",
+      registered:"准备中", replied:"已回复", delivered:"已送达", failed:"发送失败", stopped:"已停止",
+      queued:"排队中", interrupted:"已中断", denied:"已拒绝", completed:"已完成",
+      CONFIRM_TIMEOUT:"确认超时", CONFIRM_DENIED:"已拒绝"
     };
+    const AI_BUS_STATUS_EN = {
+      held_confirm:"Pending approval", delivering:"Sending", waiting_reply:"Awaiting reply", processing:"Processing",
+      registered:"Preparing", replied:"Replied", delivered:"Delivered", failed:"Send failed", stopped:"Stopped",
+      queued:"Queued", interrupted:"Interrupted", denied:"Denied", completed:"Completed",
+      CONFIRM_TIMEOUT:"Approval timed out", CONFIRM_DENIED:"Denied"
+    };
+    function aiStatusLabel(message) {
+      const labels = currentLang === "en" ? AI_BUS_STATUS_EN : AI_BUS_STATUS_ZH;
+      const key = message.status === "failed" && ["CONFIRM_TIMEOUT","CONFIRM_DENIED"].includes(message.error_code)
+        ? message.error_code : message.status;
+      return Object.hasOwn(labels,key) ? labels[key] : aiText("状态未知","Unknown");
+    }
+    function collectAiApprovals(data) {
+      const pending = Array.isArray(data.pending_ai_confirms) ? [...data.pending_ai_confirms] : [];
+      const recent = data.recent_messages ?? data.ai_bus?.recent_messages ?? data.ai_bus?.messages ?? [];
+      for (const message of recent) {
+        if (message.status !== "held_confirm" || !message.confirm_id) continue;
+        const index = pending.findIndex(item => item.confirm_id === message.confirm_id || (message.msg_id && item.msg_id === message.msg_id));
+        // 服务端明确给出待审列表时，历史记录只补充详情，避免已处理消息重新计数。
+        if (index >= 0) pending[index] = {...message,...pending[index]};
+        else if (!Array.isArray(data.pending_ai_confirms)) pending.push(message);
+      }
+      // 相对秒数从收到状态时起算，切页、切语言不能延长确认窗口。
+      const now = Date.now();
+      return pending.map(item => {
+        const expires = Number(item.expires_at);
+        const seconds = Number(item.remaining_sec ?? item.expires_in ?? 120);
+        const deadline = expires > 0 ? expires * (expires > 1e12 ? 1 : 1000)
+          : now + (Number.isFinite(seconds) ? Math.max(0,seconds) : 0)*1000;
+        return {...item,deadline};
+      });
+    }
+    function aiEnabled() {
+      const ai = state.aiAccess || {};
+      return ai.master_enabled ?? (!!ai.mode && ai.mode !== "off" && !state.aiBus?.halted);
+    }
+    function aiTier() {
+      const ai = state.aiAccess || {};
+      const tier = aiEnabled() ? ai.effective_mode : ai.last_active_mode;
+      return [tier, ai.mode, ai.last_active_mode].find(value => ["read_only","same_project_send","all_agent_bus"].includes(value)) || "read_only";
+    }
+    let masterBusy = false;
+    let pendingMasterEnabled = null;
+    async function setAiMaster(enabled, mode) {
+      if (masterBusy || (enabled && document.body.classList.contains("remote-client"))) return;
+      pendingMasterEnabled = enabled;
+      masterBusy = true;
+      renderAiStateIndicators();
+      try {
+        const res = await apiFetch("/api/ai/master","POST", mode ? {enabled, mode} : {enabled});
+        if (!res?.ok) throw new Error();
+        const nextEnabled = Boolean(res.master_enabled ?? res.enabled);
+        const nextEff = res.effective_mode ?? res.mode;
+        pendingMasterEnabled = nextEnabled;
+        state.aiAccess = {...state.aiAccess, master_enabled:nextEnabled, mode:res.mode ?? nextEff,
+          last_active_mode:res.last_active_mode ?? state.aiAccess?.last_active_mode, effective_mode:nextEff};
+        renderAiStateIndicators();
+        await fetchStatus(false,true);
+      } catch {
+        showToast(aiText("更新 AI 通信失败，请重试","Could not update AI communication. Try again."));
+      } finally {
+        pendingMasterEnabled = null;
+        masterBusy = false;
+        renderAiAccessSection(true);
+      }
+    }
+    document.getElementById("aiMaster").addEventListener("change", () => setAiMaster(!aiEnabled()));
     function currentAiMode() {
       const m = (state.aiAccess || {}).mode;
       return AI_MODE_META[m] ? m : "off";
@@ -13524,7 +13583,7 @@
 
       let stKey = mode;
       let badgeLabel = mode === "off" ? "已关闭" : meta.label;
-      let topLabel = mode === "off" ? "AI 接入 · 关闭" : `AI 接入 · ${meta.short}`;
+      let topLabel = mode === "off" ? "AI 通信 · 已关闭" : `AI 接入 · ${meta.short}`;
       if (halted) {
         stKey = "halted";
         badgeLabel = "已暂停";
@@ -13562,98 +13621,49 @@
 
     function renderAiStateIndicators() {
       const ov = computeAiOverallState();
-      const mode = ov.mode;
-      const halted = ov.halted;
+      const enabled = pendingMasterEnabled ?? aiEnabled();
+      const count = ov.pending_total;
       const tun = state.geminiTunnel || {};
       const br = state.geminiBridge || {};
+      const status = enabled ? aiText("已开启","On") : aiText("已关闭","Off");
+      const label = aiText("AI 通信","AI communication") + " · ";
       const btn = document.getElementById("footerAiBtn");
-      if (btn) {
-        btn.dataset.aiState = ov.state;
-        btn.classList.toggle("is-current", state.activeView === "ai-hub");
-        const lbl = document.getElementById("footerAiLabel");
-        if (lbl) lbl.textContent = ov.top_label;
-        const cnt = document.getElementById("footerAiCount");
-        if (cnt) {
-          cnt.hidden = ov.pending_total === 0;
-          cnt.textContent = String(ov.pending_total);
-        }
-        const tipParts = [`AI 接入中心（${ov.badge_label}）`];
-        if (ov.connected_count > 0) tipParts.push(`已连通 ${ov.connected_count} 个本机工具`);
-        if (br.enabled) tipParts.push(br.role === "leader" ? "本地桥接监听中" : "本地桥接协同中");
-        if (tun.running) tipParts.push("公网连接器在线");
-        if (ov.pending_total > 0) tipParts.push(`${ov.pending_total} 条待处理`);
-        btn.title = `${tipParts.join(" · ")}：点击直达 AI 接入中心`;
+      btn.dataset.aiState = count ? "pending" : enabled ? "on" : "off";
+      btn.classList.toggle("is-current",state.activeView === "ai-hub");
+      btn.title = label + (count ? aiText(`${count} 条待确认`,`${count} pending`) : status);
+      btn.setAttribute("aria-label",btn.title);
+      document.getElementById("footerAiLabel").textContent = btn.title;
+      const nav = document.getElementById("navAiCount");
+      nav.className = "nav-count-dot pending";
+      nav.textContent = String(count);
+      nav.style.display = count ? "" : "none";
+      const settings = document.getElementById("settingsAiStatePill");
+      if (settings) {
+        settings.dataset.state = enabled ? ov.state : "off";
+        settings.textContent = status;
       }
-      const navDot = document.getElementById("navAiCount");
-      if (navDot) {
-        if (ov.pending_total > 0) {
-          navDot.textContent = String(ov.pending_total);
-          navDot.className = "nav-count-dot has-notice";
-          navDot.style.display = "";
-        } else if (halted || ov.has_error) {
-          navDot.textContent = "!";
-          navDot.className = "nav-count-dot has-alert";
-          navDot.style.display = "";
-        } else {
-          navDot.style.display = "none";
-        }
-      }
-      const haltBtn = document.getElementById("footerAiHaltBtn");
-      if (haltBtn) {
-        const showHalt = halted || mode === "same_project_send" || mode === "all_agent_bus";
-        const isRemote = document.body.classList.contains("remote-client");
-        haltBtn.hidden = !showHalt || (halted && isRemote);
-        haltBtn.classList.toggle("is-halted", halted);
-        haltBtn.dataset.aiHaltToggle = halted ? "resume" : "halt";
-        haltBtn.textContent = halted ? "恢复通信" : "暂停通信";
-      }
-      ["settingsAiStatePill", "aiModalStatePill"].forEach(id => {
-        const el = document.getElementById(id);
-        if (!el) return;
-        el.dataset.state = ov.state;
-        el.textContent = ov.badge_label;
-      });
-      const pubPill = document.getElementById("aiModalPublicPill");
-      if (pubPill) {
-        if (br.error || tun.error) {
-          pubPill.dataset.pub = "error";
-          pubPill.textContent = "外部通道异常";
-        } else if (tun.pairing_armed) {
-          pubPill.dataset.pub = "pairing";
-          pubPill.textContent = `配对中 · ${Math.max(0, Math.ceil(Number(tun.pairing_expires_in || 0)))}s`;
-        } else if (tun.running && br.enabled) {
-          pubPill.dataset.pub = "online";
-          pubPill.textContent = "公网 + 本地桥接";
-        } else if (tun.running) {
-          pubPill.dataset.pub = "online";
-          pubPill.textContent = "公网在线";
-        } else if (br.enabled) {
-          pubPill.dataset.pub = "online";
-          pubPill.textContent = br.role === "leader" ? "本地桥接中" : "桥接协同中";
-        } else {
-          pubPill.dataset.pub = "off";
-          pubPill.textContent = "外部通道关闭";
-        }
-      }
-      const mHalt = document.getElementById("aiModalHaltBtn");
-      if (mHalt) {
-        const isRemote = document.body.classList.contains("remote-client");
-        mHalt.hidden = halted && isRemote;
-        mHalt.dataset.aiHaltToggle = halted ? "resume" : "halt";
-        mHalt.className = `pill-btn ${halted ? "primary" : "neutral"} xs`;
-        mHalt.textContent = halted ? "恢复通信" : "暂停通信";
-      }
+      const master = document.getElementById("aiMaster");
+      master.checked = enabled;
+      const localOnly = !enabled && document.body.classList.contains("remote-client");
+      master.disabled = masterBusy || localOnly;
+      master.closest("label").title = localOnly ? aiText("仅限本机开启","Enable on this Mac only") : "";
+      document.getElementById("aiMasterText").textContent = label + status + (localOnly ? aiText("（仅限本机开启）"," (enable locally)") : "");
+      const pub = document.getElementById("aiModalPublicPill");
+      pub.dataset.pub = br.error || tun.error ? "error" : enabled ? "online" : "off";
+      pub.textContent = br.error || tun.error ? aiText("通道异常","Channel error") :
+        [br.enabled && (enabled ? aiText("本地桥接中","Local bridge") : aiText("桥接已暂停","Bridge paused")), enabled && tun.running && aiText("远程已连接","Remote connected")].filter(Boolean).join(" · ");
+      pub.hidden = !pub.textContent;
       const cBadge = document.getElementById("aiTabClientsBadge");
       if (cBadge) {
         cBadge.textContent = ov.installed_count > 0 ? `${ov.connected_count}/${ov.installed_count}` : "0";
       }
       const bDot = document.getElementById("aiTabBridgeDot");
-      if (bDot) bDot.hidden = !(tun.running || br.enabled);
+      if (bDot) bDot.hidden = !enabled || !(tun.running || br.enabled);
       const actBadge = document.getElementById("aiTabActivityBadge");
       if (actBadge) {
-        const msgs = (state.aiBus && Array.isArray(state.aiBus.messages)) ? state.aiBus.messages : [];
-        actBadge.hidden = msgs.length === 0;
-        actBadge.textContent = String(msgs.length);
+        actBadge.hidden = !ov.pending_confirms;
+        actBadge.classList.toggle("pending",!!ov.pending_confirms);
+        actBadge.textContent = String(ov.pending_confirms);
       }
     }
 
@@ -13763,6 +13773,7 @@
         if (el) el.hidden = (k !== next);
       });
       renderAiAccessSection(false);
+      if (next === "bridge") fitBridgePath();
       if (next === "clients" && !state.aiClientsData && !state.aiClientsLoading) {
         fetchAiClients(false);
       }
@@ -13785,51 +13796,13 @@
       }
     }
 
-    function renderAiModalPendingBar(force = false) {
-      const bar = document.getElementById("aiModalPendingBar");
-      if (!bar) return;
-      const halted = Boolean(state.aiBus && state.aiBus.halted);
-      const pending = Array.isArray(state.pendingAiConfirms) ? state.pendingAiConfirms : [];
-      const isRemote = document.body.classList.contains("remote-client");
-      const sig = JSON.stringify([halted, isRemote, state.showAllTermPrivacy, pending.map(c => [c.confirm_id, c.caller, c.target, c.message_summary])]);
-      if (!force && bar.dataset.sig === sig) return;
-      bar.dataset.sig = sig;
-      if (!halted && !pending.length) {
-        bar.hidden = true;
-        bar.innerHTML = "";
-        return;
-      }
-      bar.hidden = false;
-      const haltHtml = halted
-        ? `<div class="amber-notice-row" style="border-radius:12px;justify-content:space-between;color:var(--red);background:var(--red-soft);">
-             <span><strong>AI 通信已暂停</strong>：已暂停新消息投递，本地桥接收件队列请求已安全保留，点击恢复后自动补扫执行。</span>
-             ${!isRemote ? `<button type="button" class="pill-btn primary xs local-only" data-ai-halt-toggle="resume">恢复通信</button>` : ""}
-           </div>`
-        : "";
-      const renderOnePending = c => `
-        <div class="ai-confirm-item" style="margin:0;align-items:flex-start;">
-          <div style="min-width:0;flex:1;">
-            <span>${icon("alertCircle", "sm")} <strong>${escapeHtml(formatAiPartyLabel(c.caller))}</strong> 请求向 <strong>${escapeHtml(formatAiPartyLabel(c.target))}</strong> 发送消息</span>
-            ${c.message_truncated && c.message_full
-              ? `<details style="margin-top:4px;"><summary class="ai-confirm-msg-preview" style="cursor:pointer;color:var(--accent);">展开完整内容（共 ${Number(c.message_bytes || 0)} 字节）：${escapeHtml(c.message_summary)}</summary><div class="ai-recent-body" style="margin-top:5px;">${escapeHtml(c.message_full)}</div></details>`
-              : (c.message_summary ? `<span class="ai-confirm-msg-preview">${escapeHtml(c.message_summary)}</span>` : "")}
-          </div>
-          <span class="ai-confirm-actions">
-            ${!isRemote
-              ? `<button type="button" class="pill-btn neutral xs local-only" data-ai-confirm="${escapeHtml(c.confirm_id)}" data-ai-decision="deny">拒绝</button>
-                 <button type="button" class="pill-btn primary xs local-only" data-ai-confirm="${escapeHtml(c.confirm_id)}" data-ai-decision="allow">允许并送出</button>`
-              : `<span class="ai-foot-hint">请在本机审核</span>`}
-          </span>
-        </div>`;
-      // 首条直接展示，多条时折叠其余，防顶栏过高挤占正文
-      const firstPendHtml = pending.length ? renderOnePending(pending[0]) : "";
-      const morePendHtml = pending.length > 1
-        ? `<details style="border-radius:12px;background:var(--fog);border:1px solid var(--line);padding:6px 10px;">
-             <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--secondary);">还有 ${pending.length - 1} 条待确认请求（点击展开）</summary>
-             <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">${pending.slice(1).map(renderOnePending).join("")}</div>
-           </details>`
-        : "";
-      bar.innerHTML = haltHtml + firstPendHtml + morePendHtml;
+    function renderAiMasterNotice() {
+      const bar = document.getElementById("aiMasterNotice");
+      bar.hidden = aiEnabled();
+      if (bar.hidden || bar.dataset.lang === currentLang) return;
+      bar.dataset.lang = currentLang;
+      bar.innerHTML = `<div class="ai-note"><span>${aiText("AI 通信已关闭，当前跨终端与桥接消息均不会收发","AI communication is off. Cross-terminal and bridge messages are disabled.")}</span>
+        <button class="pill-btn primary local-only" data-enable-ai>${aiText("立即开启","Turn on now")}</button></div>`;
     }
 
     function renderAiTabClients(force = false) {
@@ -13929,8 +13902,8 @@
       const host = document.getElementById("aiTabBridge");
       if (!host) return;
       const activeEl = document.activeElement;
-      const typingInside = !force && activeEl && host.contains(activeEl) && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA");
-      if (typingInside) return;
+      const typingInside = activeEl && host.contains(activeEl) && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA");
+      if (typingInside || bridgeSaving) return;
       const ai = state.aiAccess || {};
       const br = state.geminiBridge || {};
       const tun = state.geminiTunnel || {};
@@ -13939,11 +13912,11 @@
       const projects = collectAiKnownProjects();
       const tunMode = String(tun.running ? (tun.mode || "quick") : (ai.tunnel_mode || "quick"));
       const pendingAuths = Array.isArray(tun.pending_auth_requests) ? tun.pending_auth_requests : [];
-      const sig = JSON.stringify([isRemote, allowed, projects, br, tun, ai.bridge_dir, ai.tunnel_mode, ai.tunnel_custom_domain]);
+      const masterEnabled = pendingMasterEnabled ?? aiEnabled();
+      const sig = JSON.stringify([currentLang, masterEnabled, aiTier(), isRemote, allowed, projects, br, tun, ai.bridge_dir, ai.tunnel_mode, ai.tunnel_custom_domain]);
       if (!force && host.dataset.sig === sig) return;
       host.dataset.sig = sig;
 
-      const noProj = allowed.length === 0;
       const projChipsHtml = projects.length
         ? `<div class="ai-proj-shield-list" style="padding:10px 14px 12px;">
              ${projects.map(p => {
@@ -13951,12 +13924,14 @@
                return `<button type="button" class="ai-proj-chip ${on ? "is-allowed" : ""}" data-toggle-ext-proj="${escapeHtml(p.key)}" ${isRemote ? "disabled" : ""}>${on ? "✓ " : ""}${escapeHtml(p.name)}</button>`;
              }).join("")}
            </div>`
-        : `<div class="mac-settings-note" style="padding:8px 14px 12px;">当前未发现运行中或已记住的项目；打开任意受管终端后可在此勾选授权。</div>`;
+        : `<div class="mac-settings-note" style="padding:8px 14px 12px;">${aiText("当前未发现运行中或已记住的项目；打开任意受管终端后可在此勾选授权。","Open a managed terminal to allow its project here.")}</div>`;
 
       const brRoleMap = { leader: "运行中 · 监听中", standby: `由 ${br.active_consumer || "Agux"} 协同接管`, starting: "启动中…", error: "启动失败", stopped: "未开启" };
-      const brRoleLbl = brRoleMap[br.role] || "未开启";
-      const brDirVal = String(br.bridge_dir || ai.bridge_dir || "");
-      const hbStr = br.heartbeat_at ? `最近心跳 ${new Date(Number(br.heartbeat_at) * 1000).toTimeString().slice(0, 8)}` : "";
+      const paused = !masterEnabled && br.enabled && !br.error && br.role !== "error";
+      const brRoleLbl = paused ? aiText("已暂停 · 通信已关闭","Paused · AI off") : aiText(brRoleMap[br.role] || (br.enabled ? "已开启" : "未开启"),
+        ({leader:"Listening",standby:"Shared listener",starting:"Starting…",error:"Start failed"})[br.role] || (br.enabled ? "On" : "Off"));
+      const brDirVal = cleanBridgePath(ai.bridge_dir ?? br.bridge_dir ?? "");
+      const hbStr = br.heartbeat_at ? `${aiText("最近心跳","Last heartbeat")} ${new Date(Number(br.heartbeat_at) * 1000).toTimeString().slice(0, 8)}` : "";
       const grants = Array.isArray(tun.authorized_clients) ? tun.authorized_clients : [];
 
       const pinCardsHtml = (!isRemote && pendingAuths.length)
@@ -13986,15 +13961,16 @@
         : "";
 
       host.innerHTML = `
+        ${aiEnabled() && aiTier() === "read_only" ? `<div class="ai-note"><span>${aiText("当前权限档位为「只读」，外部客户端仅可查看终端列表、无法发送提问","Read-only access lets external clients list terminals but not send questions.")}</span><button class="pill-btn neutral local-only" data-ai-mode="all_agent_bus">${aiText("切为全互通","Allow cross-project messaging")}</button></div>` : ""}
         <div class="ai-hub-group">
           <div class="mac-settings-row" style="padding:11px 14px 8px;border-bottom:none;">
             <div>
-              <div class="mac-row-label">桥接与远程通道放行项目（${allowed.length} 个已授权）</div>
-              <div class="mac-row-sub">${noProj ? "默认不开放任何项目；勾选至少 1 个项目后，下方两个通道才可读取对应终端或发起提问。" : "外部客户端仅可见已勾选项目；首次发往新终端仍需本机确认，高危终端放行可在「高级与全局规则」中管理。"}</div>
+              <div class="mac-row-label">${aiText(`桥接与远程通道放行项目（${allowed.length} 个已授权）`,`Allowed projects for bridge and remote access (${allowed.length})`)}</div>
+              <div class="mac-row-sub">${aiText("外部客户端仅可访问已勾选项目；默认免确认直通（可在「项目权限」开启首次确认）","External clients can access selected projects only. Enable first-send approval under Project permissions if needed.")}</div>
             </div>
             <div style="display:inline-flex;gap:6px;flex-shrink:0;">
-              <button type="button" class="pill-btn neutral xs local-only" data-ext-proj-bulk="all" ${isRemote || !projects.length ? "disabled" : ""}>全选</button>
-              <button type="button" class="pill-btn neutral xs local-only" data-ext-proj-bulk="clear" ${isRemote || noProj ? "disabled" : ""}>清空</button>
+              <button type="button" class="pill-btn neutral xs local-only" data-ext-proj-bulk="all" ${isRemote || !projects.length ? "disabled" : ""}>${aiText("全选","Select all")}</button>
+              <button type="button" class="pill-btn neutral xs local-only" data-ext-proj-bulk="clear" ${isRemote || !allowed.length ? "disabled" : ""}>${aiText("清空","Clear")}</button>
             </div>
           </div>
           ${projChipsHtml}
@@ -14002,35 +13978,38 @@
         <div class="ai-gemini-grid">
           <div class="ai-channel-card">
             <div class="ai-channel-head">
-              <span class="ai-channel-title">本地文件夹桥接</span>
-              <span class="ai-hub-client-status-tag" data-st="${br.enabled ? (br.role === "leader" ? "connected" : "configured") : (br.error ? "needs_repair" : "not_configured")}">${escapeHtml(brRoleLbl)}</span>
+              <span class="ai-channel-title">${aiText("本地文件夹桥接","Local folder bridge")}</span>
+              <span class="ai-hub-client-status-tag" data-st="${paused ? "paused" : br.error || br.role === "error" ? "needs_repair" : br.enabled ? (br.role === "leader" ? "connected" : "configured") : "not_configured"}">${escapeHtml(brRoleLbl)}</span>
             </div>
-            <div class="ai-channel-desc">不开放公网入口，适用于支持授权本地目录读写的桌面 AI 客户端或本机脚本；关闭时零目录创建、零后台监听。</div>
-            <div class="ai-field-row">
-              <input type="text" class="ai-text-input" id="aiBridgeDirInput" value="${escapeHtml(brDirVal)}" placeholder="未选择目录（点击右侧选择文件夹）" ${isRemote ? "disabled" : ""} />
-              <button type="button" class="pill-btn neutral xs local-only" data-bridge-act="pick_dir" ${isRemote ? "disabled" : ""}>选择</button>
-              <button type="button" class="pill-btn neutral xs local-only" data-bridge-act="set_dir" ${isRemote ? "disabled" : ""}>保存</button>
+            <div class="ai-channel-desc">${aiText("不开放公网入口，适用于支持授权本地目录读写的桌面 AI 客户端或本机脚本；关闭时零目录创建、零后台监听。","For desktop AI clients and scripts with local folder access. No public endpoint. When off, no folder is created and no listener runs.")}</div>
+            <div class="bridge-path">
+              <label class="bridge-field">
+                <textarea rows="1" class="ai-text-input" id="aiBridgeDirInput" spellcheck="false" aria-label="${aiText("桥接目录","Bridge folder")}" title="${escapeHtml(brDirVal)}" placeholder="${aiText("未选择目录","No folder selected")}" ${isRemote ? "disabled" : ""}>${escapeHtml(brDirVal)}</textarea>
+                <span class="bridge-preview" aria-hidden="true"></span>
+              </label>
+              <button class="pill-btn neutral xs local-only" data-bridge-act="copy">${aiText("复制","Copy")}</button>
+              <button class="pill-btn neutral xs local-only" data-bridge-act="pick_dir">${aiText("选择目录","Choose folder")}</button>
             </div>
-            ${hbStr && br.enabled ? `<div class="ai-foot-hint">${escapeHtml(hbStr)} · 已处理 ${Number(br.processed_count || 0)} 条请求</div>` : ""}
-            ${br.tcc_protected ? `<div class="ai-foot-hint" style="color:var(--amber);">目录位于桌面/文稿受保护区，如遇权限弹窗可改选非受保护目录。</div>` : ""}
+            ${hbStr && br.enabled ? `<div class="ai-foot-hint">${escapeHtml(hbStr)} · ${aiText(`已处理 ${Number(br.processed_count || 0)} 条请求`,`${Number(br.processed_count || 0)} requests processed`)}</div>` : ""}
+            ${br.tcc_protected ? `<div class="ai-note bridge-warning"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3Z M12 9v5 M12 17h.01"/></svg><span>${aiText("目录位于桌面/文稿受保护区，首次访问可能触发系统授权弹窗","Desktop and Documents folders may require permission on first access.")}</span><button class="pill-btn neutral xs local-only" data-bridge-act="pick_dir">${aiText("换目录","Change folder")}</button></div>` : ""}
             ${br.error ? `<div class="ai-foot-hint" style="color:var(--red);">${escapeHtml(br.error)}</div>` : ""}
             <div class="ai-channel-actions">
               ${br.enabled
-                ? `<button type="button" class="pill-btn neutral xs local-only" data-bridge-act="stop" ${isRemote ? "disabled" : ""}>停止本地桥接</button>`
-                : `<button type="button" class="pill-btn primary xs local-only" data-bridge-act="start" ${isRemote ? "disabled" : ""}>开启本地桥接</button>`}
-              <button type="button" class="pill-btn neutral xs" data-copy-bridge-prompt="1">复制桥接说明</button>
+                ? `<button type="button" class="pill-btn neutral xs local-only" data-bridge-act="stop" ${isRemote ? "disabled" : ""}>${aiText("停止本地桥接","Stop local bridge")}</button>`
+                : `<button type="button" class="pill-btn primary xs local-only" data-bridge-act="start" ${isRemote ? "disabled" : ""}>${aiEnabled() ? aiText("开启本地桥接","Start local bridge") : aiText("开启通信并启动桥接","Turn on AI and start bridge")}</button>`}
+              <button type="button" class="pill-btn neutral xs" data-copy-bridge-prompt="1">${aiText("复制桥接说明","Copy bridge instructions")}</button>
             </div>
           </div>
           <div class="ai-channel-card">
             <div class="ai-channel-head">
-              <span class="ai-channel-title">远程 HTTPS 连接器</span>
-              <span class="ai-hub-client-status-tag" data-st="${tun.running ? (tun.pairing_armed ? "configured" : "connected") : "not_configured"}">${tun.running ? (tun.pairing_armed ? "等待配对" : "公网在线") : (tun.cloudflared_installed ? "未开启" : "缺少 cloudflared")}</span>
+              <span class="ai-channel-title">${aiText("远程 HTTPS 连接器","Remote HTTPS connector")}</span>
+              <span class="ai-hub-client-status-tag" data-st="${tun.running ? (tun.pairing_armed ? "configured" : "connected") : "not_configured"}">${tun.running ? (tun.pairing_armed ? aiText("等待配对","Pairing") : aiText("公网在线","Online")) : (tun.cloudflared_installed ? aiText("未开启","Off") : aiText("缺少 cloudflared","Requires cloudflared"))}</span>
             </div>
-            <div class="ai-channel-desc">生成带 OAuth 2.1 配对保护的 HTTPS 连接器，支持任意兼容远程 MCP URL 的云端或移动端客户端。</div>
+            <div class="ai-channel-desc">${aiText("生成带 OAuth 2.1 配对保护的 HTTPS 连接器，支持任意兼容远程 MCP URL 的云端或移动端客户端。","Pairs cloud or mobile clients that support remote MCP URLs over HTTPS using OAuth 2.1.")}</div>
             ${!tun.running ? `
               <div class="mini-seg local-only" style="align-self:flex-start;">
-                <button type="button" class="mini-seg-btn ${tunMode === "quick" ? "active" : ""}" data-tunnel-mode="quick">临时地址</button>
-                <button type="button" class="mini-seg-btn ${tunMode === "named" ? "active" : ""}" data-tunnel-mode="named">固定域名</button>
+                <button type="button" class="mini-seg-btn ${tunMode === "quick" ? "active" : ""}" data-tunnel-mode="quick">${aiText("临时地址","Temporary URL")}</button>
+                <button type="button" class="mini-seg-btn ${tunMode === "named" ? "active" : ""}" data-tunnel-mode="named">${aiText("固定域名","Custom domain")}</button>
               </div>
               ${tunMode === "named" ? `
                 <input type="text" class="ai-text-input" id="aiTunnelDomainInput" value="${escapeHtml(ai.tunnel_custom_domain || "")}" placeholder="https://mcp.yourdomain.com" ${isRemote ? "disabled" : ""} />
@@ -14039,7 +14018,7 @@
               ${!tun.cloudflared_installed ? `<div class="ai-cmd-box"><span>brew install cloudflared</span><button type="button" class="term-icon-btn" data-copy-cmd="brew install cloudflared" title="复制安装命令">${icon("copy", "xs")}</button></div>` : ""}
               ${tun.error ? `<div class="ai-foot-hint" style="color:var(--red);">${escapeHtml(tun.error)}</div>` : ""}
               <div class="ai-channel-actions">
-                <button type="button" class="pill-btn primary xs local-only" data-tunnel-act="start" ${isRemote || !tun.cloudflared_installed ? "disabled" : ""}>开启并配对</button>
+                <button type="button" class="pill-btn primary xs local-only" data-tunnel-act="start" ${isRemote || !tun.cloudflared_installed ? "disabled" : ""}>${aiEnabled() ? aiText("开启并配对","Start and pair") : aiText("开启通信并配对","Turn on AI and pair")}</button>
               </div>
             ` : `
               ${!isRemote && tun.mcp_url ? `
@@ -14061,48 +14040,130 @@
           </div>
         </div>
       `;
+      const input = host.querySelector("#aiBridgeDirInput");
+      bridgeSizeObserver.disconnect();
+      bridgeSizeObserver.observe(input.parentElement);
+      input.addEventListener("focus",fitBridgePath);
+      input.addEventListener("blur",fitBridgePath);
+      input.addEventListener("input",fitBridgePath);
+      fitBridgePath();
     }
+
+    function fitBridgePath() {
+      const input = document.getElementById("aiBridgeDirInput");
+      if (!input) return;
+      // 缩写只用于预览，编辑、复制和提交始终读取原始路径。
+      if (input !== document.activeElement) {
+        const preview = input.nextElementSibling;
+        const path = input.value.replace(/^\/Users\/(?!Shared\/)[^/]+\//, "~/");
+        if (preview.textContent !== path) {
+          preview.replaceChildren(...(path.match(/\/[^/]*|^[^/]+/g) || []).map(part => {
+            const segment = document.createElement("span");
+            segment.textContent = part;
+            return segment;
+          }));
+        }
+        input.style.height = "auto";
+        return;
+      }
+      if (!input.clientWidth) return;
+      input.style.height = "auto";
+      input.style.height = (input.scrollHeight + 2) + "px";
+    }
+    const bridgeSizeObserver = new ResizeObserver(fitBridgePath);
+
+    function cleanBridgePath(path) {
+      return String(path).trim().replace(/(?:\/\.bridge){2,}\/*$/, "/.bridge");
+    }
+    let bridgeSaving = null;
+    async function saveBridgePath(input) {
+      const path = cleanBridgePath(input.value);
+      if (!path) {
+        input.value = input.title;
+        fitBridgePath();
+        showToast(aiText("桥接路径不能为空，停用请点下方停止按钮","Enter a bridge path or click Stop below to disable it."));
+        return false;
+      }
+      if (/[\r\n\0]/.test(path)) {
+        input.value = input.title;
+        fitBridgePath();
+        showToast(aiText("请输入单行目录路径","Enter a single folder path"));
+        return false;
+      }
+      if (path === input.title) {
+        input.value = path;
+        return true;
+      }
+      input.readOnly = true;
+      try {
+        const res = await apiFetch("/api/ai/bridge","POST",{action:"set_dir", bridge_dir:path});
+        if (!res?.ok || typeof res.bridge_dir !== "string") throw new Error();
+        input.title = input.value = cleanBridgePath(res.bridge_dir);
+        state.aiAccess = {...state.aiAccess,bridge_dir:input.value};
+        if (res.bridge) state.geminiBridge = res.bridge;
+        showToast(aiText("桥接目录已保存","Bridge folder saved"));
+        return true;
+      } catch {
+        input.value = input.title;
+        showToast(aiText("目录保存失败，已恢复原路径","Could not save folder. Previous path restored."));
+        return false;
+      } finally {
+        input.readOnly = false;
+        fitBridgePath();
+      }
+    }
+    document.addEventListener("keydown", event => {
+      if (event.target.id === "aiBridgeDirInput" && event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        event.target.blur();
+      }
+    });
+    document.addEventListener("blur", event => {
+      const input = event.target;
+      if (input.id !== "aiBridgeDirInput" || input.disabled || input.readOnly) return;
+      bridgeSaving = saveBridgePath(input).finally(() => { bridgeSaving = null; });
+    },true);
 
     function renderAiTabPermissions(force = false) {
       const host = document.getElementById("aiTabPermissions");
       if (!host) return;
       const ai = state.aiAccess || {};
-      const mode = currentAiMode();
+      const mode = aiTier();
       const meta = AI_MODE_META[mode];
       const blockedList = Array.isArray(ai.blocked_projects) ? ai.blocked_projects : [];
       const projects = collectAiKnownProjects();
       const isRemote = document.body.classList.contains("remote-client");
-      const sig = JSON.stringify([mode, ai.require_first_send_confirm, blockedList, projects, isRemote]);
+      const sig = JSON.stringify([currentLang,aiEnabled(),mode, ai.require_first_send_confirm, blockedList, projects, isRemote]);
       if (!force && host.dataset.sig === sig) return;
       host.dataset.sig = sig;
       const shieldHtml = projects.length
         ? `<div class="ai-proj-shield-list" style="padding:10px 14px 12px;">${projects.map(p => {
             const isBlk = blockedList.includes(p.key) || blockedList.includes(p.name);
-            return `<button type="button" class="ai-proj-chip ${isBlk ? "is-blocked" : ""}" data-toggle-block-proj="${escapeHtml(p.key)}" ${isRemote ? "disabled" : ""}>${escapeHtml(p.name)}${isBlk ? " · 已屏蔽" : ""}</button>`;
+            return `<button type="button" class="ai-proj-chip ${isBlk ? "is-blocked" : ""}" data-toggle-block-proj="${escapeHtml(p.key)}" ${isRemote ? "disabled" : ""}>${escapeHtml(p.name)}${isBlk ? aiText(" · 已屏蔽"," · Blocked") : ""}</button>`;
           }).join("")}</div>`
-        : `<div class="mac-settings-note" style="padding:10px 14px 12px;">当前暂无运行中的受管项目；启动任意项目终端后可在此一键双向屏蔽。</div>`;
+        : `<div class="mac-settings-note" style="padding:10px 14px 12px;">${aiText("当前暂无运行中的受管项目；启动任意项目终端后可在此一键双向屏蔽。","Start a managed terminal to block its project here.")}</div>`;
       host.innerHTML = `
-        <div class="ai-hub-section-label"><span>跨终端通信权限档位</span></div>
+        <div class="ai-hub-section-label"><span>${aiText("跨终端通信权限档位","Messaging permissions")}</span></div>
         <div class="ai-hub-group" style="padding:12px 14px;">
           <div class="ai-mode-seg" role="radiogroup" aria-label="通信权限档位">
-            ${Object.entries(AI_MODE_META).map(([val, m]) => `
-              <button type="button" class="ai-mode-seg-btn ${mode === val ? "active" : ""}" data-ai-mode="${val}" role="radio" aria-checked="${mode === val}" ${isRemote ? "disabled" : ""}>${escapeHtml(m.short)}</button>`).join("")}
+            ${Object.entries(AI_MODE_META).filter(([key]) => key !== "off").map(([val, m]) => `
+              <button type="button" class="ai-mode-seg-btn ${mode === val ? "active" : ""}" data-ai-mode="${val}" role="radio" aria-checked="${mode === val}" ${isRemote || !aiEnabled() ? "disabled" : ""}>${aiText(m.short, {read_only:"Read only",same_project_send:"Same project",all_agent_bus:"All projects"}[val])}</button>`).join("")}
           </div>
-          <div class="mac-row-sub" style="margin-top:8px;">${escapeHtml(meta.desc)}</div>
+          <div class="mac-row-sub" style="margin-top:8px;">${aiEnabled() ? aiText(meta.desc,{read_only:"View terminals and availability only.",same_project_send:"Send between idle managed terminals in the same project.",all_agent_bus:"Local AI terminals can communicate across projects. External clients are limited to allowed projects."}[mode]) : aiText("总开关关闭期间保留上次档位，开启后自动恢复","Your previous access level will be restored when AI communication is turned on.")}</div>
         </div>
         <div class="ai-hub-group">
           <div class="mac-settings-row">
             <div>
-              <div class="mac-row-label">本机终端首次互发需确认</div>
-              <div class="mac-row-sub">远程连接器与本地文件夹桥接等外部客户端始终需本机确认（高危放行在「高级与全局规则」管理）</div>
+              <div class="mac-row-label">${aiText("首次发送需本机确认","Require local approval on first send")}</div>
+              <div class="mac-row-sub">${aiText("关闭时（默认），已勾选放行项目与本机终端零弹窗毫秒直达；开启后，首次发往新终端需在「最近动态」点击允许（120 秒未处理自动拒绝）。","Off by default. Allowed projects and local terminals send directly. When on, approve the first message to each new terminal in Recent activity within 120 seconds or it will be denied.")}</div>
             </div>
-            <label class="switch-wrap local-only"><input type="checkbox" class="switch-input local-only" data-ai-toggle="require_first_send_confirm" ${ai.require_first_send_confirm !== false ? "checked" : ""} /></label>
+            <label class="switch-wrap local-only"><input type="checkbox" class="switch-input local-only" aria-label="${aiText("首次发送需本机确认","Require local approval on first send")}" data-ai-toggle="require_first_send_confirm" ${ai.require_first_send_confirm === true ? "checked" : ""} /></label>
           </div>
         </div>
-        <div class="ai-hub-section-label"><span>项目双向屏蔽名单（${blockedList.length} 个已屏蔽）</span></div>
+        <div class="ai-hub-section-label"><span>${aiText(`项目双向屏蔽名单（${blockedList.length} 个已屏蔽）`,`Blocked projects (${blockedList.length})`)}</span></div>
         <div class="ai-hub-group">
           <div class="mac-settings-row" style="padding:10px 14px 4px;border-bottom:none;">
-            <div class="mac-row-sub">被屏蔽的项目既不能接收其他终端的 AI 消息，也无法主动向外发送消息。</div>
+            <div class="mac-row-sub">${aiText("被屏蔽的项目既不能接收其他终端的 AI 消息，也无法主动向外发送消息。","Blocked projects cannot send or receive AI messages.")}</div>
           </div>
           ${shieldHtml}
         </div>
@@ -14114,14 +14175,43 @@
       if (!host) return;
       const bus = state.aiBus || {};
       const isRemote = document.body.classList.contains("remote-client");
-      const recent = Array.isArray(bus.messages) ? bus.messages.slice(0, 40) : [];
-      const sig = JSON.stringify([isRemote, state.showAllTermPrivacy, bus.halted, bus.active_processing, bus.waiting_reply, recent.map(m => [m.msg_id, m.status, m.reply_text, m.thread_id])]);
-      if (!force && host.dataset.sig === sig) return;
-      host.dataset.sig = sig;
+      const pending = state.pendingAiConfirms || [];
+      const messages = bus.messages ?? bus.recent_messages ?? [];
+      const byId = new Map(messages.filter(item => item.msg_id).map(item => [item.msg_id,item]));
+      const held = new Set(pending.map(item => item.msg_id).filter(Boolean));
+      const recent = messages.filter(item => !held.has(item.msg_id)).slice(0,40);
+      // 摘要与完整消息不写入 DOM 属性，避免轮询时重复复制私密正文。
+      const stableFields = ({remaining_sec,expires_in,deadline,...fields}) => fields;
+      const sig = JSON.stringify([currentLang,isRemote,state.showAllEmails,state.showAllTermPrivacy,messages.map(stableFields),pending.map(stableFields)]);
+      if (!force && host.activitySignature === sig) return;
+      host.activitySignature = sig;
+      const reviews = pending.map(item => {
+        const msg = byId.get(item.msg_id) || {};
+        const sender = [item.caller,item.sender,msg.sender].find(party => party && typeof party === "object");
+        const target = [item.target,msg.target].find(party => party && typeof party === "object")
+          || (item.project || item.agent || item.keep_id ? {
+            project:item.project, agent:item.agent, short_id:item.keep_id, keep_id:item.keep_id
+          } : null);
+        const from = sender ? formatAiPartyLabel(sender) : item.from_label || formatAiPartyLabel();
+        const to = target ? formatAiPartyLabel(target) : item.to_label || formatAiPartyLabel(item);
+        const summary = item.message_summary || item.summary || msg.summary || aiText("未提供摘要","No summary provided");
+        const created = Number(item.created_at || msg.created_at);
+        const deadline = item.deadline;
+        return `<div class="ai-confirm-item ai-review">
+          <div><strong>${created ? new Date(created*1000).toTimeString().slice(0,8) : ""} ${escapeHtml(maskEmailsInText(from))} → ${escapeHtml(maskEmailsInText(to))}</strong>
+            <div>${escapeHtml(maskEmailsInText(summary))}</div>
+            ${item.message_truncated && item.message_full ? `<details><summary>${aiText("查看全文","Read full message")}</summary>${escapeHtml(maskEmailsInText(item.message_full))}</details>` : ""}
+          </div>
+          <span class="ai-review-actions"><time data-deadline="${deadline}"></time>
+          ${isRemote || !item.confirm_id ? aiText("请在本机审核","Review locally") : `
+            <button class="pill-btn neutral" data-ai-confirm="${escapeHtml(item.confirm_id)}" data-ai-decision="deny">${aiText("拒绝","Deny")}</button>
+            <button class="pill-btn primary" data-ai-confirm="${escapeHtml(item.confirm_id)}" data-ai-decision="allow">${aiText("允许","Allow")}</button>`}
+          </span></div>`;
+      }).join("");
       const nowDateKey = new Date().toISOString().slice(0, 10);
       const recentHtml = recent.length
         ? recent.map(m => {
-            const stLbl = AI_BUS_STATUS_ZH[m.status] || "处理中";
+            const stLbl = aiStatusLabel(m);
             const stTone = (m.status === "replied" || m.status === "delivered" || m.status === "completed")
               ? "ok"
               : (m.status === "failed" || m.status === "interrupted" || m.status === "denied")
@@ -14129,8 +14219,9 @@
                 : (m.status === "held_confirm" || m.status === "queued" || m.status === "paused")
                   ? "warn"
                   : "active";
+            const reason = stTone === "err" && m.error_detail ? escapeHtml(maskEmailsInText(String(m.error_detail))) : "";
             let tStr = "";
-            if (m.created_at) {
+            if (m.created_at && Number.isFinite(new Date(Number(m.created_at) * 1000).getTime())) {
               const d = new Date(Number(m.created_at) * 1000);
               const dKey = d.toISOString().slice(0, 10);
               const mm = String(d.getMonth() + 1).padStart(2, "0");
@@ -14141,26 +14232,38 @@
             const canStop = !isRemote && m.thread_id && (m.status === "processing" || m.status === "waiting_reply" || m.status === "delivered");
             return `<details class="ai-recent-row">
               <summary class="ai-recent-summary">
-                <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><span style="color:var(--muted);font-family:var(--font-mono);font-size:11.5px;margin-right:6px;">${escapeHtml(tStr)}</span><strong>${escapeHtml(formatAiPartyLabel(m.sender))}</strong> → <strong>${escapeHtml(formatAiPartyLabel(m.target))}</strong></span>
+                <span class="ai-recent-info"><span><span style="color:var(--muted);font-family:var(--font-mono);font-size:11.5px;margin-right:6px;">${escapeHtml(tStr)}</span><strong>${escapeHtml(formatAiPartyLabel(m.sender))}</strong> → <strong>${escapeHtml(formatAiPartyLabel(m.target))}</strong></span>
+                  ${reason ? `<span class="ai-recent-reason" title="${reason}">${reason}</span>` : ""}
+                </span>
                 <span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0;">
                   <span class="ai-act-status" data-st="${stTone}">${escapeHtml(stLbl)}</span>
-                  ${canStop ? `<button type="button" class="pill-btn neutral xs" data-stop-ai-thread="${escapeHtml(m.thread_id)}">停止对话</button>` : ""}
+                  ${canStop ? `<button type="button" class="pill-btn neutral xs" data-stop-ai-thread="${escapeHtml(m.thread_id)}">${aiText("停止对话","Stop conversation")}</button>` : ""}
                 </span>
               </summary>
-              <div class="ai-recent-body">${escapeHtml(m.text || m.summary || "（本机私密内容）")}${m.reply_text ? `\n\n回复：${escapeHtml(m.reply_text)}` : ""}</div>
+              <div class="ai-recent-body">${reason ? `<strong>${aiText("失败原因：","Failure reason: ")}${reason}</strong>\n\n` : ""}${escapeHtml(maskEmailsInText(m.text || m.body || m.summary || aiText("（本机私密内容）","(Private content)")))}${m.reply_text ? `\n\n${aiText("回复：","Reply: ")}${escapeHtml(maskEmailsInText(m.reply_text))}` : ""}</div>
             </details>`;
           }).join("")
-        : `<div class="mac-settings-note" style="padding:18px 14px;text-align:center;">最近暂无跨终端 AI 通信记录。</div>`;
+        : pending.length ? "" : `<div class="mac-settings-note" style="padding:18px 14px;text-align:center;">${aiText("最近暂无跨终端 AI 通信记录。","No recent messages.")}</div>`;
       host.innerHTML = `
         <div class="ai-hub-summary-bar">
-          <div class="ai-hub-summary-text">最近 ${recent.length} 条跨终端通信记录${bus.waiting_reply ? `（${bus.waiting_reply} 条等待回复中）` : ""}</div>
+          <div class="ai-hub-summary-text">${aiText(`最近 ${pending.length+recent.length} 条跨终端通信记录`,`${pending.length+recent.length} recent messages`)}</div>
           <div class="ai-hub-summary-actions">
-            <button type="button" class="pill-btn neutral xs" data-jump-ai-logs="1">在运行日志中筛选查看</button>
+            <button type="button" class="pill-btn neutral xs" data-jump-ai-logs="1">${aiText("在运行日志中筛选查看","View in logs")}</button>
           </div>
         </div>
-        <div class="ai-hub-group">${recentHtml}</div>
+        ${reviews}
+        ${recentHtml ? `<div class="ai-hub-group">${recentHtml}</div>` : ""}
       `;
+      updateApprovalTimes();
     }
+    function updateApprovalTimes() {
+      document.querySelectorAll("#aiTabActivity time[data-deadline]").forEach(clock => {
+        const seconds = Math.max(0,Math.ceil((Number(clock.dataset.deadline)-Date.now())/1000));
+        clock.textContent = seconds ? aiText(`剩余 ${seconds}s`,`${seconds}s left`) : aiText("确认超时","Approval timed out");
+        if (!seconds) clock.parentElement.querySelectorAll("button").forEach(button => button.disabled = true);
+      });
+    }
+    setInterval(updateApprovalTimes,1000);
 
     function renderAiTabAdvanced(force = false) {
       const host = document.getElementById("aiTabAdvanced");
@@ -14226,7 +14329,7 @@
 
     function renderAiAccessSection(force = false) {
       renderAiStateIndicators();
-      renderAiModalPendingBar(force);
+      renderAiMasterNotice();
       const tab = normalizeAiHubTab(state.aiHubTab || "clients");
       if (tab === "clients" || force) renderAiTabClients(force);
       if (tab === "bridge" || force) renderAiTabBridge(force);
@@ -14283,17 +14386,17 @@
         try {
           const res = await apiFetch("/api/ai/confirm", "POST", { confirm_id: confirmBtn.dataset.aiConfirm, decision });
           if (res && res.ok === false) throw new Error(res.error || "操作失败");
-          showToast((res && res.message) || (decision === "allow" ? "已允许本会话" : "已拒绝"));
+          if (decision === "allow" && res.auto_delivery && res.auto_delivery.ok === false) {
+            showToast(res.message || res.auto_delivery.error || aiText("已允许，但投递失败","Approved, but delivery failed"), "warning");
+          } else {
+            showToast(decision === "allow" ? aiText("已允许发送","Message approved") : aiText("已拒绝","Denied"));
+          }
         } catch (err) {
           showToast(`处理确认失败：${err.message || "请稍后重试"}`);
         } finally {
-          // 无论成败都恢复按钮，并清掉渲染签名，确保横幅按最新数据重画（失败时还能再点）
-          itemBtns.forEach(b => { b.disabled = false; });
-          const bannerHost = document.getElementById("aiConfirmBanner");
-          if (bannerHost) bannerHost.dataset.sig = "";
+          itemBtns.forEach(button => button.disabled = false);
         }
         await fetchStatus(false, true);
-        renderAiConfirmBanner();
         renderAiAccessSection(true);
         return;
       }
@@ -14406,24 +14509,35 @@
       if (brActBtn) {
         const act = brActBtn.dataset.bridgeAct;
         const dirEl = document.getElementById("aiBridgeDirInput");
-        const dirVal = dirEl ? dirEl.value.trim() : "";
+        if (act === "copy") {
+          if (dirEl?.value) copyText(dirEl.value,aiText("已复制完整路径","Full path copied"));
+          else showToast(aiText("请先选择目录","Choose a folder first"));
+          return;
+        }
+        if (bridgeSaving && !(await bridgeSaving) && act === "start") return;
+        const dirVal = cleanBridgePath(dirEl?.value || "");
         if (act === "start" && !((state.aiAccess && state.aiAccess.external_allowed_projects) || []).length) {
-          showToast("请先在上方勾选至少 1 个允许外部通道访问的项目");
+          showToast(aiText("请先在上方勾选至少 1 个允许外部通道访问的项目","Select at least one allowed project first."));
           return;
         }
         if (act === "start" && !dirVal && !((state.aiAccess && state.aiAccess.bridge_dir) || "").trim()) {
-          showToast("请先点击「选择」挑一个本地文件夹，或填写目录路径");
+          showToast(aiText("请先选择目录或填写路径","Choose a folder or enter a path first."));
           return;
         }
         brActBtn.disabled = true;
         try {
-          const res = await apiFetch("/api/ai/bridge", "POST", { action: act, bridge_dir: dirVal });
+          const res = await apiFetch("/api/ai/bridge", "POST", { action: act, bridge_dir: dirVal, ...(act === "start" && !aiEnabled() ? {co_enable_master:true} : {}) });
           if (res && res.ok === false) throw new Error(res.error || "操作失败");
           if (res && res.cancelled) return;
+          if (act === "pick_dir" && typeof res.bridge_dir === "string") {
+            dirEl.value = dirEl.title = cleanBridgePath(res.bridge_dir);
+            fitBridgePath();
+            state.aiAccess = {...state.aiAccess, bridge_dir:dirEl.value};
+          }
           if (res && res.bridge) state.geminiBridge = res.bridge;
           await fetchStatus(false, true);
           renderAiTabBridge(true);
-          showToast((res && res.message) || "本地文件夹桥接已更新");
+          showToast(aiText("本地文件夹桥接已更新","Local bridge updated"));
         } catch (err) {
           showToast(`本地桥接操作失败：${err.message || ""}`);
         } finally {
@@ -14442,11 +14556,12 @@
       if (tunActBtn) {
         const act = tunActBtn.dataset.tunnelAct;
         if (act === "start" && !((state.aiAccess && state.aiAccess.external_allowed_projects) || []).length) {
-          showToast("请先在上方勾选至少 1 个允许外部通道访问的项目");
+          showToast(aiText("请先在上方勾选至少 1 个允许外部通道访问的项目","Select at least one allowed project first."));
           return;
         }
         const payload = { action: act };
         if (act === "start") {
+          if (!aiEnabled()) payload.co_enable_master = true;
           payload.mode = (state.aiAccess && state.aiAccess.tunnel_mode) || "quick";
           const domEl = document.getElementById("aiTunnelDomainInput");
           const tokEl = document.getElementById("aiTunnelTokenInput");
@@ -14463,7 +14578,7 @@
           await fetchStatus(false, true);
           renderAiStateIndicators();
           renderAiTabBridge(true);
-          showToast((res && res.message) || "在线连接状态已更新");
+          showToast(aiText("在线连接状态已更新","Remote connection updated"));
         } catch (err) {
           showToast(`在线连接操作失败：${err.message || ""}`);
         } finally {
@@ -14474,7 +14589,7 @@
       const modeBtn = e.target.closest("[data-ai-mode]");
       if (modeBtn) {
         const next = modeBtn.dataset.aiMode;
-        if (next !== (state.aiAccess || {}).mode) postAiAccessConfig({ mode: next }, "已更新 AI 接入档位");
+        if (aiEnabled() && next !== aiTier()) await setAiMaster(true,next);
         return;
       }
       const mcpBtn = e.target.closest("[data-ai-mcp-client]");
@@ -14487,31 +14602,8 @@
         copyText(AI_GLOBAL_RULE_SNIPPET, "已复制跨终端总线规则，可贴入 AGENTS.md / CLAUDE.md");
         return;
       }
-      const haltToggleBtn = e.target.closest("[data-ai-halt-toggle]");
-      if (haltToggleBtn) {
-        const wantHalt = haltToggleBtn.dataset.aiHaltToggle !== "resume";
-        if (!wantHalt) {
-          const okResume = await showGlassConfirm({
-            title: "恢复跨终端 AI 通信",
-            message: "恢复后将重新允许 AI 通信，暂停期间保留在本地文件夹桥接收件队列（inbox）中的请求也将自动补扫执行。确认恢复？",
-            confirmText: "恢复通信",
-            danger: false,
-          });
-          if (!okResume) return;
-        }
-        haltToggleBtn.disabled = true;
-        try {
-          const res = await apiFetch("/api/ai/halt", "POST", { halted: wantHalt });
-          if (res && res.ok === false) throw new Error(res.error || "操作失败");
-          await fetchStatus(false, true);
-          renderAiAccessSection(true);
-          renderLogs();
-          showToast(wantHalt ? "已暂停全部跨终端 AI 新消息投递" : "已恢复跨终端 AI 通信");
-        } catch (err) {
-          showToast(`切换通信状态失败：${err.message || "请稍后重试"}`);
-        } finally {
-          haltToggleBtn.disabled = false;
-        }
+      if (e.target.closest("[data-enable-ai]")) {
+        await setAiMaster(true);
         return;
       }
       const shieldBtn = e.target.closest("[data-toggle-block-proj]");
@@ -14876,7 +14968,15 @@
       renderSettingsModal();
       document.getElementById("settingsModal").classList.add("open");
     });
-    document.getElementById("footerAiBtn").addEventListener("click", () => switchView("ai-hub"));
+    function openAiHubFromIndicator() {
+      switchView("ai-hub");
+      const overall = computeAiOverallState();
+      if (overall.pending_total) {
+        switchAiHubTab(overall.pending_confirms ? "activity" : "bridge");
+        document.getElementById("view-ai-hub").scrollTop = 0;
+      }
+    }
+    document.getElementById("footerAiBtn").addEventListener("click", openAiHubFromIndicator);
     document.getElementById("openAiAccessFromSettingsBtn").addEventListener("click", () => {
       document.getElementById("settingsModal").classList.remove("open");
       switchView("ai-hub");
@@ -16135,7 +16235,6 @@
         state.hiddenTerms.clear();
         localStorage.setItem("agy_keep_show_term_privacy", state.showAllTermPrivacy ? "1" : "0");
         syncTermPrivacyToggleButtons();
-        renderAiConfirmBanner();
         renderDashboard();
         return;
       }
@@ -16907,6 +17006,7 @@
 
     function translateTextStr(zhStr) {
       if (currentLang !== "en") return zhStr;
+      if (zhStr.trim() === "设置仅在本机生效 · AI 无法切号、登录或读取其他终端屏幕") return "Local settings only · AI cannot switch accounts, sign in or read other terminal screens.";
       const trimmed = zhStr.trim();
       if (!trimmed) return zhStr;
       if (I18N_ZH_TO_EN[trimmed]) {
@@ -16978,7 +17078,7 @@
         if (!parent) continue;
         const tag = parent.tagName;
         if (tag === "SCRIPT" || tag === "STYLE" || tag === "CODE" || tag === "PRE" || tag === "TEXTAREA") continue;
-        if (parent.closest(".cmd-box, .term-cmd-text, .term-project, .snapshot-pre, #footerLangBtn")) continue;
+        if (parent.closest(".cmd-box, .term-cmd-text, .term-project, .snapshot-pre, #footerLangBtn, .ai-review, #footerAiLabel, #aiMasterText")) continue;
         const raw = node.nodeValue || "";
         if (!raw.trim()) continue;
         if (!_origTextMap.has(node)) {
@@ -16999,7 +17099,9 @@
     document.getElementById("footerLangBtn").addEventListener("click", () => {
       currentLang = currentLang === "en" ? "zh" : "en";
       localStorage.setItem("agy_keep_lang", currentLang);
+      renderAiAccessSection(true);
       renderAll();
+      applyLanguageDom(document.body);
     });
 
     function applyTheme(theme, persistBackend = false) {

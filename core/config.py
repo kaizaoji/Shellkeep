@@ -110,8 +110,8 @@ def default_bridge_dir(home: Path | None = None) -> str:
 
 def normalize_bridge_dir(raw_path: Any) -> str:
     """规范化本地文件夹桥接目录（单一真源）：
-    - 无论用户选的是父目录、已有的 `.bridge` 目录、还是 `.bridge/inbox` 等子目录，都智能归一到单一 `<parent>/.bridge`；
-    - 折叠连续重复的 `/.bridge/.bridge` 杜绝套娃；
+    - 无论用户选的是父目录、已有的 `.bridge` 目录、还是 `.bridge` 内任意层级的子目录，都归一到单一 `<parent>/.bridge`；
+    - 路径里一旦出现 `.bridge` 就截断到第一个，结果幂等，杜绝 `.bridge/.bridge` 与 `.bridge/xxx/.bridge` 套娃；
     - 拒绝根目录 `/` 或超长路径（>360 字符），绝不中途截断破坏目录名。"""
     s = str(raw_path or "").strip()
     if not s:
@@ -123,14 +123,8 @@ def normalize_bridge_dir(raw_path: Any) -> str:
     p = Path(expanded)
     if p == p.parent:
         return ""
-    # 若用户误选了 .bridge 下的一级队列子目录，自动回退到 .bridge
-    if p.name in ("inbox", "outbox", "processed", ".inflight", ".state", "requests", "responses") and p.parent.name == ".bridge":
-        p = p.parent
-    # 折叠末尾连续重复的 .bridge/.bridge
-    while p.name == ".bridge" and p.parent.name == ".bridge":
-        p = p.parent
-    if p.name != ".bridge":
-        p = p / ".bridge"
+    parts = p.parts
+    p = Path(*parts[: parts.index(".bridge") + 1]) if ".bridge" in parts else p / ".bridge"
     norm = str(p)
     if len(norm) > 360:
         return ""
@@ -185,13 +179,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # AI 接入（MCP / CLI / HTTP 统一网关）。ai_token 与管理端 web_access.token 严格分离，导出配置时绝不包含
     "ai_access": {
         "mode": "off",
+        # 总开关关闭前最后一次使用的档位，重新打开总开关时据此恢复
+        "last_active_mode": "all_agent_bus",
         "ai_token": "",
-        "require_first_send_confirm": True,
+        # 首次发送确认的唯一开关；external_require_confirm 只是旧字段名的镜像
+        "require_first_send_confirm": False,
         "flash_on_send": True,
         "blocked_projects": [],
         "max_hops": 6,
         "external_allowed_projects": [],
-        "external_require_confirm": True,
+        "external_require_confirm": False,
         "external_allow_danger_targets": False,
         "bridge_enabled": False,
         "bridge_dir": "",
@@ -201,6 +198,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 AI_ACCESS_MODES = ("off", "read_only", "same_project_send", "all_agent_bus")
+AI_ACTIVE_MODES = ("read_only", "same_project_send", "all_agent_bus")
+DEFAULT_ACTIVE_MODE = "all_agent_bus"
 TUNNEL_MODES = ("quick", "named")
 
 
@@ -235,11 +234,25 @@ def _normalize_https_origin(raw_url: Any) -> str:
     return f"https://{host_part}"
 
 
+def normalize_ai_mode(raw_mode: Any, *, fallback: str = "off") -> str:
+    """AI 接入档位归一：兼容旧档位名，非法值返回 fallback。"""
+    mode = str(raw_mode or "").strip()
+    if mode in ("cross_project_send", "all_projects", "all"):
+        return "all_agent_bus"
+    return mode if mode in AI_ACCESS_MODES else fallback
+
+
 def normalize_ai_access(raw: Any) -> dict[str, Any]:
     src = raw if isinstance(raw, dict) else {}
-    mode = str(src.get("mode") or "off")
-    if mode in ("cross_project_send", "all_projects", "all"):
-        mode = "all_agent_bus"
+    mode = normalize_ai_mode(src.get("mode"))
+    last_active = mode if mode != "off" else normalize_ai_mode(src.get("last_active_mode"), fallback=DEFAULT_ACTIVE_MODE)
+    if last_active not in AI_ACTIVE_MODES:
+        last_active = DEFAULT_ACTIVE_MODE
+    # 确认开关单一真源：新字段只要存在就以它为准，旧的 external_require_confirm 仅在新字段缺失时兜底
+    if "require_first_send_confirm" in src:
+        require_confirm = bool(src.get("require_first_send_confirm"))
+    else:
+        require_confirm = bool(src.get("external_require_confirm", False))
     tok = src.get("ai_token")
     blocked = _normalize_clean_str_list(src.get("blocked_projects"))
     ext_projects = _normalize_clean_str_list(src.get("external_allowed_projects"))
@@ -253,15 +266,16 @@ def normalize_ai_access(raw: Any) -> dict[str, Any]:
     if t_mode not in TUNNEL_MODES:
         t_mode = "quick"
     return {
-        "mode": mode if mode in AI_ACCESS_MODES else "off",
+        "mode": mode,
+        "last_active_mode": last_active,
         # 令牌被改坏（非 ASCII、长度不对）时置空，由 load/save 重新生成
         "ai_token": tok if is_valid_ai_token(tok) else "",
-        "require_first_send_confirm": bool(src.get("require_first_send_confirm", True)),
+        "require_first_send_confirm": require_confirm,
         "flash_on_send": bool(src.get("flash_on_send", True)),
         "blocked_projects": blocked,
         "max_hops": max_hops,
         "external_allowed_projects": ext_projects,
-        "external_require_confirm": bool(src.get("external_require_confirm", True)),
+        "external_require_confirm": require_confirm,
         "external_allow_danger_targets": bool(src.get("external_allow_danger_targets", False)),
         "bridge_enabled": bool(src.get("bridge_enabled", False)),
         "bridge_dir": norm_bridge_dir,
@@ -517,12 +531,13 @@ def public_ai_access(cfg: dict[str, Any], *, client_is_local: bool = False) -> d
     eff_bridge_dir = aa["bridge_dir"]
     return {
         "mode": aa["mode"],
+        "last_active_mode": aa["last_active_mode"],
         "require_first_send_confirm": aa["require_first_send_confirm"],
         "flash_on_send": aa["flash_on_send"],
         "blocked_projects": list(aa.get("blocked_projects") or []),
         "max_hops": int(aa.get("max_hops") or 6),
         "external_allowed_projects": list(aa.get("external_allowed_projects") or []),
-        "external_require_confirm": bool(aa.get("external_require_confirm", True)),
+        "external_require_confirm": aa["external_require_confirm"],
         "external_allow_danger_targets": bool(aa.get("external_allow_danger_targets", False)),
         "bridge_enabled": bool(aa.get("bridge_enabled", False)),
         "bridge_dir": eff_bridge_dir if client_is_local else "",

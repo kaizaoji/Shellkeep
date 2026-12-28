@@ -83,19 +83,28 @@ def build_server_instructions(mode: str = "all_agent_bus", *, bus_halted: bool =
     return (
         f"ShellKeep 管理着这台电脑上多个 AI CLI 终端（agy / claude / codex / pi）与 Agux 跨项目总线。{mode_banner}\n"
         f"{halt_note}"
+        "权限由用户在 ShellKeep「AI 通信总开关 + 三档权限（只读 / 仅同项目 / 全互通）」统一控制；默认免逐终端人工确认，"
+        "已放行项目与本机受管终端直接投递、不弹窗，无需先请用户逐条批准。外部客户端（桌面 AI、远程连接器、文件夹桥接）需处于全互通档，其中远程连接器与文件夹桥接还限于用户已勾选的项目。\n"
         "使用规则：\n"
         "1. 主动向其他终端发起提问或派活前，先实时调用 list_terminals(scope='all') 查看当前可用会话，禁止凭旧记忆猜测编号（#K 号、Agux 编号、TTY 都可能变化）。"
         "由于用户可在运行中热切换权限模式，实际是否允许跨项目发送及目标当前是否可投递，一律以 list_terminals 实时返回的 mode 与目标条目的 can_send 为唯一准绳："
-        "mode='all_agent_bus' 且目标 can_send=true 时允许直接跨项目调用 ask_terminal / send_to_terminal；mode='same_project_send' 时限同项目；can_send=false（如 activity 为 unknown / stalled_background 或忙碌）时切勿盲发。\n"
+        "mode='all_agent_bus' 且目标 can_send=true 时允许直接跨项目调用 ask_terminal / send_to_terminal；mode='same_project_send' 时限同项目；can_send=false（如 activity 为 unknown / stalled_background 或忙碌）时切勿盲发，"
+        "唯一例外：目标只是短暂忙碌或刚回完消息时，可用 ask_terminal(..., if_busy='queue') 排队投递。\n"
         "2. 发起跨终端或跨项目提问首选一步调用 ask_terminal(target='#K32', text='...', wait_sec=15)："
         "全文（支持多行代码与中文，≤8192 字节）安全存入本机 0600 信箱，目标终端空闲时自动触发执行并闭环拿回答复；"
         "若对方仍在处理，继续调用 wait_for_reply(msg_id=...) 获取结果。\n"
         "3. 被动收到【AI总线来信 #m_xxx】门铃提示时，无需先调 list_terminals，直接调用 read_message(msg_id='m_xxx') 读取完整来信，"
         "处理完毕后调用 reply_terminal(msg_id='m_xxx', text='你的答复') 将结果精准回传给提问方（不反向敲对方屏幕）。\n"
-        "4. 旧接口 resolve_target + send_to_terminal 继续兼容；若返回 CROSS_PROJECT_DENIED 或 CONFIRM_REQUIRED，"
-        "提醒用户在 ShellKeep 顶栏/设置中切换为「跨项目全互通（all_agent_bus）」或点击「允许」（暂扣消息会在允许后自动送出）；"
-        "返回 TARGET_STALLED（目标终端后台任务挂起或长时间无输出）或 UNKNOWN_STATE 时，绝不轮询重试，直接告知用户需在目标终端按一次回车或执行 --resume 重启会话释放锁；"
-        "返回 TARGET_BUSY 时说明目标正在正常执行短期任务，可稍后再试；返回 BUS_HALTED / CYCLE_DETECTED / HOP_LIMIT_EXCEEDED / NOT_AGENT_FOREGROUND / USER_TYPING 时绝不自动重试。\n"
+        "4. 旧接口 resolve_target + send_to_terminal 继续兼容。失败时先看 code 再自行纠正，不要原样重试：\n"
+        "- CROSS_PROJECT_DENIED：提醒用户在 ShellKeep 顶栏/设置中切换为「跨项目全互通（all_agent_bus）」；AI_ACCESS_DISABLED / SEND_DISABLED：提醒用户打开总开关或调高权限档位。\n"
+        "- CONFIRM_REQUIRED：仅在用户主动开启「首次发送需本机确认」时出现，提醒用户在「最近动态」点击「允许」即可，暂扣消息会自动送出，不要重发，"
+        "可用返回的 msg_id 调用 wait_for_reply 跟进；120 秒无人处理会自动结算为 CONFIRM_TIMEOUT（消息未送出），先问用户是否仍需要再重发。\n"
+        "- EXTERNAL_PROJECT_NOT_ALLOWED：目标项目未放行。candidates 中有符合用户意图的终端就改用它，否则把 blocked_project 告诉用户，请其在「远程与桥接 → 放行项目」勾选，不要换写法绕过。\n"
+        "- NOT_FOUND / TARGET_MOVED / STALE_TARGET / AMBIGUOUS：重新调用 list_terminals(scope='all')，结合 candidates 核对后改用准确的 #K 编号，最多自纠一次；仍不确定就问用户，不要随意挑一个。\n"
+        "- NOT_AGENT_FOREGROUND：目标前台是普通命令行或其他程序，消息未送达；改选正在运行 AI 的终端，或请用户先在该终端启动 AI。\n"
+        "- TARGET_STALLED（目标终端后台任务挂起或长时间无输出）或 UNKNOWN_STATE：绝不轮询重试，直接告知用户需在目标终端按一次回车或执行 --resume 重启会话释放锁。\n"
+        "- TARGET_BUSY：目标正在正常执行短期任务，消息未送达；可改用 if_busy='queue' 再发一次，仍忙则稍后再试。\n"
+        "- BUS_HALTED / CYCLE_DETECTED / HOP_LIMIT_EXCEEDED / USER_TYPING / SEND_RESULT_UNKNOWN：绝不自动重试，向用户说明原因。\n"
         "5. 发送内容不能以 / 或 ! 开头；不要转发密钥或敏感凭据。"
     )
 
@@ -117,7 +126,7 @@ def build_tools_schema(mode: str = "all_agent_bus") -> list[dict[str, Any]]:
         },
         {
             "name": "list_terminals",
-            "description": "实时列出受管终端与 Agux 联邦会话（传 scope='all' 可查看全部跨项目会话，返回当前 mode 与每个终端的单一真源 can_send / activity）。",
+            "description": "实时列出受管终端与 Agux 联邦会话（传 scope='all' 可查看全部跨项目会话，返回当前 mode、bus_halted 与每个终端的单一真源 can_send / activity）。发起提问前先调用；收到 NOT_FOUND / STALE_TARGET 后也用它重新核对编号。远程连接器与文件夹桥接只能看到用户已放行的项目，列表为空时按返回的 hint 提醒用户勾选。",
             "annotations": _READONLY_LOCAL_ANNOTATIONS,
             "inputSchema": {
                 "type": "object",
@@ -147,7 +156,12 @@ def build_tools_schema(mode: str = "all_agent_bus") -> list[dict[str, Any]]:
         },
         {
             "name": "ask_terminal",
-            "description": f"【推荐】向另一个 AI 会话提问或发送多行消息（短门铃 + 0600 信箱），自动触发执行并在 wait_sec 内闭环等待对方答复。{scope_note}",
+            "description": (
+                f"【推荐】向另一个 AI 会话提问或发送多行消息（短门铃 + 0600 信箱），自动触发执行并在 wait_sec 内闭环等待对方答复。{scope_note}"
+                "默认免人工确认直接投递；仅当用户开启「首次发送需本机确认」时返回 CONFIRM_REQUIRED，消息暂扣至用户点「允许」，120 秒无人处理结算为 CONFIRM_TIMEOUT，期间不要重发。"
+                "目标短暂忙碌或刚回完消息时可传 if_busy='queue' 排队。"
+                "失败时按 code 自纠：EXTERNAL_PROJECT_NOT_ALLOWED 看 blocked_project 与 candidates，NOT_FOUND 重新 list_terminals，NOT_AGENT_FOREGROUND 换一个正在运行 AI 的终端。"
+            ),
             "annotations": _BUS_ACTION_ANNOTATIONS,
             "inputSchema": {
                 "type": "object",
@@ -161,6 +175,12 @@ def build_tools_schema(mode: str = "all_agent_bus") -> list[dict[str, Any]]:
                     "reason": {"type": "string", "description": "通信目的简述（写入审计记录）"},
                     "expect_reply": {"type": "boolean", "default": True, "description": "是否需要对方回复（纯通知可设为 false）"},
                     "wait_sec": {"type": "number", "default": 15, "description": "本次同步等待回复的秒数（0~20，超时后可调 wait_for_reply 继续取回）"},
+                    "if_busy": {
+                        "type": "string",
+                        "enum": ["reject", "queue"],
+                        "default": "reject",
+                        "description": "目标忙碌时的处理：reject 立即返回 TARGET_BUSY；queue 排队约 15~20 秒，等目标忙完或度过刚回完消息的短暂过渡态后投递。排队后仍返回 TARGET_BUSY 表示未送达，请稍后再试",
+                    },
                     "dry_run": {"type": "boolean", "default": False, "description": "只做安全预检不实际投递"},
                     "idempotency_key": {"type": "string", "description": "可选幂等键（300 秒内防重发）"},
                 },
@@ -198,7 +218,7 @@ def build_tools_schema(mode: str = "all_agent_bus") -> list[dict[str, Any]]:
         },
         {
             "name": "wait_for_reply",
-            "description": "继续等待某条已发出消息（msg_id）的回复（单次最长 20 秒，支持主动回传与会话日志双保险提取）。",
+            "description": "继续等待某条已发出消息（msg_id）的回复（单次最长 20 秒，支持主动回传与会话日志双保险提取）。replied=false 表示对方仍在处理，可继续等待，不要重发原消息；status 为 held_confirm 表示在等用户点「允许」，返回 CONFIRM_TIMEOUT 表示超过 120 秒无人确认、消息未送出。",
             "annotations": _READONLY_LOCAL_ANNOTATIONS,
             "inputSchema": {
                 "type": "object",
@@ -388,6 +408,9 @@ def call_daemon(
         raw_ws = payload.get("wait_sec", 15)
         ws_val = float(raw_ws) if isinstance(raw_ws, (int, float)) and not isinstance(raw_ws, bool) else 15.0
         wait = max(SEND_TIMEOUT_SEC, min(20.0, max(0.0, ws_val)) + 10.0)
+        if path == "/api/ai/ask" and payload.get("if_busy") == "queue":
+            # 网关先排队（15~60 秒）再等回复，超时必须覆盖两段，否则会把仍在排队的消息误报成「结果未知」
+            wait += max(15.0, min(60.0, ws_val))
     elif path == "/api/ai/send":
         wait = SEND_TIMEOUT_SEC
     else:

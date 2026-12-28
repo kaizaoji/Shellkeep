@@ -231,6 +231,7 @@ _AI_PARAM_SPECS: dict[str, tuple[dict[str, Any], tuple[str, ...]]] = {
             "wait_sec": (int, float),
             "dry_run": bool,
             "idempotency_key": str,
+            "if_busy": str,
         },
         ("text",),
     ),
@@ -948,6 +949,8 @@ class AgyKeepStateService:
         # Gemini 官方双通道（隔离回环 OAuth2.1 + Cloudflare 隧道 / 纯本地 .bridge/ 队列）
         self.gemini_tunnel = gemini_channels.GeminiOAuthTunnelManager(self.ai_gateway, service=self)
         self.folder_bridge = gemini_channels.FolderBridgeWatcher(self.ai_gateway, service=self)
+        # 总开关由「档位 + 急停」两份状态组成，凡是成对改动它们的入口都要串行，避免互相覆盖成半开状态
+        self._ai_master_lock = threading.RLock()
         self._clients_summary_lock = threading.Lock()
         self._clients_summary_cache: tuple[float, dict[str, Any]] | None = None
 
@@ -1245,6 +1248,11 @@ class AgyKeepStateService:
             except Exception:
                 pass
 
+            # 上个进程遗留的待确认消息已无人能批准，启动时先结算，再让桥接对账回写
+            try:
+                self.ai_gateway.sweep_confirms()
+            except Exception:
+                pass
             # 仅当用户显式开启本地 .bridge/ 文件夹桥接且配置了目录时，服务启动时才自动挂载监听（与 Agux 通过 .consumer.lock 零冲突协同）
             try:
                 ai_cfg_boot = ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access"))
@@ -2695,7 +2703,10 @@ class AgyKeepStateService:
                 live_instances=enriched_instances,
                 unmanaged_procs=unmanaged,
             ),
-            "ai_access": ui_config.public_ai_access(cfg, client_is_local=bool(client_is_local)),
+            "ai_access": {
+                **ui_config.public_ai_access(cfg, client_is_local=bool(client_is_local)),
+                **self._ai_master_view(cfg.get("ai_access")),
+            },
             "ai_bus": self.ai_gateway.bus.ui_summary(
                 include_bodies=bool(client_is_local),
                 limit=40,
@@ -2765,6 +2776,7 @@ class AgyKeepStateService:
             "state": state_key,
             "mode": mode,
             "halted": halted,
+            **self._ai_master_view(aa, halted=halted),
             "badge_label": badge_label,
             "top_label": top_label,
             "pending_total": pending_total,
@@ -2783,19 +2795,163 @@ class AgyKeepStateService:
         - 暂停：立即唤醒桥接把 status.json 刷成 bus_halted=True，inbox/ 积压文件原位保留不丢单；
         - 恢复：若桥接已启用且配置了目录，立即检查线程存活并重拉/重拿锁 + 毫秒级唤醒，2 秒内刷新心跳并补扫消费 inbox/ 积压。"""
         res_h = self.ai_gateway.bus.set_halted(want_halt, reason=reason)
-        try:
-            aa = ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access"))
-            if want_halt:
-                if self.folder_bridge.public_status(client_is_local=True).get("alive"):
-                    self.folder_bridge.wake(force_refresh=True)
-            else:
-                bdir = str(aa.get("bridge_dir") or "").strip()
-                if aa.get("mode") != "off" and aa.get("bridge_enabled") and bdir:
-                    self.folder_bridge.kick_resume(bdir)
-        except Exception:
-            pass
+        if want_halt:
+            self._wake_bridge_if_alive()
+        else:
+            self._kick_bridge_if_enabled()
         self._bump_state_rev()
         return {**res_h, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+
+    def _wake_bridge_if_alive(self) -> None:
+        try:
+            if self.folder_bridge.public_status(client_is_local=True).get("alive"):
+                self.folder_bridge.wake(force_refresh=True)
+        except Exception:
+            pass
+
+    def _kick_bridge_if_enabled(self) -> None:
+        try:
+            aa = self._current_ai_access()
+            bdir = str(aa.get("bridge_dir") or "").strip()
+            if self._ai_master_view(aa)["master_enabled"] and aa.get("bridge_enabled") and bdir:
+                self.folder_bridge.kick_resume(bdir)
+        except Exception:
+            pass
+
+    # ---------- AI 接入总开关 ----------
+    @staticmethod
+    def _current_ai_access() -> dict[str, Any]:
+        return ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access"))
+
+    def _ai_master_view(self, ai_access: Any, *, halted: bool | None = None) -> dict[str, Any]:
+        """总开关状态的唯一推导处：档位非关闭且未急停才算开启。"""
+        aa = ui_config.normalize_ai_access(ai_access)
+        is_halted = bool(self.ai_gateway.bus.is_halted()) if halted is None else halted
+        enabled = aa["mode"] != "off" and not is_halted
+        return {
+            "master_enabled": enabled,
+            "last_active_mode": aa["last_active_mode"],
+            "effective_mode": aa["mode"] if enabled else "off",
+        }
+
+    @staticmethod
+    def _patch_ai_access(**fields: Any) -> None:
+        def _mut(cfg: dict[str, Any]) -> None:
+            # 先归一再覆盖：归一时已把当前非关闭档位记进 last_active_mode，改成 off 也不会丢
+            cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
+            cur_ai.update(fields)
+            cfg["ai_access"] = cur_ai
+
+        ui_config.update_ui_config_atomic(_mut)
+
+    def set_ai_master(self, enabled: bool, mode: str = "", reason: str = "") -> tuple[int, dict[str, Any]]:
+        """AI 接入唯一总开关。关闭时保留桥接设置与 inbox/ 积压；开启时绝不自动重开公网隧道。"""
+        if enabled:
+            with self._ai_master_lock:
+                want = ui_config.normalize_ai_mode(mode, fallback="")
+                target = want if want in ui_config.AI_ACTIVE_MODES else self._current_ai_access()["last_active_mode"]
+                self._patch_ai_access(mode=target, last_active_mode=target)
+                if target == "read_only":
+                    # 只读档没有发送权限：先作废旧授权与待确认消息，再解除急停
+                    self.ai_gateway.reset_send_grants("SEND_DISABLED", "用户已将 AI 接入改为只读，待确认消息已作废，未送出。")
+                res = self.on_ai_bus_halt_changed(False, reason=reason)
+            message = "AI 接入已开启。"
+        else:
+            why = reason or "用户关闭了 AI 接入总开关"
+            # 先急停再等锁：隧道启动可能占锁几十秒，关闭必须立刻生效
+            res = self.on_ai_bus_halt_changed(True, reason=why)
+            with self._ai_master_lock:
+                self._patch_ai_access(mode="off")
+                if not self.ai_gateway.bus.is_halted():
+                    res = self.on_ai_bus_halt_changed(True, reason=why)
+                try:
+                    if self.gemini_tunnel.public_status().get("running"):
+                        self.gemini_tunnel.stop_tunnel(keep_grants=True)
+                except Exception as exc:
+                    self._add_log("ai", "warn", "关闭远程隧道失败", str(exc)[:200])
+                self.ai_gateway.reset_send_grants("SEND_DISABLED", "用户关闭了 AI 接入总开关，待确认消息已作废，未送出。")
+                self._wake_bridge_if_alive()
+            message = "AI 接入已关闭，桥接目录与未处理的请求均已保留。"
+        self._bump_state_rev()
+        aa = self._current_ai_access()
+        view = self._ai_master_view(aa)
+        self._add_log("config", "info", "AI 接入总开关", message)
+        return 200, {
+            **res,
+            "ok": True,
+            "message": message,
+            "mode": aa["mode"],
+            **view,
+            "enabled": view["master_enabled"],
+            "halted": bool(self.ai_gateway.bus.is_halted()),
+            "bridge": self.folder_bridge.public_status(client_is_local=True),
+            "tunnel": self.gemini_tunnel.public_status(client_is_local=True),
+        }
+
+    def resume_ai_bus(self, reason: str = "") -> dict[str, Any]:
+        """解除急停；若档位也是关闭，一并恢复上次档位，避免「解除了暂停却仍然不能用」。"""
+        with self._ai_master_lock:
+            if self._current_ai_access()["mode"] == "off":
+                return self.set_ai_master(True, reason=reason)[1]
+            return self.on_ai_bus_halt_changed(False, reason=reason)
+
+    def _start_channel_with_master(self, start_channel: Any) -> dict[str, Any]:
+        """在急停保护下写入档位并启动子通道，成功后才解除急停；失败则把档位、急停与桥接设置完整还原。
+        启动期间总线始终处于急停，积压消息不可能提前发出。"""
+        with self._ai_master_lock:
+            prev = self._current_ai_access()
+            if self._ai_master_view(prev)["master_enabled"]:
+                return start_channel()
+            halt_before = self.ai_gateway.bus.halt_status()
+            bridge_was_alive = bool(self.folder_bridge.public_status(client_is_local=True).get("alive"))
+            tunnel_was_running = bool(self.gemini_tunnel.public_status().get("running"))
+            # 先落一份急停再开档位：档位关闭但没有急停时，否则启动期间就会放行积压；
+            # 原本已急停的也重写一次（原因照旧），急停文件损坏时每次读到的时间都不同，不重写就无法比对
+            self.ai_gateway.bus.set_halted(
+                True,
+                reason=str(halt_before.get("reason") or "") if halt_before.get("halted") else "正在启动通道，启动成功后自动恢复",
+            )
+            guard_halt = self.ai_gateway.bus.halt_status()
+
+            def _halted_by_user() -> bool:
+                # 急停状态与启动前记录的不同，说明启动期间用户另外按了急停，必须以用户的为准
+                return self.ai_gateway.bus.halt_status() != guard_halt
+
+            try:
+                target = prev["last_active_mode"]
+                self._patch_ai_access(mode=target, last_active_mode=target)
+                res = start_channel()
+            except Exception as exc:
+                self._add_log("ai", "warn", "子通道启动异常", f"{type(exc).__name__}: {exc}"[:200])
+                res = {"ok": False, "code": "CHANNEL_START_FAILED", "error": "通道启动时发生异常，已恢复到开启前的状态。"}
+            if res.get("ok"):
+                if _halted_by_user():
+                    self._wake_bridge_if_alive()
+                else:
+                    self.on_ai_bus_halt_changed(False, reason="随子通道一并开启")
+                return res
+
+            self._patch_ai_access(
+                mode=prev["mode"],
+                last_active_mode=prev["last_active_mode"],
+                bridge_enabled=prev["bridge_enabled"],
+                bridge_dir=prev["bridge_dir"],
+            )
+            try:
+                if not tunnel_was_running and self.gemini_tunnel.public_status().get("running"):
+                    self.gemini_tunnel.stop_tunnel(keep_grants=True)
+                if bridge_was_alive and prev["bridge_dir"]:
+                    self.folder_bridge.start(prev["bridge_dir"])
+                elif self.folder_bridge.public_status(client_is_local=True).get("alive"):
+                    self.folder_bridge.stop()
+            except Exception as exc:
+                self._add_log("ai", "warn", "还原子通道状态失败", str(exc)[:200])
+            # 档位已还原为关闭后，才撤掉本方法自己加的临时急停；原本就有的急停继续保留
+            if not halt_before.get("halted") and not _halted_by_user():
+                self.ai_gateway.bus.set_halted(False, reason=str(halt_before.get("reason") or ""))
+            self._wake_bridge_if_alive()
+            self._bump_state_rev()
+            return {**res, "rolled_back": True}
 
     def _get_disk_stamps_fast(self) -> tuple[Any, Any, str, Any, Any]:
         """将跨进程外部磁盘修改探测合并在 250ms 窗口内（进程内一切变更通过 _bump_state_rev 0ms 即刻清空缓存）。"""
@@ -3031,6 +3187,25 @@ class AgyKeepStateService:
         return 200, etag, raw_bytes
 
     def update_config(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if not isinstance(body.get("ai_access"), dict):
+            return self._apply_config_patch(body, {})
+        before: dict[str, Any] = {}
+        with self._ai_master_lock:
+            code, res = self._apply_config_patch(body, before)
+        after = self._current_ai_access()
+        # 放行会真实投递并可能短暂等待目标空闲，放在锁外，不挡住总开关关闭
+        if before.get("require_first_send_confirm") and not after["require_first_send_confirm"]:
+            released = self.ai_gateway.release_pending_confirms()
+            if released:
+                res["released_confirms"] = released
+                self._bump_state_rev()
+        cfg_out = res.get("config")
+        if isinstance(cfg_out, dict) and isinstance(cfg_out.get("ai_access"), dict):
+            cfg_out["ai_access"] = {**cfg_out["ai_access"], **self._ai_master_view(after)}
+        return code, res
+
+    def _apply_config_patch(self, body: dict[str, Any], ai_before: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """写入配置并同步运行态；ai_before 会被填入改动前的 AI 接入设置，供调用方比较。"""
         changes: list[str] = []
         invalidate_accounts = False
 
@@ -3111,27 +3286,28 @@ class AgyKeepStateService:
             if isinstance(body.get("ai_access"), dict):
                 patch_ai = body["ai_access"]
                 cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
+                ai_before.update(cur_ai)
                 mode_labels = {
                     "off": "关闭",
                     "read_only": "只读观测",
                     "same_project_send": "同项目受保护发送",
                     "all_agent_bus": "跨项目全互通",
                 }
-                req_mode = str(patch_ai.get("mode") or "")
-                if req_mode in ("cross_project_send", "all_projects", "all"):
-                    req_mode = "all_agent_bus"
-                if req_mode in ui_config.AI_ACCESS_MODES:
+                req_mode = ui_config.normalize_ai_mode(patch_ai.get("mode"), fallback="")
+                if req_mode:
                     cur_ai["mode"] = req_mode
-                    changes.append(f"AI 接入 → {mode_labels[cur_ai['mode']]}")
-                    if req_mode in ("off", "read_only"):
-                        with self.ai_gateway._lock:
-                            self.ai_gateway._target_refs.clear()
-                            self.ai_gateway._pending.clear()
-                            self.ai_gateway._confirmed_pairs.clear()
-                for flag_key, flag_label in (("require_first_send_confirm", "首次发送确认"), ("flash_on_send", "发送闪烁提示")):
-                    if flag_key in patch_ai:
-                        cur_ai[flag_key] = bool(patch_ai[flag_key])
-                        changes.append(f"{flag_label} → {'开' if cur_ai[flag_key] else '关'}")
+                    if req_mode != "off":
+                        cur_ai["last_active_mode"] = req_mode
+                    changes.append(f"AI 接入 → {mode_labels[req_mode]}")
+                # 确认只有一个开关；旧字段名单独传入时等同于改它
+                confirm_key = next((k for k in ("require_first_send_confirm", "external_require_confirm") if k in patch_ai), "")
+                if confirm_key:
+                    need_confirm = bool(patch_ai[confirm_key])
+                    cur_ai["require_first_send_confirm"] = cur_ai["external_require_confirm"] = need_confirm
+                    changes.append(f"首次发送确认 → {'开' if need_confirm else '关'}")
+                if "flash_on_send" in patch_ai:
+                    cur_ai["flash_on_send"] = bool(patch_ai["flash_on_send"])
+                    changes.append(f"发送闪烁提示 → {'开' if cur_ai['flash_on_send'] else '关'}")
                 if "blocked_projects" in patch_ai and isinstance(patch_ai["blocked_projects"], list):
                     cleaned_bp: list[str] = []
                     for bp_it in patch_ai["blocked_projects"]:
@@ -3150,9 +3326,6 @@ class AgyKeepStateService:
                     cleaned_ext = ui_config._normalize_clean_str_list(patch_ai["external_allowed_projects"], max_items=128)
                     cur_ai["external_allowed_projects"] = cleaned_ext
                     changes.append(f"外部允许项目（{len(cleaned_ext)} 个）")
-                if "external_require_confirm" in patch_ai:
-                    cur_ai["external_require_confirm"] = bool(patch_ai["external_require_confirm"])
-                    changes.append(f"外部首次确认 → {'开' if cur_ai['external_require_confirm'] else '关'}")
                 if "external_allow_danger_targets" in patch_ai:
                     cur_ai["external_allow_danger_targets"] = bool(patch_ai["external_allow_danger_targets"])
                     changes.append(f"允许外部发往高危终端 → {'开' if cur_ai['external_allow_danger_targets'] else '关'}")
@@ -3198,6 +3371,8 @@ class AgyKeepStateService:
         if isinstance(body.get("ai_access"), dict):
             patch_ai_post = body["ai_access"]
             saved_ai = ui_config.normalize_ai_access(saved.get("ai_access"))
+            if ui_config.normalize_ai_mode(patch_ai_post.get("mode"), fallback="") in ("off", "read_only"):
+                self.ai_gateway.reset_send_grants("SEND_DISABLED", "用户关闭了 AI 发送权限，待确认消息已作废，未送出。")
             if "bridge_enabled" in patch_ai_post or "bridge_dir" in patch_ai_post or "mode" in patch_ai_post:
                 try:
                     saved_bdir = str(saved_ai.get("bridge_dir") or "").strip()
@@ -3209,6 +3384,9 @@ class AgyKeepStateService:
                             self.gemini_tunnel.stop_tunnel(keep_grants=True)
                 except Exception:
                     pass
+            # 总开关关闭会同时留下急停；从关闭改到可用档位时一并解除。档位本来就开着的手动急停不受影响
+            if ai_before.get("mode") == "off" and saved_ai["mode"] != "off" and self.ai_gateway.bus.is_halted():
+                self.on_ai_bus_halt_changed(False)
         if invalidate_accounts:
             self._invalidate_accounts_cache(drop_data=True)
             self._refresh_accounts_sync(saved)
@@ -5638,6 +5816,7 @@ class AgyKeepStateService:
                 wait_sec=float(body.get("wait_sec") if body.get("wait_sec") is not None else 15.0),
                 dry_run=body.get("dry_run") is True,
                 idempotency_key=str(body.get("idempotency_key") or ""),
+                if_busy=str(body.get("if_busy") or "reject"),
                 caller=caller,
                 instances=insts,
             )
@@ -5776,6 +5955,33 @@ class AgyKeepStateService:
         except (ValueError, OSError) as exc:
             return 400, {"ok": False, "error": str(exc)}
 
+    def _start_bridge_dir(self, new_dir: str, **fields: Any) -> dict[str, Any]:
+        """先让桥接在新目录启动成功，再把目录写进配置；任一步失败都恢复原目录监听，配置保持原样。"""
+        with self._ai_master_lock:
+            prev = self._current_ai_access()
+            before = self.folder_bridge.public_status(client_is_local=True)
+            old_dir = str(before.get("bridge_dir") or "") if before.get("alive") else ""
+            if not old_dir and prev.get("bridge_enabled"):
+                old_dir = str(prev.get("bridge_dir") or "").strip()
+            try:
+                res = self.folder_bridge.start(new_dir)
+                if res.get("ok"):
+                    self._patch_ai_access(bridge_dir=new_dir, **fields)
+                    return res
+            except Exception as exc:
+                self._add_log("ai", "warn", "切换桥接目录异常", f"{type(exc).__name__}: {exc}"[:200])
+                res = {"ok": False, "code": "BRIDGE_START_FAILED", "error": "启用新的桥接目录时发生异常，已恢复到原来的设置。"}
+            try:
+                if old_dir:
+                    self.folder_bridge.start(old_dir)
+                else:
+                    # 失败的监听线程会自行重试，不停掉就可能在用户不知情时接管新目录
+                    self.folder_bridge.stop()
+            except Exception as exc:
+                self._add_log("ai", "warn", "恢复原桥接目录失败", str(exc)[:200])
+            self._bump_state_rev()
+            return {**res, "ok": False, "bridge_dir": str(prev.get("bridge_dir") or "")}
+
     def handle_bridge_action(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         action = str(body.get("action") or "status").strip().lower()
         if action == "status":
@@ -5805,16 +6011,13 @@ class AgyKeepStateService:
             bridge_target = ui_config.normalize_bridge_dir(picked)
             if not bridge_target:
                 return 400, {"ok": False, "code": "BRIDGE_DIR_INVALID", "error": "所选路径无效或过长，请换一个文件夹。", "bridge": self.folder_bridge.public_status(client_is_local=True)}
-            def _mut_pick(cfg: dict[str, Any]) -> None:
-                cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
-                cur_ai["bridge_dir"] = bridge_target
-                cfg["ai_access"] = cur_ai
-            saved = ui_config.update_ui_config_atomic(_mut_pick)
-            saved_ai = ui_config.normalize_ai_access(saved.get("ai_access"))
-            if saved_ai.get("bridge_enabled"):
-                res_s = self.folder_bridge.start(bridge_target)
-                if not res_s.get("ok"):
-                    return 400, {**res_s, "bridge_dir": bridge_target, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+            with self._ai_master_lock:
+                if self._current_ai_access().get("bridge_enabled"):
+                    res_s = self._start_bridge_dir(bridge_target)
+                    if not res_s.get("ok"):
+                        return 400, {**res_s, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+                else:
+                    self._patch_ai_access(bridge_dir=bridge_target)
             self._bump_state_rev()
             return 200, {"ok": True, "cancelled": False, "bridge_dir": bridge_target, "bridge": self.folder_bridge.public_status(client_is_local=True), "message": f"已选择桥接目录：{bridge_target}"}
         if action == "set_dir":
@@ -5822,30 +6025,26 @@ class AgyKeepStateService:
             exp_dir = ui_config.normalize_bridge_dir(raw_dir) if raw_dir else ""
             if raw_dir and not exp_dir:
                 return 400, {"ok": False, "code": "BRIDGE_DIR_INVALID", "error": "目录路径无效或过长，请重新填写。", "bridge": self.folder_bridge.public_status(client_is_local=True)}
-            def _mut_dir(cfg: dict[str, Any]) -> None:
-                cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
-                cur_ai["bridge_dir"] = exp_dir
+            with self._ai_master_lock:
                 if not exp_dir:
-                    cur_ai["bridge_enabled"] = False
-                cfg["ai_access"] = cur_ai
-            saved = ui_config.update_ui_config_atomic(_mut_dir)
-            saved_ai = ui_config.normalize_ai_access(saved.get("ai_access"))
-            if not exp_dir:
-                self.folder_bridge.stop()
-            elif saved_ai.get("bridge_enabled"):
-                res_s = self.folder_bridge.start(exp_dir)
-                if not res_s.get("ok"):
-                    return 400, {**res_s, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+                    self._patch_ai_access(bridge_dir="", bridge_enabled=False)
+                    self.folder_bridge.stop()
+                elif self._current_ai_access().get("bridge_enabled"):
+                    res_s = self._start_bridge_dir(exp_dir)
+                    if not res_s.get("ok"):
+                        return 400, {**res_s, "bridge": self.folder_bridge.public_status(client_is_local=True)}
+                else:
+                    self._patch_ai_access(bridge_dir=exp_dir)
             self._bump_state_rev()
             return 200, {"ok": True, "bridge_dir": exp_dir, "bridge": self.folder_bridge.public_status(client_is_local=True), "message": ("已保存桥接目录" if exp_dir else "已清空桥接目录并停止监听")}
         if action == "start":
             raw_dir = str(body.get("bridge_dir") or "").strip()
-            cur_ai0 = ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access"))
-            if cur_ai0.get("mode") == "off":
+            cur_ai0 = self._current_ai_access()
+            if body.get("co_enable_master") is not True and not self._ai_master_view(cur_ai0)["master_enabled"]:
                 return 400, {
                     "ok": False,
                     "code": "MODE_REQUIRED",
-                    "error": "当前 AI 接入档位为「关闭」，请先在「项目权限」中选择「只读」或「跨项目全互通」后再开启本地桥接。",
+                    "error": "AI 接入总开关当前为关闭或暂停状态，请先开启总开关，再开启本地桥接。",
                     "bridge": self.folder_bridge.public_status(client_is_local=True),
                 }
             target_dir = ui_config.normalize_bridge_dir(raw_dir) if raw_dir else str(cur_ai0.get("bridge_dir") or "").strip()
@@ -5856,15 +6055,13 @@ class AgyKeepStateService:
                     "error": "请先选择或填写本地桥接目录后再开启本地文件夹桥接。",
                     "bridge": self.folder_bridge.public_status(client_is_local=True),
                 }
-            res = self.folder_bridge.start(target_dir)
+
+            def _start_bridge() -> dict[str, Any]:
+                return self._start_bridge_dir(target_dir, bridge_enabled=True)
+
+            res = self._start_channel_with_master(_start_bridge) if body.get("co_enable_master") is True else _start_bridge()
             if not res.get("ok"):
                 return 400, {**res, "bridge": self.folder_bridge.public_status(client_is_local=True)}
-            def _mut_on(cfg: dict[str, Any]) -> None:
-                cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
-                cur_ai["bridge_enabled"] = True
-                cur_ai["bridge_dir"] = target_dir
-                cfg["ai_access"] = cur_ai
-            ui_config.update_ui_config_atomic(_mut_on)
             self._bump_state_rev()
             return 200, {"ok": True, "bridge": self.folder_bridge.public_status(client_is_local=True), "message": res.get("message") or "本地文件夹桥接已启动。"}
         if action == "stop":
@@ -5883,12 +6080,11 @@ class AgyKeepStateService:
         if action == "status":
             return 200, {"ok": True, "tunnel": self.gemini_tunnel.public_status(client_is_local=True)}
         if action == "start":
-            cur_ai0 = ui_config.normalize_ai_access(ui_config.load_ui_config(readonly=True).get("ai_access"))
-            if cur_ai0.get("mode") == "off":
+            if body.get("co_enable_master") is not True and not self._ai_master_view(self._current_ai_access())["master_enabled"]:
                 return 400, {
                     "ok": False,
                     "code": "MODE_REQUIRED",
-                    "error": "当前 AI 接入档位为「关闭」，请先在「项目权限」中选择「只读」或「跨项目全互通」后再开启在线连接。",
+                    "error": "AI 接入总开关当前为关闭或暂停状态，请先开启总开关，再开启在线连接。",
                     "tunnel": self.gemini_tunnel.public_status(client_is_local=True),
                 }
             mode = str(body.get("mode") or "quick").strip().lower()
@@ -5896,19 +6092,21 @@ class AgyKeepStateService:
                 mode = "quick"
             tunnel_token = str(body.get("tunnel_token") or "").strip()
             custom_domain = ui_config._normalize_https_origin(body.get("custom_domain") or "")
-            res = self.gemini_tunnel.start_tunnel(
-                mode=mode,
-                named_token=tunnel_token,
-                custom_domain=custom_domain,
-            )
-            if res.get("ok"):
-                def _mut_tun(cfg: dict[str, Any]) -> None:
-                    cur_ai = ui_config.normalize_ai_access(cfg.get("ai_access"))
-                    cur_ai["tunnel_mode"] = mode
+
+            def _start_tunnel() -> dict[str, Any]:
+                started = self.gemini_tunnel.start_tunnel(
+                    mode=mode,
+                    named_token=tunnel_token,
+                    custom_domain=custom_domain,
+                )
+                if started.get("ok"):
+                    tunnel_fields = {"tunnel_mode": mode}
                     if custom_domain:
-                        cur_ai["tunnel_custom_domain"] = custom_domain
-                    cfg["ai_access"] = cur_ai
-                ui_config.update_ui_config_atomic(_mut_tun)
+                        tunnel_fields["tunnel_custom_domain"] = custom_domain
+                    self._patch_ai_access(**tunnel_fields)
+                return started
+
+            res = self._start_channel_with_master(_start_tunnel) if body.get("co_enable_master") is True else _start_tunnel()
             self._bump_state_rev()
             return (200 if res.get("ok") else 400), {**res, "tunnel": self.gemini_tunnel.public_status(client_is_local=True)}
         if action == "stop":
@@ -5941,10 +6139,7 @@ class AgyKeepStateService:
             cfg["ai_access"] = cur_ai
 
         ui_config.update_ui_config_atomic(_mut_ai_tok)
-        with self.ai_gateway._lock:
-            self.ai_gateway._target_refs.clear()
-            self.ai_gateway._pending.clear()
-            self.ai_gateway._confirmed_pairs.clear()
+        self.ai_gateway.reset_send_grants("TOKEN_ROTATED", "本机 AI 访问令牌已更换，待确认消息已作废，未送出，请重新发送。")
         self._bump_state_rev()
         self._add_log("config", "ok", "已轮换本机 AI 访问令牌", "旧 AI 令牌与在途引用已立即作废，MCP 客户端将在下次请求时自动读取新令牌。")
         return 200, {"ok": True, "message": "已生成新的本机 AI 访问令牌，旧引用已全部作废。"}
@@ -7931,8 +8126,21 @@ def create_http_server(
                 if not want_halt and not is_loopback_client(str(self.client_address[0])):
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "code": "LOCAL_ONLY", "error": "恢复 AI 通信只能在这台电脑本机操作。"})
                     return
-                res_h = service.on_ai_bus_halt_changed(want_halt, reason=str(body.get("reason") or ""))
+                halt_reason = str(body.get("reason") or "")
+                res_h = service.on_ai_bus_halt_changed(True, reason=halt_reason) if want_halt else service.resume_ai_bus(halt_reason)
                 self._send_json(200, res_h)
+                return
+            if path == "/api/ai/master":
+                want_on = body.get("enabled")
+                if not isinstance(want_on, bool):
+                    self._send_json(400, {"ok": False, "code": "INVALID_PARAMS", "error": "enabled 必须是 true 或 false。"})
+                    return
+                # 关闭允许局域网设备紧急触发；开启会放开发送权限，只能在本机操作
+                if want_on and not is_loopback_client(str(self.client_address[0])):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "code": "LOCAL_ONLY", "error": "开启 AI 接入只能在这台电脑本机操作。"})
+                    return
+                code_ms, res_ms = service.set_ai_master(want_on, mode=str(body.get("mode") or ""), reason=str(body.get("reason") or ""))
+                self._send_json(code_ms, res_ms)
                 return
             if path == "/api/ai/thread-stop":
                 res_th = service.ai_gateway.bus.stop_thread(str(body.get("thread_id") or ""), halted=bool(body.get("halted", True)))
