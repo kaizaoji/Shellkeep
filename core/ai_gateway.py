@@ -30,7 +30,7 @@ import tomllib
 from typing import Any, Callable
 import unicodedata
 
-from . import ai_bus, config as ui_config, engine, pty_bus
+from . import ai_bus, config as ui_config, engine, gemini_app_bridge, pty_bus
 from .adapters import STALLED_ACTIVITY_SEC, get_adapter, normalize_agent_id, parse_strict_agent_id
 
 
@@ -49,6 +49,8 @@ QUEUE_UNKNOWN_IDLE_SEC = 45.0
 # 未知态只是短暂过渡才值得等，累计等待上限远小于正常忙碌
 QUEUE_UNKNOWN_MAX_SEC = 15.0
 QUEUE_RECENT_BUS_SEC = 30.0
+# Gemini.app 回答长文常要一两分钟，提问方可一次等更久；其他终端单次仍最多等 20 秒
+GEMINI_WAIT_MAX_SEC = 180.0
 MAX_TEXT_BYTES = 4096
 SOURCE_RATE_PER_MIN = 3
 TARGET_COOLDOWN_SEC = 2.0
@@ -238,6 +240,20 @@ def parse_terminal_locator(raw: str) -> dict[str, str]:
         else:
             out["short_id"] = tok
     return out
+
+
+def _strict_agent(raw: str) -> str:
+    """严格解析工具名；虚拟终端 Gemini.app 不在适配器表里，单独识别，避免被当成其他工具。"""
+    if gemini_app_bridge.is_gemini_alias(raw):
+        return gemini_app_bridge.AGENT_ID
+    return parse_strict_agent_id(raw) or ""
+
+
+def _inst_agent(inst: dict[str, Any]) -> str:
+    """终端条目的工具名；Gemini.app 不能走 normalize_agent_id，否则会被归成 agy。"""
+    if gemini_app_bridge.is_gemini_node(inst):
+        return gemini_app_bridge.AGENT_ID
+    return normalize_agent_id(inst.get("agent") or "agy")
 
 
 class GatewayError(Exception):
@@ -490,6 +506,9 @@ def normalize_mcp_client_key(raw: str) -> str:
         return "codex"
     if "gemini-cli" in low or "gemini cli" in low:
         return "gemini_cli"
+    # 本机 Gemini.app 要先于通用的 gemini 判断，否则会和官网远程连接器混为一谈
+    if re.sub(r"[\s-]+", "_", low) in ("gemini_desktop", "gemini_app", "gemini.app", "com.google.geminimacos"):
+        return "gemini_desktop"
     if "gemini" in low:
         return "gemini_remote"
     if "cursor" in low:
@@ -684,6 +703,8 @@ class AiGateway:
         # 离线只读降级（MCP 守护进程不在时）：零写入、全部 can_send=False
         self.offline = False
         self.bus = ai_bus.AiBusEngine(self)
+        # Gemini.app 桥；测试可直接赋值注入，未注入且使用假终端列表时不暴露 #G1，避免单测操作到真实应用
+        self.gemini_app_bridge: Any = None
         # 以下钩子供测试替换；默认走真实实现
         self.clock: Callable[[], float] = time.time
         self.mono: Callable[[], float] = time.monotonic
@@ -781,6 +802,28 @@ class AiGateway:
         table.update(self.idle_prompts if self.idle_prompts is not None else _load_idle_prompt_overrides())
         return bool(table.get(normalize_agent_id(agent)))
 
+    def get_gemini_app_bridge(self) -> Any:
+        """取 Gemini.app 桥，首次使用时创建；离线降级或单测未注入时返回 None。"""
+        if self.offline:
+            return None
+        with self._lock:
+            if self.gemini_app_bridge is None and (self.instances_loader is None or os.environ.get(gemini_app_bridge.DRIVER_ENV)):
+                self.gemini_app_bridge = gemini_app_bridge.GeminiAppBridge(self)
+            return self.gemini_app_bridge
+
+    def _gemini_app_node(self, access: dict[str, Any], halted: bool) -> dict[str, Any] | None:
+        if access["mode"] == "off":
+            return None
+        bridge = self.get_gemini_app_bridge()
+        if bridge is None:
+            return None
+        try:
+            return bridge.terminal_node(access, halted)
+        except Exception as exc:
+            # 虚拟终端探测出错不能拖垮真实终端列表
+            self._log("warn", "读取 Gemini.app 状态失败", f"{type(exc).__name__}: {exc}"[:200])
+            return None
+
     # ---------- 终端快照 ----------
     def _raw_instances(self) -> list[dict[str, Any]]:
         if self.instances_loader is not None:
@@ -864,6 +907,10 @@ class AiGateway:
             )
         if not self.offline and self.instances_loader is None:
             self.bus.export_shellkeep_endpoints(insts)
+        # 放在导出之后：#G1 只在 ShellKeep 内寻址，不写进给 Agux 的联邦目录
+        gemini_node = self._gemini_app_node(access, halted)
+        if gemini_node is not None:
+            insts.append(gemini_node)
         return insts
 
     # ---------- 调用方身份 ----------
@@ -1070,7 +1117,10 @@ class AiGateway:
     @staticmethod
     def _is_strict_external_caller(caller: dict[str, Any] | None) -> bool:
         c = caller or {}
-        return str(c.get("principal_kind") or "") in STRICT_EXTERNAL_PRINCIPAL_KINDS
+        if str(c.get("principal_kind") or "") in STRICT_EXTERNAL_PRINCIPAL_KINDS:
+            return True
+        # Gemini.app 虽在本机，但背后是云端对话，与文件夹桥接同样只能接触已放行的项目
+        return bool(c.get("principal_kind") == "local_mcp_client" and c.get("client_key") == "gemini_desktop")
 
     @staticmethod
     def _is_danger_target_inst(inst: dict[str, Any]) -> bool:
@@ -1163,6 +1213,7 @@ class AiGateway:
         i_ep = str(inst.get("endpoint_id") or "")
         is_ext = self._is_external_caller(caller)
         is_strict_ext = self._is_strict_external_caller(caller)
+        is_gemini = gemini_app_bridge.is_gemini_node(inst)
         is_self = bool(
             caller.get("known")
             and not is_ext
@@ -1170,7 +1221,7 @@ class AiGateway:
                 (int(inst.get("wrap_pid") or 0) > 1 and int(inst.get("wrap_pid") or 0) == int(caller.get("wrap_pid") or 0))
                 or (c_ep and i_ep and c_ep == i_ep)
             )
-        )
+        ) or bool(is_gemini and self._is_self_inst(inst, caller))
         tgt_key = str(inst.get("project_key") or "")
         same = bool(caller.get("known") and not is_ext and tgt_key and tgt_key == caller.get("project_key"))
         blocked_set = {str(x).strip().lower() for x in (access.get("blocked_projects") or []) if str(x).strip()}
@@ -1206,7 +1257,7 @@ class AiGateway:
             and tgt_key != "project_unknown"
         )
         raw_inst_ag = str(inst.get("agent") or "").strip().lower()
-        pub_ag = "shell" if (raw_inst_ag in ("shell", "zsh", "bash", "fish", "none") or str(inst.get("state") or "") == "bare_shell") else normalize_agent_id(raw_inst_ag or "agy")
+        pub_ag = "shell" if (raw_inst_ag in ("shell", "zsh", "bash", "fish", "none") or str(inst.get("state") or "") == "bare_shell") else _inst_agent(inst)
         out = {
             "endpoint_id": i_ep or self.bus.make_shellkeep_endpoint_id(inst),
             "owner_bus": str(inst.get("owner_bus") or "shellkeep"),
@@ -1232,6 +1283,8 @@ class AiGateway:
             out["activity_hint"] = str(inst["activity_hint"])
         if inst.get("agux_short_id"):
             out["agux_short_id"] = str(inst["agux_short_id"])
+        if is_gemini:
+            out["aliases"] = list(inst.get("aliases") or [])
         return out
 
     def whoami(self, caller: dict[str, Any]) -> dict[str, Any]:
@@ -1258,7 +1311,7 @@ class AiGateway:
             return _fail("AI_ACCESS_DISABLED", "ShellKeep 的 AI 接入已关闭，请让用户在控制台「设置 → AI 接入」中开启。")
         ag_filter = ""
         if str(agent or "").strip():
-            ag_filter = parse_strict_agent_id(agent) or ""
+            ag_filter = _strict_agent(agent)
             if not ag_filter:
                 return _fail("INVALID_AGENT", "agent 只能是 agy / claude / codex 等已知工具名。")
         insts = instances if instances is not None else self.snapshot_terminals()
@@ -1284,9 +1337,10 @@ class AiGateway:
                     blocked_hidden += 1
                 continue
             if not want_all and not same:
-                other += 1
+                # #G1 不是用户的另一个项目，不计入「其他项目」数量
+                other += 0 if gemini_app_bridge.is_gemini_node(inst) else 1
                 continue
-            if ag_filter and normalize_agent_id(inst.get("agent") or "agy") != ag_filter:
+            if ag_filter and _inst_agent(inst) != ag_filter:
                 continue
             if proj_filter and proj_filter not in (
                 str(inst.get("project_display") or "").lower(),
@@ -1315,7 +1369,7 @@ class AiGateway:
             if want_all or caller.get("known"):
                 p_filter = "" if want_all else str(caller.get("project_key") or "")
                 mem_view = _sm.build_memory_view(
-                    live_instances=insts,
+                    live_instances=[i for i in insts if not gemini_app_bridge.is_gemini_node(i)],
                     project_filter=p_filter,
                     agent_filter=ag_filter,
                     limit=20,
@@ -1364,6 +1418,9 @@ class AiGateway:
     def _is_self_inst(self, inst: dict[str, Any], caller: dict[str, Any]) -> bool:
         if not caller.get("known"):
             return False
+        if gemini_app_bridge.is_gemini_node(inst) and caller.get("client_key") == "gemini_desktop":
+            # Gemini.app 作为提问方时，#G1 就是它自己
+            return True
         i_wp = int(inst.get("wrap_pid") or 0)
         c_wp = int(caller.get("wrap_pid") or 0)
         if i_wp > 1 and c_wp > 1 and i_wp == c_wp:
@@ -1381,7 +1438,7 @@ class AiGateway:
                 continue
             if proj_l and proj_l not in (str(inst.get("project_display") or "").lower(), str(inst.get("project_key") or "").lower()):
                 continue
-            if agent and normalize_agent_id(inst.get("agent") or "agy") != agent:
+            if agent and _inst_agent(inst) != agent:
                 continue
             if note_l and note_l not in str(inst.get("note") or "").lower():
                 continue
@@ -1398,6 +1455,11 @@ class AiGateway:
         note_contains: str,
         caller: dict[str, Any],
     ) -> list[dict[str, Any]]:
+        if gemini_app_bridge.is_gemini_alias(endpoint_id or locator):
+            gemini_hits = [i for i in insts if gemini_app_bridge.is_gemini_node(i) and not self._is_self_inst(i, caller)]
+            if gemini_hits:
+                return gemini_hits
+            # 没有 #G1 时继续按普通编号查找：Agux 终端也可能恰好叫 G1
         parsed = parse_terminal_locator(endpoint_id or locator)
         ep_q = str(endpoint_id or parsed.get("endpoint_id") or "").strip()
         keep_q = str(parsed.get("keep_id") or "").strip().upper()
@@ -1405,7 +1467,7 @@ class AiGateway:
         tty_q = pty_bus.normalize_tty(str(parsed.get("tty") or ""))
         proj_q = str(project or parsed.get("project") or "").strip().lower()
         ag_raw = str(agent or parsed.get("agent") or "").strip()
-        ag_q = parse_strict_agent_id(ag_raw) or "" if ag_raw else ""
+        ag_q = _strict_agent(ag_raw) if ag_raw else ""
         note_q = str(note_contains or "").strip().lower()
         if not any((ep_q, keep_q, agux_q, tty_q, proj_q)):
             return []
@@ -1430,7 +1492,7 @@ class AiGateway:
                 continue
             if proj_q and proj_q not in (str(inst.get("project_display") or "").lower(), str(inst.get("project_key") or "").lower()):
                 continue
-            if ag_q and normalize_agent_id(inst.get("agent") or "agy") != ag_q:
+            if ag_q and _inst_agent(inst) != ag_q:
                 continue
             if note_q and note_q not in str(inst.get("note") or "").lower():
                 continue
@@ -1546,7 +1608,7 @@ class AiGateway:
             "conversation_id": live_cid,
             "project_key": str(target.get("project_key") or ""),
             "project_display": clean_display_text(target.get("project_display") or ""),
-            "agent": normalize_agent_id(target.get("agent") or "agy"),
+            "agent": _inst_agent(target),
             "keep_id": str(target.get("keep_id") or ""),
             "short_id": str(target.get("keep_id") or target.get("agux_short_id") or target.get("terminal_id") or ""),
             "terminal_id": str(target.get("terminal_id") or ""),
@@ -1588,14 +1650,14 @@ class AiGateway:
         if not use_locator:
             if not proj_s or not ag_s:
                 return _fail("INVALID_TARGET_SPEC", "必须同时给出目标项目名（project）和工具（agent），或传入 locator（如 #K32 / 复制位置全文）。")
-            parsed_ag = parse_strict_agent_id(ag_s)
+            parsed_ag = _strict_agent(ag_s)
             if not parsed_ag:
                 return _fail("INVALID_AGENT", "agent 只能是 agy / claude / codex / pi 等已知工具名。")
             ag = parsed_ag
             if _BARE_LOCATOR_RE.match(proj_s):
                 return _fail("INVALID_TARGET_SPEC", "project 参数不接受裸编号 / TTY；若按编号或复制位置寻址，请传 locator 参数（如 locator='#K32'）。")
         elif ag_s:
-            parsed_ag = parse_strict_agent_id(ag_s)
+            parsed_ag = _strict_agent(ag_s)
             if not parsed_ag:
                 return _fail("INVALID_AGENT", "agent 只能是 agy / claude / codex / pi 等已知工具名。")
             ag = parsed_ag
@@ -1854,6 +1916,9 @@ class AiGateway:
                     caller=held.get("caller"),
                     if_busy=str(held.get("if_busy") or "reject"),
                     queue_wait_sec=max_queue_sec,
+                    conv_id=str(held.get("conv_id") or ""),
+                    conv_action=str(held.get("conv_action") or "new"),
+                    auto_gc=bool(held.get("auto_gc")),
                     _existing_msg_id=msg_id,
                 )
                 if not auto_result.get("ok") and auto_result.get("code") != "CONFIRM_REQUIRED":
@@ -2177,7 +2242,7 @@ class AiGateway:
             "node_kind": str(inst.get("node_kind") or "external_terminal"),
             "project": clean_display_text(inst.get("project_display") or ""),
             "project_key": str(inst.get("project_key") or ""),
-            "agent": normalize_agent_id(inst.get("agent") or "agy"),
+            "agent": _inst_agent(inst),
             "keep_id": str(inst.get("keep_id") or short_id),
             "short_id": short_id,
             "wrap_pid": int(inst.get("wrap_pid") or 0),
@@ -2204,11 +2269,15 @@ class AiGateway:
         idempotency_key: str = "",
         allow_auto_extract: bool = True,
         if_busy: str = "reject",
+        gemini_args: dict[str, Any] | None = None,
     ) -> GatewayError:
         """把消息以 held_confirm 存入信箱并开一张确认单，返回应抛给调用方的 CONFIRM_REQUIRED。
         消息登记与确认单在同一临界区内完成，保证两者始终一一对应。"""
         # 摘要含正文、是否要回复与幂等键：只有完全相同的请求才复用确认单，后续新消息不能替换用户正在审阅的内容
-        held_sha = hashlib.sha256(json.dumps([text, bool(expect_reply), idempotency_key], ensure_ascii=False).encode("utf-8")).hexdigest()
+        conv_args = dict(gemini_args or {})
+        held_sha = hashlib.sha256(
+            json.dumps([text, bool(expect_reply), idempotency_key, conv_args], ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
         sender_pub = {k: v for k, v in sender_party.items() if not k.startswith("_")}
         target_pub = {k: v for k, v in target_party.items() if not k.startswith("_")}
         # 先结算已到期的同内容确认单，避免复用一张马上失效的单子
@@ -2237,6 +2306,7 @@ class AiGateway:
                         status="held_confirm",
                         min_total_msgs=int(envelope.get("thread_total_msgs") or 0),
                         allow_auto_extract=allow_auto_extract,
+                        conv_id=str(conv_args.get("conv_id") or ""),
                     )
                 created = self.clock()
                 self._pending[confirm_id] = {
@@ -2256,6 +2326,7 @@ class AiGateway:
                         "reason": reason,
                         "caller": caller,
                         "if_busy": if_busy,
+                        **conv_args,
                     },
                 }
                 while len(self._pending) > MAX_PENDING_CONFIRMS:
@@ -2403,11 +2474,19 @@ class AiGateway:
         raise GatewayError(verdict, messages.get(verdict, messages["UNKNOWN_STATE"]))
 
     # ---------- ai_bus.v1 跨终端、跨项目双向沟通总线 ----------
-    def read_message(self, msg_id: str, caller: dict[str, Any] | None = None) -> dict[str, Any]:
+    def read_message(
+        self,
+        msg_id: str,
+        caller: dict[str, Any] | None = None,
+        *,
+        offset: int = 0,
+        limit: int = ai_bus.READ_PAGE_DEFAULT_CHARS,
+        reply_token: str = "",
+    ) -> dict[str, Any]:
         access = self._access()
         if access["mode"] == "off":
             return _fail("AI_ACCESS_DISABLED", "ShellKeep 的 AI 接入已关闭。")
-        return self.bus.read_message(msg_id, caller or {"known": False})
+        return self.bus.read_message(msg_id, caller or {"known": False}, offset=offset, limit=limit, reply_token=reply_token)
 
     def reply_terminal(
         self,
@@ -2415,11 +2494,63 @@ class AiGateway:
         text: str,
         final: bool = True,
         caller: dict[str, Any] | None = None,
+        reply_token: str = "",
     ) -> dict[str, Any]:
         access = self._access()
         if access["mode"] == "off":
             return _fail("AI_ACCESS_DISABLED", "ShellKeep 的 AI 接入已关闭。")
-        return self.bus.record_reply(msg_id, text, caller or {"known": False}, final=bool(final))
+        return self.bus.record_reply(msg_id, text, caller or {"known": False}, final=bool(final), reply_token=reply_token)
+
+    def ask_gemini_app(
+        self,
+        text: str,
+        *,
+        conv_id: str = "",
+        conv_action: str = "new",
+        wait_sec: int | float = 90,
+        auto_gc: bool = False,
+        if_busy: str = "queue",
+        queue_wait_sec: float | None = None,
+        caller: dict[str, Any] | None = None,
+        instances: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """向本机 Gemini.app（#G1）提问的便捷入口，门禁与 ask_terminal 完全相同。"""
+        return self.ask_terminal(
+            target=gemini_app_bridge.ENDPOINT_ID,
+            text=text,
+            wait_sec=wait_sec,
+            if_busy=if_busy,
+            queue_wait_sec=queue_wait_sec,
+            conv_id=conv_id,
+            conv_action=conv_action,
+            auto_gc=auto_gc,
+            caller=caller,
+            instances=instances,
+        )
+
+    def gemini_app_gc(
+        self,
+        *,
+        dry_run: bool = True,
+        keep_recent: int = 5,
+        conv_ids: list[str] | None = None,
+        caller: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """AI 调用的临时对话清理：会真正删除内容，因此与发送同样要求已验证的本机身份、发送权限且未急停。"""
+        access = self._access()
+        who = caller or {"known": False}
+        if access["mode"] == "off":
+            return _fail("AI_ACCESS_DISABLED", "ShellKeep 的 AI 接入已关闭。")
+        if self.bus.is_halted():
+            return _fail("BUS_HALTED", "全部 AI 通信当前已被用户暂停（急停状态）。")
+        if self._is_strict_external_caller(who) or not (who.get("verified") or who.get("wrap_chain_verified")):
+            return _fail("UNKNOWN_CALLER", "只有本机受管终端里的 AI 才能查看或清理 Gemini.app 临时对话。")
+        if not dry_run and access["mode"] != "all_agent_bus":
+            return _fail("SEND_DISABLED", "清理 Gemini.app 临时对话需要开启「跨项目全互通」模式。")
+        bridge = self.get_gemini_app_bridge()
+        if bridge is None:
+            return _fail("GEMINI_NOT_AVAILABLE", "当前无法连接 Gemini.app。")
+        return bridge.gc_conversations(dry_run=dry_run, keep_recent=keep_recent, conv_ids=conv_ids)
 
     def wait_for_reply(
         self,
@@ -2454,6 +2585,9 @@ class AiGateway:
         queue_wait_sec: float | None = None,
         cancel_event: threading.Event | None = None,
         on_queued: Callable[[dict[str, Any]], None] | None = None,
+        conv_id: str = "",
+        conv_action: str = "new",
+        auto_gc: bool = False,
         _existing_msg_id: str = "",
         _incoming_envelope: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -2461,7 +2595,8 @@ class AiGateway:
         支持直接传 `target="#K32"` / 复制位置串 / `(project, agent)` 或 `target_ref`，
         投递单行短门铃 + `0600` 信箱，并可选在 `wait_sec`（≤20s）内直接闭环拿回对方答复。
         `if_busy="queue"`：目标正忙或短暂未知时在 `queue_wait_sec`（默认按 wait_sec 取 15–60 秒）内平稳排队；
-        进入排队时回调一次 `on_queued`，`cancel_event` 置位则放弃排队。"""
+        进入排队时回调一次 `on_queued`，`cancel_event` 置位则放弃排队。
+        `conv_id` / `conv_action` / `auto_gc` 只对 `#G1`（本机 Gemini.app）有效，其他终端忽略。"""
         if queue_wait_sec is None:
             queue_wait_sec = max(float(wait_sec or 0.0), QUEUE_WAIT_MIN_SEC)
         self.sweep_confirms()
@@ -2486,6 +2621,11 @@ class AiGateway:
                 queue_wait_sec=max(0.0, min(QUEUE_WAIT_MAX_SEC, float(queue_wait_sec))),
                 cancel_event=cancel_event,
                 on_queued=on_queued,
+                gemini_args={
+                    "conv_id": str(conv_id or "").strip(),
+                    "conv_action": str(conv_action or "new").strip().lower(),
+                    "auto_gc": bool(auto_gc),
+                },
                 existing_msg_id=_existing_msg_id,
                 incoming_envelope=_incoming_envelope,
             )
@@ -2514,6 +2654,7 @@ class AiGateway:
         queue_wait_sec: float,
         cancel_event: threading.Event | None,
         on_queued: Callable[[dict[str, Any]], None] | None,
+        gemini_args: dict[str, Any],
         existing_msg_id: str,
         incoming_envelope: dict[str, Any] | None,
     ) -> dict[str, Any]:
@@ -2575,6 +2716,7 @@ class AiGateway:
                     "thread_id": prev_rec["thread_id"],
                     "hop": prev_rec["hop"],
                     "reply_text": prev_rec.get("reply_text") or "",
+                    **({"conv_id": prev_rec["conv_id"]} if prev_rec.get("conv_id") else {}),
                 }
 
         clean = sanitize_send_text(text)
@@ -2600,7 +2742,7 @@ class AiGateway:
                 self._release_ref(claimed_ref, True)
                 raise GatewayError("MISMATCH", "这个 target_ref 不是签发给你的，拒绝使用。")
             if expected_agent:
-                exp_ag = parse_strict_agent_id(expected_agent)
+                exp_ag = _strict_agent(expected_agent)
                 if not exp_ag or exp_ag != binding.get("agent"):
                     self._release_ref(claimed_ref, True)
                     raise GatewayError("MISMATCH", "expected_agent 与目标终端不一致。")
@@ -2625,10 +2767,10 @@ class AiGateway:
             if t_loc:
                 cands = self._match_by_locator(insts, t_loc, "", project, agent, note_contains, caller)
                 if not cands and project and agent:
-                    ag_strict = parse_strict_agent_id(agent) or ""
+                    ag_strict = _strict_agent(agent)
                     cands = self._candidates(insts, project, ag_strict, note_contains, caller)
             elif project and agent:
-                ag_strict = parse_strict_agent_id(agent)
+                ag_strict = _strict_agent(agent)
                 if not ag_strict:
                     raise GatewayError("INVALID_AGENT", "agent 只能是 agy / claude / codex / pi 等已知工具名。")
                 cands = self._candidates(insts, project, ag_strict, note_contains, caller)
@@ -2669,6 +2811,11 @@ class AiGateway:
             if str(target_inst.get("state") or "") == "bare_shell" or str(target_inst.get("agent") or "").lower() in ("shell", "zsh", "bash", "fish", "none"):
                 consumed_ref = True
                 raise GatewayError("NOT_AGENT_FOREGROUND", "目标终端当前是普通命令行（裸 Shell），已硬拦截防止误执行命令。")
+            is_gemini = gemini_app_bridge.is_gemini_node(target_inst)
+            if is_gemini:
+                conv_problem = gemini_app_bridge.GeminiAppBridge.check_conversation_args(gemini_args["conv_id"], gemini_args["conv_action"])
+                if conv_problem:
+                    raise GatewayError("INVALID_ARGUMENT", conv_problem)
 
             try:
                 self._enforce_target_policy(caller, target_inst, access, insts)
@@ -2685,11 +2832,15 @@ class AiGateway:
             sender_display_lbl = caller_pub["label"]
 
             # 因果信封、等待环死锁检测与跳数预算
+            causal_ctx = incoming_envelope
+            if causal_ctx is None and is_strict_ext and caller.get("client_key") == "gemini_desktop":
+                # Gemini.app 正在处理别人的提问时又反过来找终端：沿用那条提问的因果链，否则跳数每轮归一，互问永远停不下来
+                causal_ctx = self.bus.open_inbound_envelope(gemini_app_bridge.ENDPOINT_ID)
             env_fields, env_err = self.bus.prepare_causal_envelope(
                 sender_ep=sender_ep,
                 target_ep=target_ep,
                 max_hops_cfg=int(access.get("max_hops") or ai_bus.DEFAULT_MAX_HOPS),
-                incoming_envelope=incoming_envelope,
+                incoming_envelope=causal_ctx,
             )
             if env_err is not None or env_fields is None:
                 consumed_ref = True
@@ -2748,10 +2899,14 @@ class AiGateway:
                     msg_id=msg_id,
                     already_registered=bool(existing_msg_id),
                     idempotency_key=idem_k,
-                    allow_auto_extract=not is_strict_ext,
+                    allow_auto_extract=not is_strict_ext and not is_gemini,
                     if_busy="queue" if queue_busy else "reject",
+                    gemini_args=gemini_args if is_gemini else None,
                 )
 
+            if is_gemini:
+                # 随目标条目一路带到投递层，排队重试时不会丢失对话参数
+                target_inst = {**target_inst, "_gemini_request": {**gemini_args, "caller_label": self._party_label(caller_pub), "expect_reply": expect_reply}}
             pre_cursor = self._pre_send_cursor(target_inst, target_pub, allow_extract=not is_strict_ext)
             if not existing_msg_id:
                 try:
@@ -2770,7 +2925,8 @@ class AiGateway:
                         idempotency_key=idem_k,
                         status="delivering",
                         min_total_msgs=int(env_fields.get("thread_total_msgs") or 0),
-                        allow_auto_extract=not is_strict_ext,
+                        allow_auto_extract=not is_strict_ext and not is_gemini,
+                        conv_id=gemini_args["conv_id"] if is_gemini else "",
                     )
                 except ValueError as budget_exc:
                     if "THREAD_BUDGET_EXCEEDED" in str(budget_exc):
@@ -2907,6 +3063,8 @@ class AiGateway:
                 "cross_project": is_cross_project,
                 "target": {k: v for k, v in target_pub.items() if not k.startswith("_")},
             }
+            if is_gemini:
+                return self._finish_gemini_ask(base_resp, result, caller, expect_reply=expect_reply, wait_sec=float(wait_sec or 0.0))
             if direct_reply:
                 base_resp["status"] = "replied"
                 base_resp["replied"] = True
@@ -2938,6 +3096,67 @@ class AiGateway:
         finally:
             if claimed_ref:
                 self._release_ref(claimed_ref, consumed_ref)
+
+    def _finish_gemini_ask(
+        self,
+        base_resp: dict[str, Any],
+        result: dict[str, Any],
+        caller: dict[str, Any],
+        *,
+        expect_reply: bool,
+        wait_sec: float,
+    ) -> dict[str, Any]:
+        """#G1 已收到提问后的等待与返回；总带上 conv_id，方便提问方下一轮继续追问。"""
+        msg_id = base_resp["msg_id"]
+        resp = {
+            **base_resp,
+            "status": "delivered",
+            "replied": False,
+            "conv_id": result.get("conv_id") or "",
+            "focus_preserved": bool(result.get("focus_preserved")),
+            "clipboard_preserved": bool(result.get("clipboard_preserved")),
+            "message": "已发送到 Gemini.app。",
+        }
+        if not expect_reply or wait_sec <= 0:
+            return resp
+        # 总线单次等待上限 20 秒，这里分段续等
+        deadline = time.monotonic() + min(GEMINI_WAIT_MAX_SEC, wait_sec)
+        while True:
+            waited = self.bus.wait_for_reply(msg_id, caller, wait_sec=max(0.0, deadline - time.monotonic()))
+            if not waited.get("ok") or waited.get("replied") or time.monotonic() >= deadline:
+                break
+        resp["conv_id"] = waited.get("conv_id") or resp["conv_id"]
+        if not waited.get("ok"):
+            return {**resp, "ok": False, "status": str(waited.get("status") or "failed"), "code": waited.get("code"), "error": waited.get("error"), "message": waited.get("error")}
+        if waited.get("replied"):
+            resp.update(status="replied", replied=True, reply_text=waited.get("reply_text") or "", reply_source=waited.get("reply_source") or "", message="Gemini.app 已回复。")
+            if waited.get("reply_page_hint"):
+                resp["reply_page_hint"] = waited["reply_page_hint"]
+            return resp
+        resp.update(status=str(waited.get("status") or "delivered"), hint=waited.get("hint") or "", message="Gemini.app 还在回答，可稍后用 wait_for_reply 取回结果。")
+        return resp
+
+    def _deliver_to_gemini_app(self, target_inst: dict[str, Any], agux_payload: dict[str, Any]) -> dict[str, Any]:
+        """把消息派发给本机 Gemini.app；返回字段与 _deliver_once 其他通道一致，另带对话编号。"""
+        bridge = self.get_gemini_app_bridge()
+        if bridge is None:
+            return {"ok": False, "code": "GEMINI_NOT_AVAILABLE", "error": "当前无法连接 Gemini.app。"}
+        request = target_inst.get("_gemini_request") or {}
+        msg_id = str(agux_payload["msg_id"])
+        rec = self.bus.get_message(msg_id) or {}
+        sent = bridge.dispatch_message(
+            msg_id=msg_id,
+            text=str(agux_payload["text"]),
+            conv_id=str(request.get("conv_id") or ""),
+            action=str(request.get("conv_action") or "new"),
+            auto_gc=bool(request.get("auto_gc")),
+            caller_label=str(request.get("caller_label") or ""),
+            reply_token=str(rec.get("reply_token") or ""),
+            expect_reply=bool(request.get("expect_reply", True)),
+        )
+        if sent["ok"] and sent.get("conv_id"):
+            self.bus.set_message_conversation(msg_id, str(sent["conv_id"]))
+        return {k: v for k, v in sent.items() if k != "task"}
 
     def _enforce_target_policy(
         self,
@@ -2978,7 +3197,7 @@ class AiGateway:
 
     def _pre_send_cursor(self, target_inst: dict[str, Any], target_pub: dict[str, Any], *, allow_extract: bool) -> dict[str, Any] | None:
         """发送前的会话日志游标，供自动摘取回复兜底；远程 HTTPS 与文件夹通道禁止自动摘取，只接受显式 reply_terminal。"""
-        if target_pub["owner_bus"] != "shellkeep" or not allow_extract:
+        if target_pub["owner_bus"] != "shellkeep" or not allow_extract or gemini_app_bridge.is_gemini_node(target_inst):
             return None
         cid = str(self.cid_reader(target_inst) or target_inst.get("last_conversation_id") or "")
         return ai_bus.snapshot_session_cursor(target_pub["agent"], cid, str(target_inst.get("cwd") or ""))
@@ -2986,6 +3205,8 @@ class AiGateway:
     def _deliver_once(self, target_inst: dict[str, Any], doorbell: str, agux_payload: dict[str, Any]) -> dict[str, Any]:
         """投递一次，返回统一结果；Agux 内部目标走联邦总线，其余写本机终端门铃。"""
         base = {"ok": False, "channel": "", "code": "", "error": "", "reply_text": "", "reply_source": ""}
+        if gemini_app_bridge.is_gemini_node(target_inst):
+            return {**base, "channel": "gemini_ax", **self._deliver_to_gemini_app(target_inst, agux_payload)}
         if str(target_inst.get("owner_bus") or "shellkeep") != "agux":
             ok, channel, code, error = self._deliver_bus_doorbell_local(target_inst, doorbell)
             return {**base, "ok": ok, "channel": channel, "code": code, "error": error}
@@ -3773,6 +3994,8 @@ _CODEX_AUTO_APPROVE_TOOLS: tuple[str, ...] = (
     "reply_terminal",
     "wait_for_reply",
     "send_to_terminal",
+    # gemini_app_gc 会删除内容，故意不放进免确认名单
+    "ask_gemini_app",
 )
 
 

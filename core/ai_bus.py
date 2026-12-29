@@ -43,6 +43,12 @@ from .adapters import get_adapter, normalize_agent_id
 BUS_SCHEMA = "ai_bus.v1"
 ENDPOINTS_SCHEMA = "ai_bus.endpoints.v1"
 MAX_BUS_BODY_BYTES = 8192
+# Gemini.app 虚拟终端：回复常是万字级审查，单条正文上限放宽；更长的完整原文另存文件分页读取
+GEMINI_APP_ENDPOINT_ID = "shellkeep:gemini_app:main"
+GEMINI_APP_REPLY_MAX_BYTES = 65536
+FULL_REPLY_MAX_BYTES = 8 * 1024 * 1024
+READ_PAGE_DEFAULT_CHARS = 32768
+MAILBOX_FILE_MAX_BYTES = 32 * 1024 * 1024
 DEFAULT_MAX_HOPS = 6
 MAX_HOPS_HARD_CAP = 10
 MAX_THREAD_TOTAL_MSGS = 10
@@ -784,7 +790,8 @@ class AiBusEngine:
 
     def _queue_settlement_locked(self, rec: dict[str, Any]) -> None:
         if is_settled_record(rec):
-            self._settlement_queue.append(dict(rec))
+            # 监听方会把记录写进桥接目录等外部位置，一次性回信码不随事件带出
+            self._settlement_queue.append({k: v for k, v in rec.items() if k != "reply_token"})
 
     def _fail_record_locked(self, rec: dict[str, Any], code: str, detail: str) -> None:
         rec["status"] = "failed"
@@ -851,7 +858,7 @@ class AiBusEngine:
         self._messages.clear()
         self._threads.clear()
         path = self._mailbox_file()
-        loaded = engine._read_private_owner_file(path, max_bytes=4 * 1024 * 1024)
+        loaded = engine._read_private_owner_file(path, max_bytes=MAILBOX_FILE_MAX_BYTES)
         if loaded is None:
             return
         try:
@@ -885,15 +892,84 @@ class AiBusEngine:
             elif rec.get("status") == "delivering":
                 self._fail_record_locked(rec, "SEND_RESULT_UNKNOWN", "后台服务重启时消息正在投递，无法确认是否送达，请先查看目标终端。")
                 recovered += 1
+            elif rec.get("status") in ("delivered", "processing") and self._targets_gemini_app(rec):
+                # 盯着 Gemini.app 界面取回复的线程随旧进程结束，不结算的话提问方会一直等下去
+                self._fail_record_locked(
+                    rec, "REPLY_TRACKING_LOST", "后台服务重启时 Gemini.app 还在回答，已停止跟踪；回答可能已在 Gemini.app 的对话里，请打开查看。"
+                )
+                recovered += 1
+        self._sweep_full_reply_files_locked()
         if recovered:
             self._persist_locked()
             self._cond.notify_all()
 
+    # ---------- Gemini.app 长回复原文（0600，随信箱记录一起过期） ----------
+    @staticmethod
+    def _targets_gemini_app(rec: dict[str, Any]) -> bool:
+        return str((rec.get("target") or {}).get("endpoint_id") or "") == GEMINI_APP_ENDPOINT_ID
+
+    @staticmethod
+    def _full_reply_path(msg_id: str) -> Path | None:
+        # 路径只由消息编号推出，不采信信箱文件里存的路径，避免被改写后读到别的文件
+        mid = str(msg_id or "")
+        if not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", mid):
+            return None
+        return engine.STATE_ROOT / "bus" / f"full_{mid}.txt"
+
+    def _write_full_reply(self, msg_id: str, text: str) -> str:
+        """原子写入完整回复原文，失败返回空串（此时正文仍保留放宽后的截断版）。"""
+        path = self._full_reply_path(msg_id)
+        if path is None:
+            return ""
+        staging = path.with_name(f".{path.name}.{secrets.token_hex(4)}")
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(text.encode("utf-8"))
+            os.replace(staging, path)
+        except OSError:
+            try:
+                staging.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return ""
+        return str(path)
+
+    def _read_full_reply(self, rec: dict[str, Any]) -> str:
+        if rec.get("full_text_path"):
+            path = self._full_reply_path(str(rec.get("msg_id") or ""))
+            loaded = engine._read_private_owner_file(path, max_bytes=FULL_REPLY_MAX_BYTES + 1024) if path else None
+            if loaded is not None:
+                raw = loaded[1]
+                return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+        return str(rec.get("reply_text") or "")
+
+    def _drop_message_locked(self, msg_id: str) -> None:
+        rec = self._messages.pop(msg_id, None)
+        if rec is None or not rec.get("full_text_path"):
+            return
+        path = self._full_reply_path(msg_id)
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _sweep_full_reply_files_locked(self) -> None:
+        """清掉没有对应消息记录的原文文件（上个进程过期或异常退出留下的），防止无限堆积。"""
+        try:
+            for path in (engine.STATE_ROOT / "bus").glob("full_*.txt"):
+                if path.stem[len("full_"):] not in self._messages:
+                    path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def _trim_locked(self, now_wall: float) -> None:
         for mid in [k for k, v in self._messages.items() if now_wall - float(v.get("created_at") or 0.0) > MAILBOX_TTL_SEC]:
-            self._messages.pop(mid, None)
+            self._drop_message_locked(mid)
         while len(self._messages) > MAILBOX_MAX_MESSAGES:
-            self._messages.popitem(last=False)
+            self._drop_message_locked(next(iter(self._messages)))
         for tid in [k for k, v in self._threads.items() if now_wall - float(v.get("updated_at") or 0.0) > MAILBOX_TTL_SEC]:
             self._threads.pop(tid, None)
         while len(self._threads) > 120:
@@ -1401,6 +1477,8 @@ class AiBusEngine:
         status: str = "registered",
         min_total_msgs: int = 0,
         allow_auto_extract: bool = True,
+        reply_token: str = "",
+        conv_id: str = "",
     ) -> dict[str, Any]:
         now_wall = self.gateway.clock()
         rec: dict[str, Any] = {
@@ -1431,7 +1509,13 @@ class AiBusEngine:
             "cursor": cursor,
             "allow_auto_extract": bool(allow_auto_extract),
             "auto_extract_aborted": "",
+            "full_text_path": "",
         }
+        # 发给 Gemini.app 的消息一律配一次性回信码：它没有终端身份，只能凭码证明自己是收件方
+        if reply_token or self._targets_gemini_app(rec):
+            rec["reply_token"] = str(reply_token or secrets.token_urlsafe(18))
+        if conv_id:
+            rec["conv_id"] = str(conv_id)
         with self._cond:
             self._ensure_loaded_locked()
             th = self._threads.get(thread_id)
@@ -1468,7 +1552,35 @@ class AiBusEngine:
                 if scoped_k:
                     self._idempotency[scoped_k] = (self.gateway.mono(), msg_id, now_wall)
             self._persist_locked()
-        return dict(rec)
+        return {k: v for k, v in rec.items() if k != "reply_token"}
+
+    def set_message_conversation(self, msg_id: str, conv_id: str) -> None:
+        """补记 Gemini.app 对话编号（新建对话要等派发后才知道），供提问方下一轮继续追问。"""
+        with self._cond:
+            self._ensure_loaded_locked()
+            rec = self._messages.get(str(msg_id or ""))
+            if rec is None or not conv_id or rec.get("conv_id") == conv_id:
+                return
+            rec["conv_id"] = str(conv_id)
+            self._persist_locked()
+            self._cond.notify_all()
+
+    def open_inbound_envelope(self, endpoint_id: str) -> dict[str, Any] | None:
+        """取某节点最近一条尚未回复的来信因果链，供它在处理期间反向发起提问时继承跳数。"""
+        now_wall = self.gateway.clock()
+        with self._lock:
+            self._ensure_loaded_locked()
+            for item in reversed((self._active_inbound_stack.get(endpoint_id) or {}).values()):
+                rec = self._messages.get(str(item.get("msg_id") or ""))
+                if rec is None or is_settled_record(rec) or now_wall - float(item.get("at") or 0.0) > 900.0:
+                    continue
+                return {
+                    "thread_id": item["thread_id"],
+                    "reply_to": item["msg_id"],
+                    "parent_hop": int(item["hop"]),
+                    "active_chain": list(item.get("active_chain") or []),
+                }
+        return None
 
     def update_delivery_state(
         self,
@@ -1588,7 +1700,43 @@ class AiBusEngine:
                 return True
         return False
 
-    def read_message(self, msg_id: str, caller: dict[str, Any]) -> dict[str, Any]:
+    def _caller_is_recipient(self, caller: dict[str, Any], rec: dict[str, Any], reply_token: str = "") -> bool:
+        """是否为这条消息的合法接收方：终端身份相符，或持有发给 Gemini.app 那条消息的一次性回信码。
+        「Gemini Desktop」只是请求头自报的名字，任何拿到本机令牌的程序都能冒充，不能单凭它放行。"""
+        if self._caller_matches_party(caller, rec.get("target") or {}):
+            return True
+        if not self._targets_gemini_app(rec):
+            return False
+        expected = str(rec.get("reply_token") or "")
+        given = str(reply_token or "").strip()
+        return bool(expected and given and hmac.compare_digest(expected.encode("utf-8"), given.encode("utf-8")))
+
+    def _recipient_error(self, rec: dict[str, Any], default: str) -> dict[str, Any]:
+        hint = "发给 Gemini.app（#G1）的消息需要带上提问里附的 reply_token，未提供或不匹配。" if self._targets_gemini_app(rec) else ""
+        return {"ok": False, "code": "FORBIDDEN_RECIPIENT", "error": default + hint}
+
+    def _page_reply(self, rec: dict[str, Any], offset: int, limit: int) -> dict[str, Any]:
+        """按字符分页返回回复原文；短回复默认一页取完，与旧行为一致。"""
+        full = self._read_full_reply(rec)
+        start = min(max(0, int(offset or 0)), len(full))
+        size = max(1, min(READ_PAGE_DEFAULT_CHARS * 2, int(limit or READ_PAGE_DEFAULT_CHARS)))
+        end = min(len(full), start + size)
+        page: dict[str, Any] = {"reply_text": full[start:end], "reply_total_chars": len(full), "reply_offset": start}
+        if end < len(full):
+            page["reply_has_more"] = True
+            page["reply_next_offset"] = end
+            page["reply_page_hint"] = f'回复较长，还有 {len(full) - end} 字未显示，请用 read_message(msg_id="{rec["msg_id"]}", offset={end}) 继续读取。'
+        return page
+
+    def read_message(
+        self,
+        msg_id: str,
+        caller: dict[str, Any],
+        *,
+        offset: int = 0,
+        limit: int = READ_PAGE_DEFAULT_CHARS,
+        reply_token: str = "",
+    ) -> dict[str, Any]:
         """接收方（或原始发送方）读取信箱中的完整正文与已校验来源身份。仅知道 `msg_id` 的无关终端无权偷看。"""
         if self.is_halted():
             return {"ok": False, "code": "BUS_HALTED", "error": "全部 AI 通信已处于暂停（急停）状态。"}
@@ -1598,10 +1746,10 @@ class AiBusEngine:
             rec = self._messages.get(mid)
             if rec is None:
                 return {"ok": False, "code": "MESSAGE_NOT_FOUND", "error": f"信箱中不存在消息 {mid}（可能已过期或编号有误）。"}
-            is_target = self._caller_matches_party(caller, rec.get("target") or {})
+            is_target = self._caller_is_recipient(caller, rec, reply_token)
             is_sender = self._caller_matches_party(caller, rec.get("sender") or {})
             if not (is_target or is_sender):
-                return {"ok": False, "code": "FORBIDDEN_RECIPIENT", "error": "你不是这条消息的接收方或发送方，无权读取。"}
+                return self._recipient_error(rec, "你不是这条消息的接收方或发送方，无权读取。")
             if is_target and not rec.get("read_at"):
                 rec["read_at"] = round(self.gateway.clock(), 3)
                 if rec.get("status") == "delivered":
@@ -1609,8 +1757,12 @@ class AiBusEngine:
                 self._persist_locked()
                 self.gateway._bump()
             data = dict(rec)
+        page = self._page_reply(data, offset, limit)
+        conv = {"conv_id": data["conv_id"]} if data.get("conv_id") and is_sender else {}
         return {
             "ok": True,
+            **page,
+            **conv,
             "msg_id": data["msg_id"],
             "thread_id": data["thread_id"],
             "hop": data["hop"],
@@ -1631,7 +1783,6 @@ class AiBusEngine:
                 "short_id": data["target"].get("short_id"),
             },
             "text": data["body"],
-            "reply_text": data.get("reply_text") or "",
             "reply_source": data.get("reply_source") or "",
             "reply_instruction": (
                 f'处理完毕后请调用 reply_terminal(msg_id="{mid}", text="你的答复") 回传结果（无MCP可运行 shellkeep msg reply {mid} "你的答复"）。'
@@ -1648,14 +1799,21 @@ class AiBusEngine:
         *,
         final: bool = True,
         reply_source: str = "explicit_reply",
+        reply_token: str = "",
     ) -> dict[str, Any]:
         """接收方主动回传答复（直接写入本机 `0600` 信箱并唤醒等待方，绝不反向敲击发起方终端屏幕）。"""
         if self.is_halted():
             return {"ok": False, "code": "BUS_HALTED", "error": "全部 AI 通信已处于暂停（急停）状态，停止接收回复。"}
         mid = str(msg_id or "").strip().lstrip("#")
-        clean = sanitize_outbound_reply(text, max_bytes=MAX_BUS_BODY_BYTES)
+        with self._lock:
+            self._ensure_loaded_locked()
+            is_gemini = self._targets_gemini_app(self._messages.get(mid) or {})
+        clean = sanitize_outbound_reply(text, max_bytes=GEMINI_APP_REPLY_MAX_BYTES if is_gemini else MAX_BUS_BODY_BYTES)
         if not clean:
             return {"ok": False, "code": "EMPTY_TEXT", "error": "回复内容不能为空。"}
+        # 原文同样先脱敏再落盘；短回复不产生文件
+        full_clean = sanitize_outbound_reply(text, max_bytes=FULL_REPLY_MAX_BYTES) if is_gemini else ""
+        needs_full_file = len(full_clean.encode("utf-8")) > MAX_BUS_BODY_BYTES
 
         forward_agux_transport: dict[str, Any] | None = None
         with self._cond:
@@ -1663,11 +1821,12 @@ class AiBusEngine:
             rec = self._messages.get(mid)
             if rec is None:
                 return {"ok": False, "code": "MESSAGE_NOT_FOUND", "error": f"未找到原始消息 {mid}。"}
-            if not self._caller_matches_party(caller, rec.get("target") or {}):
-                return {"ok": False, "code": "FORBIDDEN_RECIPIENT", "error": "只有该消息的原始接收终端才能提交回复。"}
+            if not self._caller_is_recipient(caller, rec, reply_token):
+                return self._recipient_error(rec, "只有该消息的原始接收终端才能提交回复。")
             # 单次完成幂等裁决：若已有 explicit_reply，则拒绝覆盖；若之前只有自动提取，显式回复可覆盖升级为精准回复
             # 已有最终答复后，阶段性（final=False）回复不得把状态或正文倒退回处理中
-            if rec.get("status") == "replied" and (rec.get("reply_source") == "explicit_reply" or not final):
+            # Gemini.app 的界面提取与回信码两路同时在跑，先到者为准，回信码因此只能生效一次
+            if rec.get("status") == "replied" and (is_gemini or rec.get("reply_source") == "explicit_reply" or not final):
                 return {
                     "ok": True,
                     "already_replied": True,
@@ -1679,6 +1838,8 @@ class AiBusEngine:
             rec["reply_text"] = clean
             rec["reply_summary"] = re.sub(r"\s+", " ", clean)[:80]
             rec["reply_source"] = reply_source
+            if needs_full_file:
+                rec["full_text_path"] = self._write_full_reply(mid, full_clean) or rec.get("full_text_path") or ""
             if final:
                 rec["status"] = "replied"
                 rec["error_code"] = rec["error_detail"] = ""
@@ -1904,8 +2065,12 @@ class AiBusEngine:
                 if th and th.get("halted"):
                     return {"ok": False, "code": "BUS_HALTED", "error": "该段 AI 对话已被用户手动停止。", "msg_id": mid}
                 st_cur = str(latest.get("status") or "")
+                conv = {"conv_id": latest["conv_id"]} if latest.get("conv_id") else {}
                 if st_cur == "replied":
+                    if len(str(latest.get("reply_text") or "").encode("utf-8")) >= GEMINI_APP_REPLY_MAX_BYTES - 64 and latest.get("full_text_path"):
+                        conv["reply_page_hint"] = f'这里只含前一部分，完整原文请用 read_message(msg_id="{mid}", offset=0) 分页读取。'
                     return {
+                        **conv,
                         "ok": True,
                         "status": "replied",
                         "replied": True,
@@ -1923,6 +2088,7 @@ class AiBusEngine:
                     }
                 if st_cur in ("failed", "interrupted", "stopped"):
                     return {
+                        **conv,
                         "ok": False,
                         "code": str(latest.get("error_code") or "INTERRUPTED"),
                         "status": st_cur,
@@ -1933,6 +2099,7 @@ class AiBusEngine:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     return {
+                        **conv,
                         "ok": True,
                         "status": st_cur,
                         "replied": False,
@@ -2035,7 +2202,9 @@ class AiBusEngine:
                 entry["summary"] = m.get("summary") or ""
                 entry["body"] = m.get("body") or ""
                 entry["reply_summary"] = m.get("reply_summary") or ""
-                entry["reply_text"] = m.get("reply_text") or ""
+                # 状态接口被高频轮询，长回复只带前一段，避免每次都传几百 KB
+                entry["reply_text"] = str(m.get("reply_text") or "")[:MAX_BUS_BODY_BYTES]
+                entry["has_full_text"] = bool(m.get("full_text_path"))
             else:
                 # 局域网访客：严格剔除跨项目消息正文，只展示状态与字节数
                 entry["summary"] = f"（本机私密通信 · {len((m.get('body') or '').encode('utf-8'))} 字节）"

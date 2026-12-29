@@ -194,6 +194,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "bridge_dir": "",
         "tunnel_mode": "quick",
         "tunnel_custom_domain": "",
+        # 本机 Gemini.app 双向节点 #G1：同时在后台生成的任务数上限、任务完成后是否自动清理自建会话
+        "gemini_app_max_concurrent": 3,
+        "gemini_app_auto_gc": False,
     },
 }
 
@@ -261,6 +264,11 @@ def normalize_ai_access(raw: Any) -> dict[str, Any]:
         max_hops = max(1, min(10, int(raw_hops))) if not isinstance(raw_hops, bool) else 6
     except (TypeError, ValueError):
         max_hops = 6
+    raw_gemini_conc = src.get("gemini_app_max_concurrent", 3)
+    try:
+        gemini_conc = max(1, min(8, int(raw_gemini_conc))) if not isinstance(raw_gemini_conc, bool) else 3
+    except (TypeError, ValueError):
+        gemini_conc = 3
     norm_bridge_dir = normalize_bridge_dir(src.get("bridge_dir"))
     t_mode = str(src.get("tunnel_mode") or "quick").strip().lower()
     if t_mode not in TUNNEL_MODES:
@@ -281,6 +289,8 @@ def normalize_ai_access(raw: Any) -> dict[str, Any]:
         "bridge_dir": norm_bridge_dir,
         "tunnel_mode": t_mode,
         "tunnel_custom_domain": _normalize_https_origin(src.get("tunnel_custom_domain")),
+        "gemini_app_max_concurrent": gemini_conc,
+        "gemini_app_auto_gc": src.get("gemini_app_auto_gc") is True,
     }
 
 
@@ -544,6 +554,8 @@ def public_ai_access(cfg: dict[str, Any], *, client_is_local: bool = False) -> d
         "bridge_dir_tcc_protected": is_tcc_protected_bridge_path(eff_bridge_dir) if client_is_local else False,
         "tunnel_mode": aa.get("tunnel_mode") or "quick",
         "tunnel_custom_domain": (aa.get("tunnel_custom_domain") or "") if client_is_local else "",
+        "gemini_app_max_concurrent": aa["gemini_app_max_concurrent"],
+        "gemini_app_auto_gc": aa["gemini_app_auto_gc"],
         "token_configured": bool(aa["ai_token"]),
         "mcp_command": "shellkeep mcp",
     }

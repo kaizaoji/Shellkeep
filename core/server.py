@@ -41,6 +41,7 @@ from . import (
     ai_gateway,
     config as ui_config,
     engine,
+    gemini_app_bridge,
     gemini_channels,
     mcp_clients,
     mcp_server,
@@ -158,6 +159,7 @@ LOCAL_ONLY_PATHS = frozenset(
         "/api/ai/clients/action",
         "/api/ai/bridge",
         "/api/ai/tunnel",
+        "/api/ai/gemini-app",
         "/mcp",
         "/api/session-memory/restore",
         "/api/session-memory/restore-project",
@@ -179,8 +181,28 @@ AI_TOKEN_PATHS = frozenset(
         "/api/ai/read",
         "/api/ai/reply",
         "/api/ai/wait",
+        "/api/ai/gemini/ask",
+        "/api/ai/gemini/gc",
     }
 )
+# 这些客户端默认 60 秒就放弃工具调用；等待必须更短，否则它们会以为失败而重复提问
+SHORT_TOOL_TIMEOUT_CLIENTS = frozenset({"codex", "pi", "gemini_cli"})
+SHORT_CLIENT_GEMINI_WAIT_SEC = 35.0
+SHORT_CLIENT_QUEUE_WAIT_SEC = 10.0
+# 经 /mcp 转发的本机组件 120 秒放弃等待；排队、派发、等回复三段加起来必须更短
+MCP_PROXY_GEMINI_WAIT_SEC = 60.0
+MCP_PROXY_QUEUE_WAIT_SEC = 20.0
+
+
+def _gemini_wait_limits(client_key: str, caller: dict[str, Any], transport: str) -> tuple[float, float | None]:
+    """向 Gemini.app 提问时按客户端自身时限决定（最长等回复秒数, 最长排队秒数）；None 表示用网关默认。"""
+    if client_key in SHORT_TOOL_TIMEOUT_CLIENTS or caller.get("agent") in SHORT_TOOL_TIMEOUT_CLIENTS:
+        return SHORT_CLIENT_GEMINI_WAIT_SEC, SHORT_CLIENT_QUEUE_WAIT_SEC
+    if transport != "stdio":
+        return MCP_PROXY_GEMINI_WAIT_SEC, MCP_PROXY_QUEUE_WAIT_SEC
+    return ai_gateway.GEMINI_WAIT_MAX_SEC, None
+
+
 # Agux 双向联邦接口：只允许本机回环访问，接受 `agux-bus.cap`（v1b.*）或 `X-ShellKeep-AI-Token`
 AI_BUS_FEDERATION_PATHS = frozenset(
     {
@@ -232,12 +254,20 @@ _AI_PARAM_SPECS: dict[str, tuple[dict[str, Any], tuple[str, ...]]] = {
             "dry_run": bool,
             "idempotency_key": str,
             "if_busy": str,
+            "conv_id": str,
+            "conv_action": str,
+            "auto_gc": bool,
         },
         ("text",),
     ),
-    "/api/ai/read": ({"msg_id": str}, ("msg_id",)),
-    "/api/ai/reply": ({"msg_id": str, "text": str, "final": bool}, ("msg_id", "text")),
+    "/api/ai/read": ({"msg_id": str, "offset": (int, float), "limit": (int, float), "reply_token": str}, ("msg_id",)),
+    "/api/ai/reply": ({"msg_id": str, "text": str, "final": bool, "reply_token": str}, ("msg_id", "text")),
     "/api/ai/wait": ({"msg_id": str, "wait_sec": (int, float)}, ("msg_id",)),
+    "/api/ai/gemini/ask": (
+        {"text": str, "conv_id": str, "conv_action": str, "wait_sec": (int, float), "auto_gc": bool, "if_busy": str},
+        ("text",),
+    ),
+    "/api/ai/gemini/gc": ({"dry_run": bool, "keep_recent": (int, float), "conv_ids": list}, ()),
 }
 
 
@@ -262,6 +292,9 @@ def _validate_ai_body(path: str, body: Any) -> str:
         elif typ is str:
             if val is not None and not (type(val) is str):
                 return f"参数 {key} 类型不对，应为字符串。"
+        elif typ is list:
+            if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
+                return f"参数 {key} 类型不对，应为字符串列表。"
     if "caller_env" in body and not isinstance(body["caller_env"], dict):
         return "参数 caller_env 必须是对象。"
     return ""
@@ -1307,6 +1340,13 @@ class AgyKeepStateService:
         try:
             if getattr(self, "folder_bridge", None) is not None:
                 self.folder_bridge.stop()
+        except Exception:
+            pass
+        try:
+            # 只停已创建的桥接，关闭途中不为此新建
+            gemini_bridge = getattr(getattr(self, "ai_gateway", None), "gemini_app_bridge", None)
+            if gemini_bridge is not None:
+                gemini_bridge.shutdown()
         except Exception:
             pass
         try:
@@ -2716,6 +2756,7 @@ class AgyKeepStateService:
             "ai_clients_summary": (cli_sum := self.get_ai_clients_summary_cached()),
             "gemini_bridge": (br_pub := self.folder_bridge.public_status(client_is_local=bool(client_is_local))),
             "gemini_tunnel": (tun_pub := self.gemini_tunnel.public_status(client_is_local=bool(client_is_local))),
+            "gemini_app": self.get_gemini_app_status(client_is_local=bool(client_is_local)),
             "ai_overall_state": self.compute_ai_overall_state(
                 cfg=cfg,
                 clients_summary=cli_sum,
@@ -3322,6 +3363,15 @@ class AgyKeepStateService:
                         changes.append(f"AI 连续对话上限 → {cur_ai['max_hops']} 跳")
                     except (TypeError, ValueError):
                         pass
+                if "gemini_app_max_concurrent" in patch_ai and not isinstance(patch_ai["gemini_app_max_concurrent"], bool):
+                    try:
+                        cur_ai["gemini_app_max_concurrent"] = max(1, min(8, int(patch_ai["gemini_app_max_concurrent"])))
+                        changes.append(f"Gemini.app 同时任务数 → {cur_ai['gemini_app_max_concurrent']}")
+                    except (TypeError, ValueError):
+                        pass
+                if "gemini_app_auto_gc" in patch_ai:
+                    cur_ai["gemini_app_auto_gc"] = patch_ai["gemini_app_auto_gc"] is True
+                    changes.append(f"自动清理 Gemini.app 临时对话 → {'开' if cur_ai['gemini_app_auto_gc'] else '关'}")
                 if "external_allowed_projects" in patch_ai and isinstance(patch_ai["external_allowed_projects"], list):
                     cleaned_ext = ui_config._normalize_clean_str_list(patch_ai["external_allowed_projects"], max_items=128)
                     cur_ai["external_allowed_projects"] = cleaned_ext
@@ -5754,6 +5804,18 @@ class AgyKeepStateService:
         insts = gw.snapshot_terminals()
         caller = gw.resolve_caller_identity(caller_pid=peer_pid or None, caller_env=caller_env, instances=insts)
         client_hint = str(mcp_client or body.get("mcp_client") or "").strip()
+        client_key = ai_gateway.normalize_mcp_client_key(client_hint)
+        if client_key == "gemini_desktop" and not caller.get("known"):
+            # 请求已通过本机 AI 令牌校验；只给认不出终端的调用方一个「受项目白名单约束」的外部身份，
+            # 已识别的受管终端保持原身份，不能靠改请求头换身份
+            caller = ai_gateway.make_external_principal(
+                kind="local_mcp_client",
+                principal_id="gemini_desktop",
+                display_label="Gemini Desktop",
+                transport=transport,
+                client_key="gemini_desktop",
+            )
+            caller["caller_pid"] = peer_pid
         if client_hint and client_hint != "shellkeep_probe":
             ai_gateway.record_client_seen(
                 client_hint,
@@ -5802,6 +5864,11 @@ class AgyKeepStateService:
                 instances=insts,
             )
         if path == "/api/ai/ask":
+            ask_wait = float(body.get("wait_sec") if body.get("wait_sec") is not None else 15.0)
+            ask_queue: float | None = None
+            if gemini_app_bridge.is_gemini_alias(body.get("target")):
+                max_wait, ask_queue = _gemini_wait_limits(client_key, caller, transport)
+                ask_wait = min(ask_wait, max_wait)
             return 200, gw.ask_terminal(
                 target=str(body.get("target") or ""),
                 target_ref=str(body.get("target_ref") or ""),
@@ -5813,21 +5880,57 @@ class AgyKeepStateService:
                 text=str(body.get("text") or ""),
                 reason=str(body.get("reason") or ""),
                 expect_reply=bool(body.get("expect_reply", True)),
-                wait_sec=float(body.get("wait_sec") if body.get("wait_sec") is not None else 15.0),
+                wait_sec=ask_wait,
+                queue_wait_sec=ask_queue,
                 dry_run=body.get("dry_run") is True,
                 idempotency_key=str(body.get("idempotency_key") or ""),
                 if_busy=str(body.get("if_busy") or "reject"),
+                conv_id=str(body.get("conv_id") or ""),
+                conv_action=str(body.get("conv_action") or "new"),
+                auto_gc=body.get("auto_gc") is True,
                 caller=caller,
                 instances=insts,
             )
+        if path == "/api/ai/gemini/ask":
+            wait_sec = float(body.get("wait_sec") if body.get("wait_sec") is not None else 90.0)
+            max_wait, max_queue = _gemini_wait_limits(client_key, caller, transport)
+            return 200, gw.ask_gemini_app(
+                str(body.get("text") or ""),
+                conv_id=str(body.get("conv_id") or ""),
+                conv_action=str(body.get("conv_action") or "new"),
+                wait_sec=min(wait_sec, max_wait),
+                queue_wait_sec=max_queue,
+                auto_gc=body.get("auto_gc") is True,
+                if_busy=str(body.get("if_busy") or "queue"),
+                caller=caller,
+                instances=insts,
+            )
+        if path == "/api/ai/gemini/gc":
+            gc_ids = body.get("conv_ids")
+            if gc_ids == []:
+                # 空列表是「一条都不选」。网关会把空列表当成没传，这里换成一个空编号，桥会忽略它并得到 0 条
+                gc_ids = [""]
+            return 200, gw.gemini_app_gc(
+                dry_run=body.get("dry_run") is not False,
+                keep_recent=int(body.get("keep_recent", 5)),
+                conv_ids=gc_ids,
+                caller=caller,
+            )
         if path == "/api/ai/read":
-            return 200, gw.read_message(str(body.get("msg_id") or ""), caller=caller)
+            return 200, gw.read_message(
+                str(body.get("msg_id") or ""),
+                caller=caller,
+                offset=int(body.get("offset", 0)),
+                limit=int(body.get("limit", ai_bus.READ_PAGE_DEFAULT_CHARS)),
+                reply_token=str(body.get("reply_token") or ""),
+            )
         if path == "/api/ai/reply":
             return 200, gw.reply_terminal(
                 str(body.get("msg_id") or ""),
                 str(body.get("text") or ""),
                 final=bool(body.get("final", True)),
                 caller=caller,
+                reply_token=str(body.get("reply_token") or ""),
             )
         if path == "/api/ai/wait":
             return 200, gw.wait_for_reply(
@@ -5850,7 +5953,13 @@ class AgyKeepStateService:
         if not isinstance(msg, dict):
             return 400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
         effective_client = str(mcp_client or "").strip()
-        if msg.get("method") == "initialize" and isinstance(msg.get("params"), dict):
+        rpc_transport = "streamable_http"
+        if ai_gateway.normalize_mcp_client_key(effective_client) == "gemini_desktop":
+            # 由本机原生组件转发而来：以请求头为准，不让 clientInfo 里的通用名字（如 gemini）改写身份
+            effective_client = "gemini_desktop"
+            rpc_transport = "native_binary"
+            mcp_clients.record_client_seen(effective_client, transport=rpc_transport, client_name="Gemini Desktop")
+        elif msg.get("method") == "initialize" and isinstance(msg.get("params"), dict):
             ci = msg["params"].get("clientInfo")
             if isinstance(ci, dict) and ci.get("name"):
                 effective_client = str(ci.get("name") or "").strip()[:64]
@@ -5878,7 +5987,7 @@ class AgyKeepStateService:
                 client_ip=client_ip,
                 server_port=server_port,
                 mcp_client=effective_client,
-                transport="streamable_http",
+                transport=rpc_transport,
             )
             return res_d
 
@@ -5907,7 +6016,8 @@ class AgyKeepStateService:
         scanned = mcp_clients.scan_all_clients(daemon_running=True)
         with self._clients_summary_lock:
             self._clients_summary_cache = (time.monotonic(), dict(scanned.get("summary") or {}))
-        return 200, scanned
+        # Gemini.app 有专用卡片，只放顶层；混进 clients 会多出一行不支持的操作，并让「一键全部打通」计数偏大
+        return 200, {**scanned, "gemini_app": self.get_gemini_app_status(force=True)}
 
     def handle_ai_clients_action(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         action = str(body.get("action") or "scan").strip().lower()
@@ -6131,6 +6241,83 @@ class AgyKeepStateService:
             res = self.gemini_tunnel.revoke_all(client_id=cid)
             return 200, {**res, "tunnel": self.gemini_tunnel.public_status(client_is_local=True)}
         return 400, {"ok": False, "error": f"不支持的隧道操作：{action}"}
+
+    # ---------- 本机 Gemini.app（#G1） ----------
+    def get_gemini_app_status(self, *, force: bool = False, client_is_local: bool = True) -> dict[str, Any]:
+        """顶层 `gemini_app` 状态；探测失败只影响这张卡片，不能让整个状态接口报错。"""
+        try:
+            bridge = self.ai_gateway.get_gemini_app_bridge()
+            if bridge is not None:
+                fallback = self.folder_bridge.public_status(client_is_local=True)
+                return bridge.public_status(
+                    force=force,
+                    bridge_fallback_active=bool(fallback.get("enabled") and fallback.get("alive")),
+                    client_is_local=client_is_local,
+                )
+        except Exception as exc:
+            self._add_log("ai", "warn", "读取 Gemini.app 状态失败", f"{type(exc).__name__}: {exc}"[:200])
+        return gemini_app_bridge.empty_public_status()
+
+    def handle_gemini_app_action(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """控制台「Gemini.app」卡片的全部操作；只允许本机调用。"""
+        action = str(body.get("action") or "status").strip().lower()
+
+        def _reply(code: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            self._bump_state_rev()
+            return code, {**payload, "gemini_app": self.get_gemini_app_status(force=True)}
+
+        if action == "status":
+            return _reply(200, {"ok": True})
+        if action == "install_binary":
+            res = mcp_clients.install_native_binaries()
+            with self._clients_summary_lock:
+                self._clients_summary_cache = None
+            self._add_log("config", "ok" if res["ok"] else "error", "安装 Gemini.app 连接组件", str(res.get("message") or res.get("error") or ""))
+            return _reply(200 if res["ok"] else 400, res)
+        if action == "open_accessibility":
+            bridge_ax = self.ai_gateway.get_gemini_app_bridge()
+            if bridge_ax is not None:
+                try:
+                    bridge_ax._run_driver("status", {"prompt_ax": True}, 5.0)
+                except Exception:
+                    pass
+            opened = self._open_with_system(["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"])
+            return _reply(200, {"ok": True}) if opened else _reply(400, {"ok": False, "code": "OPEN_FAILED", "error": "没能打开系统设置，请手动前往「隐私与安全性 → 辅助功能」。"})
+        bridge = self.ai_gateway.get_gemini_app_bridge()
+        if bridge is None:
+            return _reply(400, {"ok": False, "code": "GEMINI_NOT_AVAILABLE", "error": "当前无法连接 Gemini.app。"})
+        if action == "open_gemini":
+            app_path = str(bridge.status(True).get("app_path") or "")
+            if not app_path:
+                return _reply(400, {"ok": False, "code": "GEMINI_NOT_INSTALLED", "error": "这台电脑没有安装 Gemini.app。"})
+            # -g 在后台打开，不抢当前窗口焦点
+            if not self._open_with_system(["-g", "-a", app_path]):
+                return _reply(400, {"ok": False, "code": "OPEN_FAILED", "error": "没能打开 Gemini.app，请手动打开。"})
+            return _reply(200, {"ok": True, "message": "已在后台打开 Gemini.app。"})
+        if action == "self_test":
+            res = bridge.run_self_test()
+            self._add_log("ai", "ok" if res["ok"] else "warn", "Gemini.app 双向自检", res["message"], duration_ms=res["latency_ms"])
+            return _reply(200, res)
+        if action == "gc":
+            raw_ids = body.get("conv_ids")
+            try:
+                keep_recent = int(body.get("keep_recent", 5))
+            except (TypeError, ValueError):
+                return 400, {"ok": False, "code": "INVALID_PARAMS", "error": "保留条数必须是数字。"}
+            if raw_ids is not None and not isinstance(raw_ids, list):
+                return 400, {"ok": False, "code": "INVALID_PARAMS", "error": "要清理的对话必须以列表形式传入。"}
+            res = bridge.gc_conversations(dry_run=bool(body.get("dry_run", False)), keep_recent=keep_recent, conv_ids=raw_ids)
+            if not res["dry_run"]:
+                self._add_log("ai", "ok" if res["ok"] else "warn", "清理 Gemini.app 临时对话", res["message"])
+            return _reply(200, res)
+        return 400, {"ok": False, "error": f"不支持的操作：{action}"}
+
+    @staticmethod
+    def _open_with_system(args: list[str]) -> bool:
+        try:
+            return subprocess.run(["open", *args], capture_output=True, timeout=8, check=False, stdin=subprocess.DEVNULL).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
 
     def rotate_ai_token(self) -> tuple[int, dict[str, Any]]:
         def _mut_ai_tok(cfg: dict[str, Any]) -> None:
@@ -8164,6 +8351,10 @@ def create_http_server(
                 return
             if path == "/api/ai/tunnel":
                 code, res = service.handle_tunnel_action(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/ai/gemini-app":
+                code, res = service.handle_gemini_app_action(body)
                 self._send_json(code, res)
                 return
             if path == "/api/shell-init/enable":

@@ -18,6 +18,18 @@ swiftc -O \
   "${DIR}/AgyKeepMenuBar.swift" \
   -o "${MACOS_DIR}/ShellKeep"
 
+echo "正在编译 Gemini 后台驱动与本机 MCP 代理..."
+swiftc -O \
+  -framework AppKit \
+  -framework ApplicationServices \
+  -framework Foundation \
+  "${DIR}"/GeminiAX/*.swift \
+  -o "${MACOS_DIR}/gemini-ax-driver"
+swiftc -O \
+  -framework Foundation \
+  "${DIR}/ShellKeepMCP.swift" \
+  -o "${MACOS_DIR}/shellkeep-mcp"
+
 # 品牌图标统一来自 brand/（由 brand/build_brand.py 生成），这里只复制、不另存副本
 PROJECT_ROOT="${DIR}/.."
 BRAND_DIR="${PROJECT_ROOT}/brand"
@@ -52,9 +64,9 @@ cat > "${PLIST_PATH}" <<'EOF'
   <key>CFBundleIdentifier</key>
   <string>dev.shellkeep.menubar</string>
   <key>CFBundleVersion</key>
-  <string>0.4.0</string>
+  <string>0.5.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.4.0</string>
+  <string>0.5.0</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleExecutable</key>
@@ -71,7 +83,7 @@ cat > "${PLIST_PATH}" <<'EOF'
 </plist>
 EOF
 
-chmod +x "${MACOS_DIR}/ShellKeep"
+chmod +x "${MACOS_DIR}/ShellKeep" "${MACOS_DIR}/gemini-ax-driver" "${MACOS_DIR}/shellkeep-mcp"
 
 # 正式代码签名（强制要求开发者证书绑定 Info.plist、固定 TeamIdentifier 与 Sealed Resources）：
 # 彻底消除 ad-hoc 签名引发的 MacOS error: -67062 (errSecCSUnsigned) 及跨构建 cdhash 漂移导致的 macOS tccd / sandboxd 校验风暴！
@@ -89,12 +101,20 @@ if [[ -z "${SIGN_IDENTITY}" ]]; then
   SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ {print $2; exit}')"
 fi
 xattr -cr "${APP_BUNDLE}" 2>/dev/null || true
+
+# 先签内置二进制、再签整包。整包签名不能带 --deep：它会用主程序的 identifier 重签内置二进制，
+# 覆盖掉各自独立的身份，导致辅助功能授权认错程序。
+sign_bundle() {
+  codesign --force "$@" --identifier "dev.shellkeep.menubar.gemini-ax" "${MACOS_DIR}/gemini-ax-driver"
+  codesign --force "$@" --identifier "dev.shellkeep.menubar.mcp" "${MACOS_DIR}/shellkeep-mcp"
+  codesign --force "$@" --identifier "dev.shellkeep.menubar" "${APP_BUNDLE}"
+}
 if [[ -n "${SIGN_IDENTITY}" ]]; then
   echo "正在使用开发者证书正式签名应用包：${SIGN_IDENTITY}"
-  codesign --force --deep --options runtime --sign "${SIGN_IDENTITY}" --identifier "dev.shellkeep.menubar" "${APP_BUNDLE}"
+  sign_bundle --options runtime --sign "${SIGN_IDENTITY}"
 elif [[ "${ALLOW_ADHOC}" == "1" ]]; then
   echo "警告：显式指定了 --allow-adhoc，使用无证书 Bundle 签名（仅限本地临时调试，勿用于正式安装或发布）..." >&2
-  codesign --force --deep --sign - --identifier "dev.shellkeep.menubar" "${APP_BUNDLE}"
+  sign_bundle --sign -
 else
   echo "错误：钥匙串中未检测到可用的 Apple 代码签名证书（Developer ID Application 或 Apple Development）。" >&2
   echo "无证书 ad-hoc 签名会导致 macOS TCC 无法跨版本持久化缓存权限并可能引发 tccd 校验风暴；若仅做临时调试请显式传入 --allow-adhoc。" >&2
@@ -103,8 +123,26 @@ fi
 codesign --verify --deep --strict "${APP_BUNDLE}"
 echo "编译与代码签名验证完成：${APP_BUNDLE}"
 
+# 复制实体文件而不是软链：链接指向桌面目录时，Gemini.app 拉起它会触发系统权限弹窗。
+# 先写同目录临时文件再改名，正在运行的旧进程不受影响，也不会出现半个文件。
+install_binary() {
+  local source="$1" target="$2" staged
+  staged="$(mktemp "${target}.XXXXXX")"
+  if cp "${source}" "${staged}" && chmod 0755 "${staged}" && mv -f "${staged}" "${target}"; then
+    echo "已安装：${target}"
+  else
+    rm -f "${staged}"
+    echo "安装失败：${target}" >&2
+    return 1
+  fi
+}
+
 for arg in "$@"; do
   if [[ "${arg}" == "--install" ]]; then
+    BIN_DIR="${SHELLKEEP_BIN_DIR:-${AGY_KEEP_BIN_DIR:-${AGY_SWITCH_BIN_DIR:-${HOME}/.local/bin}}}"
+    mkdir -p "${BIN_DIR}"
+    install_binary "${MACOS_DIR}/shellkeep-mcp" "${BIN_DIR}/shellkeep-mcp"
+    install_binary "${MACOS_DIR}/gemini-ax-driver" "${BIN_DIR}/shellkeep-gemini-ax"
     if [[ -w "/Applications" ]]; then
       rm -rf "/Applications/ShellKeep.app" "${HOME}/Applications/ShellKeep.app" "${HOME}/Applications/AgyKeep.app"
       cp -R "${APP_BUNDLE}" "/Applications/ShellKeep.app"
@@ -116,7 +154,7 @@ for arg in "$@"; do
       echo "已安装至：${HOME}/Applications/ShellKeep.app"
     fi
   elif [[ "${arg}" == "--dmg" ]]; then
-    VERSION="0.4.0"
+    VERSION="0.5.0"
     DIST_DIR="${PROJECT_ROOT}/dist"
     DMG_PATH="${DIST_DIR}/ShellKeep-v${VERSION}-macOS.dmg"
     mkdir -p "${DIST_DIR}"

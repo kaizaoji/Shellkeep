@@ -31,7 +31,7 @@ import time
 import tomllib
 from typing import Any, Callable
 
-from . import __version__, ai_gateway, engine
+from . import __version__, ai_gateway, engine, state_paths
 
 
 _TCC_PROTECTED_SUBS: tuple[str, ...] = (
@@ -81,8 +81,17 @@ TOOL_PATHS = {
     "read_message": "/api/ai/read",
     "reply_terminal": "/api/ai/reply",
     "wait_for_reply": "/api/ai/wait",
+    "ask_gemini_app": "/api/ai/gemini/ask",
+    "gemini_app_gc": "/api/ai/gemini/gc",
 }
-READONLY_ANN = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+GEMINI_TARGET_NAMES = ("#g1", "g1", "gemini.app", "gemini_app", "shellkeep:gemini_app:main")
+GC_ANN = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False}
+CONV_PROPS = {
+    "conv_id": {"type": "string", "description": "仅 #G1：要接着聊的对话编号，取自上一次返回的 conv_id"},
+    "conv_action": {"type": "string", "enum": ["new", "followup", "steer"], "default": "new", "description": "仅 #G1：new 新建；followup 追问；steer 中途调整"},
+    "auto_gc": {"type": "boolean", "default": False, "description": "仅 #G1：拿到回复后自动删除这次新建的临时对话"},
+}
+READONLY_ANN ={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 ACTION_ANN = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 
 
@@ -188,7 +197,9 @@ def _build_instructions(mode, halted):
         "2. 跨终端/跨项目提问首选 ask_terminal(target='#K32', text='...', wait_sec=15)，超时可调 wait_for_reply(msg_id=...)。\n"
         "3. 收到【AI总线来信 #m_xxx】门铃直接调用 read_message(msg_id='m_xxx') 并用 reply_terminal(msg_id='m_xxx', text='...') 回复。\n"
         "4. 返回 TARGET_STALLED / UNKNOWN_STATE / BUS_HALTED / CYCLE_DETECTED / USER_TYPING / SEND_RESULT_UNKNOWN 时切勿自动重试。\n"
-        "5. 内容不能以 / 或 ! 开头；不要转发密钥或敏感凭据。"
+        "5. 内容不能以 / 或 ! 开头；不要转发密钥或敏感凭据。\n"
+        "6. 本机 Gemini.app 是双向节点 #G1：需要会商、求拍板或借用算力时可直接调用 ask_gemini_app(text='...') 或 ask_terminal(target='#G1', text='...')，"
+        "用返回的 conv_id 加 conv_action='followup' 可连续追问，没答完就用 wait_for_reply 继续取，长回复用 read_message 的 offset 分页读取。"
     )
 
 
@@ -202,11 +213,13 @@ def _build_tools(mode):
         {"name": "whoami", "description": "返回当前会话或桌面端身份、实时 mode 与总线状态。", "annotations": READONLY_ANN, "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
         {"name": "list_terminals", "description": "实时列出受管终端与 Agux 联邦会话（传 scope='all' 查看全部可见项目会话与单一真源 can_send / activity）。", "annotations": READONLY_ANN, "inputSchema": {"type": "object", "properties": {"scope": {"type": "string", "enum": ["current_project", "all"], "default": "all"}, "project": {"type": "string"}, "agent": {"type": "string"}}, "additionalProperties": False}},
         {"name": "resolve_target", "description": "解析唯一目标终端并签发 60 秒一次性 target_ref（支持 locator 如 '#K32' 或 project + agent）。" + scope_note, "annotations": READONLY_ANN, "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}, "agent": {"type": "string"}, "note_contains": {"type": "string"}, "locator": {"type": "string"}, "endpoint_id": {"type": "string"}}, "additionalProperties": False}},
-        {"name": "ask_terminal", "description": "【推荐】向另一个 AI 会话提问或发送多行消息（短门铃 + 0600 信箱），自动触发执行并在 wait_sec 内闭环等待答复。" + scope_note, "annotations": ACTION_ANN, "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}, "target_ref": {"type": "string"}, "project": {"type": "string"}, "agent": {"type": "string"}, "note_contains": {"type": "string"}, "text": {"type": "string"}, "reason": {"type": "string"}, "expect_reply": {"type": "boolean", "default": True}, "wait_sec": {"type": "number", "default": 15}, "dry_run": {"type": "boolean", "default": False}, "idempotency_key": {"type": "string"}}, "required": ["text"], "additionalProperties": False}},
-        {"name": "read_message", "description": "读取【AI总线来信 #m_xxx】门铃对应的 0600 信箱完整正文与来源身份。", "annotations": READONLY_ANN, "inputSchema": {"type": "object", "properties": {"msg_id": {"type": "string"}}, "required": ["msg_id"], "additionalProperties": False}},
-        {"name": "reply_terminal", "description": "向【AI总线来信 #m_xxx】发起方精准回传答复（直接写入信箱不敲对方屏幕）。", "annotations": ACTION_ANN, "inputSchema": {"type": "object", "properties": {"msg_id": {"type": "string"}, "text": {"type": "string"}, "final": {"type": "boolean", "default": True}}, "required": ["msg_id", "text"], "additionalProperties": False}},
+        {"name": "ask_terminal", "description": "【推荐】向另一个 AI 会话提问或发送多行消息（短门铃 + 0600 信箱），自动触发执行并在 wait_sec 内闭环等待答复。" + scope_note, "annotations": ACTION_ANN, "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}, "target_ref": {"type": "string"}, "project": {"type": "string"}, "agent": {"type": "string"}, "note_contains": {"type": "string"}, "text": {"type": "string"}, "reason": {"type": "string"}, "expect_reply": {"type": "boolean", "default": True}, "wait_sec": {"type": "number", "default": 15}, "if_busy": {"type": "string", "enum": ["reject", "queue"], "default": "reject"}, "dry_run": {"type": "boolean", "default": False}, "idempotency_key": {"type": "string"}, **CONV_PROPS}, "required": ["text"], "additionalProperties": False}},
+        {"name": "read_message", "description": "读取【AI总线来信 #m_xxx】门铃对应的 0600 信箱完整正文与来源身份。", "annotations": READONLY_ANN, "inputSchema": {"type": "object", "properties": {"msg_id": {"type": "string"}, "offset": {"type": "integer", "default": 0}, "limit": {"type": "integer", "default": 32768}, "reply_token": {"type": "string"}}, "required": ["msg_id"], "additionalProperties": False}},
+        {"name": "reply_terminal", "description": "向【AI总线来信 #m_xxx】发起方精准回传答复（直接写入信箱不敲对方屏幕）。", "annotations": ACTION_ANN, "inputSchema": {"type": "object", "properties": {"msg_id": {"type": "string"}, "text": {"type": "string"}, "final": {"type": "boolean", "default": True}, "reply_token": {"type": "string"}}, "required": ["msg_id", "text"], "additionalProperties": False}},
         {"name": "wait_for_reply", "description": "继续等待某条已发出消息（msg_id）的回复（单次最长 20 秒）。", "annotations": READONLY_ANN, "inputSchema": {"type": "object", "properties": {"msg_id": {"type": "string"}, "wait_sec": {"type": "number", "default": 15}}, "required": ["msg_id"], "additionalProperties": False}},
         {"name": "send_to_terminal", "description": "兼容接口：凭 resolve_target 返回的 target_ref 向目标空闲终端发送消息。" + scope_note, "annotations": ACTION_ANN, "inputSchema": {"type": "object", "properties": {"target_ref": {"type": "string"}, "expected_project": {"type": "string"}, "expected_agent": {"type": "string"}, "text": {"type": "string"}, "reason": {"type": "string"}, "dry_run": {"type": "boolean", "default": False}}, "required": ["target_ref", "expected_project", "expected_agent", "text"], "additionalProperties": False}},
+        {"name": "ask_gemini_app", "description": "向本机 Gemini.app（#G1）后台静默提问、多轮追问或借用算力执行子任务，不抢窗口焦点，返回完整回复与 conv_id。没答完时用 wait_for_reply 继续取，不要重发。", "annotations": ACTION_ANN, "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, **CONV_PROPS, "wait_sec": {"type": "number", "default": 90}, "if_busy": {"type": "string", "enum": ["reject", "queue"], "default": "queue"}}, "required": ["text"], "additionalProperties": False}},
+        {"name": "gemini_app_gc", "description": "预览或清理由 ShellKeep 在 Gemini.app 新建的临时对话，绝不触碰用户自己的对话；默认只预览。", "annotations": GC_ANN, "inputSchema": {"type": "object", "properties": {"dry_run": {"type": "boolean", "default": True}, "keep_recent": {"type": "integer", "default": 5}, "conv_ids": {"type": "array", "items": {"type": "string"}, "default": []}}, "additionalProperties": False}},
     ]
 
 
@@ -222,6 +235,27 @@ def _caller_env():
     return {k: os.environ[k] for k in CALLER_ENV_KEYS if isinstance(os.environ.get(k), str)}
 
 
+def _request_timeout(path, payload):
+    """HTTP 等待时长必须覆盖后台排队、拉起 Gemini.app 与等待回复三段，否则会把仍在进行的请求误报为结果未知。"""
+    payload = payload if isinstance(payload, dict) else {}
+    if path == "/api/ai/send":
+        return 15.0
+    if path == "/api/ai/gemini/gc":
+        return 8.0 if payload.get("dry_run", True) else 300.0
+    if path not in ("/api/ai/ask", "/api/ai/wait", "/api/ai/gemini/ask"):
+        return 8.0
+    direct = path == "/api/ai/gemini/ask"
+    to_gemini = direct or (path == "/api/ai/ask" and str(payload.get("target") or "").strip().lower() in GEMINI_TARGET_NAMES)
+    raw_ws = payload.get("wait_sec", 90 if direct else 15)
+    ws = float(raw_ws) if isinstance(raw_ws, (int, float)) and not isinstance(raw_ws, bool) else 15.0
+    wait = max(15.0, min(180.0 if to_gemini else 20.0, max(0.0, ws)) + 10.0)
+    if to_gemini:
+        wait += 50.0
+    if path != "/api/ai/wait" and payload.get("if_busy", "queue" if direct else "reject") == "queue":
+        wait += max(15.0, min(60.0, ws))
+    return wait
+
+
 def _call_shellkeep(path, payload, client_hint):
     _, _, token = _read_mode_and_halt()
     req_obj = dict(payload or {})
@@ -229,11 +263,7 @@ def _call_shellkeep(path, payload, client_hint):
     if client_hint:
         req_obj["mcp_client"] = client_hint
     body = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
-    wait = 15.0 if path == "/api/ai/send" else 8.0
-    if path in ("/api/ai/ask", "/api/ai/wait"):
-        raw_ws = payload.get("wait_sec", 15) if isinstance(payload, dict) else 15
-        ws = float(raw_ws) if isinstance(raw_ws, (int, float)) and not isinstance(raw_ws, bool) else 15.0
-        wait = max(15.0, min(20.0, max(0.0, ws)) + 10.0)
+    wait = _request_timeout(path, payload)
     headers = {
         "Content-Type": "application/json",
         "Content-Length": str(len(body)),
@@ -264,7 +294,7 @@ def _call_shellkeep(path, payload, client_hint):
             raise _InFlightDrop(str(exc))
         raise _ConnectRefused(str(exc))
     except (http.client.HTTPException, ConnectionError, OSError) as exc:
-        if sent and path in ("/api/ai/send", "/api/ai/ask"):
+        if sent and path in ("/api/ai/send", "/api/ai/ask", "/api/ai/gemini/ask"):
             raise _InFlightDrop(str(exc))
         raise _ConnectRefused(str(exc))
     finally:
@@ -344,7 +374,7 @@ class _Bridge:
                 self.msg_issuer[str(res["msg_id"])] = "shellkeep"
             return res
         except _InFlightDrop:
-            if name in ("send_to_terminal", "ask_terminal"):
+            if name in ("send_to_terminal", "ask_terminal", "ask_gemini_app"):
                 return {"ok": False, "code": "SEND_RESULT_UNKNOWN", "error": "发送请求已发出但连接超时/中断，消息可能已送达，绝不自动重试。"}
             return {"ok": False, "code": "DAEMON_TIMEOUT", "error": "ShellKeep 后台服务响应超时，请稍后再试。"}
         except _ConnectRefused:
@@ -947,6 +977,187 @@ def scan_all_clients(home: Path | None = None, *, daemon_running: bool = True) -
             "needs_action_count": needs_action_count,
         },
         "launcher_path": str(launcher_script_path(home=base)).replace(str(base), "~", 1),
+    }
+
+
+# ---------- 本机 Gemini.app（#G1）：连接组件安装与接入状态 ----------
+NATIVE_BINARIES: tuple[tuple[str, str], ...] = (
+    # (安装包内的文件名, 安装到命令目录后的名字)
+    ("shellkeep-mcp", "shellkeep-mcp"),
+    ("gemini-ax-driver", "shellkeep-gemini-ax"),
+)
+GEMINI_HANDSHAKE_FRESH_SEC = 86400.0
+GEMINI_HANDSHAKE_VALID_SEC = 7 * 86400.0
+_GEMINI_DB_SCAN_TTL_SEC = 60.0
+_GEMINI_DB_SCAN_MAX_BYTES = 64 * 1024 * 1024
+_GEMINI_DB_CACHE: tuple[float, str, bool] | None = None
+_NATIVE_INSTALL_LOCK = threading.Lock()
+
+
+def record_client_seen(client_key: str, *, transport: str = "stdio", client_name: str = "", pid: int = 0) -> None:
+    """登记一次真实客户端连接；唯一实现在网关，这里只做转发。"""
+    ai_gateway.record_client_seen(client_key, client_name=client_name, transport=transport, pid=pid)
+
+
+def native_bin_dir() -> Path:
+    override = state_paths.first_env(state_paths.BIN_DIR_ENV_KEYS)
+    return Path(override).expanduser() if override else Path(engine.BIN_DIR)
+
+
+def _is_executable_file(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def _file_contains(path: Path, needle: bytes) -> bool:
+    """以只读方式分块查找字节串；跨块边界保留重叠，超过上限的部分不再读。"""
+    tail = b""
+    scanned = 0
+    with open(path, "rb") as handle:
+        while scanned < _GEMINI_DB_SCAN_MAX_BYTES:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                return False
+            if needle in tail + chunk:
+                return True
+            tail = chunk[-len(needle):]
+            scanned += len(chunk)
+    return False
+
+
+def gemini_db_configured(home: Path | None = None) -> bool:
+    """Gemini.app 是否已经添加过 shellkeep-mcp。
+    只读字节、不用 SQLite 打开：即使以只读模式打开，WAL 库仍可能生成 -shm 文件，等于写进了别人的数据目录。"""
+    global _GEMINI_DB_CACHE
+    root = (home or Path.home()).expanduser() / "Library" / "Application Support" / "com.google.GeminiMacOS"
+    now = time.monotonic()
+    cached = _GEMINI_DB_CACHE
+    if cached is not None and cached[1] == str(root) and now - cached[0] < _GEMINI_DB_SCAN_TTL_SEC:
+        return cached[2]
+    found = False
+    try:
+        for pattern in ("*", "*/*"):
+            for path in sorted(root.glob(pattern))[:200]:
+                name = path.name.lower()
+                is_store = name.endswith((".sqlite", ".sqlite-wal", ".db", ".db-wal", ".store", ".store-wal", ".json", ".plist"))
+                if is_store and path.is_file() and not path.is_symlink() and _file_contains(path, b"shellkeep-mcp"):
+                    found = True
+                    break
+            if found:
+                break
+    except OSError:
+        found = False
+    _GEMINI_DB_CACHE = (now, str(root), found)
+    return found
+
+
+def _gemini_last_seen() -> float:
+    """Gemini.app 经原生组件最近一次连上的时刻；其他通道留下的记录证明不了原生组件可用，不算数。"""
+    row = ai_gateway.load_clients_seen().get("gemini_desktop") or {}
+    if row.get("transport") != "native_binary":
+        return 0.0
+    try:
+        return float(row.get("last_seen_at") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def gemini_handshake_active() -> bool:
+    """Gemini.app 近一天内是否真的连上过本机工具；只有这时才值得在提问里附回信码。"""
+    last_seen = _gemini_last_seen()
+    return last_seen > 0 and time.time() - last_seen <= GEMINI_HANDSHAKE_FRESH_SEC
+
+
+def gemini_forward_mcp_status(*, bridge_fallback_active: bool = False, home: Path | None = None) -> dict[str, Any]:
+    """「Gemini.app → ShellKeep」方向的接入状态；是否就绪以真实连接记录为准，不凭配置猜测。
+    `ready` 只说明原生组件近期真的连通过；文件夹桥接在线单独由 `bridge_fallback_active` 表示，两者互不代替。"""
+    binary = native_bin_dir() / "shellkeep-mcp"
+    installed = _is_executable_file(binary)
+    last_seen = _gemini_last_seen()
+    handshake = last_seen > 0 and time.time() - last_seen <= GEMINI_HANDSHAKE_VALID_SEC
+    return {
+        "binary_installed": installed,
+        "binary_path": str(binary),
+        "db_configured": gemini_db_configured(home),
+        "handshake_seen": handshake,
+        "last_seen_at": last_seen,
+        "bridge_fallback_active": bool(bridge_fallback_active),
+        "ready": bool(installed and handshake),
+    }
+
+
+def _find_native_binary(name: str) -> Path | None:
+    here = Path(__file__).resolve()
+    dirs = [
+        Path("/Applications/ShellKeep.app/Contents/MacOS"),
+        Path.home() / "Applications" / "ShellKeep.app" / "Contents" / "MacOS",
+        here.parents[1] / "macos-menubar" / "ShellKeep.app" / "Contents" / "MacOS",
+    ]
+    if len(here.parents) > 3 and here.parents[2].name == "Resources":
+        dirs.insert(0, here.parents[3] / "MacOS")
+    return next((folder / name for folder in dirs if _is_executable_file(folder / name)), None)
+
+
+# 与 macos-menubar/build_app.sh 使用的源码位置一致，改动须两边同步
+_SWIFT_SOURCES = {"shellkeep-mcp": "ShellKeepMCP.swift", "gemini-ax-driver": "GeminiAX/*.swift"}
+
+
+def _compile_native_binary(name: str, out_dir: Path) -> Path:
+    sources = sorted((Path(__file__).resolve().parents[1] / "macos-menubar").glob(_SWIFT_SOURCES[name]))
+    swiftc = shutil.which("swiftc")
+    if not sources or not swiftc:
+        raise ValueError("没有找到已编译好的连接组件，本机也无法现场编译。请安装最新版 ShellKeep 后重试。")
+    out = out_dir / name
+    # 驱动的入口是 main.swift 里的 @main 类型；不加这个参数，编译器会把 main.swift 当脚本而与 @main 冲突
+    entry_flags = ["-parse-as-library"] if name == "gemini-ax-driver" else []
+    try:
+        proc = subprocess.run(
+            [swiftc, "-O", *entry_flags, "-framework", "AppKit", "-framework", "ApplicationServices", *(str(s) for s in sources), "-o", str(out)],
+            capture_output=True,
+            text=True,
+            timeout=240,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("编译连接组件超时或无法启动编译器，请稍后重试。") from exc
+    if proc.returncode != 0 or not _is_executable_file(out):
+        lines = (proc.stderr or "").strip().splitlines()
+        raise ValueError(f"编译连接组件失败：{(lines[-1] if lines else '编译器没有给出原因')[:160]}")
+    return out
+
+
+def _atomic_install(source: Path, dest: Path) -> None:
+    fd, staging_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    os.close(fd)
+    staging = Path(staging_name)
+    try:
+        shutil.copyfile(source, staging)
+        os.chmod(staging, 0o755)
+        # 直接换掉目录项：正在运行的旧进程继续用旧文件，不会被改写到一半
+        os.replace(staging, dest)
+    except OSError:
+        staging.unlink(missing_ok=True)
+        raise
+
+
+def install_native_binaries() -> dict[str, Any]:
+    """把 Gemini.app 所需的两个连接组件安装到命令目录；优先用安装包里已签名的，没有才现场编译。"""
+    dest_dir = native_bin_dir()
+    with _NATIVE_INSTALL_LOCK, tempfile.TemporaryDirectory(prefix="shellkeep-native-") as build_dir:
+        try:
+            # 两个都备齐再动手安装，避免只装上一半
+            ready = [(_find_native_binary(name) or _compile_native_binary(name, Path(build_dir)), dest_dir / link) for name, link in NATIVE_BINARIES]
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for source, dest in ready:
+                _atomic_install(source, dest)
+        except ValueError as exc:
+            return {"ok": False, "code": "NATIVE_BINARY_UNAVAILABLE", "error": str(exc)}
+        except OSError as exc:
+            return {"ok": False, "code": "INSTALL_FAILED", "error": f"安装连接组件时写入失败：{exc.strerror or '磁盘或权限问题'}。"}
+    return {
+        "ok": True,
+        "binary_path": str(dest_dir / "shellkeep-mcp"),
+        "message": "连接组件已安装。请在 Gemini.app 的 MCP 设置里添加它，并在系统设置中允许 ShellKeep 使用「辅助功能」。",
     }
 
 

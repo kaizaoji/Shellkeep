@@ -620,20 +620,24 @@
       animation: panelIn 0.22s var(--ease);
     }
 
-    .view-panel::-webkit-scrollbar {
+    .view-panel::-webkit-scrollbar,
+    .ai-hub-body::-webkit-scrollbar {
       width: 5px;
     }
 
-    .view-panel::-webkit-scrollbar-track {
+    .view-panel::-webkit-scrollbar-track,
+    .ai-hub-body::-webkit-scrollbar-track {
       background: transparent;
     }
 
-    .view-panel::-webkit-scrollbar-thumb {
+    .view-panel::-webkit-scrollbar-thumb,
+    .ai-hub-body::-webkit-scrollbar-thumb {
       background: color-mix(in srgb, var(--accent) 13%, transparent);
       border-radius: 999px;
     }
 
-    .view-panel::-webkit-scrollbar-thumb:hover {
+    .view-panel::-webkit-scrollbar-thumb:hover,
+    .ai-hub-body::-webkit-scrollbar-thumb:hover {
       background: color-mix(in srgb, var(--accent) 13%, transparent);
     }
 
@@ -642,7 +646,8 @@
     }
 
     #view-accounts.active,
-    #view-logs.active {
+    #view-logs.active,
+    #view-ai-hub.active {
       display: flex;
       flex-direction: column;
       overflow: hidden;
@@ -5225,11 +5230,10 @@
     .ai-foot-hint { font-size: 11px; color: var(--text-muted); line-height: 1.4; }
     .ai-pending-list { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; }
 
-    /* ===== Aurora Island v2 · AI 接入中心（底部一级视图 · 5 平铺独立 Tab · 零吸顶裁切） ===== */
-    #view-ai-hub.active {
-      overflow-y: auto;
-      -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 26px), transparent 100%);
-      mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 26px), transparent 100%);
+    /* ===== Aurora Island v2 · AI 接入中心（底部一级视图 · 5 平铺独立 Tab · 头部固定与独立滚动体零透字） ===== */
+    #view-ai-hub.active > .ai-hub-shell {
+      flex: 1 1 0%;
+      min-height: 0;
     }
     .ai-hub-shell {
       width: 100%;
@@ -5239,14 +5243,13 @@
       flex-direction: column;
     }
     .ai-hub-sticky {
-      position: sticky;
-      top: 0;
+      flex-shrink: 0;
       z-index: 20;
-      background: color-mix(in srgb, var(--sheet) 86%, transparent);
+      background: color-mix(in srgb, var(--sheet) 92%, transparent);
       backdrop-filter: blur(22px) saturate(145%);
       -webkit-backdrop-filter: blur(22px) saturate(145%);
       padding: 12px 14px;
-      margin-bottom: 14px;
+      margin-bottom: 12px;
       border-radius: 18px;
       border: 1px solid var(--line);
       box-shadow: 0 6px 22px rgba(15, 23, 42, 0.06);
@@ -5383,9 +5386,18 @@
       flex-shrink: 0;
     }
     .ai-hub-body {
+      flex: 1 1 0%;
+      min-height: 0;
+      overflow-y: auto;
+      overflow-x: hidden;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(114, 146, 232, 0.38) transparent;
       display: flex;
       flex-direction: column;
-      padding-bottom: 44px;
+      padding-top: 2px;
+      padding-bottom: 72px;
+      -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 22px), transparent 100%);
+      mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 22px), transparent 100%);
     }
     .ai-hub-foot-note {
       margin-top: 10px;
@@ -5456,6 +5468,16 @@
       border-bottom: 1px solid var(--line);
     }
     .ai-hub-client-row:last-child { border-bottom: none; }
+    .ai-hub-group .g1-row { flex-wrap: wrap; gap: 8px; padding: 16px; }
+    .g1-row .ai-hub-client-name { gap: 8px; }
+    .g1-row .ai-hub-client-ops { margin-left: auto; }
+    .g1-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; width: 100%; font-size: 12.5px; line-height: 1.5; color: var(--secondary); overflow-wrap: anywhere; }
+    .g1-line i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 8px; }
+    .g1-id, .g1-line code { padding: 2px 8px; background: var(--sink); border-radius: 8px; font-size: 12px; }
+    .g1-receipt { padding: 9px 11px; background: var(--sink); border-radius: 10px; }
+    .g1-raw-detail { display: inline-block; margin-left: 8px; font-size: 12px; color: var(--secondary); }
+    .g1-raw-detail summary { cursor: pointer; user-select: none; color: var(--accent); font-weight: 500; }
+    .g1-raw-detail[open] code { display: inline-block; margin-top: 4px; }
     .ai-hub-client-main {
       display: flex;
       align-items: center;
@@ -5551,6 +5573,10 @@
       gap: 2px;
     }
     .ai-more-portal[hidden] { display: none !important; }
+    [data-theme="dark"] .ai-more-portal {
+      border-color: rgba(148, 163, 184, 0.3);
+      box-shadow: 0 18px 42px rgba(0, 0, 0, 0.65), 0 4px 12px rgba(0, 0, 0, 0.38);
+    }
     .ai-more-item {
       width: 100%;
       text-align: left;
@@ -6597,11 +6623,14 @@
     .bridge-warning svg {flex:none;color:var(--gold)}
     #aiBridgeDirInput {width:100%;min-width:0;min-height:36px;height:auto;resize:none;overflow:hidden;overflow-wrap:anywhere;font:13px/18px var(--font-mono);padding:8px}
     #view-ai-hub .pill-btn.primary {background:var(--accent);color:var(--on);box-shadow:none}
-    #view-ai-hub .switch-input:checked {background:#1476cb}
+    #view-ai-hub .switch-input {background:#738296;border:1px solid rgba(15,23,42,0.16)}
+    [data-theme="dark"] #view-ai-hub .switch-input:not(:checked) {background:#7888a0;border:1px solid rgba(226,232,240,0.32)}
+    #view-ai-hub .switch-input:checked {background:#1476cb;border-color:#1476cb}
     #view-ai-hub .pill-btn.neutral {background:var(--fog);border:1px solid var(--line);color:var(--ink)}
     #view-ai-hub .pill-btn.neutral:hover {background:var(--hover)}
     #view-ai-hub :is(.ai-hub-tab,.ai-mode-seg-btn,.mini-seg-btn) {color:var(--secondary)}
-    #view-ai-hub :is(.ai-hub-tab[aria-selected="true"],.ai-mode-seg-btn.active,.mini-seg-btn.active) {color:var(--ink);background:var(--active);box-shadow:none}
+    #view-ai-hub .ai-hub-tab[aria-selected="true"] {color:var(--ink);background:var(--active);box-shadow:none}
+    #view-ai-hub :is(.ai-mode-seg-btn.active,.mini-seg-btn.active) {color:#ffffff;background:#1476cb;box-shadow:0 1px 3px rgba(15,23,42,0.2);font-weight:600}
     #view-ai-hub :is(.ai-hub-tab,.ai-mode-seg-btn,.mini-seg-btn,.pill-btn):focus-visible {outline:2px solid var(--accent);outline-offset:-2px}
     #view-ai-hub .ai-review-actions time {color:var(--gold)}
     #aiModalPublicPill[hidden] {display:none}
@@ -12215,6 +12244,7 @@
         }
         state.instances = Array.isArray(data.instances) ? data.instances : [];
         state.unmanaged = Array.isArray(data.unmanaged) ? data.unmanaged : [];
+        if ("gemini_app" in data) state.geminiApp = data.gemini_app;
         if (data.ai_access && typeof data.ai_access === "object") state.aiAccess = Object.assign({}, state.aiAccess, data.ai_access);
         if (Array.isArray(data.recent_messages) || (data.ai_bus && typeof data.ai_bus === "object")) state.aiBus = {...data.ai_bus, messages: data.recent_messages ?? data.ai_bus?.recent_messages ?? data.ai_bus?.messages ?? []};
         if (data.ai_clients_summary && typeof data.ai_clients_summary === "object") state.aiClientsSummary = data.ai_clients_summary;
@@ -13688,8 +13718,9 @@
       if (sameOpen) return;
       const clients = (state.aiClientsData && Array.isArray(state.aiClientsData.clients)) ? state.aiClientsData.clients : [];
       const c = clients.find(item => item.key === clientKey);
-      if (!c) return;
-      menu.innerHTML = `
+      const desktop = clientKey === "desktop-g1";
+      if (!desktop && !c) return;
+      menu.innerHTML = desktop ? geminiMenu() : `
         <button type="button" class="ai-more-item" role="menuitem" data-ai-client-act="preview" data-ai-client-key="${escapeHtml(c.key)}">复制配置片段</button>
         <button type="button" class="ai-more-item" role="menuitem" data-copy-cmd="${escapeHtml(c.config_path || "")}">复制配置文件路径</button>
         ${c.configured ? `<button type="button" class="ai-more-item danger" role="menuitem" data-ai-client-act="remove" data-ai-client-key="${escapeHtml(c.key)}">移除接入</button>` : ""}
@@ -13723,6 +13754,8 @@
       try {
         const res = await apiFetch("/api/ai/clients", "GET");
         if (res && res.ok) {
+          const desktop = Array.isArray(res.clients) && res.clients.find(c => c.key === "gemini_app");
+          state.geminiApp = res.gemini_app ?? desktop?.gemini_app ?? (desktop || null);
           state.aiClientsData = res;
           if (res.summary) state.aiClientsSummary = res.summary;
         }
@@ -13753,7 +13786,7 @@
 
     function switchAiHubTab(tabName) {
       closeAiClientMoreMenu();
-      const panelScroll = document.getElementById("view-ai-hub");
+      const panelScroll = document.getElementById("aiAccessModalBody");
       const prev = state.aiHubTab || "clients";
       if (panelScroll && prev) {
         state.aiHubScrollMap[prev] = panelScroll.scrollTop || 0;
@@ -13805,26 +13838,154 @@
         <button class="pill-btn primary local-only" data-enable-ai>${aiText("立即开启","Turn on now")}</button></div>`;
     }
 
+    function geminiMenu() {
+      const forward = state.geminiApp?.forward_mcp || {};
+      const inlineCopyVisible = !forward.ready && !forward.db_configured && forward.binary_installed;
+      const items = [];
+      if (!inlineCopyVisible) {
+        items.push(["copy", aiText("复制本地启动器路径","Copy local launcher path")]);
+      }
+      items.push(
+        ["gc", aiText("清理受管临时会话","Clean up managed temporary chats")],
+        ["status", aiText("刷新双向状态","Refresh both directions")],
+        ["open_accessibility", aiText("打开辅助功能设置","Open Accessibility settings")]
+      );
+      return items.map(([action,label]) => `<button type="button" role="menuitem" class="ai-more-item local-only" data-gemini-action="${action}"
+        ${action === "copy" && !forward.binary_installed ? "disabled" : ""}>${label}</button>`).join("");
+    }
+
+    function geminiReceipt(result) {
+      if (!result) return "";
+      const checks = [
+        [result.focus_preserved, aiText("不抢焦点","Focus preserved")],
+        [result.clipboard_preserved, aiText("不改剪贴板","Clipboard preserved")],
+      ];
+      if (result.gc_cleaned !== false) checks.push([result.gc_cleaned, aiText("本次自检会话已清理","Test chat cleaned up")]);
+      const passed = result.ok === true;
+      const ms = Number(result.latency_ms);
+      const timingText = Number.isFinite(ms)
+        ? (ms >= 1000 ? aiText(`用时 ${(ms / 1000).toFixed(1)} 秒`,`${(ms / 1000).toFixed(1)} s`) : aiText(`用时 ${Math.round(ms)} 毫秒`,`${Math.round(ms)} ms`))
+        : aiText("耗时未提供","Timing unavailable");
+      const rawReply = String(result.reply_preview || "").trim();
+      const isPingToken = /^SK_AX_PING_[A-Za-z0-9_-]+$/.test(rawReply);
+      const replySummaryHtml = !rawReply
+        ? escapeHtml(aiText("未收到回复","No reply"))
+        : isPingToken
+          ? `${escapeHtml(aiText("已收到完整测试回复","Test reply verified"))} <details class="g1-raw-detail"><summary>${aiText("原始回执","Raw token")}</summary><code>${escapeHtml(rawReply)}</code></details>`
+          : escapeHtml(rawReply.slice(0, 240));
+      return `<div class="g1-line g1-receipt" role="status">
+        <strong style="color:var(--${passed ? "green" : "amber"})">${passed ? aiText("收发自检通过","Self-test passed") : aiText("自检未通过","Test incomplete or failed")}</strong>
+        <span>${escapeHtml(timingText)}</span>
+        ${checks.map(([flag,label]) => `<span>${label} ${flag === true ? "✓" : flag === false ? "✗" : aiText("未验证","Unknown")}</span>`).join("")}
+        ${result.gc_cleaned === false ? `<span style="color:var(--amber)">${aiText("本次自检会话未自动清理","Test chat was not removed automatically")}</span>` : ""}
+        ${!passed && result.message ? escapeHtml(String(result.message)) : ""}
+        <div style="width:100%">${aiText("回复验证","Reply check")} · ${replySummaryHtml}</div>
+      </div>`;
+    }
+
+    function geminiCard(remote) {
+      const app = state.geminiApp;
+      if (!app?.installed) return "";
+      const forward = app.forward_mcp || {};
+      const reverse = app.reverse_ax || {};
+      const outgoing = forward.ready ? ["green", aiText("Gemini 可联系本机终端","Gemini connected to local terminals")]
+        : forward.binary_installed && forward.bridge_fallback_active ? ["green", aiText("本地启动器已就绪 · 文件夹桥接互通中","Local launcher ready · Folder bridge active")]
+        : forward.db_configured ? ["amber", aiText("已配置 · 待首次调用连接","Configured · Waiting for first call")]
+        : !forward.binary_installed ? ["amber", aiText("待安装本地启动器","Install local launcher")]
+        : ["amber", aiText("启动器已就绪 · 待在 Gemini 关联本地服务","Launcher ready · Link in Gemini")];
+      const incoming = !reverse.driver_installed ? ["amber", aiText("待安装后台组件","Install background helper")]
+        : !reverse.ax_trusted ? ["amber", aiText("需为 ShellKeep 开启辅助功能（系统设置 → 隐私与安全性 → 辅助功能）","Allow ShellKeep in System Settings → Privacy & Security → Accessibility")]
+        : !app.running ? ["muted", aiText("待启动 Gemini.app","Waiting for Gemini.app")]
+        : reverse.ready ? ["green", aiText("终端可静默联系 Gemini · 不抢焦点","Terminals can message Gemini silently · Focus preserved")]
+        : ["amber", aiText("待打开 Gemini 主窗口或输入框","Open the Gemini main window or message field")];
+      const [action,label] = !forward.binary_installed || !reverse.driver_installed ? ["install_binary", aiText("一键安装驱动","Install drivers")]
+        : !reverse.ax_trusted ? ["open_accessibility", aiText("授权辅助功能","Allow Accessibility")]
+        : !app.running ? ["open_gemini", aiText("启动 Gemini","Launch Gemini")]
+        : ["self_test", aiText("双向自检","Test both directions")];
+      const busy = state.geminiBusy;
+      const light = (direction,[tone,description]) => `<span><i style="background:var(--${tone})"></i>${direction} · ${description}</span>`;
+      return `<div class="ai-hub-group">
+        <div class="ai-hub-client-row g1-row">
+          <div class="ai-hub-client-name">Gemini.app <span class="g1-id">#G1</span>
+            <span class="ai-hub-client-status-tag">${aiText("macOS 桌面端","macOS desktop")} · ${app.running ? aiText("运行中","Running") + (app.version ? " · v" + escapeHtml(String(app.version)) : "") : aiText("未运行","Stopped")}</span>
+          </div>
+          ${remote ? "" : `<div class="ai-hub-client-ops local-only">
+            <button type="button" class="pill-btn primary xs" data-gemini-action="${action}" ${busy ? "disabled" : ""}>${busy === "self_test" ? aiText("后台自检中…","Testing in background…") : busy ? aiText("处理中…","Working…") : label}</button>
+            <button type="button" class="ai-more-btn" data-ai-more-btn="desktop-g1" aria-haspopup="menu" aria-expanded="false" aria-label="${aiText("更多操作","More actions")}" ${busy ? "disabled" : ""}>⋯</button>
+          </div>`}
+          <div class="g1-line">${light(aiText("Gemini → 终端","Gemini → Terminal"),outgoing)}${light(aiText("终端 → #G1","Terminal → #G1"),incoming)}</div>
+          ${!remote && !forward.ready && !forward.db_configured && forward.binary_installed ? `<div class="g1-line local-only"><code>~/.local/bin/shellkeep-mcp</code>
+            <button type="button" class="pill-btn neutral xs" data-gemini-action="copy" ${busy ? "disabled" : ""}>${aiText("复制路径","Copy path")}</button></div>` : ""}
+          ${remote ? "" : geminiReceipt(state.geminiResult)}
+        </div>
+      </div>`;
+    }
+
+    async function runGeminiAction(action) {
+      if (state.geminiBusy || !state.geminiApp?.installed || document.body.classList.contains("remote-client")) return;
+      const copyPath = path => typeof path === "string" && path.startsWith("/") && !/[\r\n\0]/.test(path)
+        ? copyText(path, aiText("已复制！打开 Gemini.app → 自定义 → 关联应用 → 本地 MCP 粘贴一次即可永久直连","Copied! Paste once in Gemini.app → Customize → Connected apps → Local MCP."))
+        : showToast(aiText("未提供完整路径，请刷新状态","Full path unavailable. Refresh status."));
+      if (action === "copy") return copyPath(state.geminiApp.forward_mcp?.binary_path);
+      if (!["install_binary","open_accessibility","open_gemini","status","self_test","gc"].includes(action)) return;
+      state.geminiBusy = action;
+      if (action === "self_test") state.geminiResult = null;
+      renderAiTabClients(true);
+      const request = payload => apiFetch("/api/ai/gemini-app","POST",payload);
+      try {
+        let result = await request(action === "gc" ? {action,dry_run:true,keep_recent:5} : {action});
+        if (action === "gc" && result.ok) {
+          if (result.dry_run !== true || !Array.isArray(result.candidates)) throw new Error();
+          const previewCandidateIds = result.candidates;
+          if (!previewCandidateIds.every(id => typeof id === "string" && id.trim())) throw new Error();
+          const count = previewCandidateIds.length;
+          if (!count) return showToast(aiText("当前无待清理的受管临时会话（私人对话受严格保护）","No managed temporary chats to remove. Private chats are protected."));
+          if (!await showGlassConfirm({
+            title:aiText("清理受管临时会话","Remove managed temporary chats"),
+            message:aiText(`预计清理 ${count} 条，保留最近 5 条。私人对话不受影响。`,`Remove about ${count} chats and keep the latest 5. Private chats are protected.`),
+            confirmText:aiText("确认清理","Remove"), cancelText:aiText("取消","Cancel")
+          })) return;
+          result = await request({action, dry_run:false, conv_ids:previewCandidateIds});
+        }
+        if (result.gemini_app) state.geminiApp = result.gemini_app;
+        if (action === "self_test") state.geminiResult = result;
+        if (!result.ok) throw new Error(result.message);
+        if (action === "install_binary") await copyPath(result.binary_path || state.geminiApp.forward_mcp?.binary_path);
+        else if (action === "gc") {
+          const removed = Array.isArray(result.deleted) ? result.deleted.length : result.deleted;
+          if (result.dry_run !== false || !Number.isInteger(removed) || !Number.isInteger(result.protected_count)) throw new Error();
+          showToast(aiText(`已清理 ${removed} 条，保护 ${result.protected_count} 条`,`Removed ${removed}, protected ${result.protected_count}`));
+        } else if (action !== "self_test") showToast(result.message || aiText("操作完成","Done"));
+        if (!result.gemini_app) await fetchStatus(false,true);
+      } catch (error) {
+        if (action === "self_test" && !state.geminiResult) state.geminiResult = error.data || {};
+        showToast(error.data?.message || error.message || aiText("操作未确认，请刷新状态","Action unconfirmed. Refresh status."));
+      } finally {
+        state.geminiBusy = "";
+        renderAiTabClients(true);
+      }
+    }
+
     function renderAiTabClients(force = false) {
       const host = document.getElementById("aiTabClients");
       if (!host) return;
       const isRemote = document.body.classList.contains("remote-client");
       const data = state.aiClientsData;
       const mode = currentAiMode();
-      const sig = JSON.stringify([isRemote, state.aiClientsLoading, mode, data]);
+      const sig = JSON.stringify([currentLang, state.geminiApp, state.geminiBusy, state.geminiResult, isRemote, state.aiClientsLoading, mode, data]);
       if (!force && host.dataset.sig === sig) return;
       closeAiClientMoreMenu();
       host.dataset.sig = sig;
       if (isRemote) {
-        host.innerHTML = `<div class="ai-hub-group" style="padding:14px;"><div class="mac-row-sub">本机 AI 客户端扫描与配置挂载仅支持在 Mac 本机控制台操作。</div></div>`;
+        host.innerHTML = `${geminiCard(true)}<div class="ai-hub-group" style="padding:14px;"><div class="mac-row-sub">本机 AI 客户端扫描与配置挂载仅支持在 Mac 本机控制台操作。</div></div>`;
         return;
       }
-      if (!data && state.aiClientsLoading) {
+      if (!data && state.aiClientsLoading && !state.geminiApp?.installed) {
         host.innerHTML = `<div class="ai-hub-group" style="padding:18px;text-align:center;color:var(--secondary);font-size:13px;">正在检测本机已安装的 AI 客户端…</div>`;
         return;
       }
       const allClients = (data && Array.isArray(data.clients)) ? data.clients : [];
-      const clients = allClients.filter(c => Boolean(c.installed || c.configured));
+      const clients = allClients.filter(c => c.key !== "gemini_app" && (c.installed || c.configured));
       const sum = (data && data.summary) || state.aiClientsSummary || {};
       const connN = Number(sum.connected_count || 0);
       const actionableN = clients.filter(c => c.status === "not_configured" || c.status === "needs_repair").length;
@@ -13852,12 +14013,12 @@
            </div>`
         : "";
       const summaryLabel = !clients.length
-        ? "本机暂未检测到已安装的本地 AI 工具"
+        ? (state.geminiApp?.installed ? "Gemini.app 的连接状态见上方" : "本机暂未检测到已安装的本地 AI 工具")
         : actionableN > 0
           ? `已连通 ${connN} 个本机工具，${actionableN} 个待接入/修复${pendingRestartN > 0 ? `，${pendingRestartN} 个等待重启` : ""}`
           : pendingRestartN > 0
             ? `已连通 ${connN} 个本机工具，${pendingRestartN} 个已写入等待重启对应工具生效`
-            : `已连通 ${connN} 个本机工具，已安装工具状态全部正常`;
+            : `已连通 ${connN} 个本机工具，普通客户端无需接入或修复`;
       const mainBatchBtnHtml = !clients.length
         ? `<button type="button" class="pill-btn neutral xs" data-ai-client-act="recheck">重新检测</button>`
         : actionableN > 0
@@ -13881,9 +14042,10 @@
                 <button type="button" class="ai-more-btn" data-ai-more-btn="${escapeHtml(c.key)}" aria-haspopup="menu" aria-expanded="false" aria-label="更多操作">⋯</button>
               </div>
             </div>`).join("")
-        : `<div style="padding:18px 14px;text-align:center;color:var(--secondary);font-size:12.5px;">未检测到本机已安装的本地 AI 客户端；安装受支持的 CLI 或桌面端后点击右侧重新检测即可自动发现。</div>`;
+        : `<div style="padding:18px 14px;text-align:center;color:var(--secondary);font-size:12.5px;">未检测到${state.geminiApp?.installed ? "其他" : ""}已安装的本地 AI 客户端；安装受支持的 CLI 或桌面端后点击右侧重新检测即可自动发现。</div>`;
       host.innerHTML = `
         ${modeHintHtml}
+        ${geminiCard(false)}
         <div class="ai-hub-summary-bar">
           <div class="ai-hub-summary-text">${escapeHtml(summaryLabel)}</div>
           <div class="ai-hub-summary-actions">
@@ -13894,7 +14056,7 @@
         <div class="ai-hub-group">
           ${listHtml}
         </div>
-        <div class="ai-foot-hint">仅展示本机已安装的客户端；绿灯 ◉ 代表已通过零沙盒限制启动器真实连上 ShellKeep，首次写入或修复后重启对应工具即可生效。</div>
+        <div class="ai-foot-hint">仅展示本机已安装的客户端；绿灯 ◉ 代表已通过本地启动器实时连上 ShellKeep，首次写入或修复后重启对应工具即可生效。</div>
       `;
     }
 
@@ -14273,10 +14435,32 @@
       const isRemote = document.body.classList.contains("remote-client");
       const port = (state.webAccess && state.webAccess.active_port) || 19527;
       const loopbackMcp = `http://127.0.0.1:${port}/mcp`;
-      const sig = JSON.stringify([maxHops, ai.external_allow_danger_targets, ai.flash_on_send, isRemote, loopbackMcp]);
+      const currentLimit = Number(ai.gemini_app_max_concurrent) || 3;
+      const limits = [...new Set([1, 3, 5, currentLimit])].sort((left, right) => left - right);
+      const sig = JSON.stringify([currentLang, state.geminiApp?.installed, currentLimit, ai.gemini_app_auto_gc, maxHops, ai.external_allow_danger_targets, ai.flash_on_send, isRemote, loopbackMcp]);
       if (!force && host.dataset.sig === sig) return;
       host.dataset.sig = sig;
       host.innerHTML = `
+        ${state.geminiApp?.installed ? `<div class="ai-hub-section-label"><span>${aiText("Gemini.app 协作","Gemini.app collaboration")}</span></div>
+        <div class="ai-hub-group">
+          <div class="mac-settings-row">
+            <div>
+              <div class="mac-row-label">Gemini.app (#G1) ${aiText("后台并发上限","Background concurrency")}</div>
+              <div class="mac-row-sub">${aiText("同时向 Gemini.app 派发的最大任务数，超出时自动排队等待","Maximum tasks sent to Gemini.app at once; extra tasks queue automatically.")}</div>
+            </div>
+            <div class="mini-seg local-only" role="group" aria-label="Gemini.app #G1">
+              ${limits.map(limit => {
+                const selected = limit === currentLimit;
+                return `<button type="button" class="mini-seg-btn ${selected ? "active" : ""}" data-g1-limit="${limit}" aria-pressed="${selected}" ${isRemote ? "disabled" : ""}>${limit} ${aiText("路",limit === 1 ? "task" : "tasks")}</button>`;
+              }).join("")}
+            </div>
+          </div>
+          <div class="mac-settings-row">
+            <div><div class="mac-row-label">${aiText("单次借用算力后自动清理临时会话","Remove temporary chats after one-off tasks")}</div>
+              <div class="mac-row-sub">${aiText("仅清理 ShellKeep 新建的一次性受管会话，绝不触碰你在 Gemini.app 中的私人对话","Only one-off chats created by ShellKeep are removed. Your private Gemini.app chats are untouched.")}</div></div>
+            <label class="switch-wrap"><input type="checkbox" class="switch-input" data-ai-toggle="gemini_app_auto_gc" aria-label="${aiText("自动清理临时会话","Remove temporary chats automatically")}" ${ai.gemini_app_auto_gc === true ? "checked" : ""} ${isRemote ? "disabled" : ""}></label>
+          </div>
+        </div>` : ""}
         <div class="ai-hub-section-label"><span>安全护栏与防死循环规则</span></div>
         <div class="ai-hub-group">
           <div class="mac-settings-row">
@@ -14415,6 +14599,12 @@
           closeAiClientMoreMenu();
         }
       }
+      const desktopAction = e.target.closest("[data-gemini-action]");
+      if (desktopAction) return runGeminiAction(desktopAction.dataset.geminiAction);
+      const limit = Number(e.target.closest("[data-g1-limit]")?.dataset.g1Limit);
+      if (Number.isInteger(limit) && limit >= 1 && limit <= 8 && !document.body.classList.contains("remote-client")) {
+        return postAiAccessConfig({gemini_app_max_concurrent:limit}, aiText("已更新并发上限","Concurrency updated"));
+      }
       const tabBtn = e.target.closest("[data-ai-tab]");
       if (tabBtn) {
         switchAiHubTab(tabBtn.dataset.aiTab);
@@ -14461,7 +14651,7 @@
           if (!okRm) return;
         }
         if (act === "mount_all") {
-          const toTouch = ((state.aiClientsData && state.aiClientsData.clients) || []).filter(c => c.installed);
+          const toTouch = ((state.aiClientsData && state.aiClientsData.clients) || []).filter(c => c.key !== "gemini_app" && c.installed);
           const names = toTouch.map(c => c.label).join("、") || "已安装的本机工具";
           const okAll = await showGlassConfirm({
             title: "一键全部打通",
@@ -14664,7 +14854,7 @@
     });
     document.addEventListener("change", e => {
       const tog = e.target.closest && e.target.closest("[data-ai-toggle]");
-      if (tog) postAiAccessConfig({ [tog.dataset.aiToggle]: Boolean(tog.checked) }, "已更新 AI 接入设置");
+      if (tog) postAiAccessConfig({ [tog.dataset.aiToggle]: Boolean(tog.checked) }, aiText("已更新 AI 接入设置","AI access settings updated"));
     });
 
     let lastUpdateCheckInfo = null;
@@ -14973,7 +15163,8 @@
       const overall = computeAiOverallState();
       if (overall.pending_total) {
         switchAiHubTab(overall.pending_confirms ? "activity" : "bridge");
-        document.getElementById("view-ai-hub").scrollTop = 0;
+        const bodyEl = document.getElementById("aiAccessModalBody");
+        if (bodyEl) bodyEl.scrollTop = 0;
       }
     }
     document.getElementById("footerAiBtn").addEventListener("click", openAiHubFromIndicator);
@@ -14992,7 +15183,7 @@
         if (targetBtn) targetBtn.focus();
       });
     }
-    const aiHubPanelEl = document.getElementById("view-ai-hub");
+    const aiHubPanelEl = document.getElementById("aiAccessModalBody");
     if (aiHubPanelEl) {
       aiHubPanelEl.addEventListener("scroll", closeAiClientMoreMenu, { passive: true });
     }
@@ -17278,7 +17469,7 @@
     function installScrollHint() {
       const root = document.querySelector(".window-shell");
       const hint = root.querySelector(".scroll-hint");
-      const current = () => root.querySelector(".view-panel.active");
+      const current = () => root.querySelector("#view-ai-hub.active #aiAccessModalBody") || root.querySelector(".view-panel.active");
       let frame = 0;
       function update() {
         frame = 0;

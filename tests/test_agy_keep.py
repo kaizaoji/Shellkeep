@@ -6280,6 +6280,8 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
                     "read_message",
                     "reply_terminal",
                     "wait_for_reply",
+                    "ask_gemini_app",
+                    "gemini_app_gc",
                 },
             )
             self.assertEqual(res[3]["result"]["resources"][0]["uri"], "shellkeep://project/current/terminals")
@@ -11265,6 +11267,122 @@ class TestPhase14AllClientHubAndGeminiDualChannels(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertGreaterEqual(attempts["n"], 2)
         self.assertEqual(len(sent), 1)
+
+    def test_gemini_app_bidirectional_ax_bridge_and_strict_gc(self) -> None:
+        """复用本类 setUp 的 TemporaryDirectory，所有驱动调用和落盘都限定在临时目录。"""
+        from unittest import mock
+        from core import gemini_app_bridge, mcp_clients
+
+        root = Path(self._tmp.name) / "state"
+        self.assertEqual(engine.STATE_ROOT, root)
+        for key in ("SHELLKEEP_STATE_DIR", "AGY_KEEP_STATE_DIR"):
+            self.assertEqual(os.environ[key], str(root))
+
+        driver = root / "fake-ax"
+        expected = "0123456789abcdef" * 1024 + "中文末尾"
+        (root / "answer").write_text(expected, encoding="utf-8")
+        driver.write_text(f"#!{sys.executable}\n" + r"""
+import json
+from pathlib import Path
+import sys
+
+root = Path(__file__).parent
+command = sys.argv[1]
+args = json.load(sys.stdin)
+cid = args.get("conv_id", "")
+result = {"ok": True}
+if command == "status":
+    result.update(installed=True, running=True, ax_trusted=True, window_count=1,
+                  window_ready=True, composer_ready=True)
+elif command == "dispatch":
+    new = args["action"] == "new"
+    if new:
+        cid = "sidebar.conversation." + args["prompt"]
+    result.update(conv_id=cid, created_new=new, pre_sidebar_ids=["sidebar.conversation.private"],
+                  focus_preserved=True, clipboard_preserved=True, prompt_matched=True)
+elif command == "poll_reply":
+    answer = (root / "answer").read_text(encoding="utf-8") if args["prompt_prefix"] == "long" else "已回复"
+    result.update(conv_id=cid, has_new_turn=True, turn_count=2, generating=False,
+                  prompt_matched=True, reply_text=answer)
+elif command == "delete":
+    ids = args["conv_ids"]
+    result.update(deleted=[item for item in ids if not item.endswith(".missing")],
+                  skipped=[{"conv_id": item, "reason": "missing"} for item in ids if item.endswith(".missing")])
+else:
+    raise ValueError(command)
+with (root / "calls").open("a", encoding="utf-8") as log:
+    log.write(json.dumps([command, args.get("action"), cid, args.get("conv_ids")]) + "\n")
+json.dump(result, sys.stdout)
+""", encoding="utf-8")
+        driver.chmod(0o700)
+
+        def calls(command):
+            rows = (root / "calls").read_text(encoding="utf-8").splitlines()
+            return [row[1:] for row in map(json.loads, rows) if row[0] == command]
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, {"SHELLKEEP_GEMINI_AX_BIN": str(driver)}))
+            self.assertEqual(gemini_app_bridge.find_driver(), driver)
+            stack.enter_context(mock.patch.object(gemini_app_bridge, "_find_app", return_value=("", "")))
+            stack.enter_context(mock.patch.object(mcp_clients, "gemini_handshake_active", return_value=False))
+            gateway, _ = self._make_ext_gateway()
+            gateway.pid_alive = lambda pid: pid in (9101, 9102, 9201, 9202)
+            bridge = gateway.get_gemini_app_bridge()
+            stack.callback(bridge.shutdown)
+            bridge.poll_interval = 0.01
+            instances = gateway.snapshot_terminals()
+            caller = gateway.resolve_caller_identity(caller_pid=9102, instances=instances)
+            listed = gateway.list_terminals(caller, scope="all", instances=instances)
+            self.assertEqual([t["keep_id"] for t in listed["terminals"] if t["keep_id"] == "G1"], ["G1"])
+            for alias in ("#G1", "gemini.app"):
+                resolved = gateway.resolve_target(locator=alias, caller=caller, instances=instances)
+                self.assertTrue(resolved["ok"], resolved)
+                self.assertEqual(resolved["target"]["keep_id"], "G1")
+
+            def ask(prompt, conv_id="", *, direct=False):
+                before = len(calls("poll_reply"))
+                action = "followup" if conv_id else "new"
+                options = dict(text=prompt, caller=caller, wait_sec=8, conv_id=conv_id, conv_action=action)
+                result = gateway.ask_gemini_app(**options) if direct else gateway.ask_terminal(target="#G1", **options)
+                self.assertTrue(result["ok"] and result.get("replied"), result)
+                expected_id = conv_id or "sidebar.conversation." + prompt
+                self.assertEqual(result["conv_id"], expected_id)
+                self.assertEqual(calls("dispatch")[-1][:2], [action, expected_id])
+                self.assertEqual(calls("poll_reply")[before:], [[None, expected_id, None]] * 3)
+                return result
+
+            first = ask("long", direct=True)
+            msg_id = first["msg_id"]
+            saved = Path(gateway.bus.get_message(msg_id)["full_text_path"])
+            self.assertTrue(saved.resolve().is_relative_to(root.resolve()))
+            self.assertEqual(saved.read_bytes(), expected.encode("utf-8"))
+            pages = []
+            for offset in range(0, len(expected), 1023):
+                page = gateway.read_message(msg_id, caller=caller, offset=offset, limit=1023)
+                self.assertTrue(page["ok"], page)
+                self.assertEqual(page["reply_offset"], offset)
+                self.assertEqual(page["reply_total_chars"], len(expected))
+                self.assertEqual(page.get("reply_next_offset"), offset + 1023 if offset + 1023 < len(expected) else None)
+                pages.append(page["reply_text"])
+            self.assertEqual("".join(pages), expected)
+            self.assertEqual(ask("again", first["conv_id"])["reply_text"], "已回复")
+            missing = ask("missing")["conv_id"]
+            private = "sidebar.conversation.private"
+            ask("private-followup", private, direct=True)
+
+            gc = bridge.gc_conversations
+            preview = gc(dry_run=True, keep_recent=0)
+            self.assertCountEqual(preview["candidates"], [first["conv_id"], missing])
+            # 保留数为零且仍有可删会话，才能发现空列表意外退化成全量清理。
+            for ids in ([], [private]):
+                self.assertEqual(gc(dry_run=False, keep_recent=0, conv_ids=ids)["deleted"], [])
+                self.assertEqual(calls("delete"), [])
+            cleaned = gc(dry_run=False, conv_ids=preview["candidates"])
+            self.assertTrue(cleaned["ok"], cleaned)
+            self.assertEqual(cleaned["deleted"], [first["conv_id"]])
+            self.assertEqual(cleaned["missing"], [missing])
+            self.assertCountEqual([cid for _, _, batch in calls("delete") for cid in batch], preview["candidates"])
+            self.assertEqual(gc(dry_run=True, keep_recent=0)["candidates"], [])
 
 
 if __name__ == "__main__":

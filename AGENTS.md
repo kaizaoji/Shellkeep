@@ -20,13 +20,14 @@ AI CLI（`agy` / `codex` / `claude`）跨终端会话托管与无缝切号工具
 | `core/pty_bus.py` | 透明内层伪终端总线 `WrapPtyBus`（`/tmp/sk-<uid>/w_<pid>.sock`，Agux 环境严格跳过内层 `openpty`）+ 多宿主原生终端驱动 + 内核 `tpgid` 前台 AI 校验 |
 | `core/ai_bus.py` | `ai_bus.v1` 跨项目/跨终端直连总线引擎：短门铃 + `0600` 信箱、双保险回传（`reply_terminal` + JSONL 游标摘取）、等待环死锁与跳数熔断、一键急停、Agux `v1b.*` 双向联邦 |
 | `core/ai_gateway.py` | AI 终端身份溯源（含 `codex app-server` 守护进程链识别）、外部主体隔离与项目白名单、空闲提示行分类器、目标解析与安全门禁 |
-| `core/mcp_server.py` | 零依赖 Stdio / 回环 Streamable HTTP MCP 服务（`shellkeep mcp`）：暴露 `ask_terminal` / `read_message` / `reply_terminal` / `wait_for_reply` / `list_terminals` / `resolve_target` / `whoami` / `send_to_terminal` |
-| `core/mcp_clients.py` | 全客户端自动发现与零 TCC 沙盒挂载（Antigravity / Claude Desktop / Claude Code / Codex / Pi / Gemini CLI / Cursor）：生成 `~/.local/share/shellkeep/mcp_stdio_entry.py` 独立启动器、支持 Agux 离线降级与真实连通绿灯检测 |
+| `core/mcp_server.py` | 零依赖 Stdio / 回环 Streamable HTTP MCP 服务（`shellkeep mcp`）：暴露 `ask_terminal` / `ask_gemini_app` / `gemini_app_gc` / `read_message` / `reply_terminal` / `wait_for_reply` / `list_terminals` / `resolve_target` / `whoami` / `send_to_terminal` |
+| `core/mcp_clients.py` | 全客户端自动发现与零 TCC 沙盒挂载（Antigravity / Claude Desktop / Claude Code / Codex / Pi / Gemini CLI / Cursor）及 `Gemini.app` 正反向只读状态聚合：生成 `~/.local/share/shellkeep/mcp_stdio_entry.py` 独立启动器、支持 Agux 离线降级与真实连通绿灯检测 |
+| `core/gemini_app_bridge.py` | 本机 `/Applications/Gemini.app` 双向虚拟节点 `#G1` 引擎：后台静默 AX 派发与 3 轮稳定取回（支持 `new` / `followup` / `steer` 与 `>8KB` 超长回复分页）、零抢焦点/零剪贴板污染、默认拒绝型所有权账本 `gemini_app_ledger.json`（仅清理 ShellKeep 新建受管临时会话）与 `run_self_test()` |
 | `core/gemini_channels.py` | 官方 Gemini 双通道引擎：通道 A 独立端口 OAuth 2.1 (PKCE + DCR + 6 位配对码) + `cloudflared` HTTPS MCP；通道 B 纯本地 `.bridge/` 目录队列（与 Agux 共用 `.consumer.lock` 零冲突选主） |
-| `core/server.py` | 本地 Web 控制台 / HTTP API（默认 `127.0.0.1:19527`，主端口反代防线 + 回环 `/mcp` + 管理/AI/联邦三权分离） |
+| `core/server.py` | 本地 Web 控制台 / HTTP API（默认 `127.0.0.1:19527`，主端口反代防线 + 回环 `/mcp` + `/api/ai/gemini-app` + 管理/AI/联邦三权分离） |
 | `core/providers/` | 账号后端：`magpie.py`（多账号 + 额度 + 直切）、`native.py`（官方 `agy usage`，切号走暂停后手动重登） |
 | `web/index.html` / `web/popover.html` | 控制台页面 / 菜单栏弹窗页面 |
-| `macos-menubar/` | Swift 菜单栏 App（WKWebView 加载 popover，自动拉起 `agy-keep ui`），`build_app.sh` 构建 |
+| `macos-menubar/` | Swift 菜单栏 App（WKWebView 加载 popover，自动拉起 `agy-keep ui`）、`GeminiAX/`（6 模块原生 Swift AX 静默驱动 `gemini-ax-driver` → `~/.local/bin/shellkeep-gemini-ax`）与 `ShellKeepMCP.swift`（零 TCC 独立原生 Mach-O 本地 MCP 薄代理 `~/.local/bin/shellkeep-mcp`），`build_app.sh` 统一构建与分二进制独立签名 |
 | `tests/test_agy_keep.py` | 单元 + HTTP API + wrap 暂停恢复端到端测试 |
 | `brand/` | **正式品牌图标包**（寄居蟹，2026-12-07 定稿）：logo、App 图标 icns、网页图标、菜单栏模板图标；`build_brand.py` 统一生成，说明见 `brand/README.md` |
 | `design-proposals/`、`docs/` | 设计方案（历次 Logo 提案 v2/v3、对比页）与操作指南；只作存档，正式图标以 `brand/` 为准 |
@@ -77,6 +78,7 @@ python3 brand/build_brand.py               # 重新生成全套品牌图标（�
 - AI 通信只有一个总开关 `/api/ai/master`，配三档权限（只读 / 仅同项目 / 全互通）；远程与桥接子通道开启时与总开关原子同开，失败自动回滚，不得再加第二个总开关。
 - 首次发送确认（`require_first_send_confirm`）默认关闭，已放行项目直接投递；开启后消息暂扣，120 秒无人处理或后台重启都结算为 `CONFIRM_TIMEOUT`，不得留下无限等待。远程连接的 6 位配对码是连接授权，与此无关，必须保留。
 - `.bridge/` 首轮超时写 `REPLY_TIMEOUT` 后仍继续监听，迟到回复原子覆盖 `outbox/<req_id>.json` 与 `LATEST_REPLY.md`；未放行项目一律返回 `EXTERNAL_PROJECT_NOT_ALLOWED`（带 `blocked_project` 与 `candidates`）。
+- `Gemini.app (#G1)` 双向桥严格遵守「零抢焦点、零改剪贴板、零键盘 `CGEvent`、零直写运行中 CoreData SQLite、默认拒绝型账本 GC（仅删 `action=="new"` 且首轮 Prompt 匹配的受管临时会话）」；安装到 `~/.local/bin/shellkeep-mcp` 与 `shellkeep-gemini-ax` 必须是原子复制的实体二进制而非指向 `~/Desktop` 的软链，避免触发 TCC 目录授权弹窗。
 - 菜单栏数字与控制台顶部胶囊同一口径：只算当前工具（`active_agent`）的未纳管进程，其他工具的只进悬停提示。
 - 日志里的邮箱按「显示账号」开关脱敏（`maskEmailsInText`），复制和导出 TXT 同样遵守。
 - `magpie accounts --json` 只返回 Magpie 缓存的上次读数；要真正重读额度得调 `magpie quota refresh <agy-cli|codex|claude> [账号]`（约 10 秒）。「刷新全部」对当前工具调它，单账号「刷新」走 `POST /api/accounts/refresh-quota`（只接受列表里已有的账号，每个账号 30 秒冷却）。

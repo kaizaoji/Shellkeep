@@ -6,11 +6,11 @@
 
 **Switch accounts, never lose your terminal context.**
 
-*A zero-dependency macOS session manager, native account switcher, cross-project AI-to-AI terminal bus (`ai_bus.v1`), all-client zero-TCC MCP hub & official Gemini dual-channel gateway for **Antigravity (`agy` / Gemini)**, **Codex**, **Claude Code**, and **Pi**.*
+*A zero-dependency macOS session manager, native account switcher, cross-project AI-to-AI terminal bus (`ai_bus.v1`), bidirectional **`Gemini.app (#G1)`** silent AX bridge, all-client zero-TCC MCP hub & official Gemini gateway for **Antigravity (`agy` / Gemini)**, **Codex**, **Claude Code**, and **Pi**.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/kaizaoji/Shellkeep?color=3f6ee8&label=Release)](https://github.com/kaizaoji/Shellkeep/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-127%20Passed-2e9549.svg)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-128%20Passed-2e9549.svg)](#development--testing)
 [![macOS](https://img.shields.io/badge/macOS-13%2B-111827.svg)](#installation)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20Stdlib%20Only-3776AB.svg)](#installation)
 [![Website](https://img.shields.io/badge/Website-shellkeep.kaizaoji.com-2563eb.svg)](https://shellkeep.kaizaoji.com)
@@ -26,7 +26,7 @@
 ### 30-Second Quick Start
 
 ```bash
-# Option A: Download ShellKeep-v0.4.0-macOS.dmg from Releases & drag to Applications
+# Option A: Download ShellKeep-v0.5.0-macOS.dmg from Releases & drag to Applications
 # Option B: Run directly from source (Web console only, no DMG needed)
 git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
@@ -66,8 +66,12 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 
 ## Visual Tour
 
-### 5-Tab AI Access Hub: One Master Switch, Unattended Delivery & Cross-Project AI Bus (`ai_bus.v1`)
-The v0.4.0 **AI Access Hub** has five tabs (`Clients` / `Remote & Bridge` / `Project Permissions` / `Recent Activity` / `Advanced & Global Rules`), built on a zero-dependency Stdio + loopback Streamable HTTP MCP server (`shellkeep mcp` / `POST /mcp`) and transparent inner-PTY bus (`WrapPtyBus`). Connect **Antigravity (`agy`)**, **Claude Desktop**, **Claude Code**, **Codex**, **Pi**, **Gemini CLI**, **Cursor**, and **official Gemini (macOS / Web / Mobile)** directly to any terminal across projects (**Terminal.app, iTerm2, iGhostVT, Ghostty, tmux, WezTerm, Agux**):
+### 5-Tab AI Access Hub: Bidirectional `Gemini.app (#G1)` AX Bridge, One Master Switch & Cross-Project AI Bus (`ai_bus.v1`)
+The v0.5.0 **AI Access Hub** has five tabs (`Clients` / `Remote & Bridge` / `Project Permissions` / `Recent Activity` / `Advanced & Global Rules`), built on a zero-dependency Stdio + loopback Streamable HTTP MCP server (`shellkeep mcp` / `POST /mcp`), standalone signed Mach-O proxy (`~/.local/bin/shellkeep-mcp`), native Swift AX background driver (`~/.local/bin/shellkeep-gemini-ax`), and transparent inner-PTY bus (`WrapPtyBus`). Connect **Antigravity (`agy`)**, **Claude Desktop**, **Claude Code**, **Codex**, **Pi**, **Gemini CLI**, **Cursor**, and **official `Gemini.app` (`#G1` on macOS) + Web / Mobile Gemini** bidirectionally with any terminal across projects (**Terminal.app, iTerm2, iGhostVT, Ghostty, tmux, WezTerm, Agux**):
+- **True Bidirectional `Gemini.app (#G1)` Silent AX Bridge & Compute Offload**:
+  - **Reverse Proactive Channel (`#Kxx Terminals → /Applications/Gemini.app #G1`)**: Native Swift Accessibility driver operates `Gemini.app` completely in the background (**0 window activation, 0 focus theft, 0 clipboard mutation, 0 `CGEvent` keystrokes**). Any terminal agent (`agy` / `claude` / `codex` / `pi`) can call `ask_terminal(target="#G1", ...)` or `ask_gemini_app(text="...", conv_action="new"|"followup"|"steer", conv_id="...")` for architectural sign-off, multi-turn follow-ups, or background compute offload when CLI quota is tight (`>8KB` long replies automatically persist & paginate via `read_message(offset, limit)`).
+  - **Default-Deny Ownership Ledger GC (`gemini_app_gc`)**: Strict `gemini_app_ledger.json` records `owned_by_shellkeep=True` **only** for conversations created by ShellKeep (`action=="new"` + prompt fingerprint match), cleaning temporary chats in the background with zero risk to your personal Gemini chats.
+  - **Forward Zero-Popup Native Mach-O MCP (`~/.local/bin/shellkeep-mcp`)**: Standalone compiled binary (real file, never a symlink into `~/Desktop`, zero macOS TCC folder prompts, speaking both JSONL & `Content-Length` stdio MCP) ready to paste once into `Gemini.app → Customize → Connected Apps → Local MCP`, paired with dynamic Tab 1 `Gemini.app (#G1)` dual health lights, live background **Two-Way Self-Test (`双向自检`)**, and Tab 5 concurrency (`1 / 3 / 5`) + auto-GC controls.
 - **One Master Switch, Three Permission Tiers**: A single **AI communication switch** plus `Read-only / Same project / All projects` governs every entry point. Turning on a remote or bridge channel enables the master switch in the same atomic step and rolls everything back if the channel fails to start.
 - **100% Unattended by Default**: Once a project is on the allowlist, messages arrive with **zero popups, zero holds, and millisecond-level dispatch** to idle terminals. Want a checkpoint? Turn on **first-send confirmation**: allow or deny inline in `Recent Activity`, with a hard 120s limit (`CONFIRM_TIMEOUT`). Requests orphaned by a restart are settled automatically, so nothing waits forever.
 - **One-Click Zero-TCC Auto-Mount for 7 Local Clients**: Automatically discovers and mounts/repairs all 7 mainstream AI clients via a standalone Python 3.9+ launcher (`~/.local/share/shellkeep/mcp_stdio_entry.py`, 100% free of `~/Desktop` macOS TCC sandbox blocks), preserves sibling MCP servers & TOML `[[array_table]]` blocks, falls back cleanly to Agux (`127.0.0.1:18791/mcp`) when ShellKeep is offline, and tracks true green-light client connections.
@@ -78,9 +82,9 @@ The v0.4.0 **AI Access Hub** has five tabs (`Clients` / `Remote & Bridge` / `Pro
 
 ![ShellKeep AI Access Hub](docs/screenshots/ai-mcp.png)
 
-> **Tip — Connect Every Local Client & Official Gemini in 10 Seconds:**
-> 1. Open the **AI Access Hub** → **Clients** → click **Mount All** (or run `shellkeep mcp-clients mount-all`) to inject the zero-TCC launcher into Antigravity, Claude Desktop, Claude Code, Codex, Pi, Gemini CLI, and Cursor.
-> 2. Open **Remote & Bridge** → check the projects you want to allow → enable either **Local Folder Bridge (`.bridge/`)** or **Online HTTPS Connector (OAuth 2.1 + 6-digit PIN)**. The master switch turns on with it, and Gemini can then message `#K` terminals without per-message approval.
+> **Tip — Connect Every Local Client & Bidirectional `Gemini.app (#G1)` in 10 Seconds:**
+> 1. Open **AI Access Hub** → **Clients**: click **Mount All** to connect all 7 local CLI/desktop tools, copy `~/.local/bin/shellkeep-mcp` into `Gemini.app → Customize → Connected Apps → Local MCP`, grant Accessibility once to `ShellKeep`, and click **Test Both Directions (`双向自检`)** to verify silent round-trip + auto-GC.
+> 2. Open **Remote & Bridge** → check the projects you want to allow → enable either **Local Folder Bridge (`.bridge/`)** or **Online HTTPS Connector (OAuth 2.1 + 6-digit PIN)** for cloud/mobile Gemini or dual-insurance local delivery.
 
 ### Web Console & Hybrid Account Pool
 Both the native macOS desktop window and browser Web console (`http://127.0.0.1:19527`) share the same glassmorphic UI. Manage Magpie accounts and local Keychain slots in one unified Hybrid Pool with official decimal quota precision, live per-account batch refresh progress, independent **Auto Refresh** switches (auto-pausing `0%` / near-zero accounts until reset), low-quota auto-switching (`≤5% / ≤10% / ≤20%`), and inline plan calibration.
@@ -117,7 +121,7 @@ Every switch, pause, resume, snapshot, adoption event, and cross-project AI-to-A
   - When **Magpie** is installed, ShellKeep merges Magpie accounts and local slots into one unified Hybrid Pool with clear source badges (`Magpie` / `Local`) and automatic routing.
   - Supports official decimal quota precision, persisted last-refresh timestamps, per-account **Auto Refresh** switches, automatic `0%` backup exclusion & reset hibernation (auto-rechecks once when reset arrives), and ultra-low-CPU ETag/304 status caching.
 - **Cross-Project AI-to-AI Bus (`ai_bus.v1`), `shellkeep mcp` & All-Terminal Dual IDs**
-  - Built-in zero-dependency Stdio MCP server (`shellkeep mcp`) and CLI (`shellkeep terminals --all`, `shellkeep msg <ask|read|reply|wait>`): exposes `ask_terminal`, `read_message`, `reply_terminal`, `wait_for_reply`, `whoami`, `list_terminals`, `resolve_target`, and `send_to_terminal`.
+  - Built-in zero-dependency Stdio MCP server (`shellkeep mcp`), standalone native Mach-O proxy (`~/.local/bin/shellkeep-mcp`), and CLI (`shellkeep terminals --all`, `shellkeep msg <ask|read|reply|wait>`): exposes `ask_terminal`, `ask_gemini_app`, `gemini_app_gc`, `read_message`, `reply_terminal`, `wait_for_reply`, `whoami`, `list_terminals`, `resolve_target`, and `send_to_terminal`.
   - Transparent `WrapPtyBus` inner PTY (`0600` `/tmp/sk-<uid>/w_<pid>.sock`, automatically skipped inside Agux native PTYs) delivers zero-focus-steal, zero-TCC two-phase doorbells across **Terminal.app, iTerm2, iGhostVT, Ghostty, tmux, WezTerm, Cursor, and VS Code**, while symmetrically federating `0600` `ai-endpoints.json` + `v1b.*` capabilities with **Agux** (`agux_terminal`, `agux_project_space`, `agux_free_chat`).
   - Kernel foreground agent verification (`NOT_AGENT_FOREGROUND` on bare shells / `vim` / `ssh`), draft protection (`USER_TYPING`), server-enforced hop & budget breakers (`HOP_LIMIT_EXCEEDED`, `CYCLE_DETECTED`), bidirectional project shield blacklist, and topbar/menubar **One-Click Pause All AI Comms** (`BUS_HALTED`).
   - Universal dual terminal numbering (`#K1/#K2...` persistent IDs + native `iGhostVT #80` / `Agux #12` / `iTerm2 W1:T2` / `tmux S:W.P`) with one-click **Locate Window/Tab/Pane** and **Copy Terminal Location** (clean wrap-free resume commands displayed & copied).
@@ -149,7 +153,7 @@ Every switch, pause, resume, snapshot, adoption event, and cross-project AI-to-A
 
 ### Option 1: macOS DMG App (Recommended)
 
-1. Download **`ShellKeep-v0.4.0-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
+1. Download **`ShellKeep-v0.5.0-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
 2. Open the DMG and drag `ShellKeep.app` into `Applications`.
 3. **First-launch Gatekeeper note:** Because this open-source build is not Apple-notarized, right-click `ShellKeep.app` → **Open** on first launch (or run `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`).
 4. `ShellKeep.app` bundles ShellKeep's Python source runtime (calling your local `python3`), automatically installs `~/.local/bin/shellkeep`, and starts the local Web server (`127.0.0.1:19527`) powering both the desktop app and browser Web console.
@@ -167,9 +171,9 @@ shellkeep ui                     # Opens http://127.0.0.1:19527 in your browser
 ### Build macOS App & DMG from Source
 
 ```bash
-bash macos-menubar/build_app.sh            # Build local .app
-bash macos-menubar/build_app.sh --install  # Install to /Applications/ShellKeep.app
-bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.4.0-macOS.dmg
+bash macos-menubar/build_app.sh            # Build local .app (incl. gemini-ax-driver & shellkeep-mcp)
+bash macos-menubar/build_app.sh --install  # Install to /Applications/ShellKeep.app & ~/.local/bin
+bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.5.0-macOS.dmg
 ```
 
 ---
@@ -218,7 +222,7 @@ bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.4.0-macOS.d
 python3 -m unittest discover -s tests -v
 ```
 
-All 127 unit & end-to-end tests run against isolated temporary state directories (`STATE_ROOT`) with `DummyProvider` and never touch real credentials or live terminal sessions. PRs and issue reports are welcome!
+All 128 unit & end-to-end tests run against isolated temporary state directories (`STATE_ROOT`) with `DummyProvider` and never touch real credentials or live terminal sessions. PRs and issue reports are welcome!
 
 ---
 

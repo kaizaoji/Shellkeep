@@ -60,6 +60,10 @@ _BUS_ACTION_ANNOTATIONS: dict[str, Any] = {
     "idempotentHint": True,
     "openWorldHint": False,
 }
+_GC_ANNOTATIONS: dict[str, Any] = {**_BUS_ACTION_ANNOTATIONS, "destructiveHint": True}
+# Gemini.app 写长文常超过 20 秒，发给它的提问允许单次等更久；与网关 GEMINI_WAIT_MAX_SEC 保持一致
+GEMINI_WAIT_MAX_SEC = 180.0
+GEMINI_TARGET_NAMES = ("#g1", "g1", "gemini.app", "gemini_app", "shellkeep:gemini_app:main")
 
 
 def _normalize_mode_name(raw_mode: Any, *, fallback: str = "off") -> str:
@@ -105,8 +109,69 @@ def build_server_instructions(mode: str = "all_agent_bus", *, bus_halted: bool =
         "- TARGET_STALLED（目标终端后台任务挂起或长时间无输出）或 UNKNOWN_STATE：绝不轮询重试，直接告知用户需在目标终端按一次回车或执行 --resume 重启会话释放锁。\n"
         "- TARGET_BUSY：目标正在正常执行短期任务，消息未送达；可改用 if_busy='queue' 再发一次，仍忙则稍后再试。\n"
         "- BUS_HALTED / CYCLE_DETECTED / HOP_LIMIT_EXCEEDED / USER_TYPING / SEND_RESULT_UNKNOWN：绝不自动重试，向用户说明原因。\n"
-        "5. 发送内容不能以 / 或 ! 开头；不要转发密钥或敏感凭据。"
+        "5. 发送内容不能以 / 或 ! 开头；不要转发密钥或敏感凭据。\n"
+        "6. 本机 Gemini.app 已作为双向节点 #G1 接入（安装后出现在 list_terminals(scope='all') 中）：需要会商、求拍板或借用算力时，"
+        "可直接调用 ask_gemini_app(text='...') 或 ask_terminal(target='#G1', text='...')，它在后台作答，不抢用户窗口焦点。"
+        "返回的 conv_id 配合 conv_action='followup' 可连续追问；还没答完就用 wait_for_reply(msg_id=...) 继续取，"
+        "回复很长时按 reply_page_hint 用 read_message(msg_id=..., offset=...) 分页读完。#G1 背后是云端模型，不要发送密钥或用户未同意外发的机密内容。"
     )
+
+
+_GEMINI_CONV_PROPS: dict[str, Any] = {
+    "conv_id": {"type": "string", "description": "仅 #G1（本机 Gemini.app）：要接着聊的对话编号，取自上一次返回的 conv_id"},
+    "conv_action": {
+        "type": "string",
+        "enum": ["new", "followup", "steer"],
+        "default": "new",
+        "description": "仅 #G1：new 新建对话；followup 在 conv_id 对话里追问；steer 在它还没答完时中途调整",
+    },
+    "auto_gc": {"type": "boolean", "default": False, "description": "仅 #G1：拿到回复后自动删除这次新建的临时对话（删除后不能再追问）"},
+}
+_REPLY_TOKEN_PROP: dict[str, Any] = {"type": "string", "description": "可选：来信提示里附带的一次性回信码（只有 Gemini.app 会用到）"}
+
+
+def _gemini_tools_schema() -> list[dict[str, Any]]:
+    """本机 Gemini.app（#G1）专用的两个高语义工具。"""
+    return [
+        {
+            "name": "ask_gemini_app",
+            "description": (
+                "向本机 Gemini.app（#G1）后台静默提问、多轮追问，或并发借用它的算力执行子任务；不抢用户窗口焦点，返回完整回复与 conv_id。"
+                "wait_sec 内没答完时返回 replied=false，用 wait_for_reply(msg_id) 继续取，不要重发。若你的客户端工具调用时限较短，请传更小的 wait_sec。"
+            ),
+            "annotations": _BUS_ACTION_ANNOTATIONS,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "完整提问正文（≤8192 字节，不能以 / 或 ! 开头）"},
+                    **_GEMINI_CONV_PROPS,
+                    "wait_sec": {"type": "number", "default": 90, "description": "同步等待回复的秒数（0~180）"},
+                    "if_busy": {
+                        "type": "string",
+                        "enum": ["reject", "queue"],
+                        "default": "queue",
+                        "description": "用户正在使用 Gemini.app 或并发已满时：queue 排队等待；reject 立即返回",
+                    },
+                },
+                "required": ["text"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "gemini_app_gc",
+            "description": "预览或清理由 ShellKeep 在 Gemini.app 里新建的临时对话。只处理账本中登记过的对话，绝不触碰用户自己的对话；默认只预览。",
+            "annotations": _GC_ANNOTATIONS,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": {"type": "boolean", "default": True, "description": "true 只预览；false 才真正删除"},
+                    "keep_recent": {"type": "integer", "default": 5, "description": "未指定 conv_ids 时，保留最近几条"},
+                    "conv_ids": {"type": "array", "items": {"type": "string"}, "description": "可选：只处理这些对话编号；省略时按 keep_recent 自动筛选；不是 ShellKeep 新建的会被拒绝"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    ]
 
 
 def build_tools_schema(mode: str = "all_agent_bus") -> list[dict[str, Any]]:
@@ -174,7 +239,7 @@ def build_tools_schema(mode: str = "all_agent_bus") -> list[dict[str, Any]]:
                     "text": {"type": "string", "description": "完整提问或消息正文（支持多行 Markdown 与代码块，≤8192 字节，不能以 / 或 ! 开头）"},
                     "reason": {"type": "string", "description": "通信目的简述（写入审计记录）"},
                     "expect_reply": {"type": "boolean", "default": True, "description": "是否需要对方回复（纯通知可设为 false）"},
-                    "wait_sec": {"type": "number", "default": 15, "description": "本次同步等待回复的秒数（0~20，超时后可调 wait_for_reply 继续取回）"},
+                    "wait_sec": {"type": "number", "default": 15, "description": "本次同步等待回复的秒数（0~20，目标为 #G1 时可到 180；超时后可调 wait_for_reply 继续取回）"},
                     "if_busy": {
                         "type": "string",
                         "enum": ["reject", "queue"],
@@ -183,6 +248,7 @@ def build_tools_schema(mode: str = "all_agent_bus") -> list[dict[str, Any]]:
                     },
                     "dry_run": {"type": "boolean", "default": False, "description": "只做安全预检不实际投递"},
                     "idempotency_key": {"type": "string", "description": "可选幂等键（300 秒内防重发）"},
+                    **_GEMINI_CONV_PROPS,
                 },
                 "required": ["text"],
                 "additionalProperties": False,
@@ -196,6 +262,9 @@ def build_tools_schema(mode: str = "all_agent_bus") -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "msg_id": {"type": "string", "description": "来信编号，如 'm_7f3a9c'"},
+                    "offset": {"type": "integer", "default": 0, "description": "读取长回复时从第几个字开始（配合返回的 reply_next_offset）"},
+                    "limit": {"type": "integer", "default": 32768, "description": "本次最多返回多少字的回复原文"},
+                    "reply_token": _REPLY_TOKEN_PROP,
                 },
                 "required": ["msg_id"],
                 "additionalProperties": False,
@@ -211,6 +280,7 @@ def build_tools_schema(mode: str = "all_agent_bus") -> list[dict[str, Any]]:
                     "msg_id": {"type": "string", "description": "要回复的来信编号，如 'm_7f3a9c'"},
                     "text": {"type": "string", "description": "完整答复正文（≤8192 字节）"},
                     "final": {"type": "boolean", "default": True, "description": "是否为本轮最终回复"},
+                    "reply_token": _REPLY_TOKEN_PROP,
                 },
                 "required": ["msg_id", "text"],
                 "additionalProperties": False,
@@ -248,6 +318,7 @@ def build_tools_schema(mode: str = "all_agent_bus") -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        *_gemini_tools_schema(),
     ]
 
 
@@ -263,6 +334,8 @@ _TOOL_PATHS = {
     "read_message": "/api/ai/read",
     "reply_terminal": "/api/ai/reply",
     "wait_for_reply": "/api/ai/wait",
+    "ask_gemini_app": "/api/ai/gemini/ask",
+    "gemini_app_gc": "/api/ai/gemini/gc",
 }
 
 
@@ -402,15 +475,26 @@ def call_daemon(
     if eff_client:
         req_obj["mcp_client"] = eff_client
     body = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
+    is_gemini_ask = path == "/api/ai/gemini/ask" or (
+        path == "/api/ai/ask" and str(payload.get("target") or "").strip().lower() in GEMINI_TARGET_NAMES
+    )
     if timeout is not None:
         wait = timeout
-    elif path in ("/api/ai/ask", "/api/ai/wait"):
-        raw_ws = payload.get("wait_sec", 15)
-        ws_val = float(raw_ws) if isinstance(raw_ws, (int, float)) and not isinstance(raw_ws, bool) else 15.0
-        wait = max(SEND_TIMEOUT_SEC, min(20.0, max(0.0, ws_val)) + 10.0)
-        if path == "/api/ai/ask" and payload.get("if_busy") == "queue":
+    elif path in ("/api/ai/ask", "/api/ai/wait", "/api/ai/gemini/ask"):
+        default_ws = 90.0 if path == "/api/ai/gemini/ask" else 15.0
+        raw_ws = payload.get("wait_sec", default_ws)
+        ws_val = float(raw_ws) if isinstance(raw_ws, (int, float)) and not isinstance(raw_ws, bool) else default_ws
+        wait = max(SEND_TIMEOUT_SEC, min(GEMINI_WAIT_MAX_SEC if is_gemini_ask else 20.0, max(0.0, ws_val)) + 10.0)
+        if is_gemini_ask:
+            # 可能要先拉起 Gemini.app 再派发，这段时间不算在等待回复里
+            wait += 50.0
+        default_busy = "queue" if path == "/api/ai/gemini/ask" else "reject"
+        if path != "/api/ai/wait" and payload.get("if_busy", default_busy) == "queue":
             # 网关先排队（15~60 秒）再等回复，超时必须覆盖两段，否则会把仍在排队的消息误报成「结果未知」
             wait += max(15.0, min(60.0, ws_val))
+    elif path == "/api/ai/gemini/gc":
+        # 真正删除时每批最多 5 条、逐批操作界面，耗时远长于普通查询
+        wait = DEFAULT_TIMEOUT_SEC if payload.get("dry_run", True) else 300.0
     elif path == "/api/ai/send":
         wait = SEND_TIMEOUT_SEC
     else:
@@ -445,7 +529,7 @@ def call_daemon(
     except (TimeoutError, socket.timeout) as exc:
         raise DaemonTimeout(str(exc)) from exc
     except (http.client.HTTPException, ConnectionError, OSError) as exc:
-        if sent_request and path in ("/api/ai/send", "/api/ai/ask"):
+        if sent_request and path in ("/api/ai/send", "/api/ai/ask", "/api/ai/gemini/ask"):
             # 请求可能已写入回环套接字后连接中断：按结果未知处理，严禁上层故障转移重投敲两次回车
             raise DaemonTimeout(f"请求发出后连接中断: {exc}") from exc
         raise DaemonUnavailable(str(exc)) from exc
@@ -498,7 +582,7 @@ def run_tool(name: str, args: dict[str, Any], daemon: Callable[[str, dict[str, A
         return caller(_TOOL_PATHS[name], dict(args or {}))
     except DaemonTimeout as exc:
         _log(f"守护进程响应超时：{exc}")
-        if name in ("send_to_terminal", "ask_terminal"):
+        if name in ("send_to_terminal", "ask_terminal", "ask_gemini_app"):
             return {
                 "ok": False,
                 "code": "SEND_RESULT_UNKNOWN",
@@ -661,6 +745,8 @@ def _validate_tool_args(name: str, args: dict[str, Any]) -> str:
             return f"参数 {key} 必须是整数"
         if typ == "number" and (isinstance(val, bool) or not isinstance(val, (int, float))):
             return f"参数 {key} 必须是数字"
+        if typ == "array" and (not isinstance(val, list) or not all(isinstance(item, str) for item in val)):
+            return f"参数 {key} 必须是字符串列表"
         if "enum" in spec and val not in spec["enum"]:
             return f"参数 {key} 只能是 {' / '.join(spec['enum'])}"
     return ""
