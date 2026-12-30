@@ -1094,13 +1094,16 @@ def _security_binary() -> str:
     return "/usr/bin/security" if os.path.isfile("/usr/bin/security") else "security"
 
 
-def _find_keychain_item_status(service: str) -> tuple[str, str]:
+def _find_keychain_item_status(service: str, account: str = "") -> tuple[str, str]:
     """不带 `-w` 查询 Keychain 条目公开元数据：
     返回 `(state, acct)`，其中 `state` 为 `"found"` | `"not_found"` | `"error"`，用于区分「确实不存在」与「查询异常」。
     """
+    cmd = [_security_binary(), "find-generic-password", "-s", service]
+    if account:
+        cmd.extend(["-a", account])
     try:
         proc = subprocess.run(
-            [_security_binary(), "find-generic-password", "-s", service],
+            cmd,
             capture_output=True,
             text=True,
             timeout=KEYCHAIN_QUERY_TIMEOUT_SEC,
@@ -1112,11 +1115,39 @@ def _find_keychain_item_status(service: str) -> tuple[str, str]:
         return "error", ""
     if proc.returncode == 0:
         m = re.search(r'"acct"<blob>="([^"]*)"', proc.stdout or "")
-        return "found", (m.group(1) if m else "")
+        return "found", (m.group(1) if m else account)
     err_low = (proc.stderr or "").lower()
     if proc.returncode == 44 or "could not be found" in err_low or "itemnotfound" in err_low or "not found" in err_low:
         return "not_found", ""
     return "error", ""
+
+
+def _resolve_claude_keychain_status() -> tuple[str, str]:
+    """Claude Code 与 Magpie 实际读写 `Claude Code-credentials` 时以当前系统用户名（`-a $USER`）为主键。
+    先执行一次不带 `-a` 的查询（兼顾单条目机器零额外开销与旧单参 mock 桩兼容）：
+    - 若未找到、报错或返回的 `acct` 已是当前系统用户名，直接单次返回；
+    - 若返回的 `acct` 不是当前用户名（例如钥匙串中并存残留 `acct="unknown"` 旧条目），再按当前用户名精确复查。
+    """
+    st, acct = _find_keychain_item_status(CLAUDE_KEYCHAIN_SERVICE)
+    if st != "found":
+        return st, acct
+    candidates: list[str] = []
+    for cand in (os.environ.get("USER") or "", getpass.getuser() or ""):
+        u = cand.strip()
+        if u and u not in candidates:
+            candidates.append(u)
+    if acct in candidates:
+        return "found", acct
+    for u in candidates:
+        try:
+            st_u, acct_u = _find_keychain_item_status(CLAUDE_KEYCHAIN_SERVICE, u)
+        except TypeError:
+            return "found", acct
+        if st_u == "found":
+            return "found", (acct_u or u)
+        if st_u == "error":
+            return "error", ""
+    return "found", acct
 
 
 def _find_keychain_item_account(service: str) -> tuple[bool, str]:
@@ -1757,8 +1788,12 @@ def _read_live_credential(agent: str = "agy", *, interactive_user_action: bool =
             payload["unified_keychain"] = u_kc_raw
         return True, json.dumps(payload, ensure_ascii=False)
     if ag == "claude":
-        ok, val = _read_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, "")
-        return ok, val
+        st_cl, acct_cl = _resolve_claude_keychain_status()
+        if st_cl == "error":
+            return False, "检测 Claude Keychain 状态失败"
+        if st_cl == "not_found":
+            return False, "未找到 Keychain 条目"
+        return _read_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, acct_cl)
     if ag == "codex":
         try:
             if CODEX_AUTH_FILE.is_file():
@@ -1905,10 +1940,16 @@ def _write_live_credential(agent: str, secret_value: str, *, known_live: str = "
             _cleanup_agy_unified_live_state()
         return k_ok, k_err
     if ag == "claude":
-        item_state, existing_acct = _find_keychain_item_status(CLAUDE_KEYCHAIN_SERVICE)
+        preferred_user = (os.environ.get("USER") or getpass.getuser() or "").strip()
+        item_state, existing_acct = _resolve_claude_keychain_status()
         if item_state == "error":
             return False, "检测现有 Claude Keychain 状态失败，为保护本机 mcpOAuth 配置已中止覆盖"
-        acct = existing_acct or getpass.getuser() or "claude"
+        # 已有非 unknown 用户条目时原位更新该账户；若仅存在历史 unknown 条目或首次创建，写回当前系统用户（`-a $USER`）
+        write_acct = (
+            existing_acct
+            if (item_state == "found" and existing_acct and existing_acct != "unknown")
+            else (preferred_user or existing_acct or "claude")
+        )
         merged_secret = secret_value
         if item_state == "found":
             ok_cur, cur_raw = _read_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, existing_acct)
@@ -1931,7 +1972,7 @@ def _write_live_credential(agent: str, secret_value: str, *, known_live: str = "
             keep_obj = dict(cur_obj)
             keep_obj["claudeAiOauth"] = new_oauth_block
             merged_secret = json.dumps(keep_obj, ensure_ascii=True, separators=(",", ":"))
-        return _write_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, acct, merged_secret)
+        return _write_keychain_secret(CLAUDE_KEYCHAIN_SERVICE, write_acct, merged_secret)
     if ag == "codex":
         return _atomic_write_secret_file(CODEX_AUTH_FILE, secret_value)
     from ..adapters import get_adapter
@@ -3403,7 +3444,7 @@ class NativeProvider(AccountProvider):
         if ag == "codex":
             return CODEX_AUTH_FILE.is_file()
         if ag == "claude":
-            return _find_keychain_item_status(CLAUDE_KEYCHAIN_SERVICE)[0] != "not_found"  # 查询异常不等于未登录
+            return _resolve_claude_keychain_status()[0] != "not_found"  # 查询异常不等于未登录
         if ag == "copilot":
             ok_c, _ = _discover_local_copilot_token(interactive_user_action=False)
             return ok_c

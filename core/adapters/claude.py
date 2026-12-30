@@ -31,6 +31,7 @@ class ClaudeAdapter(AgentAdapter):
             bin_name="claude",
             keychain_service="Claude Code-credentials",
             keychain_account="",
+            hot_switch_without_restart=True,
         )
 
     def resolve_binary(self) -> str:

@@ -25,6 +25,7 @@ class CopilotAdapter(AgentAdapter):
             keychain_service="agy-keep.live.copilot",
             keychain_account="default",
             supports_resume=False,
+            hot_switch_without_restart=True,
         )
 
     def resolve_binary(self) -> str:
@@ -86,6 +87,7 @@ class KimiAdapter(AgentAdapter):
             keychain_service="agy-keep.live.kimi",
             keychain_account="default",
             supports_resume=False,
+            hot_switch_without_restart=True,
         )
 
     def resolve_binary(self) -> str:
@@ -133,6 +135,7 @@ class DeepSeekAdapter(AgentAdapter):
             keychain_service="agy-keep.live.deepseek",
             keychain_account="default",
             supports_resume=False,
+            hot_switch_without_restart=True,
         )
 
     def resolve_binary(self) -> str:
@@ -195,6 +198,7 @@ class PiAdapter(AgentAdapter):
             keychain_service="agy-keep.live.pi",
             keychain_account="default",
             supports_resume=True,
+            hot_switch_without_restart=True,
         )
 
     @staticmethod

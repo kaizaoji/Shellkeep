@@ -27,6 +27,7 @@ class CodexAdapter(AgentAdapter):
             bin_name="codex",
             keychain_service="agy-keep.codex.active",
             keychain_account="codex",
+            hot_switch_without_restart=True,
         )
 
     def resolve_binary(self) -> str:

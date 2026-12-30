@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/kaizaoji/Shellkeep?color=3f6ee8&label=Release)](https://github.com/kaizaoji/Shellkeep/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-128%20Passed-2e9549.svg)](#开发与测试)
+[![Tests](https://img.shields.io/badge/Tests-129%20Passed-2e9549.svg)](#开发与测试)
 [![macOS](https://img.shields.io/badge/macOS-13%2B-111827.svg)](#安装与使用)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20纯标准库-3776AB.svg)](#安装与使用)
 [![Website](https://img.shields.io/badge/Website-shellkeep.kaizaoji.com-2563eb.svg)](https://shellkeep.kaizaoji.com)
@@ -26,7 +26,7 @@
 ### 30 秒快速上手
 
 ```bash
-# 方式一：前往 Releases 下载 ShellKeep-v0.5.1-macOS.dmg 拖入 Applications 启动
+# 方式一：前往 Releases 下载 ShellKeep-v0.5.2-macOS.dmg 拖入 Applications 启动
 # 方式二：直接运行源码脚本（纯 Web 控制台，无需安装 DMG）
 git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
@@ -67,7 +67,7 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ## 界面预览
 
 ### 5 分页「AI 接入中心」：`Gemini.app (#G1)` 真·双向无感直通、唯一总开关与跨项目 AI 直连总线（`ai_bus.v1`）
-v0.5.1 的 **「AI 接入中心」** 分为 5 页（`客户端接入` / `远程与桥接` / `项目权限` / `最近动态` / `高级与全局规则`），底层融合纯标准库 Stdio + 本机回环 Streamable HTTP MCP（`shellkeep mcp` / `POST /mcp`）、零弹窗原生 Mach-O 薄代理（`~/.local/bin/shellkeep-mcp`）、原生 Swift AX 后台静默驱动（`~/.local/bin/shellkeep-gemini-ax`）与透明内层伪终端总线（`WrapPtyBus`）。彻底打破跨项目墙、桌面沙盒墙与 `Gemini.app` 单向客端限制，让 **Antigravity (`agy`)**、**Claude Desktop**、**Claude Code**、**Codex**、**Pi**、**Gemini CLI**、**Cursor** 以及**官方 `Gemini.app (#G1)` / 网页端 / 手机端**与本机任意终端（**Terminal.app、iTerm2、iGhostVT、Ghostty、tmux、WezTerm、Agux**）100% 双向无人值守直通：
+v0.5.2 的 **「AI 接入中心」** 分为 5 页（`客户端接入` / `远程与桥接` / `项目权限` / `最近动态` / `高级与全局规则`），底层融合纯标准库 Stdio + 本机回环 Streamable HTTP MCP（`shellkeep mcp` / `POST /mcp`）、零弹窗原生 Mach-O 薄代理（`~/.local/bin/shellkeep-mcp`）、原生 Swift AX 后台静默驱动（`~/.local/bin/shellkeep-gemini-ax`）与透明内层伪终端总线（`WrapPtyBus`）。彻底打破跨项目墙、桌面沙盒墙与 `Gemini.app` 单向客端限制，让 **Antigravity (`agy`)**、**Claude Desktop**、**Claude Code**、**Codex**、**Pi**、**Gemini CLI**、**Cursor** 以及**官方 `Gemini.app (#G1)` / 网页端 / 手机端**与本机任意终端（**Terminal.app、iTerm2、iGhostVT、Ghostty、tmux、WezTerm、Agux**）100% 双向无人值守直通：
 - **`Gemini.app (#G1)` 真·双向后台静默 AX 直连与算力借用**：
   - **反向主动通道（`#Kxx 终端 → /Applications/Gemini.app #G1`）**：原生 Swift Accessibility 驱动在后台静默操控 `Gemini.app`（**0 窗口激活、0 抢鼠标键盘焦点、0 剪贴板污染、0 `CGEvent` 按键模拟**）。任意终端里的 `agy` / `claude` / `codex` / `pi` 均可直接调用 `ask_terminal(target="#G1", ...)` 或专属 `ask_gemini_app(text="...", conv_action="new"|"followup"|"steer", conv_id="...")` 主动向 `Gemini.app` 求方案拍板、同会话连续追问，或在自身 CLI 额度吃紧时将子任务静音派发给 `Gemini.app` 并发执行（`>8KB` 超长回复自动落盘并通过 `read_message(offset, limit)` 分页读取）。
   - **默认拒绝型账本隔离清理（`gemini_app_gc`）**：`gemini_app_ledger.json` 仅对 ShellKeep 新建（`action=="new"` 且首轮 Prompt 指纹匹配）的临时会话标记 `owned_by_shellkeep=True`，后台精准清理受管临时会话，100% 保护用户私人历史对话。
@@ -113,8 +113,9 @@ v0.5.1 的 **「AI 接入中心」** 分为 5 页（`客户端接入` / `远程�
   - 总览工作台采用类 Finder 折叠式项目分组与定宽项目下拉筛选器，支持三态分组勾选与 `Option+点击` 一键折叠/展开全部。
   - **按项目组织的会话记忆与意外断线一键恢复（`session_memory.json`）**：四道零空转捕获防线（`kqueue` 会话目录监听、后台 `refresh_cid` 同步、`SIGHUP` 关窗拦截、`SIGKILL`/系统重启僵死实例原子抢救）确保终端意外关闭后会话 ID 永不消失；支持单会话或整项目串行一键原位恢复至 **iGhostVT**（原生 `ighostvt-cli new --attach` 标签页挂载）、**iTerm2** 与系统 **Terminal**，内置置顶保护、位置提示词剥离与三方防重复拉起校验。
   - 内置瞬态对话锁退避重试（最长约 35 秒），并对凭据不可读/失效的坏号自动临时隔离、直接改选下一个健康备选账号，彻底杜绝反复重启死循环。
-- **多 CLI 分池隔离与零感自动纳管（`shell-init`）**
+- **多 CLI 分池隔离、`Claude / Codex` 免退出无缝热切与零感自动纳管（`shell-init`）**
   - `agy`、`codex`、`claude` 严格分池隔离，切换 AGY 账号绝不打断正在运行的 Codex 或 Claude 终端。
+  - **按 CLI 底层机制差异化切号（`hot_switch_without_restart`）**：对齐 **Magpie** 行为，**Claude Code**（钥匙串 `-a $USER` 自动热加载）与 **Codex**（Magpie 本地网关 / `~/.codex/auth.json` 原子替换）切号时**零退出、零拦截未纳管/Agux 窗口，所有在线终端原地保持运行无缝热切**；仅会反向回写覆盖凭据的 **Antigravity (`agy`)** 严格执行「先暂停归零、后切凭据、再原位恢复」。
   - 在 `~/.zshrc` / `~/.bashrc` 加入 `eval "$(shellkeep shell-init)"` 后，日常直接输入 `agy` / `codex` / `claude` 即可透明纳管（非交互脚本自动透传）；更新 ShellKeep 后托管进程支持 `os.execv` 原地热重载。
 - **纯本地多账号独立运行 + 可选 Magpie 混合池**
   - 不依赖 Magpie 即可在四大配额平台（**Antigravity / Codex / Claude Code / GitHub Copilot**）独立录入多个本地 Keychain 槽位、后台无损查额与直接切号，同时支持 Kimi / DeepSeek API Key 槽位。
@@ -153,7 +154,7 @@ v0.5.1 的 **「AI 接入中心」** 分为 5 页（`客户端接入` / `远程�
 
 ### 方式一：安装 macOS DMG 客户端（推荐）
 
-1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.5.1-macOS.dmg`**；
+1. 前往 [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest)（或官网 [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)）下载 **`ShellKeep-v0.5.2-macOS.dmg`**；
 2. 双击打开 DMG，将 `ShellKeep.app` 拖入 `Applications` 文件夹；
 3. **首次打开提示**：由于开源构建未做 Apple 公证签名，首次打开请**右键点击 `ShellKeep.app` → 选择「打开」**（或在终端执行 `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`）；
 4. `ShellKeep.app` 内置了 ShellKeep 的 Python 源码运行时（调用本机已安装的 `python3`），首次启动会自动安装 `~/.local/bin/shellkeep` 并拉起本地 Web 服务（`127.0.0.1:19527`），同时提供桌面客户端、菜单栏弹窗与浏览器 Web 控制台。
@@ -173,7 +174,7 @@ shellkeep ui                     # 自动在浏览器打开 http://127.0.0.1:195
 ```bash
 bash macos-menubar/build_app.sh            # 编译本地 .app（含 gemini-ax-driver 与 shellkeep-mcp）
 bash macos-menubar/build_app.sh --install  # 安装至 /Applications/ShellKeep.app 与 ~/.local/bin
-bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.5.1-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.5.2-macOS.dmg
 ```
 
 ---

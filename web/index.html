@@ -10362,7 +10362,10 @@
         if (curWildCount > 0) {
           wildBadge.style.display = "inline-flex";
           wildBadge.textContent = `${curWildCount} 未纳管`;
-          wildBadge.title = `当前 ${curAgShort} 检测到 ${curWildCount} 个未纳管窗口，点击查看或复制接管命令`;
+          const curHotSwitch = Boolean((curAgInfo && curAgInfo.meta && curAgInfo.meta.hot_switch_without_restart) ?? (curAg !== "agy"));
+          wildBadge.title = curHotSwitch
+            ? `当前 ${curAgShort} 检测到 ${curWildCount} 个未纳管窗口（${curAgShort} 支持免退出无缝热切，不会拦截切号；点击可查看接管命令）`
+            : `当前 ${curAgShort} 检测到 ${curWildCount} 个未纳管窗口，点击查看或复制接管命令`;
         } else {
           wildBadge.style.display = "none";
         }
@@ -12634,13 +12637,25 @@
       const targetAcc = target ? state.accounts.find(a => a.user === target) : null;
       const targetDisplay = targetAcc ? (targetAcc.alias || displayEmail(targetAcc.user)) : "最佳推荐账号";
       const termCount = state.instances.filter(i => (i.agent || "agy") === ag).length;
+      const agMeta = state.agents && state.agents[ag] && state.agents[ag].meta;
+      const isHotSwitch = Boolean((agMeta && agMeta.hot_switch_without_restart) ?? (ag !== "agy"));
 
-      const proc = startLiveProcessBar(`[${agLabel}] ${reasonLabel} → ${targetDisplay}`, [
-        `1. 预检 ${agLabel} 野生进程`,
-        `2. 暂停 ${termCount} 个 ${agLabel} 会话`,
-        "3. 切换账号凭据",
-        `4. 原位恢复 ${agLabel} 终端`
-      ]);
+      const proc = startLiveProcessBar(
+        `[${agLabel}] ${isHotSwitch ? "免退热切" : reasonLabel} → ${targetDisplay}`,
+        isHotSwitch
+          ? [
+              `1. 检查 ${agLabel} 终端与目标账号`,
+              `2. 保持 ${agLabel} 终端在线免退出`,
+              "3. 无缝热切账号凭据",
+              "4. 同步在线状态与配额"
+            ]
+          : [
+              `1. 预检 ${agLabel} 野生进程`,
+              `2. 暂停 ${termCount} 个 ${agLabel} 会话`,
+              "3. 切换账号凭据",
+              `4. 原位恢复 ${agLabel} 终端`
+            ]
+      );
 
       try {
         const payload = autoBest ? { auto_best: true, agent: ag } : { target, agent: ag };

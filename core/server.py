@@ -1894,6 +1894,8 @@ class AgyKeepStateService:
         for ag in AGENT_ORDER:
             if errors_by_agent.get(ag):
                 continue
+            ag_adapter_cur = get_adapter(ag)
+            is_hot_switch_ag = bool(ag_adapter_cur.hot_switch_without_restart)
             with self._auto_switch_lock:
                 last_at = self._last_auto_switch_at.get(ag, 0.0)
                 if now - last_at < cooldown:
@@ -1902,18 +1904,21 @@ class AgyKeepStateService:
                 if blk_map is None:
                     blk_map = {}
                     self._auto_switch_blocked_state = blk_map
-                blk_entry = blk_map.get(ag)
-                if isinstance(blk_entry, dict) and now < float(blk_entry.get("until") or 0.0):
-                    # 若已知该平台的未受管进程已清空，立刻解除退避；否则在指数退避窗口内直接跳过
-                    cached_unm_chk = getattr(self, "_cached_unmanaged", None)
-                    if cached_unm_chk is not None:
-                        ag_still_unm = [u for u in cached_unm_chk if normalize_agent_id(u.get("agent") or "agy") == ag]
-                        if not ag_still_unm:
-                            blk_map.pop(ag, None)
+                if is_hot_switch_ag:
+                    blk_map.pop(ag, None)
+                else:
+                    blk_entry = blk_map.get(ag)
+                    if isinstance(blk_entry, dict) and now < float(blk_entry.get("until") or 0.0):
+                        # 若已知该平台的未受管进程已清空，立刻解除退避；否则在指数退避窗口内直接跳过
+                        cached_unm_chk = getattr(self, "_cached_unmanaged", None)
+                        if cached_unm_chk is not None:
+                            ag_still_unm = [u for u in cached_unm_chk if normalize_agent_id(u.get("agent") or "agy") == ag]
+                            if not ag_still_unm:
+                                blk_map.pop(ag, None)
+                            else:
+                                continue
                         else:
                             continue
-                    else:
-                        continue
             merged_ag = self._merge_hybrid_accounts(accounts_by_agent.get(ag) or [], cfg, ag, provider.name)
             enr = self._enrich_accounts(merged_ag, cfg, ag)
             active_acc = next((a for a in enr if a.get("active")), None)
@@ -2045,10 +2050,10 @@ class AgyKeepStateService:
                 def_map.pop(ag, None)
                 self._bump_state_rev()
 
-            # 预检前置：在写「触发低额度自动切号」日志或花费 10~12s 实测目标号额度之前，
-            # 先查进程缓存是否存在挡路的未受管野生进程；同一批 PID 持续挡路时指数退避（5→10→20→40→60 分钟）且静默不刷日志。
+            # 预检前置：仅针对切号必须停机的平台（如 agy，hot_switch_without_restart=False），在写日志或实测目标号额度前，
+            # 先查进程缓存是否存在挡路的未受管野生进程；Claude / Codex 支持免退出热切，未受管窗口绝不拦截自动切号。
             cached_unm_all = getattr(self, "_cached_unmanaged", None)
-            if cached_unm_all is not None:
+            if (not is_hot_switch_ag) and cached_unm_all is not None:
                 ag_unm = [u for u in cached_unm_all if normalize_agent_id(u.get("agent") or "agy") == ag]
                 if ag_unm:
                     pids = frozenset(int(u.get("pid") or 0) for u in ag_unm if u.get("pid"))
@@ -3627,6 +3632,19 @@ class AgyKeepStateService:
         self._add_log("terminal", "info", "刷新恢复快照", f"已写入 {len(instances)} 个终端恢复命令至 {path}", sessions=self._build_log_sessions(instances))
         return 200, {"ok": True, "path": str(path), "content": content}
 
+    @staticmethod
+    def _is_codex_using_magpie_gateway() -> bool:
+        """只读检测 ~/.codex/config.toml 当前是否使用 Magpie 本机网关（model_provider == 'magpie'）。"""
+        try:
+            import tomllib
+            cfg_path = Path.home() / ".codex" / "config.toml"
+            if not cfg_path.is_file():
+                return False
+            doc = tomllib.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+            return str(doc.get("model_provider") or "").strip().lower() == "magpie"
+        except Exception:
+            return False
+
     def switch_account(
         self,
         target: str | None = None,
@@ -3634,13 +3652,18 @@ class AgyKeepStateService:
         agent: str = "agy",
         progress_id: str = "",
     ) -> tuple[int, dict[str, Any]]:
-        """按 CLI 分池隔离切号：切换 codex/claude/agy 时仅暂停并校验该 CLI 自身进程，互不干扰其他 CLI 终端。"""
+        """按 CLI 分池隔离切号：
+        - `agy`（`hot_switch_without_restart=False`）：运行中进程会把旧账号写回覆盖凭据，因此走「预检未纳管 → SIGUSR1 暂停 → 切凭据 → SIGUSR2 原位恢复」；
+        - `claude` / `codex` 等（`hot_switch_without_restart=True`）：与 Magpie 一致，直接免退出原地热切凭据，不拦截未纳管窗口、不退出重启任何正在运行的终端。
+        """
         ag = normalize_agent_id(agent)
         adapter = get_adapter(ag)
+        hot_switch = bool(adapter.hot_switch_without_restart)
         if not self._op_lock.acquire(blocking=False):
             return 409, {"ok": False, "busy_lock": True, "error": "已有切号操作正在执行中，请勿重复点击。"}
         succeeded = False
         paused_any = False
+        wrote_switching_state = False
         base_gen = 0
         t0 = time.time()
         paused_at = 0.0
@@ -3652,9 +3675,17 @@ class AgyKeepStateService:
             self._switch_window = True
             base_gen = int(engine.read_switch_state(ag).get("generation") or 0)
             lbl = adapter.short_label
-            self._progress_begin(progress_id, "switch", [
-                f"预检 {lbl} 野生进程", f"暂停并捕获 {lbl} 会话", "切换账号凭据", f"原位恢复 {lbl} 终端",
-            ])
+            if hot_switch:
+                self._progress_begin(progress_id, "switch", [
+                    f"检查 {lbl} 终端与目标账号",
+                    f"保持 {lbl} 终端在线免退出",
+                    "无缝热切账号凭据",
+                    "同步在线状态与配额",
+                ])
+            else:
+                self._progress_begin(progress_id, "switch", [
+                    f"预检 {lbl} 野生进程", f"暂停并捕获 {lbl} 会话", "切换账号凭据", f"原位恢复 {lbl} 终端",
+                ])
             self._progress_mark(0, "running")
             cfg = ui_config.load_ui_config()
             provider = self._resolve_provider(cfg)
@@ -3664,36 +3695,40 @@ class AgyKeepStateService:
                     "error": "当前为无 Magpie 独立模式：请先点「仅暂停全部终端」，完成官方登录后再点「全部恢复」。",
                 }
 
-            # 1. 最先针对当前 CLI 预检野生进程（分池隔离）：避免先花费 10~25s 实时复核备选账号额度后才被未受管进程拦截！
-            # 若首次检测到，隔 1.2s 复检一次以过滤瞬时短命子进程
+            # 1. 扫描当前 CLI 终端：仅当 hot_switch=False（如 agy）时才拦截未受管进程；Claude / Codex 直接在线保持免退出热切
             instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
             unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
-            if unmanaged:
-                time.sleep(1.2)
-                instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
-                unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
-            if unmanaged:
-                block_desc = "、".join(
-                    f"{u.get('project') or '未知项目'}(PID {u.get('pid')}{' · ' + str(u.get('tty')) if u.get('tty') else ''})"
-                    for u in unmanaged[:4]
-                )
-                if len(unmanaged) > 4:
-                    block_desc += f" 等 {len(unmanaged)} 个"
-                steps.append({"label": f"1. 预检 {adapter.short_label} 野生进程", "status": "error", "detail": f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程（{block_desc}），已强制拦截"})
-                self._add_log(
-                    "switch",
-                    "warn",
-                    f"{adapter.short_label} 切号预检拦截",
-                    f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程：{block_desc}",
-                    steps=steps,
-                )
-                return 409, {
-                    "ok": False,
-                    "error": f"检测到 {len(unmanaged)} 个未通过 {adapter.wrap_cmd} 启动的 {adapter.bin_name} 进程，请先手动退出后再切号（其他 CLI 终端不受影响）。",
-                    "unmanaged": unmanaged,
-                }
-            steps.append({"label": f"1. 预检 {adapter.short_label} 野生进程", "status": "ok", "detail": f"0 野生，{len(instances)} 个受管终端"})
-            self._progress_mark(0, "ok", f"{len(instances)} 个受管终端")
+            if not hot_switch:
+                if unmanaged:
+                    time.sleep(1.2)
+                    instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
+                    unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
+                if unmanaged:
+                    block_desc = "、".join(
+                        f"{u.get('project') or '未知项目'}(PID {u.get('pid')}{' · ' + str(u.get('tty')) if u.get('tty') else ''})"
+                        for u in unmanaged[:4]
+                    )
+                    if len(unmanaged) > 4:
+                        block_desc += f" 等 {len(unmanaged)} 个"
+                    steps.append({"label": f"1. 预检 {adapter.short_label} 野生进程", "status": "error", "detail": f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程（{block_desc}），已强制拦截"})
+                    self._add_log(
+                        "switch",
+                        "warn",
+                        f"{adapter.short_label} 切号预检拦截",
+                        f"发现 {len(unmanaged)} 个未受管 {adapter.bin_name} 进程：{block_desc}",
+                        steps=steps,
+                    )
+                    return 409, {
+                        "ok": False,
+                        "error": f"检测到 {len(unmanaged)} 个未通过 {adapter.wrap_cmd} 启动的 {adapter.bin_name} 进程，请先手动退出后再切号（其他 CLI 终端不受影响）。",
+                        "unmanaged": unmanaged,
+                    }
+                steps.append({"label": f"1. 预检 {adapter.short_label} 野生进程", "status": "ok", "detail": f"0 野生，{len(instances)} 个受管终端"})
+                self._progress_mark(0, "ok", f"{len(instances)} 个受管终端")
+            else:
+                online_summary = f"{len(instances)} 个受管终端" + (f"、{len(unmanaged)} 个原生窗口" if unmanaged else "")
+                steps.append({"label": f"1. 检查 {adapter.short_label} 终端与目标账号", "status": "ok", "detail": f"在线 {online_summary}（支持免退出无缝热切）"})
+                self._progress_mark(0, "ok", f"在线 {online_summary}")
 
             if auto_best or not target:
                 raw_accounts = _call_provider_list_accounts(provider, ag, passive=True)
@@ -3864,109 +3899,119 @@ class AgyKeepStateService:
                 self._progress_mark(0, "ok", f"{len(instances)} 个受管终端")
             self._progress_mark(1, "running")
 
-            # 2. 仅暂停当前 CLI 受管终端并备份快照（先置 paused_any 防止异常时已发 SIGUSR1 的终端无人唤醒）
-            if instances:
-                paused_any = True
-                paused_at = time.time()
-                base_gen, instances = engine.pause_all_instances(agent=ag)
-                steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"已暂停 {len(instances)} 个 {adapter.short_label} 终端并写入快照"})
+            # 2. 暂停阶段：仅 hot_switch=False（如 agy）暂停并校验归零；Claude / Codex 保持全部终端原位运行免退出！
+            if hot_switch:
+                total_live_terms = len(instances) + len(unmanaged)
+                steps.append({
+                    "label": f"2. 保持 {adapter.short_label} 终端在线免退出",
+                    "status": "ok",
+                    "detail": f"保持 {total_live_terms} 个 {adapter.short_label} 终端原位运行，零退出、零重启" if total_live_terms else f"当前无打开的 {adapter.short_label} 终端，直接热切默认凭据",
+                })
+                self._progress_mark(1, "ok", f"保持 {total_live_terms} 个终端在线")
             else:
-                steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"无运行中 {adapter.short_label} 受管终端"})
+                if instances:
+                    paused_any = True
+                    paused_at = time.time()
+                    base_gen, instances = engine.pause_all_instances(agent=ag)
+                    steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"已暂停 {len(instances)} 个 {adapter.short_label} 终端并写入快照"})
+                else:
+                    steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"无运行中 {adapter.short_label} 受管终端"})
 
-            scan_ok, raw_remaining = engine.list_live_processes_checked(ag)
-            if not scan_ok:
-                steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": "系统进程表 ps 查询超时，为保护凭据一致性已中止切号"})
-                return 503, {"ok": False, "error": "系统繁忙导致进程状态校验超时，已安全中止切号并自动恢复受管终端。"}
-            remaining = engine.filter_switch_blocking_processes(raw_remaining, instances, agent=ag)
-            if remaining and instances:
-                # 若仍有受管 wrap 停留在 running（偶发信号丢失），补发一次 SIGUSR1 并短暂等待自然退出
-                still_running_wraps = [
-                    int(i["wrap_pid"])
-                    for i in instances
-                    if i.get("wrap_pid") and i.get("state") == "running"
-                ]
-                for wpid in still_running_wraps:
-                    try:
-                        os.kill(wpid, signal.SIGUSR1)
-                    except OSError:
-                        pass
-                if still_running_wraps:
-                    wait_sig = time.time() + 2.5
-                    while time.time() < wait_sig:
-                        instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
-                        scan_ok_retry, raw_rem_retry = engine.list_live_processes_checked(ag)
-                        if not scan_ok_retry:
-                            steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": "等待期间系统进程表 ps 查询超时，已中止切号"})
-                            return 503, {"ok": False, "error": "系统繁忙导致进程状态校验超时，已安全中止切号并自动恢复受管终端。"}
-                        remaining = engine.filter_switch_blocking_processes(raw_rem_retry, instances, agent=ag)
-                        if not remaining:
-                            break
-                        if not any(i.get("state") == "running" for i in instances):
-                            break
-                        time.sleep(0.15)
-
-                # 对所有已进入 pausing/paused/stop_failed 的受管 wrap 残留子进程执行兜底终止，避免因收尾慢误报「未纳管」
-                if remaining:
-                    managed_wrap_pids_all = {
+                scan_ok, raw_remaining = engine.list_live_processes_checked(ag)
+                if not scan_ok:
+                    steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": "系统进程表 ps 查询超时，为保护凭据一致性已中止切号"})
+                    return 503, {"ok": False, "error": "系统繁忙导致进程状态校验超时，已安全中止切号并自动恢复受管终端。"}
+                remaining = engine.filter_switch_blocking_processes(raw_remaining, instances, agent=ag)
+                if remaining and instances:
+                    # 若仍有受管 wrap 停留在 running（偶发信号丢失），补发一次 SIGUSR1 并短暂等待自然退出
+                    still_running_wraps = [
                         int(i["wrap_pid"])
                         for i in instances
-                        if i.get("wrap_pid") and i.get("state") in ("pausing", "paused", "stop_failed")
-                    }
-                    managed_child_pids_all = {
-                        int(i["child_pid"])
-                        for i in instances
-                        if i.get("child_pid") and i.get("state") in ("pausing", "paused", "stop_failed")
-                    }
-                    stuck_managed = [
-                        p for p in remaining
-                        if int(p.get("ppid") or 0) in managed_wrap_pids_all or int(p.get("pid") or 0) in managed_child_pids_all
+                        if i.get("wrap_pid") and i.get("state") == "running"
                     ]
-                    if stuck_managed:
-                        for p in stuck_managed:
-                            try:
-                                os.kill(int(p["pid"]), signal.SIGTERM)
-                            except OSError:
-                                pass
-                        deadline_kill = time.time() + 2.5
-                        while time.time() < deadline_kill:
-                            if not any(engine.is_pid_alive(int(p["pid"])) for p in stuck_managed):
+                    for wpid in still_running_wraps:
+                        try:
+                            os.kill(wpid, signal.SIGUSR1)
+                        except OSError:
+                            pass
+                    if still_running_wraps:
+                        wait_sig = time.time() + 2.5
+                        while time.time() < wait_sig:
+                            instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
+                            scan_ok_retry, raw_rem_retry = engine.list_live_processes_checked(ag)
+                            if not scan_ok_retry:
+                                steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": "等待期间系统进程表 ps 查询超时，已中止切号"})
+                                return 503, {"ok": False, "error": "系统繁忙导致进程状态校验超时，已安全中止切号并自动恢复受管终端。"}
+                            remaining = engine.filter_switch_blocking_processes(raw_rem_retry, instances, agent=ag)
+                            if not remaining:
+                                break
+                            if not any(i.get("state") == "running" for i in instances):
                                 break
                             time.sleep(0.15)
-                        for p in stuck_managed:
-                            pid_i = int(p["pid"])
-                            if engine.is_pid_alive(pid_i):
+
+                    # 对所有已进入 pausing/paused/stop_failed 的受管 wrap 残留子进程执行兜底终止，避免因收尾慢误报「未纳管」
+                    if remaining:
+                        managed_wrap_pids_all = {
+                            int(i["wrap_pid"])
+                            for i in instances
+                            if i.get("wrap_pid") and i.get("state") in ("pausing", "paused", "stop_failed")
+                        }
+                        managed_child_pids_all = {
+                            int(i["child_pid"])
+                            for i in instances
+                            if i.get("child_pid") and i.get("state") in ("pausing", "paused", "stop_failed")
+                        }
+                        stuck_managed = [
+                            p for p in remaining
+                            if int(p.get("ppid") or 0) in managed_wrap_pids_all or int(p.get("pid") or 0) in managed_child_pids_all
+                        ]
+                        if stuck_managed:
+                            for p in stuck_managed:
                                 try:
-                                    os.kill(pid_i, signal.SIGKILL)
+                                    os.kill(int(p["pid"]), signal.SIGTERM)
                                 except OSError:
                                     pass
-                        # 等 wrap 收到子进程退出并落盘 state=="paused" 后再切号唤醒，杜绝唤醒竞态
-                        deadline_pause = time.time() + 2.5
-                        while time.time() < deadline_pause:
-                            refreshed_insts = engine.load_live_instances(cleanup_stale=True, agent=ag)
-                            if not any(i.get("state") in ("running", "pausing") for i in refreshed_insts):
-                                break
-                            time.sleep(0.12)
-                        scan_ok_after_kill, raw_rem_after = engine.list_live_processes_checked(ag)
-                        if not scan_ok_after_kill:
-                            steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": "收尾清理后系统进程表 ps 查询超时，已中止切号"})
-                            return 503, {"ok": False, "error": "系统繁忙导致进程状态校验超时，已安全中止切号并自动恢复受管终端。"}
-                        remaining = engine.filter_switch_blocking_processes(raw_rem_after, instances, agent=ag)
+                            deadline_kill = time.time() + 2.5
+                            while time.time() < deadline_kill:
+                                if not any(engine.is_pid_alive(int(p["pid"])) for p in stuck_managed):
+                                    break
+                                time.sleep(0.15)
+                            for p in stuck_managed:
+                                pid_i = int(p["pid"])
+                                if engine.is_pid_alive(pid_i):
+                                    try:
+                                        os.kill(pid_i, signal.SIGKILL)
+                                    except OSError:
+                                        pass
+                            # 等 wrap 收到子进程退出并落盘 state=="paused" 后再切号唤醒，杜绝唤醒竞态
+                            deadline_pause = time.time() + 2.5
+                            while time.time() < deadline_pause:
+                                refreshed_insts = engine.load_live_instances(cleanup_stale=True, agent=ag)
+                                if not any(i.get("state") in ("running", "pausing") for i in refreshed_insts):
+                                    break
+                                time.sleep(0.12)
+                            scan_ok_after_kill, raw_rem_after = engine.list_live_processes_checked(ag)
+                            if not scan_ok_after_kill:
+                                steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": "收尾清理后系统进程表 ps 查询超时，已中止切号"})
+                                return 503, {"ok": False, "error": "系统繁忙导致进程状态校验超时，已安全中止切号并自动恢复受管终端。"}
+                            remaining = engine.filter_switch_blocking_processes(raw_rem_after, instances, agent=ag)
 
-            if remaining:
-                enriched_unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
-                steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程存活"})
-                self._add_log("switch", "warn", f"{adapter.short_label} 切号中止并回滚", f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程未退出", steps=steps)
-                return 409, {
-                    "ok": False,
-                    "stuck_managed": not bool(enriched_unmanaged),
-                    "error": f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程未完全退出，已自动恢复受管终端。",
-                    "unmanaged": enriched_unmanaged,
-                }
+                if remaining:
+                    enriched_unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
+                    steps.append({"label": "2b. 进程归零校验", "status": "error", "detail": f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程存活"})
+                    self._add_log("switch", "warn", f"{adapter.short_label} 切号中止并回滚", f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程未退出", steps=steps)
+                    return 409, {
+                        "ok": False,
+                        "stuck_managed": not bool(enriched_unmanaged),
+                        "error": f"仍有 {len(remaining)} 个 {adapter.bin_name} 进程未完全退出，已自动恢复受管终端。",
+                        "unmanaged": enriched_unmanaged,
+                    }
 
-            self._progress_mark(1, "ok", f"已暂停 {len(instances)} 个终端")
+                self._progress_mark(1, "ok", f"已暂停 {len(instances)} 个终端")
             # 3. 执行切号（混合池按账号来源自动路由：独立槽位走 NativeProvider，其余走当前 provider）
             self._progress_mark(2, "running")
             engine.write_switch_state("switching", base_gen, reason=f"ui_switch:{ag}:{target}", agent=ag)
+            wrote_switching_state = True
             # 记录切号前活跃账号（用于防乒乓 + 离开本地槽位前落盘最新额度）
             prev_active_user = ""
             prev_active_is_native = False
@@ -4094,28 +4139,31 @@ class AgyKeepStateService:
                     if ag == "copilot" and adapter.keychain_service:
                         from .providers.native import _delete_keychain_secret
                         _delete_keychain_secret(adapter.keychain_service, adapter.keychain_account or "default")
+            step3_lbl = "3. 无缝热切账号凭据" if hot_switch else "3. 切换账号凭据"
             if not ok:
-                steps.append({"label": "3. 切换账号凭据", "status": "error", "detail": msg})
+                steps.append({"label": step3_lbl, "status": "error", "detail": msg})
                 self._add_log("switch", "error", f"{adapter.short_label} 切换至 {target} 失败", msg, duration_ms=int((time.time() - t0) * 1000), steps=steps, sessions=self._build_log_sessions(instances))
                 quarantined = self._quarantine_switch_target(ag, str(target or ""), msg)
                 return 500, {"ok": False, "error": msg, "quarantined": quarantined}
-            steps.append({"label": "3. 切换账号凭据", "status": "ok", "detail": msg})
+            steps.append({"label": step3_lbl, "status": "ok", "detail": msg})
             self._progress_mark(2, "ok")
 
-            # 4. 唤醒恢复当前 CLI 终端
+            # 4. 唤醒恢复当前 CLI 终端（hot_switch 模式下终端全程未退出，先完成状态与缓存同步再标记完成）
             self._progress_mark(3, "running")
             if paused_any:
                 engine.wake_all_instances(base_gen + 1, reason="ui_switch_complete", agent=ag)
                 paused_any = False
+                wrote_switching_state = False
+            elif wrote_switching_state:
+                engine.write_switch_state("idle", base_gen + 1, reason="ui_hot_switch_complete", agent=ag)
+                wrote_switching_state = False
             paused_ms = max(1, int((time.time() - paused_at) * 1000)) if paused_at else 0
             prep_guard.close()  # 先释放槽位锁，后面的额度重读才拿得到
             self._switch_window = False
-            self._progress_mark(3, "ok", f"已恢复 {len(instances)} 个终端")
-            succeeded = True
-            steps.append({"label": "4. 原位恢复全部终端", "status": "ok", "detail": f"已按当前恢复预设唤醒 {len(instances)} 个 {adapter.short_label} 终端"})
+            total_live_after = len(instances) + len(unmanaged)
             # 切号成功后：1) 同步刷新自动切号冷却，避免手动切号后立刻被自动切号弹回；
             # 2) 记录刚离开的账号，10 分钟内禁止自动切回防乒乓；
-            # 3) 若切入本地独立 AGY 槽位，立即异步读取一次官方 agy usage 刷新其最新额度。
+            # 3) 若切入本地独立槽位，立即异步读取最新额度并同步乐观更新内存缓存中的 active 标记。
             now_done = time.time()
             self._clear_switch_quarantine(ag, str(target or ""))
             with self._auto_switch_lock:
@@ -4149,15 +4197,46 @@ class AgyKeepStateService:
                 self._deferred_auto_switch.pop(ag, None)
             self._invalidate_accounts_cache(drop_data=False)
             self._trigger_accounts_refresh_async()
+            if hot_switch:
+                self._progress_mark(3, "ok", "终端无需重启，状态已同步")
+                succeeded = True
+                steps.append({"label": "4. 同步在线状态与配额", "status": "ok", "detail": f"{total_live_after} 个在线 {adapter.short_label} 终端保持原位运行，无需退出重启"})
+            else:
+                self._progress_mark(3, "ok", f"已恢复 {len(instances)} 个终端")
+                succeeded = True
+                steps.append({"label": "4. 原位恢复全部终端", "status": "ok", "detail": f"已按当前恢复预设唤醒 {len(instances)} 个 {adapter.short_label} 终端"})
             ms = int((time.time() - t0) * 1000)
+            if hot_switch:
+                codex_direct_note = (
+                    "；直连模式下已打开会话若需立即切新号可点终端右侧「重启」"
+                    if (ag == "codex" and (use_standalone_switch or provider.name == "native" or not self._is_codex_using_magpie_gateway()))
+                    else ""
+                )
+                self._add_log(
+                    "switch",
+                    "ok",
+                    f"{adapter.short_label} 免退热切成功 → {target}",
+                    f"保持 {total_live_after} 个在线终端原位运行（零退出、无需重启{codex_direct_note}）",
+                    duration_ms=ms,
+                    steps=steps,
+                    sessions=self._build_log_sessions(instances),
+                )
+                return 200, {
+                    "ok": True,
+                    "agent": ag,
+                    "target": target,
+                    "hot_switched": True,
+                    "message": f"已免退出将 {adapter.short_label} 无缝切换到 {target}（{total_live_after} 个在线终端保持运行，无需退出重启{codex_direct_note}）。",
+                    "steps": steps,
+                }
             self._add_log("switch", "ok", f"{adapter.short_label} 切号成功 → {target}", f"已无损恢复 {len(instances)} 个终端" + (f"（终端暂停 {max(1, round(paused_ms / 1000))} 秒）" if paused_ms else ""), duration_ms=ms, steps=steps, sessions=self._build_log_sessions(instances))
-            return 200, {"ok": True, "agent": ag, "target": target, "message": f"已将 {adapter.short_label} 切换到 {target} 并原位恢复 {len(instances)} 个终端。", "steps": steps}
+            return 200, {"ok": True, "agent": ag, "target": target, "hot_switched": False, "message": f"已将 {adapter.short_label} 切换到 {target} 并原位恢复 {len(instances)} 个终端。", "steps": steps}
         finally:
             try:
                 if paused_any:
                     engine.wake_all_instances(base_gen + 1, reason="ui_switch_rollback", agent=ag)
                     self._progress_mark(3, "ok", "操作未完成，已自动恢复全部终端")
-                else:
+                elif wrote_switching_state:
                     engine.write_switch_state(
                         "idle",
                         base_gen + (1 if succeeded else 0),
@@ -4178,6 +4257,7 @@ class AgyKeepStateService:
             return 409, {"ok": False, "error": "当前有操作正在进行，请稍候。"}
         succeeded = False
         paused_any = False
+        wrote_switching_state = False
         base_gen = 0
         t0 = time.time()
         steps: list[dict[str, Any]] = []

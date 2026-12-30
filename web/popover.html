@@ -1211,7 +1211,9 @@
     const curWildList = (d.unmanaged || []).filter(u => (u.agent || 'agy') === activeAgent);
     if (curWildList.length > 0) {
       const agNm = activeAgent === 'codex' ? 'Codex' : (activeAgent === 'claude' ? 'Claude Code' : (activeAgent === 'copilot' ? 'GitHub Copilot' : 'Antigravity'));
-      wildEl.innerHTML = `<span>当前 ${agNm} 有 ${curWildList.length} 个未纳管进程</span><button class="pill-btn neutral" style="padding:2px 8px;font-size:10.5px;" id="wildCopyBtn">复制纳管命令</button>`;
+      const curMeta = agentsMap[activeAgent] && agentsMap[activeAgent].meta;
+      const hotSw = Boolean((curMeta && curMeta.hot_switch_without_restart) ?? (activeAgent !== 'agy'));
+      wildEl.innerHTML = `<span>当前 ${agNm} 有 ${curWildList.length} 个未纳管进程${hotSw ? '（不影响免退热切）' : ''}</span><button class="pill-btn neutral" style="padding:2px 8px;font-size:10.5px;" id="wildCopyBtn">复制纳管命令</button>`;
       wildEl.classList.add('show');
       const wb = document.getElementById('wildCopyBtn');
       if (wb) wb.onclick = () => copyStr(curWildList[0].full_adopt_command || curWildList[0].adopt_command || activeAgent);
@@ -1993,10 +1995,10 @@
 
 
   // 轮询只处理本次操作的进度，旧响应不能覆盖最终状态。
-  function beginPopProgress(progressId, upgrade) {
+  function beginPopProgress(progressId, upgrade, hotSwitch = false) {
     const panel = document.querySelector('.pop-progress');
-    const labels = ['预检', '暂停', upgrade ? '升级' : '切换', '恢复'];
-    const title = upgrade ? '无损升级' : '切换账号';
+    const labels = upgrade ? ['预检', '暂停', '升级', '恢复'] : (hotSwitch ? ['核验', '免退', '热切', '同步'] : ['预检', '暂停', '切换', '恢复']);
+    const title = upgrade ? '无损升级' : (hotSwitch ? '免退出热切' : '切换账号');
     let closed = false;
     let timer;
     clearTimeout(panel.hideTimer);
@@ -2049,7 +2051,10 @@
     const trackProgress = path === '/api/switch' || path === '/api/upgrade';
     const progressId = trackProgress ? `pop-${Date.now()}-${Math.random().toString(36).slice(2, 7)}` : '';
     const reqBody = trackProgress ? { ...body, progress_id: progressId } : body;
-    const finishProgress = trackProgress ? beginPopProgress(progressId, path === '/api/upgrade') : null;
+    const swAg = String((body && body.agent) || activeAgent || 'agy');
+    const swMeta = statusData && statusData.agents && statusData.agents[swAg] && statusData.agents[swAg].meta;
+    const isHotSw = path === '/api/switch' && Boolean((swMeta && swMeta.hot_switch_without_restart) ?? (swAg !== 'agy'));
+    const finishProgress = trackProgress ? beginPopProgress(progressId, path === '/api/upgrade', isHotSw) : null;
     if (!trackProgress) showToast('正在执行…');
     try {
       // 切号/升级要等终端暂停和钥匙串读写，慢时可达 1 分钟以上；沿用默认 15 秒会在后台仍在执行时误报失败

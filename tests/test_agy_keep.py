@@ -7333,13 +7333,13 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
 
         stale_ts = "2020-01-01T00:00:00Z"
         accounts_map = {
-            "claude": [
-                {"user": "low@example.com", "cli_agent": "claude", "active": True, "on": True,
+            "agy": [
+                {"user": "low@example.com", "cli_agent": "agy", "active": True, "on": True,
                  "quota_read_at": stale_ts, "windows": [{"name": "5h", "remaining": 1}]},
-                {"user": "backup@example.com", "cli_agent": "claude", "active": False, "on": True,
+                {"user": "backup@example.com", "cli_agent": "agy", "active": False, "on": True,
                  "quota_read_at": stale_ts, "windows": [{"name": "5h", "remaining": 90}]},
             ],
-            "agy": [], "codex": [], "copilot": [], "kimi": [], "deepseek": [],
+            "claude": [], "codex": [], "copilot": [], "kimi": [], "deepseek": [],
         }
         cfg = ui_config.load_ui_config()
         cfg["switch_policy"]["auto_switch_enabled"] = True
@@ -7350,37 +7350,37 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         svc = server.AgyKeepStateService(preferred_provider="magpie")
         svc._resolve_provider = lambda _c: StaleMagpieProvider()
         svc._cached_unmanaged = [
-            {"agent": "claude", "pid": 44001, "project": "ext-proj", "tty": "ttys036"},
-            {"agent": "claude", "pid": 44002, "project": "ext-proj2", "tty": "ttys037"},
+            {"agent": "agy", "pid": 44001, "project": "ext-proj", "tty": "ttys036"},
+            {"agent": "agy", "pid": 44002, "project": "ext-proj2", "tty": "ttys037"},
         ]
-        # 首次触发：被缓存中的未受管进程直接拦截，不得调用 refresh_quota，只写 1 条拦截日志（无 sessions）
+        # 首次触发：AGY 被缓存中的未受管进程直接拦截，不得调用 refresh_quota，只写 1 条拦截日志（无 sessions）
         res1 = svc._maybe_auto_switch(accounts_map, {}, cfg, async_run=False)
         self.assertEqual(res1, [])
         self.assertEqual(refresh_calls, [])
-        warn_logs = [x for x in svc._logs if x.get("title") == "Claude 切号预检拦截"]
+        warn_logs = [x for x in svc._logs if x.get("title") == "AGY 切号预检拦截"]
         self.assertEqual(len(warn_logs), 1)
         self.assertEqual(warn_logs[0].get("sessions"), [])
 
         # 冷却过后同一批 PID 仍在：指数退避拉长（> 300s），且不再新增重复日志、不调用 refresh_quota
-        svc._last_auto_switch_at["claude"] = 0.0
-        svc._auto_switch_blocked_state["claude"]["until"] = 0.0
+        svc._last_auto_switch_at["agy"] = 0.0
+        svc._auto_switch_blocked_state["agy"]["until"] = 0.0
         res2 = svc._maybe_auto_switch(accounts_map, {}, cfg, async_run=False)
         self.assertEqual(res2, [])
         self.assertEqual(refresh_calls, [])
-        self.assertEqual(len([x for x in svc._logs if x.get("title") == "Claude 切号预检拦截"]), 1)
-        self.assertGreaterEqual(svc._auto_switch_blocked_state["claude"]["streak"], 2)
-        self.assertGreater(svc._auto_switch_blocked_state["claude"]["until"] - time.time(), 450.0)
+        self.assertEqual(len([x for x in svc._logs if x.get("title") == "AGY 切号预检拦截"]), 1)
+        self.assertGreaterEqual(svc._auto_switch_blocked_state["agy"]["streak"], 2)
+        self.assertGreater(svc._auto_switch_blocked_state["agy"]["until"] - time.time(), 450.0)
 
         # 未受管进程清空后：立刻解除退避状态
         svc._cached_unmanaged = []
-        svc._last_auto_switch_at["claude"] = 0.0
+        svc._last_auto_switch_at["agy"] = 0.0
         switched_targets: list[str | None] = []
         svc.switch_account = lambda target=None, auto_best=False, agent="agy", **kw: (switched_targets.append(target) or (200, {"ok": True}))
         res3 = svc._maybe_auto_switch(accounts_map, {}, cfg, async_run=False)
-        self.assertEqual(res3, [("claude", "backup@example.com")])
-        self.assertNotIn("claude", svc._auto_switch_blocked_state)
+        self.assertEqual(res3, [("agy", "backup@example.com")])
+        self.assertNotIn("agy", svc._auto_switch_blocked_state)
 
-        # 2. switch_account(auto_best=True) 也必须先预检野生进程再复核目标号额度
+        # 2. switch_account(auto_best=True, agent="agy") 也必须先预检野生进程再复核目标号额度
         svc2 = server.AgyKeepStateService(preferred_provider="magpie")
         svc2._resolve_provider = lambda _c: StaleMagpieProvider()
         refresh_calls.clear()
@@ -7389,9 +7389,9 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         orig_sleep = server.time.sleep
         try:
             engine.load_live_instances = lambda **kw: []
-            engine.get_unmanaged_processes = lambda insts, agent=None: [{"agent": "claude", "pid": 55001, "project": "wild", "tty": "ttys009"}]
+            engine.get_unmanaged_processes = lambda insts, agent=None: [{"agent": "agy", "pid": 55001, "project": "wild", "tty": "ttys009"}]
             server.time.sleep = lambda _s: None
-            code_sw, body_sw = svc2.switch_account(target=None, auto_best=True, agent="claude")
+            code_sw, body_sw = svc2.switch_account(target=None, auto_best=True, agent="agy")
         finally:
             engine.load_live_instances = orig_load_live
             engine.get_unmanaged_processes = orig_get_unm
@@ -7794,6 +7794,7 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
     def test_session_memory_http_api_security_restore_ighostvt_and_cli_mcp(self) -> None:
         """全面验证 HTTP API 鉴权、LOCAL_ONLY 局域网拦截、ETag 304、防重入三方锁、iGhostVT 原生拉起、批量恢复节流、CLI 与 MCP 只读计数。"""
         import http.client
+        from unittest import mock
         from unittest import mock
         import agy_keep as entry_mod
         from core import engine, server, session_memory as sm
@@ -11417,6 +11418,146 @@ json.dump(result, sys.stdout)
             self.assertEqual(cleaned["missing"], [missing])
             self.assertCountEqual([cid for _, _, batch in calls("delete") for cid in batch], preview["candidates"])
             self.assertEqual(gc(dry_run=True, keep_recent=0)["candidates"], [])
+
+    def test_claude_and_codex_hot_switch_without_terminal_exit_or_unmanaged_block(self) -> None:
+        """实证验证 Claude / Codex 免退出无缝热切（DummyProvider 模拟，零触碰真实账号与真实终端）：
+        1) agy 保持 hot_switch_without_restart=False；claude / codex 为 True 并通过 /api/status meta 透出；
+        2) 即使同时存在受管 *-wrap 实例与未纳管原生窗口，claude / codex 手动切号、自动切号与 CLI --agent 切号均直接 200 热切完成，
+           绝不返回 409 野生拦截，也绝不调用 pause_all_instances / wake_all_instances 退出终端；
+        3) NativeProvider 读写 Claude Keychain 时优先定位当前系统用户（-a $USER），不被残留的 acct='unknown' 旧条目误导。
+        """
+        from unittest import mock
+        import agy_keep as entry_mod
+        from core import adapters, config as ui_config, engine, server
+        from core.providers import native as native_mod
+
+        self.assertFalse(adapters.get_adapter("agy").hot_switch_without_restart)
+        self.assertTrue(adapters.get_adapter("claude").hot_switch_without_restart)
+        self.assertTrue(adapters.get_adapter("codex").hot_switch_without_restart)
+        self.assertTrue(adapters.get_adapter("claude").to_meta_dict().get("hot_switch_without_restart"))
+        self.assertTrue(adapters.get_adapter("codex").to_meta_dict().get("hot_switch_without_restart"))
+
+        now_iso = "2026-12-30T08:00:00Z"
+        switched_calls: list[tuple[str, str]] = []
+
+        class DummyHotSwitchProvider:
+            name = "magpie"
+            display_name = "DummyMagpie"
+            supports_direct_switch = True
+            supports_multi_quota = True
+
+            def list_accounts(self, agent: str = "agy", **_kw: Any) -> list[dict[str, Any]]:
+                return [
+                    {"user": f"low@{agent}.test", "cli_agent": agent, "active": True, "on": True,
+                     "quota_read_at": now_iso, "windows": [{"name": "5h", "remaining": 2}]},
+                    {"user": f"pro@{agent}.test", "cli_agent": agent, "active": False, "on": True,
+                     "quota_read_at": now_iso, "windows": [{"name": "5h", "remaining": 95}]},
+                ]
+
+            def get_active_account(self, agent: str = "agy") -> str | None:
+                return f"low@{agent}.test"
+
+            def switch_account(self, target: str, agent: str = "agy", **_kw: Any) -> tuple[bool, str]:
+                switched_calls.append((agent, target))
+                return True, f"switched {agent} -> {target}"
+
+        svc = server.AgyKeepStateService(preferred_provider="magpie")
+        svc._resolve_provider = lambda _c: DummyHotSwitchProvider()
+
+        fake_pause = mock.MagicMock(side_effect=AssertionError("hot-switch agent must NEVER call pause_all_instances"))
+        fake_wake = mock.MagicMock(side_effect=AssertionError("hot-switch agent must NEVER call wake_all_instances"))
+
+        for hot_ag in ("claude", "codex"):
+            fake_insts = [{"wrap_pid": 81001, "child_pid": 81002, "agent": hot_ag, "state": "running", "cwd": "/tmp/p1", "tty": "ttys010"}]
+            fake_unm = [{"pid": 82001, "agent": hot_ag, "project": "agux-proj", "tty": "ttys011"}]
+            with (
+                mock.patch.object(engine, "load_live_instances", return_value=fake_insts),
+                mock.patch.object(engine, "get_unmanaged_processes", return_value=fake_unm),
+                mock.patch.object(engine, "pause_all_instances", fake_pause),
+                mock.patch.object(engine, "wake_all_instances", fake_wake),
+            ):
+                code, body = svc.switch_account(target=f"pro@{hot_ag}.test", auto_best=False, agent=hot_ag, progress_id=f"p_{hot_ag}")
+            self.assertEqual(code, 200, body)
+            self.assertTrue(body.get("ok"))
+            self.assertTrue(body.get("hot_switched"))
+            self.assertEqual(len(body.get("steps") or []), 4)
+            self.assertIn("无需退出重启", body.get("message") or "")
+
+            # 自动切号在存在未纳管窗口时同样不拦截、直接热切
+            cfg = ui_config.load_ui_config()
+            cfg["switch_policy"]["auto_switch_enabled"] = True
+            cfg["switch_policy"]["low_quota_threshold"] = 5
+            cfg["switch_policy"]["auto_switch_cooldown_sec"] = 300
+            ui_config.save_ui_config(cfg)
+            svc._last_auto_switch_at.clear()
+            svc._cached_unmanaged = list(fake_unm)
+            acc_map = {k: (DummyHotSwitchProvider().list_accounts(k) if k == hot_ag else []) for k in ("agy", "claude", "codex", "copilot", "kimi", "deepseek")}
+            with (
+                mock.patch.object(engine, "load_live_instances", return_value=fake_insts),
+                mock.patch.object(engine, "get_unmanaged_processes", return_value=fake_unm),
+                mock.patch.object(engine, "pause_all_instances", fake_pause),
+                mock.patch.object(engine, "wake_all_instances", fake_wake),
+            ):
+                auto_res = svc._maybe_auto_switch(acc_map, {}, cfg, async_run=False)
+            self.assertEqual(auto_res, [(hot_ag, f"pro@{hot_ag}.test")])
+
+            # CLI `shellkeep --agent <claude|codex> <target>` 同样零暂停热切
+            with (
+                mock.patch("core.providers.get_provider", return_value=DummyHotSwitchProvider()),
+                mock.patch.object(engine, "load_live_instances", return_value=fake_insts),
+                mock.patch.object(engine, "pause_all_instances", fake_pause),
+                mock.patch.object(engine, "wake_all_instances", fake_wake),
+            ):
+                rc_cli = entry_mod.run_keep(["--agent", hot_ag, f"pro@{hot_ag}.test"])
+            self.assertEqual(rc_cli, 0)
+            self.assertEqual(engine.read_switch_state(hot_ag).get("state"), "idle")
+
+        # CLI 非法 `--agent` 参数必须直接报错退出（返回码 2），绝不能静默回退到 agy 误暂停受管终端
+        with mock.patch.object(engine, "pause_all_instances", fake_pause):
+            self.assertEqual(entry_mod.run_keep(["--agent", "claudee_typo", "x@y.com"]), 2)
+            self.assertEqual(entry_mod.run_keep(["--agent"]), 2)
+
+        self.assertEqual(fake_pause.call_count, 0)
+        self.assertEqual(fake_wake.call_count, 0)
+
+        # NativeProvider Claude Keychain 优先级：并存 stale unknown 与当前 $USER 时必须命中并写回当前 $USER
+        kc_store = {
+            ("Claude Code-credentials", "unknown"): '{"claudeAiOauth":{"accessToken":"stale_dec16"},"mcpOAuth":{"s1":"old"}}',
+            ("Claude Code-credentials", "realuser"): '{"claudeAiOauth":{"accessToken":"live_cur"},"mcpOAuth":{"keep_me":"yes"}}',
+        }
+        writes: list[tuple[str, str, str]] = []
+
+        def _fake_status(svc_name: str, acct: str = "") -> tuple[str, str]:
+            if acct:
+                return ("found", acct) if (svc_name, acct) in kc_store else ("not_found", "")
+            return ("found", "unknown")
+
+        def _fake_read(svc_name: str, acct: str = "") -> tuple[bool, str]:
+            key = (svc_name, acct or "unknown")
+            return (True, kc_store[key]) if key in kc_store else (False, "not found")
+
+        def _fake_write(svc_name: str, acct: str, val: str) -> tuple[bool, str]:
+            writes.append((svc_name, acct, val))
+            kc_store[(svc_name, acct)] = val
+            return True, "ok"
+
+        with (
+            mock.patch.dict(os.environ, {"USER": "realuser"}, clear=False),
+            mock.patch.object(native_mod, "_find_keychain_item_status", side_effect=_fake_status),
+            mock.patch.object(native_mod, "_read_keychain_secret", side_effect=_fake_read),
+            mock.patch.object(native_mod, "_write_keychain_secret", side_effect=_fake_write),
+        ):
+            r_ok, r_raw = native_mod._read_live_credential("claude")
+            self.assertTrue(r_ok)
+            self.assertIn("live_cur", r_raw)
+            w_ok, _ = native_mod._write_live_credential("claude", '{"claudeAiOauth":{"accessToken":"new_hot_tok"}}')
+            self.assertTrue(w_ok)
+
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0][1], "realuser")
+        written_doc = json.loads(writes[0][2])
+        self.assertEqual(written_doc["claudeAiOauth"]["accessToken"], "new_hot_tok")
+        self.assertEqual(written_doc["mcpOAuth"]["keep_me"], "yes")
 
 
 if __name__ == "__main__":

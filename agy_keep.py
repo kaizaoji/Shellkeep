@@ -104,17 +104,32 @@ def pick_account_interactively(accounts: list[dict[str, Any]]) -> str | None:
     return str(accounts[num - 1].get("user") or "")
 
 
-def wait_for_gui_account_change(provider: Any, before_active: str | None) -> str | None:
+def wait_for_gui_account_change(
+    provider: Any,
+    before_active: str | None,
+    *,
+    agent: str = "agy",
+    hot_switch: bool = False,
+) -> str | None:
     print("\n============================================================")
     print(f"当前账号：{before_active or '未知'}")
     if provider.name == "magpie":
         print("现在请打开 Magpie 界面点击切换到新账号。")
-        print("脚本正在自动检测切换结果（切完会自动恢复全部终端；也可按回车立即恢复，按 Ctrl+C 取消）。")
+        if hot_switch:
+            print("脚本正在自动检测切换结果（在线终端无需退出重启；也可按回车结束等待，按 Ctrl+C 取消）。")
+        else:
+            print("脚本正在自动检测切换结果（切完会自动恢复全部终端；也可按回车立即恢复，按 Ctrl+C 取消）。")
     else:
-        print("当前为无 Magpie 独立模式：请在完成官方重新登录后按回车，全部终端将自动原位恢复（按 Ctrl+C 取消）。")
+        if hot_switch:
+            print("当前为无 Magpie 独立模式：请在完成官方重新登录后按回车确认（在线终端无需退出，按 Ctrl+C 取消）。")
+        else:
+            print("当前为无 Magpie 独立模式：请在完成官方重新登录后按回车，全部终端将自动原位恢复（按 Ctrl+C 取消）。")
     print("============================================================")
 
     import select
+
+    def _read_cur_active() -> str | None:
+        return provider.get_active_account() if agent == "agy" else provider.get_active_account(agent)
 
     last_poll = 0.0
     stdin_is_tty = sys.stdin.isatty()
@@ -124,7 +139,7 @@ def wait_for_gui_account_change(provider: Any, before_active: str | None) -> str
             if rlist:
                 sys.stdin.readline()
                 try:
-                    return provider.get_active_account()
+                    return _read_cur_active()
                 except Exception:
                     return before_active
         else:
@@ -135,7 +150,7 @@ def wait_for_gui_account_change(provider: Any, before_active: str | None) -> str
             if now - last_poll >= 1.2:
                 last_poll = now
                 try:
-                    cur = provider.get_active_account()
+                    cur = _read_cur_active()
                     if cur and cur != before_active:
                         print(f"\n检测到 Magpie 已切换到新账号：{cur}")
                         return cur
@@ -638,21 +653,59 @@ def run_keep(argv: list[str]) -> int:
 
     from contextlib import ExitStack
 
+    from core.adapters import AGENT_ORDER, get_adapter, parse_strict_agent_id
     from core.providers import get_provider
     from core.providers.native import NativeProvider
 
+    cli_agent = "agy"
+    cleaned_argv: list[str] = []
+    idx_a = 0
+    while idx_a < len(argv):
+        tok_a = argv[idx_a]
+        if tok_a == "--agent":
+            if idx_a + 1 >= len(argv) or not argv[idx_a + 1].strip():
+                print(f"错误：--agent 需要指定平台名（可选：{', '.join(AGENT_ORDER)}）")
+                return 2
+            parsed_ag = parse_strict_agent_id(argv[idx_a + 1])
+            if not parsed_ag:
+                print(f"错误：不支持的 --agent 平台 '{argv[idx_a + 1]}'（可选：{', '.join(AGENT_ORDER)}）")
+                return 2
+            cli_agent = parsed_ag
+            idx_a += 2
+            continue
+        if tok_a.startswith("--agent="):
+            raw_ag_val = tok_a.split("=", 1)[1]
+            parsed_ag = parse_strict_agent_id(raw_ag_val)
+            if not parsed_ag:
+                print(f"错误：不支持的 --agent 平台 '{raw_ag_val}'（可选：{', '.join(AGENT_ORDER)}）")
+                return 2
+            cli_agent = parsed_ag
+            idx_a += 1
+            continue
+        cleaned_argv.append(tok_a)
+        idx_a += 1
+
     provider = get_provider()
-    pick_mode = "--pick" in argv or "-p" in argv
-    gui_mode = "--gui" in argv
-    positional = [a for a in argv if not a.startswith("-")]
+
+    adapter = get_adapter(cli_agent)
+    hot_switch = bool(adapter.hot_switch_without_restart)
+    pick_mode = "--pick" in cleaned_argv or "-p" in cleaned_argv
+    gui_mode = "--gui" in cleaned_argv
+    positional = [a for a in cleaned_argv if not a.startswith("-")]
     target_account: str | None = positional[0] if positional else None
 
     if not pick_mode and not target_account:
         gui_mode = True
 
+    def _call_cli_list_accounts():
+        return provider.list_accounts() if cli_agent == "agy" else provider.list_accounts(cli_agent)
+
+    def _call_cli_active_account():
+        return provider.get_active_account() if cli_agent == "agy" else provider.get_active_account(cli_agent)
+
     try:
-        accounts = provider.list_accounts()
-        before_active = provider.get_active_account()
+        accounts = _call_cli_list_accounts()
+        before_active = _call_cli_active_account()
     except Exception as exc:
         print(f"警告：无法读取账号状态（{exc}）。")
         accounts = []
@@ -666,76 +719,131 @@ def run_keep(argv: list[str]) -> int:
         if not target_account:
             return 0
 
-    instances = engine.load_live_instances(cleanup_stale=True)
-    base_gen = int(engine.read_switch_state().get("generation") or 0)
-    print(f"准备切号：当前检测到 {len(instances)} 个受管 agy-wrap 终端（后端：{provider.display_name}）。")
+    instances = (
+        engine.load_live_instances(cleanup_stale=True)
+        if cli_agent == "agy"
+        else engine.load_live_instances(cleanup_stale=True, agent=cli_agent)
+    )
+    base_gen = int(
+        (engine.read_switch_state() if cli_agent == "agy" else engine.read_switch_state(cli_agent)).get("generation") or 0
+    )
+    if hot_switch:
+        print(f"准备免退出热切 {adapter.short_label}：当前在线 {len(instances)} 个受管终端将保持运行无需重启（后端：{provider.display_name}）。")
+    else:
+        print(f"准备切号：当前检测到 {len(instances)} 个受管 {adapter.wrap_cmd} 终端（后端：{provider.display_name}）。")
 
     paused_any = False
+    wrote_switching_state = False
+    cli_succeeded = False
     prep_guard = ExitStack()  # 持有槽位锁直到切号写入结束
     prepared: dict = {}
     try:
         if target_account and not gui_mode and isinstance(provider, NativeProvider):
             print("正在准备账号凭据（终端仍在正常工作）...")
-            pre_ok, pre_msg, prepared = prep_guard.enter_context(provider.prepare_switch(target_account))
+            prep_cm = (
+                provider.prepare_switch(target_account)
+                if cli_agent == "agy"
+                else provider.prepare_switch(target_account, agent=cli_agent)
+            )
+            pre_ok, pre_msg, prepared = prep_guard.enter_context(prep_cm)
             if not pre_ok:
                 print(f"{pre_msg}\n未暂停任何终端。")
                 return 1
-        if instances:
-            base_gen, instances = engine.pause_all_instances()
-            paused_any = True
-            print(f"已暂停 {len(instances)} 个受管终端，恢复命令已备份至：{engine.SNAPSHOT_FILE}")
-            for idx, inst in enumerate(instances, start=1):
-                print(f"  [{idx}] {inst.get('resume_command')}")
+        if not hot_switch:
+            if instances:
+                base_gen, instances = (
+                    engine.pause_all_instances()
+                    if cli_agent == "agy"
+                    else engine.pause_all_instances(agent=cli_agent)
+                )
+                paused_any = True
+                print(f"已暂停 {len(instances)} 个受管终端，恢复命令已备份至：{engine.SNAPSHOT_FILE}")
+                for idx, inst in enumerate(instances, start=1):
+                    print(f"  [{idx}] {inst.get('resume_command')}")
 
-        warned_unmanaged = False
-        ps_fail_streak = 0
-        while True:
-            scan_ok, remaining = engine.list_live_processes_checked("agy")
-            if not scan_ok:
-                ps_fail_streak += 1
-                if ps_fail_streak >= 4:
-                    print("错误：系统进程表扫描连续超时，为保护凭据安全已中止切号并自动恢复受管终端。")
-                    return 1
-                time.sleep(0.6)
-                continue
+            warned_unmanaged = False
             ps_fail_streak = 0
-            if not remaining:
-                break
-            if not warned_unmanaged:
-                warned_unmanaged = True
-                print("\n检测到本机仍有未通过 agy-wrap 启动的 agy 进程，请先手动退出它们后再继续：")
-                for p in remaining:
-                    print(f"  - PID={p['pid']} TTY={p['tty']} 命令={p['args']}")
-                print("（退出后脚本会自动继续；按 Ctrl+C 取消并恢复已暂停终端）...")
-            time.sleep(0.5)
+            while True:
+                scan_ok, remaining = engine.list_live_processes_checked(cli_agent)
+                if not scan_ok:
+                    ps_fail_streak += 1
+                    if ps_fail_streak >= 4:
+                        print("错误：系统进程表扫描连续超时，为保护凭据安全已中止切号并自动恢复受管终端。")
+                        return 1
+                    time.sleep(0.6)
+                    continue
+                ps_fail_streak = 0
+                if not remaining:
+                    break
+                if not warned_unmanaged:
+                    warned_unmanaged = True
+                    print(f"\n检测到本机仍有未通过 {adapter.wrap_cmd} 启动的 {adapter.bin_name} 进程，请先手动退出它们后再继续：")
+                    for p in remaining:
+                        print(f"  - PID={p['pid']} TTY={p['tty']} 命令={p['args']}")
+                    print("（退出后脚本会自动继续；按 Ctrl+C 取消并恢复已暂停终端）...")
+                time.sleep(0.5)
 
-        if warned_unmanaged:
-            print("所有 agy 进程已退出，继续切号流程。")
+            if warned_unmanaged:
+                print(f"所有 {adapter.bin_name} 进程已退出，继续切号流程。")
 
-        engine.write_switch_state("switching", base_gen, reason="switching_account")
+        if cli_agent == "agy":
+            engine.write_switch_state("switching", base_gen, reason="switching_account")
+        else:
+            engine.write_switch_state("switching", base_gen, reason=f"switching_account:{cli_agent}", agent=cli_agent)
+        wrote_switching_state = True
         if gui_mode:
-            after_active = wait_for_gui_account_change(provider, before_active)
-            print(f"切号阶段结束（当前账号：{after_active or '未知'}），正在恢复全部受管终端...")
+            after_active = wait_for_gui_account_change(
+                provider,
+                before_active,
+                agent=cli_agent,
+                hot_switch=hot_switch,
+            )
+            if hot_switch:
+                print(f"免退出热切完成（当前 {adapter.short_label} 账号：{after_active or '未知'}），所有在线终端无需重启。")
+            else:
+                print(f"切号阶段结束（当前账号：{after_active or '未知'}），正在恢复全部受管终端...")
         else:
             assert target_account is not None
             print(f"正在切换到账号：{target_account} ...")
-            ok, msg = (
-                provider.switch_account(target_account, prepared=prepared)
-                if prepared
-                else provider.switch_account(target_account)
-            )
+            if cli_agent == "agy":
+                ok, msg = (
+                    provider.switch_account(target_account, prepared=prepared)
+                    if prepared
+                    else provider.switch_account(target_account)
+                )
+            else:
+                ok, msg = (
+                    provider.switch_account(target_account, agent=cli_agent, prepared=prepared)
+                    if prepared
+                    else provider.switch_account(target_account, agent=cli_agent)
+                )
             if not ok:
                 print(msg)
-                print("正在自动恢复已暂停的终端...")
+                if paused_any:
+                    print("正在自动恢复已暂停的终端...")
                 return 1
-            print(f"{msg}，正在恢复全部受管终端...")
+            if hot_switch:
+                print(f"{msg}（免退出无缝热切完成，终端保持原位运行无需重启）。")
+            else:
+                print(f"{msg}，正在恢复全部受管终端...")
+        cli_succeeded = True
         return 0
     except KeyboardInterrupt:
-        print("\n已取消切号，正在自动恢复所有已暂停的终端...")
+        print("\n已取消切号" + ("，正在自动恢复所有已暂停的终端..." if paused_any else "。"))
         return 130
     finally:
         if paused_any:
-            engine.wake_all_instances(base_gen + 1, reason="switch_complete")
+            if cli_agent == "agy":
+                engine.wake_all_instances(base_gen + 1, reason="switch_complete")
+            else:
+                engine.wake_all_instances(base_gen + 1, reason="switch_complete", agent=cli_agent)
+        elif wrote_switching_state:
+            next_gen = base_gen + (1 if cli_succeeded else 0)
+            end_reason = "switch_complete" if cli_succeeded else "switch_rollback"
+            if cli_agent == "agy":
+                engine.write_switch_state("idle", next_gen, reason=end_reason)
+            else:
+                engine.write_switch_state("idle", next_gen, reason=end_reason, agent=cli_agent)
         prep_guard.close()
 
 

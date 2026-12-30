@@ -160,6 +160,7 @@ class AgentAdapter:
     keychain_service: str = ""
     keychain_account: str = ""
     supports_resume: bool = True
+    hot_switch_without_restart: bool = False
 
     def resolve_binary(self) -> str:
         raise NotImplementedError
@@ -259,6 +260,7 @@ class AgentAdapter:
             "magpie_agent": self.magpie_agent,
             "wrap_cmd": self.wrap_cmd,
             "bin_name": self.bin_name,
+            "hot_switch_without_restart": self.hot_switch_without_restart,
         }
 
 
