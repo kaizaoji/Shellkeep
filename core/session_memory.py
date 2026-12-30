@@ -1114,6 +1114,91 @@ def delete_memory_entry(
     return False, reason_box[0], None
 
 
+def delete_memory_entries(
+    memory_ids: list[str],
+    *,
+    force_unpin: bool = False,
+    live_cids: set[tuple[str, str]] | None = None,
+    root: Path | None = None,
+) -> dict[str, Any]:
+    """原子批量移除多条会话记忆（默认跳过当前在线会话与已置顶保护条目，force_unpin=True 时一并移除已置顶条目）。"""
+    seen: set[str] = set()
+    targets: list[str] = []
+    invalid_ids: list[str] = []
+    for raw in (memory_ids or []):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        if not is_valid_memory_id(s):
+            invalid_ids.append(s)
+            continue
+        if s not in seen:
+            seen.add(s)
+            targets.append(s)
+        if len(targets) >= MAX_TOTAL_SESSIONS:
+            break
+
+    if not targets:
+        return {
+            "deleted": 0,
+            "deleted_ids": [],
+            "skipped_pinned": [],
+            "skipped_live": [],
+            "not_found": [],
+            "invalid_ids": invalid_ids,
+        }
+
+    active_set = live_cids or set()
+    target_set = set(targets)
+    deleted_ids: list[str] = []
+    skipped_pinned: list[str] = []
+    skipped_live: list[str] = []
+    matched_set: set[str] = set()
+
+    def _mutate(doc: dict[str, Any]) -> bool:
+        projects = doc.get("projects") or {}
+        changed = False
+        for pkey, proj in list(projects.items()):
+            if not isinstance(proj, dict):
+                continue
+            sessions = proj.get("sessions") or {}
+            for skey, entry in list(sessions.items()):
+                ag = normalize_agent_id(entry.get("agent") or "agy")
+                cid = str(entry.get("conversation_id") or "").strip().lower()
+                if not cid:
+                    continue
+                cand_id = make_memory_id(pkey, ag, cid)
+                leg_id = _make_legacy_memory_id(pkey, ag, cid)
+                hit_id = cand_id if cand_id in target_set else (leg_id if leg_id in target_set else "")
+                if not hit_id:
+                    continue
+                matched_set.add(hit_id)
+                if (ag, cid) in active_set:
+                    skipped_live.append(hit_id)
+                    continue
+                if entry.get("pinned") and not force_unpin:
+                    skipped_pinned.append(hit_id)
+                    continue
+                sessions.pop(skey, None)
+                deleted_ids.append(hit_id)
+                changed = True
+            if not sessions and (force_unpin or not proj.get("pinned")):
+                projects.pop(pkey, None)
+                changed = True
+        return changed
+
+    update_session_memory_atomic(_mutate, root=root)
+    not_found = [mid for mid in targets if mid not in matched_set]
+    return {
+        "deleted": len(deleted_ids),
+        "deleted_ids": deleted_ids,
+        "skipped_pinned": skipped_pinned,
+        "skipped_live": skipped_live,
+        "not_found": not_found,
+        "invalid_ids": invalid_ids,
+    }
+
+
 def cleanup_project_memory(
     project_key: str,
     *,

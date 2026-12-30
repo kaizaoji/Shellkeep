@@ -588,8 +588,8 @@
   }
 
     .scroll-hint {
-      position:absolute; bottom:58px; right:18px; z-index:2; display:inline-flex; align-items:center;
-      gap:4px; font-size:12px; border-radius:24px; padding:5px; color:var(--secondary);
+      position:absolute; bottom:58px; left:0; right:0; width:fit-content; margin-inline:auto; z-index:2; display:inline-flex; align-items:center;
+      gap:4px; font-size:12px; border-radius:24px; padding:5px 8px; color:var(--secondary);
       background:var(--sheet); border:1px solid var(--rim); box-shadow:0 4px 14px var(--shadow);
     }
     .app { position:relative; margin:auto; }
@@ -605,7 +605,15 @@
     .dot.memory { background:transparent !important; box-shadow:none !important; border:1.5px solid var(--muted); }
     .dot.memory.unexpected { border-color:var(--gold); }
     .pop-mem-reason { font-size:10px; font-weight:600; padding:1px 6px; border-radius:999px; background:var(--fog); color:var(--secondary); border:1px solid var(--line); }
-    .pop-mem-reason.unexpected { background:var(--amber-soft); color:var(--gold); border-color:color-mix(in srgb, var(--gold) 30%, transparent); }
+    .pop-mem-reason.unexpected { background:var(--fog); color:var(--secondary); border-color:var(--line); }
+    .pop-mem-time { display:inline-flex; align-items:center; gap:4px; font-size:10.5px; font-weight:700; padding:1px 6.5px; border-radius:999px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+    .pop-mem-time-dot { width:5px; height:5px; border-radius:50%; background:currentColor; flex:none; }
+    .pop-mem-time.is-fresh { color:#9a3412; background:rgba(234,88,12,0.14); border:1px solid rgba(194,65,12,0.36); }
+    .pop-mem-time.is-today { color:#075985; background:rgba(2,132,199,0.12); border:1px solid rgba(2,132,199,0.30); font-weight:600; }
+    .pop-mem-time.is-stale { color:#1e3a5f; background:rgba(51,65,85,0.09); border:1px solid rgba(51,65,85,0.24); font-weight:600; }
+    [data-theme="dark"] .pop-mem-time.is-fresh { color:#ffd591; background:rgba(251,146,60,0.20); border-color:rgba(253,186,116,0.44); }
+    [data-theme="dark"] .pop-mem-time.is-today { color:#bae6fd; background:rgba(56,189,248,0.18); border-color:rgba(125,211,252,0.36); }
+    [data-theme="dark"] .pop-mem-time.is-stale { color:#dbeafe; background:rgba(148,163,184,0.16); border-color:rgba(148,163,184,0.32); }
     .pop-restore-btn { background:var(--active); color:var(--accent); border:1px solid color-mix(in srgb, var(--accent) 35%, transparent); }
     .pop-ai-bus-bar { display:none; align-items:center; justify-content:space-between; gap:8px; padding:6px 10px; border-radius:11px; border:1px solid var(--line); background:var(--fog); font-size:11.5px; color:var(--secondary); }
     .pop-ai-bus-bar.show { display:flex; }
@@ -760,16 +768,19 @@
       })
       .replace(POP_UUID_RE, m => maskPopCid(m));
   }
-  function fmtPopMemAgo(tsSec) {
+  function describePopMemTime(tsSec) {
     const n = Number(tsSec || 0);
-    if (!n || !Number.isFinite(n)) return '';
+    if (!n || !Number.isFinite(n)) return { text: '', tier: 'stale' };
     const diff = Math.max(0, Math.floor(Date.now() / 1000 - n));
-    if (diff < 60) return '刚刚';
+    if (diff < 60) return { text: '刚刚断开', tier: 'fresh' };
     const m = Math.floor(diff / 60);
-    if (m < 60) return `${m}m前`;
+    if (m < 60) return { text: `${m} 分钟前断开`, tier: 'fresh' };
     const h = Math.floor(m / 60);
-    if (h < 24) return `${h}h前`;
-    return `${Math.floor(h / 24)}d前`;
+    if (h < 24) return { text: `${h} 小时前断开`, tier: 'today' };
+    return { text: `${Math.floor(h / 24)} 天前断开`, tier: 'stale' };
+  }
+  function fmtPopMemAgo(tsSec) {
+    return describePopMemTime(tsSec).text;
   }
   function fmtPopMemReason(r) {
     const map = {
@@ -1519,12 +1530,12 @@
           ? dedupMemProjs.slice(0, 6).map(p => {
               const pDisp = maskPopProj(p.project_display || 'workspace');
               const batchBtn = canFocusLocal && p.items.length > 1
-                ? `<button type="button" class="pill-btn pop-restore-btn local-only" style="padding:1.5px 7px;font-size:10px;" data-pop-restore-proj="${esc(p.project_key)}" ${d.busy ? 'disabled' : ''}>恢复项目 (${Math.min(4, p.items.length)})</button>`
+                ? `<button type="button" class="pill-btn pop-restore-btn local-only" style="padding:1.5px 7px;font-size:10px;" data-pop-restore-proj="${esc(p.project_key)}" ${d.busy ? 'disabled' : ''} title="单次串行恢复该项目最近 ${Math.min(4, p.items.length)} 条断开会话">${p.items.length > 4 ? '恢复最近 4 条' : `恢复全部 (${p.items.length})`}</button>`
                 : '';
               const rows = p.items.slice(0, 4).map(it => {
                 const ag = it.agent || 'agy';
                 const rLbl = fmtPopMemReason(it.end_reason);
-                const ago = fmtPopMemAgo(it.ended_at || it.last_seen_at);
+                const tInfo = describePopMemTime(it.ended_at || it.last_seen_at);
                 const fullCmd = it.full_resume_command || it.cli_resume_command || it.wrap_resume_command || '';
                 const dispMemCmd = it.cli_resume_command || fullCmd;
                 const isRest = popRestoringIds.has(it.memory_id);
@@ -1538,8 +1549,8 @@
                     <div class="term-name" style="min-width:0;">
                       <span class="dot memory ${it.is_unexpected ? 'unexpected' : ''}"></span>
                       <span class="cli-tag ${esc(ag)}">${esc(POP_AG_LABELS[ag] || ag.toUpperCase())}</span>
+                      ${tInfo.text ? `<span class="pop-mem-time is-${esc(tInfo.tier)}">${tInfo.tier === 'fresh' ? '<span class="pop-mem-time-dot"></span>' : ''}${esc(tInfo.text)}</span>` : ''}
                       <span class="pop-mem-reason ${it.is_unexpected ? 'unexpected' : ''}">${esc(rLbl)}</span>
-                      ${ago ? `<span style="font-size:10.5px;color:var(--muted);">${esc(ago)}</span>` : ''}
                     </div>
                     <div style="flex-shrink:0;">${cta}</div>
                   </div>
@@ -2076,7 +2087,7 @@
       if (force) lastPopMemEtag = '';
       const headers = { 'X-AgyKeep-Token': TOKEN };
       if (lastPopMemEtag) headers['If-None-Match'] = lastPopMemEtag;
-      const resp = await fetch('/api/session-memory?limit=50', { method: 'GET', headers, cache: 'no-store' });
+      const resp = await fetch('/api/session-memory?limit=200', { method: 'GET', headers, cache: 'no-store' });
       if (resp.status === 304) return;
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data.ok) return;

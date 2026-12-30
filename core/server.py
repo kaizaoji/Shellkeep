@@ -4731,8 +4731,31 @@ class AgyKeepStateService:
         return 200, {"ok": True, "project_key": pk, "pinned": pinned}
 
     def delete_session_memory(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        mem_id = str(body.get("memory_id") or "").strip()
         force_unpin = bool(body.get("force_unpin", False))
+        raw_ids = body.get("memory_ids")
+        if isinstance(raw_ids, list):
+            if not raw_ids:
+                return 400, {"ok": False, "error": "请选择至少一条要删除的会话记忆。"}
+            valid_ids = [str(x).strip() for x in raw_ids if session_memory.is_valid_memory_id(x)]
+            if not valid_ids:
+                return 400, {"ok": False, "error": "无效的会话记忆 ID 列表。"}
+            insts = self._cached_instances or engine.load_live_instances(cleanup_stale=False, refresh_cid=False)
+            live_set = {
+                (normalize_agent_id(i.get("agent") or "agy"), str(i.get("last_conversation_id") or "").strip().lower())
+                for i in insts
+                if str(i.get("last_conversation_id") or "").strip()
+            }
+            res = session_memory.delete_memory_entries(
+                valid_ids,
+                force_unpin=force_unpin,
+                live_cids=live_set,
+            )
+            if res.get("deleted", 0) > 0:
+                self._bump_state_rev()
+                self._add_log("terminal", "info", "批量删除断开记忆", f"已移除 {res['deleted']} 条会话记忆")
+            return 200, {"ok": True, **res}
+
+        mem_id = str(body.get("memory_id") or "").strip()
         ok, reason, _ = session_memory.delete_memory_entry(mem_id, force_unpin=force_unpin)
         if not ok:
             if reason == "pinned_protected":

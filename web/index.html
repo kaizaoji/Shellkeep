@@ -41,7 +41,7 @@
       --accent: #075db1;
       --week:#673ccd;
       --green:#007351;
-      --red:#b72a49;
+      --red:#a31d3b;
       --gold:#945600;
       --line:#234e8226;
       --rim:#ffffffda;
@@ -180,13 +180,14 @@
     .wave.live i:nth-child(odd){animation:wave 1.5s ease-in-out alternate infinite}
     .wave.live i:nth-child(3n){animation-delay:-.8s}
     @keyframes wave{to{transform:scaleY(.36)}}
-    input[type=checkbox]:not(.switch-input),input[type=radio]{appearance:none;-webkit-appearance:none;position:relative;display:inline-grid;place-content:center;cursor:pointer;width:17px;height:17px;padding:0;margin:0;flex:none;border-radius:6px;background:var(--fog);border:1px solid var(--line);box-shadow:inset 0 1px 0 var(--rim);transition:background .18s,border-color .18s,box-shadow .18s,transform .15s}
+    input[type=checkbox]:not(.switch-input),input[type=radio]{appearance:none;-webkit-appearance:none;position:relative;display:inline-grid;place-content:center;cursor:pointer;width:17px;height:17px;padding:0;margin:0;flex:none;border-radius:6px;background:var(--fog);border:1.25px solid color-mix(in srgb,var(--secondary) 62%,var(--line));box-shadow:inset 0 1px 0 var(--rim);transition:background .18s,border-color .18s,box-shadow .18s,transform .15s}
     input[type=radio]{border-radius:999px}
     input[type=checkbox]:not(.switch-input):hover,input[type=radio]:hover{background:var(--hover);border-color:var(--accent);box-shadow:0 0 0 3px var(--active),inset 0 1px 0 var(--rim)}
     input[type=checkbox]:not(.switch-input):active,input[type=radio]:active{transform:scale(.92)}
-    input[type=checkbox]:not(.switch-input):checked,input[type=radio]:checked{background:var(--primary);border-color:transparent;box-shadow:0 2px 10px var(--active),inset 0 1px 0 rgba(255,255,255,.45)}
+    input[type=checkbox]:not(.switch-input):checked,input[type=checkbox]:not(.switch-input):indeterminate,input[type=radio]:checked{background:var(--primary);border-color:transparent;box-shadow:0 2px 10px var(--active),inset 0 1px 0 rgba(255,255,255,.45)}
     input[type=checkbox]:not(.switch-input)::after{content:"";width:9px;height:5px;border-left:2px solid var(--on);border-bottom:2px solid var(--on);transform:translateY(-1px) rotate(-45deg) scale(0);opacity:0;transition:transform .16s cubic-bezier(.2,.8,.2,1),opacity .14s}
     input[type=checkbox]:not(.switch-input):checked::after{transform:translateY(-1px) rotate(-45deg) scale(1);opacity:1}
+    input[type=checkbox]:not(.switch-input):indeterminate::after{width:9px;height:0;border-left:0;border-bottom:2px solid var(--on);transform:none;opacity:1}
     input[type=radio]::after{content:"";width:7px;height:7px;border-radius:999px;background:var(--on);transform:scale(0);opacity:0;transition:transform .16s cubic-bezier(.2,.8,.2,1),opacity .14s}
     input[type=radio]:checked::after{transform:scale(1);opacity:1}
 
@@ -6330,15 +6331,32 @@
     .term-mem-divider { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:5px 0 3px; padding:4px 8px; border-radius:10px; border:1px dashed var(--line); background:color-mix(in srgb, var(--sink) 45%, transparent); }
     .term-mem-divider-toggle { background:none; border:0; padding:0; color:var(--secondary); font-size:11.5px; display:inline-flex; align-items:center; gap:6px; cursor:pointer; min-width:0; text-align:left; }
     .term-mem-divider-toggle:hover { color:var(--ink); }
-    .terminal-list .terminal-card.is-memory { padding:8px 10px; margin:5px 0; border:1px dashed var(--line); border-radius:12px; background:color-mix(in srgb, var(--sink) 62%, transparent); }
+    .terminal-list .terminal-card.is-memory { padding:8px 10px; margin:5px 0; border:1px dashed var(--line); border-radius:12px; background:color-mix(in srgb, var(--sink) 62%, transparent); transition:background .14s var(--ease), border-color .14s var(--ease); }
     .terminal-list .terminal-card.is-memory:hover { background:var(--fog); border-color:var(--rim); }
+    .terminal-list .terminal-card.is-memory.is-selected { border-style:solid; border-color:color-mix(in srgb, var(--accent) 56%, var(--rim)); background:color-mix(in srgb, var(--active) 58%, var(--fog)); }
     .status-dot.memory { background:transparent !important; box-shadow:none !important; border:1.5px solid var(--muted); }
     .status-dot.memory.unexpected { border-color:var(--gold); }
-    .mem-reason-pill { font-size:10.5px; font-weight:600; padding:1.5px 7px; border-radius:999px; white-space:nowrap; flex:none; }
-    .mem-reason-pill.unexpected { color:var(--gold); background:var(--amber-soft); border:1px solid color-mix(in srgb, var(--gold) 30%, transparent); }
-    .mem-reason-pill.normal { color:var(--secondary); background:var(--fog); border:1px solid var(--line); }
-    .mem-time-txt, .mem-last-env { font-size:11px; color:var(--muted); white-space:nowrap; }
-    .mem-last-env { font-family:var(--font-mono); }
+    .mem-reason-pill { font-size:10.5px; font-weight:600; padding:1.5px 7px; border-radius:999px; white-space:nowrap; flex:none; color:var(--secondary); background:var(--fog); border:1px solid var(--line); }
+    .mem-reason-pill.unexpected, .mem-reason-pill.normal { color:var(--secondary); background:var(--fog); border:1px solid var(--line); }
+    .mem-last-env { font:11px var(--font-mono); color:var(--muted); white-space:nowrap; }
+    /* 三档高辨识度断开时间胶囊（<1h 热会话暖琥珀醒目高亮 / 1~24h 今日海蓝 / ≥1d 跨天深石板，深浅色对比度均 ≥5.2:1） */
+    .mem-time-pill { display:inline-flex; align-items:center; gap:5px; font-size:11.5px; line-height:1.35; font-weight:700; padding:2px 8.5px; border-radius:999px; white-space:nowrap; flex:none; font-variant-numeric:tabular-nums; }
+    .mem-time-pill.compact { font-size:10.5px; font-weight:600; padding:1px 7px; gap:4px; }
+    .mem-time-dot { width:5.5px; height:5.5px; border-radius:50%; background:currentColor; flex:none; }
+    .mem-time-pill.is-fresh { color:#9a3412; background:rgba(234,88,12,0.14); border:1px solid rgba(194,65,12,0.36); }
+    .mem-time-pill.is-today { color:#075985; background:rgba(2,132,199,0.12); border:1px solid rgba(2,132,199,0.30); font-weight:600; }
+    .mem-time-pill.is-stale { color:#1e3a5f; background:rgba(51,65,85,0.09); border:1px solid rgba(51,65,85,0.24); font-weight:600; }
+    [data-theme="dark"] .mem-time-pill.is-fresh { color:#ffd591; background:rgba(251,146,60,0.20); border-color:rgba(253,186,116,0.44); }
+    [data-theme="dark"] .mem-time-pill.is-today { color:#bae6fd; background:rgba(56,189,248,0.18); border-color:rgba(125,211,252,0.36); }
+    [data-theme="dark"] .mem-time-pill.is-stale { color:#dbeafe; background:rgba(148,163,184,0.16); border-color:rgba(148,163,184,0.32); }
+    /* 断开记忆吸顶批量选择工具栏（圆角卡片自身 100% 不透明零透字、无外框直角底色残留，滚动长列表时始终常驻视野） */
+    .mem-batch-sticky { position:sticky; top:0; z-index:26; padding:2px 0 8px; margin-bottom:2px; background:transparent; }
+    .mem-batch-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; padding:8px 12px; border-radius:13px; background:linear-gradient(135deg,#f6faff,#eaf3ff); border:1px solid color-mix(in srgb,var(--accent) 36%,var(--line)); font-size:12px; color:var(--ink); box-shadow:0 8px 22px rgba(15,23,42,0.09); }
+    [data-theme="dark"] .mem-batch-bar { background:linear-gradient(135deg,#1d385c,#142746); box-shadow:0 10px 26px rgba(3,9,32,0.48); }
+    .mem-batch-bar.has-selection { border-color:color-mix(in srgb,var(--accent) 58%,var(--rim)); }
+    .mem-batch-left, .mem-batch-right { display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .mem-batch-master { display:inline-flex; align-items:center; gap:7px; cursor:pointer; user-select:none; font-weight:600; color:var(--ink); }
+    .mem-batch-sub { font-size:11.5px; font-weight:500; color:var(--secondary); }
     .mem-sid-chip { font:500 11px var(--font-mono); color:var(--secondary); background:var(--sink); border:1px solid var(--line); border-radius:7px; padding:1px 6px; cursor:pointer; }
     .mem-sid-chip:hover { color:var(--ink); border-color:var(--rim); }
     .mem-restore-btn { background:var(--active); color:var(--accent); border:1px solid color-mix(in srgb, var(--accent) 35%, transparent); font-weight:600; }
@@ -8651,16 +8669,30 @@
         .replace(UUID_RE, m => maskConversationId(m));
     }
 
-    function formatMemAgo(tsSec) {
+    function describeMemTime(tsSec) {
       const n = Number(tsSec || 0);
-      if (!n || !Number.isFinite(n)) return "";
+      if (!n || !Number.isFinite(n)) return { text: "", shortText: "", tier: "stale", exactTip: "", ageSec: 0 };
       const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - n));
-      if (diffSec < 60) return "刚刚断开";
+      const d = new Date(n * 1000);
+      const pad = v => String(v).padStart(2, "0");
+      const exactTip = `断开时间：${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+      if (diffSec < 60) {
+        return { text: "刚刚断开", shortText: "刚刚", tier: "fresh", exactTip, ageSec: diffSec };
+      }
       const mins = Math.floor(diffSec / 60);
-      if (mins < 60) return `${mins}分钟前断开`;
+      if (mins < 60) {
+        return { text: `${mins} 分钟前断开`, shortText: `${mins} 分钟前`, tier: "fresh", exactTip, ageSec: diffSec };
+      }
       const hrs = Math.floor(mins / 60);
-      if (hrs < 24) return `${hrs}小时前断开`;
-      return `${Math.floor(hrs / 24)}天前断开`;
+      if (hrs < 24) {
+        return { text: `${hrs} 小时前断开`, shortText: `${hrs} 小时前`, tier: "today", exactTip, ageSec: diffSec };
+      }
+      const days = Math.floor(hrs / 24);
+      return { text: `${days} 天前断开`, shortText: `${days} 天前`, tier: "stale", exactTip, ageSec: diffSec };
+    }
+
+    function formatMemAgo(tsSec) {
+      return describeMemTime(tsSec).text;
     }
 
     function formatMemReasonLabel(reason) {
@@ -10584,6 +10616,11 @@
         if (term.state === "paused") return false;
         return activity === "busy" ? isBusyActivity(term.activity) : term.activity === "idle";
       }
+      const allValidMemIdSet = new Set(scopeMemoryItems.map(x => String(x.memory_id)));
+      Array.from(selectedMemoryIds).forEach(mid => {
+        if (!allValidMemIdSet.has(mid)) selectedMemoryIds.delete(mid);
+      });
+
       const dashTermSig = JSON.stringify([
         activity, Array.from(state.hiddenTerms),
         dashAg,
@@ -10598,6 +10635,8 @@
         Array.from(state.restoringMemoryIds || []),
         Array.from(state.restoringProjKeys || []),
         Array.from(selectedTermPids || []),
+        Array.from(selectedMemoryIds || []),
+        Math.floor(Date.now() / 60000),
         state.busy,
         state.isWorkflowRunning,
         state.defaultPresetId,
@@ -10792,8 +10831,12 @@
       }
 
       const isRemoteClient = document.body.classList.contains("remote-client");
+      const orderedVisibleMemIds = [];
       function renderOneMemoryCard(mem, hideProjectLabel) {
-        const memKey = `mem:${mem.memory_id}`;
+        const memIdStr = String(mem.memory_id || "");
+        orderedVisibleMemIds.push(memIdStr);
+        const memChecked = selectedMemoryIds.has(memIdStr);
+        const memKey = `mem:${memIdStr}`;
         const memAg = mem.agent || "agy";
         const memAgLbl = { agy: "AGY", codex: "Codex", claude: "Claude", copilot: "Copilot", kimi: "Kimi", deepseek: "DeepSeek", pi: "Pi" }[memAg] || memAg.toUpperCase();
         const memShown = isTermPrivacyShown(memKey);
@@ -10804,8 +10847,8 @@
         const dispBaseCmd = mem.cli_resume_command || fullCmd;
         const shownCmd = displayTermCommand(dispBaseCmd, memKey);
         const reasonLbl = formatMemReasonLabel(mem.end_reason);
-        const agoTxt = formatMemAgo(mem.ended_at || mem.last_seen_at);
-        const isRestoring = state.restoringMemoryIds && state.restoringMemoryIds.has(mem.memory_id);
+        const timeInfo = describeMemTime(mem.ended_at || mem.last_seen_at);
+        const isRestoring = state.restoringMemoryIds && state.restoringMemoryIds.has(memIdStr);
         const lastEnvParts = [];
         if (mem.last_terminal_label) lastEnvParts.push(mem.last_terminal_label);
         if (mem.last_tty) lastEnvParts.push(String(mem.last_tty).replace(/^\/dev\//, ""));
@@ -10823,16 +10866,23 @@
           : `<button type="button" class="term-note-tag ${mem.note ? "" : "empty"}" data-edit-term-note="${escapeHtml(memKey)}" title="点击编辑已保存的会话备注">${icon("edit", "xs")}<span>${escapeHtml(mem.note || "备注")}</span></button>`;
         const restoreBtnHtml = isRemoteClient
           ? `<button type="button" class="pill-btn neutral xs" data-copy-cmd="${escapeHtml(fullCmd)}" title="局域网远端仅支持复制恢复命令">${icon("copy", "xs")}<span>复制命令</span></button>`
-          : `<button type="button" class="pill-btn xs mem-restore-btn local-only" data-restore-mem="${escapeHtml(mem.memory_id)}" ${(state.busy || isRestoring) ? "disabled" : ""} title="在 ${escapeHtml(mem.last_app || "终端")} 中按原目录与预设一键恢复此对话">${isRestoring ? icon("loader", "xs ui-spin") : icon("play", "xs")}<span>${isRestoring ? "恢复中…" : "恢复"}</span></button>`;
+          : `<button type="button" class="pill-btn xs mem-restore-btn local-only" data-restore-mem="${escapeHtml(memIdStr)}" ${(state.busy || isRestoring) ? "disabled" : ""} title="在 ${escapeHtml(mem.last_app || "终端")} 中按原目录与预设一键恢复此对话">${isRestoring ? icon("loader", "xs ui-spin") : icon("play", "xs")}<span>${isRestoring ? "恢复中…" : "恢复"}</span></button>`;
+        const timePillHtml = timeInfo.text
+          ? `<span class="mem-time-pill is-${escapeHtml(timeInfo.tier)}" title="${escapeHtml(timeInfo.exactTip)}">${timeInfo.tier === "fresh" ? '<span class="mem-time-dot" aria-hidden="true"></span>' : ""}${escapeHtml(timeInfo.text)}</span>`
+          : "";
+        const selectCbHtml = isRemoteClient
+          ? ""
+          : `<input type="checkbox" data-mem-select="${escapeHtml(memIdStr)}" ${memChecked ? "checked" : ""} aria-label="勾选断开记忆 ${escapeHtml(shownProj)}" title="勾选（Shift+点击连选）" />`;
 
         return `
-          <div class="terminal-card is-memory" data-card-memory-id="${escapeHtml(mem.memory_id)}">
+          <div class="terminal-card is-memory ${memChecked ? "is-selected" : ""}" data-card-memory-id="${escapeHtml(memIdStr)}">
             <div class="term-head">
               <div class="term-meta">
+                ${selectCbHtml}
                 <span class="status-dot memory ${mem.is_unexpected ? "unexpected" : ""}" title="${escapeHtml(reasonLbl)}"></span>
                 <span class="cli-badge ${escapeHtml(memAg)}" style="opacity:0.88;">${escapeHtml(memAgLbl)}</span>
+                ${timePillHtml}
                 <span class="mem-reason-pill ${mem.is_unexpected ? "unexpected" : "normal"}">${escapeHtml(reasonLbl)}</span>
-                ${agoTxt ? `<span class="mem-time-txt">${escapeHtml(agoTxt)}</span>` : ""}
                 ${projInlineHtml}
                 ${wtHtml}
                 ${noteHtml}
@@ -10842,10 +10892,10 @@
               <div class="term-right-group">
                 ${restoreBtnHtml}
                 <div class="term-action-group local-only" role="group" aria-label="会话记忆操作">
-                  <button type="button" class="term-act-btn act-pin local-only ${mem.pinned ? "is-pinned" : ""}" data-pin-mem="${escapeHtml(mem.memory_id)}" data-pinned="${mem.pinned ? "1" : "0"}" title="${mem.pinned ? "已置顶保护（免自动过期与清理，点击取消）" : "置顶保护此会话记忆"}">
+                  <button type="button" class="term-act-btn act-pin local-only ${mem.pinned ? "is-pinned" : ""}" data-pin-mem="${escapeHtml(memIdStr)}" data-pinned="${mem.pinned ? "1" : "0"}" title="${mem.pinned ? "已置顶保护（免自动过期与清理，点击取消）" : "置顶保护此会话记忆"}">
                     ${icon("pin", "xs")}
                   </button>
-                  <button type="button" class="term-act-btn act-remove local-only" data-del-mem="${escapeHtml(mem.memory_id)}" data-pinned="${mem.pinned ? "1" : "0"}" title="从项目记忆中移除此会话">
+                  <button type="button" class="term-act-btn act-remove local-only" data-del-mem="${escapeHtml(memIdStr)}" data-pinned="${mem.pinned ? "1" : "0"}" title="从项目记忆中移除此会话">
                     ${icon("trash", "xs")}
                   </button>
                 </div>
@@ -10868,6 +10918,8 @@
 
       let managedHtml = "";
       const indeterminateGroupHashes = [];
+      const indeterminateMemGroupHashes = [];
+      let masterMemIndeterminate = false;
       const folderSvg = '<svg class="ui-icon xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>';
       if (useProjectGrouping) {
         const groupedBuckets = new Map();
@@ -10923,6 +10975,10 @@
             badgeParts.push(`<span class="term-proj-count ${genCnt > 0 ? "generating" : ""}">${escapeHtml(countTxt)}</span>`);
           }
           if (memItems.length > 0) {
+            const latestMemTime = describeMemTime(memItems[0].ended_at || memItems[0].last_seen_at);
+            if (isPureMemGroup && latestMemTime.shortText) {
+              badgeParts.push(`<span class="mem-time-pill compact is-${escapeHtml(latestMemTime.tier)}" title="本项目最近一条${escapeHtml(latestMemTime.exactTip)}">${latestMemTime.tier === "fresh" ? '<span class="mem-time-dot" aria-hidden="true"></span>' : ""}${escapeHtml(latestMemTime.shortText)}断开</span>`);
+            }
             const hasUnexp = memItems.some(x => x.is_unexpected);
             badgeParts.push(`<span class="term-proj-count is-mem ${hasUnexp ? "has-unexpected" : ""}">${memItems.length} 记忆</span>`);
           }
@@ -10959,17 +11015,29 @@
               const autoOpen = memItems.some(x => x.is_recent_unexpected);
               const drawerKey = `drawer:${pHash}`;
               const isDrawerOpen = state.expandedMemDrawers.has(drawerKey) || (autoOpen && !state.expandedMemDrawers.has(`closed:${pHash}`));
-              const latestAgo = formatMemAgo(memItems[0].ended_at || memItems[0].last_seen_at);
+              const latestTime = describeMemTime(memItems[0].ended_at || memItems[0].last_seen_at);
               const unexpCnt = memItems.filter(x => x.is_unexpected).length;
               const summaryTxt = unexpCnt > 0
-                ? `${memItems.length} 条断开记忆（${unexpCnt} 条意外断开${latestAgo ? ` · 最近 ${latestAgo}` : ""}）`
-                : `${memItems.length} 条历史会话记忆${latestAgo ? ` · 最近 ${latestAgo}` : ""}`;
+                ? `${memItems.length} 条断开记忆（${unexpCnt} 条意外断开）`
+                : `${memItems.length} 条历史会话记忆`;
+              const memSelCnt = memItems.filter(m => selectedMemoryIds.has(String(m.memory_id))).length;
+              const allMemChecked = memItems.length > 0 && memSelCnt === memItems.length;
+              if (memSelCnt > 0 && memSelCnt < memItems.length) {
+                indeterminateMemGroupHashes.push(pHash);
+              }
+              const drawerCbHtml = isRemoteClient
+                ? ""
+                : `<input type="checkbox" data-mem-group-select="${escapeHtml(pHash)}" ${allMemChecked ? "checked" : ""} aria-label="全选项目 ${escapeHtml(meta.dispLabel)} 的断开记忆" title="勾选或取消本项目的全部断开记忆" />`;
               memBodyHtml = `
                 <div class="term-mem-divider">
-                  <button type="button" class="term-mem-divider-toggle" data-toggle-mem-drawer="${escapeHtml(pHash)}" data-auto-open="${autoOpen ? "1" : "0"}">
-                    <span>${isDrawerOpen ? "▾" : "▸"}</span>
-                    <span>${escapeHtml(summaryTxt)}</span>
-                  </button>
+                  <div style="display:inline-flex;align-items:center;gap:7px;min-width:0;">
+                    ${drawerCbHtml}
+                    <button type="button" class="term-mem-divider-toggle" data-toggle-mem-drawer="${escapeHtml(pHash)}" data-auto-open="${autoOpen ? "1" : "0"}">
+                      <span>${isDrawerOpen ? "▾" : "▸"}</span>
+                      <span>${escapeHtml(summaryTxt)}</span>
+                      ${latestTime.shortText ? `<span class="mem-time-pill compact is-${escapeHtml(latestTime.tier)}" title="最近一条${escapeHtml(latestTime.exactTip)}">${escapeHtml(latestTime.shortText)}断开</span>` : ""}
+                    </button>
+                  </div>
                   ${isRemoteClient ? "" : `<button type="button" class="pill-btn xs mem-restore-btn local-only" style="padding:1.5px 8px;font-size:10.5px;" data-restore-proj="${escapeHtml(pHash)}" data-proj-key="${escapeHtml(pKeyAttr)}" ${(state.busy || isProjRestoring) ? "disabled" : ""}>一键恢复</button>`}
                 </div>
                 ${isDrawerOpen ? sliceItems.map(m => renderOneMemoryCard(m, Boolean(meta.isReal))).join("") + moreBtnHtml : ""}
@@ -10980,9 +11048,17 @@
           }
 
           const tipTxt = `${meta.dispLabel}（点击折叠/展开；按住 Option 点击可全部折叠或展开）`;
-          const checkboxHtml = items.length > 0
-            ? `<input type="checkbox" data-term-group-select="${escapeHtml(pHash)}" ${allChecked ? "checked" : ""} ${restartablePids.length ? "" : "disabled"} style="accent-color:var(--blue); cursor:pointer; flex:none;" title="勾选或取消本组当前可见的运行中终端" aria-label="全选项目 ${escapeHtml(meta.dispLabel)} 的终端" />`
-            : `<span style="width:17px;flex:none;display:inline-block;"></span>`;
+          let checkboxHtml = `<span style="width:17px;flex:none;display:inline-block;"></span>`;
+          if (items.length > 0) {
+            checkboxHtml = `<input type="checkbox" data-term-group-select="${escapeHtml(pHash)}" ${allChecked ? "checked" : ""} ${restartablePids.length ? "" : "disabled"} style="cursor:pointer; flex:none;" title="勾选或取消本组当前可见的运行中终端" aria-label="全选项目 ${escapeHtml(meta.dispLabel)} 的终端" />`;
+          } else if (memItems.length > 0 && !isRemoteClient) {
+            const memSelCnt = memItems.filter(m => selectedMemoryIds.has(String(m.memory_id))).length;
+            const allMemChecked = memSelCnt === memItems.length;
+            if (memSelCnt > 0 && memSelCnt < memItems.length) {
+              indeterminateMemGroupHashes.push(pHash);
+            }
+            checkboxHtml = `<input type="checkbox" data-mem-group-select="${escapeHtml(pHash)}" ${allMemChecked ? "checked" : ""} style="cursor:pointer; flex:none;" title="勾选或取消本项目全部 ${memItems.length} 条断开记忆（无需展开即可整组勾选清理）" aria-label="全选项目 ${escapeHtml(meta.dispLabel)} 的断开记忆" />`;
+          }
 
           return `
             <div class="term-proj-group ${isCollapsed ? "collapsed" : ""}" data-proj-group="${escapeHtml(pHash)}" data-pure-mem="${isPureMemGroup ? "1" : "0"}">
@@ -11006,12 +11082,58 @@
         }).join("");
       } else {
         window.__visibleMemsByProjHash = { single: visibleMemories };
+        let singleDividerCbHtml = "";
+        if (visibleMemories.length > 0 && !isRemoteClient) {
+          const singleSelCnt = visibleMemories.filter(m => selectedMemoryIds.has(String(m.memory_id))).length;
+          const allSingleChecked = singleSelCnt === visibleMemories.length;
+          if (singleSelCnt > 0 && singleSelCnt < visibleMemories.length) {
+            indeterminateMemGroupHashes.push("single");
+          }
+          singleDividerCbHtml = `<input type="checkbox" data-mem-group-select="single" ${allSingleChecked ? "checked" : ""} aria-label="全选本项目断开记忆" title="勾选或取消本项目全部断开记忆" />`;
+        }
         const singleMemsHtml = visibleMemories.length > 0
           ? (visibleInstances.length > 0
-              ? `<div class="term-mem-divider"><span class="term-mem-divider-toggle" style="cursor:default;">${icon("history", "xs")}<span>本项目的可恢复断开会话 (${visibleMemories.length})</span></span>${isRemoteClient ? "" : `<button type="button" class="pill-btn xs mem-restore-btn local-only" style="padding:1.5px 8px;font-size:10.5px;" data-restore-proj="single" data-proj-key="${escapeHtml((visibleMemories[0] && visibleMemories[0].project_key) || "")}">一键恢复 (${visibleMemories.length})</button>`}</div>`
+              ? `<div class="term-mem-divider"><span class="term-mem-divider-toggle" style="cursor:default;">${singleDividerCbHtml}${icon("history", "xs")}<span>本项目的可恢复断开会话 (${visibleMemories.length})</span></span>${isRemoteClient ? "" : `<button type="button" class="pill-btn xs mem-restore-btn local-only" style="padding:1.5px 8px;font-size:10.5px;" data-restore-proj="single" data-proj-key="${escapeHtml((visibleMemories[0] && visibleMemories[0].project_key) || "")}">一键恢复 (${visibleMemories.length})</button>`}</div>`
               : "") + visibleMemories.map(m => renderOneMemoryCard(m, Boolean(selProjHash))).join("")
           : "";
         managedHtml = visibleInstances.map(inst => renderOneManagedCard(inst, false)).join("") + singleMemsHtml;
+      }
+
+      window.__orderedVisibleMemIds = orderedVisibleMemIds;
+      window.__visibleMemoriesCurrent = visibleMemories;
+      let memBatchBarHtml = "";
+      if (!isRemoteClient && (visibleMemories.length > 0 || selectedMemoryIds.size > 0) && (activity === "memory" || selectedMemoryIds.size > 0)) {
+        const visMemIds = visibleMemories.map(m => String(m.memory_id));
+        const visSelCnt = visMemIds.filter(id => selectedMemoryIds.has(id)).length;
+        const allVisChecked = visMemIds.length > 0 && visSelCnt === visMemIds.length;
+        masterMemIndeterminate = visSelCnt > 0 && visSelCnt < visMemIds.length;
+        const totalSelCnt = selectedMemoryIds.size;
+        const selItems = scopeMemoryItems.filter(m => selectedMemoryIds.has(String(m.memory_id)));
+        const selPinnedCnt = selItems.filter(m => m.pinned).length;
+        const staleVisIds = visibleMemories
+          .filter(m => describeMemTime(m.ended_at || m.last_seen_at).tier === "stale")
+          .map(m => String(m.memory_id));
+        window.__staleVisibleMemIds = staleVisIds;
+        const allStaleSelected = staleVisIds.length > 0 && staleVisIds.every(id => selectedMemoryIds.has(id));
+        memBatchBarHtml = `
+          <div class="mem-batch-sticky local-only">
+            <div class="mem-batch-bar ${totalSelCnt > 0 ? "has-selection" : ""}" role="region" aria-label="断开记忆批量操作">
+              <div class="mem-batch-left">
+                <label class="mem-batch-master" title="全选或取消当前筛选下的全部 ${visMemIds.length} 条断开记忆">
+                  <input type="checkbox" data-mem-select-all="1" ${allVisChecked ? "checked" : ""} ${visMemIds.length ? "" : "disabled"} />
+                  <span>${totalSelCnt > 0 ? `已选 <strong>${totalSelCnt}</strong> 条断开记忆` : `全选当前 ${visMemIds.length} 条断开记忆`}</span>
+                </label>
+                ${selPinnedCnt > 0 ? `<span class="mem-batch-sub">（含 ${selPinnedCnt} 条置顶保护）</span>` : ""}
+                ${staleVisIds.length > 0 && !allStaleSelected ? `<button type="button" class="pill-btn neutral xs" data-mem-select-stale="1" title="一键勾选 1 天前断开的旧记忆（避开 24h 内新近会话）">选 1 天前旧记忆 (${staleVisIds.length})</button>` : ""}
+                ${totalSelCnt > 0 ? `<button type="button" class="pill-btn neutral xs" data-mem-clear-sel="1">取消选择</button>` : ""}
+              </div>
+              <div class="mem-batch-right">
+                ${totalSelCnt >= 1 && totalSelCnt <= 8 ? `<button type="button" class="pill-btn xs mem-restore-btn local-only" data-mem-batch-restore="1" ${state.busy ? "disabled" : ""} title="串行恢复所选 ${totalSelCnt} 条断开会话">${icon("play", "xs")}<span>批量恢复 (${totalSelCnt})</span></button>` : ""}
+                <button type="button" class="pill-btn danger xs local-only" data-mem-batch-delete="1" ${totalSelCnt === 0 ? "disabled" : ""} title="${totalSelCnt > 0 ? `批量删除所选 ${totalSelCnt} 条断开记忆` : "请先勾选要删除的断开记忆或项目"}">${icon("trash", "xs")}<span>${totalSelCnt > 0 ? `批量删除 (${totalSelCnt})` : "批量删除"}</span></button>
+              </div>
+            </div>
+          </div>
+        `;
       }
 
       const unmanagedHtml = visibleUnmanaged.length
@@ -11055,13 +11177,24 @@
         : "";
 
       if (typeof window.__skHideTooltip === "function") window.__skHideTooltip();
-      termList.innerHTML = rescueBannerHtml + managedHtml + unmanagedHtml;
+      termList.innerHTML = rescueBannerHtml + memBatchBarHtml + managedHtml + unmanagedHtml;
       markAiFlashSeen();
       if (indeterminateGroupHashes.length) {
         indeterminateGroupHashes.forEach(h => {
           const gcb = termList.querySelector(`[data-term-group-select="${CSS.escape(h)}"]`);
           if (gcb) gcb.indeterminate = true;
         });
+      }
+      if (indeterminateMemGroupHashes.length) {
+        indeterminateMemGroupHashes.forEach(h => {
+          termList.querySelectorAll(`[data-mem-group-select="${CSS.escape(h)}"]`).forEach(mcb => {
+            mcb.indeterminate = true;
+          });
+        });
+      }
+      if (masterMemIndeterminate) {
+        const masterCb = termList.querySelector('[data-mem-select-all="1"]');
+        if (masterCb) masterCb.indeterminate = true;
       }
       termList.scrollTop = prevTermScrollTop;
       if (activeScrollPanel) activeScrollPanel.scrollTop = prevPanelScrollTop;
@@ -12574,6 +12707,9 @@
     }
 
     const selectedTermPids = new Set();
+    const selectedMemoryIds = new Set();
+    let lastClickedMemoryId = "";
+    let lastMemCheckboxShift = false;
 
     function updateRestartBtnLabel() {
       const lbl = document.getElementById("restartAllBtnLabel");
@@ -12768,7 +12904,58 @@
       restartTerminals(pids.length ? pids : null);
     });
     document.getElementById("resumeAllBtn").addEventListener("click", () => resumeTerminals(null));
+    document.getElementById("terminalList").addEventListener("click", (e) => {
+      if (e.target && e.target.closest && e.target.closest("[data-mem-select]")) {
+        lastMemCheckboxShift = Boolean(e.shiftKey);
+      }
+    }, true);
     document.getElementById("terminalList").addEventListener("change", (e) => {
+      const allMemCb = e.target.closest("[data-mem-select-all]");
+      if (allMemCb) {
+        const visList = Array.isArray(window.__visibleMemoriesCurrent) ? window.__visibleMemoriesCurrent : [];
+        visList.forEach(m => {
+          const id = String(m.memory_id || "");
+          if (!id) return;
+          if (allMemCb.checked) selectedMemoryIds.add(id);
+          else selectedMemoryIds.delete(id);
+        });
+        renderDashboard();
+        return;
+      }
+      const mgcb = e.target.closest("[data-mem-group-select]");
+      if (mgcb) {
+        const pHash = String(mgcb.dataset.memGroupSelect || "");
+        const mems = (window.__visibleMemsByProjHash && window.__visibleMemsByProjHash[pHash]) || [];
+        mems.forEach(m => {
+          const id = String(m.memory_id || "");
+          if (!id) return;
+          if (mgcb.checked) selectedMemoryIds.add(id);
+          else selectedMemoryIds.delete(id);
+        });
+        renderDashboard();
+        return;
+      }
+      const mcb = e.target.closest("[data-mem-select]");
+      if (mcb) {
+        const mid = String(mcb.dataset.memSelect || "");
+        const ordered = Array.isArray(window.__orderedVisibleMemIds) ? window.__orderedVisibleMemIds : [];
+        if (lastMemCheckboxShift && lastClickedMemoryId && lastClickedMemoryId !== mid && ordered.includes(lastClickedMemoryId) && ordered.includes(mid)) {
+          const i1 = ordered.indexOf(lastClickedMemoryId);
+          const i2 = ordered.indexOf(mid);
+          const [lo, hi] = i1 < i2 ? [i1, i2] : [i2, i1];
+          for (let idx = lo; idx <= hi; idx++) {
+            if (mcb.checked) selectedMemoryIds.add(ordered[idx]);
+            else selectedMemoryIds.delete(ordered[idx]);
+          }
+        } else {
+          if (mcb.checked) selectedMemoryIds.add(mid);
+          else selectedMemoryIds.delete(mid);
+        }
+        lastMemCheckboxShift = false;
+        lastClickedMemoryId = mid;
+        renderDashboard();
+        return;
+      }
       const gcb = e.target.closest("[data-term-group-select]");
       if (gcb) {
         const pHash = String(gcb.dataset.termGroupSelect || "");
@@ -15195,6 +15382,12 @@
           e.preventDefault();
           e.stopImmediatePropagation();
           closeAiClientMoreMenu();
+          return;
+        }
+        const activeTag = document.activeElement && document.activeElement.tagName;
+        if (!document.querySelector(".modal-overlay.open, .modal.open") && activeTag !== "INPUT" && activeTag !== "TEXTAREA" && selectedMemoryIds.size > 0) {
+          selectedMemoryIds.clear();
+          renderDashboard();
         }
       }
     });
@@ -16702,6 +16895,123 @@
           .catch(err => showToast(err.message || "更新项目置顶失败"));
         return;
       }
+      const selectStaleMemBtn = e.target.closest("[data-mem-select-stale]");
+      if (selectStaleMemBtn) {
+        const staleIds = Array.isArray(window.__staleVisibleMemIds) ? window.__staleVisibleMemIds : [];
+        staleIds.forEach(id => selectedMemoryIds.add(String(id)));
+        if (staleIds.length) showToast(`已勾选 ${staleIds.length} 条 1 天前断开的旧记忆`);
+        renderDashboard();
+        return;
+      }
+      const clearMemSelBtn = e.target.closest("[data-mem-clear-sel]");
+      if (clearMemSelBtn) {
+        selectedMemoryIds.clear();
+        lastClickedMemoryId = "";
+        renderDashboard();
+        return;
+      }
+      const batchRestoreMemBtn = e.target.closest("[data-mem-batch-restore]");
+      if (batchRestoreMemBtn) {
+        const ids = Array.from(selectedMemoryIds).slice(0, 8);
+        if (!ids.length || state.busy) return;
+        const execBatchRestore = async () => {
+          const lockKey = "__batch_selected__";
+          if (state.restoringProjKeys.has(lockKey)) return;
+          state.restoringProjKeys.add(lockKey);
+          renderDashboard();
+          try {
+            const res = await apiFetch("/api/session-memory/restore-project", "POST", {
+              memory_ids: ids,
+              max_count: ids.length,
+              interval_ms: 600,
+              confirm_danger: false
+            });
+            (res.restored || []).forEach(r => selectedMemoryIds.delete(String(r.memory_id)));
+            showToast(res.message || `已触发恢复 ${(res.restored || []).length} 个终端会话`);
+            await fetchStatus(false, true, true);
+            await fetchSessionMemory(true);
+          } catch (err) {
+            showToast(err.message || "批量恢复所选会话失败");
+          } finally {
+            state.restoringProjKeys.delete(lockKey);
+            renderDashboard();
+          }
+        };
+        if (ids.length > 4) {
+          showGlassConfirm({
+            title: "批量恢复所选会话",
+            message: `即将按序恢复所选的 <strong style="color:var(--text-primary);">${ids.length}</strong> 条断开会话（间隔 0.6s 防止窗口拥挤）。确认立即拉起吗？`,
+            confirmText: `恢复 ${ids.length} 个会话`,
+            cancelText: "取消",
+            danger: false
+          }).then(ok => { if (ok) execBatchRestore(); });
+        } else {
+          execBatchRestore();
+        }
+        return;
+      }
+      const batchDelMemBtn = e.target.closest("[data-mem-batch-delete]");
+      if (batchDelMemBtn) {
+        const ids = Array.from(selectedMemoryIds);
+        if (!ids.length) return;
+        const items = ids.map(id => findMemoryItemById(id)).filter(Boolean);
+        const pinnedItems = items.filter(it => it.pinned);
+        const unpinnedCnt = Math.max(0, ids.length - pinnedItems.length);
+        const projSet = new Set(items.map(it => it.project_display || it.project_key || "workspace"));
+        const projList = Array.from(projSet);
+        const projNamesHtml = projList.length
+          ? `${projList.slice(0, 4).map(p => `<code>${escapeHtml(p)}</code>`).join("、")}${projList.length > 4 ? ` 等 ${projList.length} 个项目` : ""}`
+          : `${projSet.size} 个项目`;
+        let forcePinChoice = pinnedItems.length === ids.length;
+        const safeFootHtml = `<div style="margin-top:6px;font-size:11.5px;color:var(--secondary);">仅移除 ShellKeep 中的快捷恢复记录，不会删除 CLI 本地的历史对话文件，运行中的终端也不受影响。</div>`;
+        const pinOptHtml = (pinnedItems.length > 0 && unpinnedCnt > 0)
+          ? `<label style="display:flex;align-items:center;gap:7px;margin-top:10px;padding:7px 10px;border-radius:9px;background:var(--sink);border:1px solid var(--line);cursor:pointer;font-size:12px;color:var(--ink);">
+               <input type="checkbox" id="batchDelForcePinCb" />
+               <span>同时解除置顶并删除其中 <strong>${pinnedItems.length}</strong> 条已置顶保护的记忆</span>
+             </label>`
+          : "";
+        const msgHtml = pinnedItems.length === ids.length
+          ? `所选 <strong style="color:var(--text-primary);">${ids.length}</strong> 条记忆均处于「置顶保护」状态（涉及 ${projNamesHtml}），确认解除置顶并移除吗？${safeFootHtml}`
+          : `确认批量移除所选的 <strong style="color:var(--text-primary);">${unpinnedCnt}</strong> 条断开记忆吗？（涉及 ${projNamesHtml}）${safeFootHtml}${pinOptHtml}`;
+        const confirmPromise = showGlassConfirm({
+          title: "批量删除断开记忆",
+          message: msgHtml,
+          confirmText: `删除 ${forcePinChoice ? ids.length : unpinnedCnt} 条记忆`,
+          cancelText: "取消",
+          danger: true
+        });
+        setTimeout(() => {
+          const pinCb = document.getElementById("batchDelForcePinCb");
+          const okBtn = document.getElementById("confirmModalOkBtn");
+          if (pinCb && okBtn) {
+            pinCb.addEventListener("change", () => {
+              forcePinChoice = Boolean(pinCb.checked);
+              okBtn.textContent = `删除 ${forcePinChoice ? ids.length : unpinnedCnt} 条记忆`;
+            });
+          }
+        }, 0);
+        confirmPromise.then(async ok => {
+          if (!ok) return;
+          try {
+            const res = await apiFetch("/api/session-memory/delete", "POST", {
+              memory_ids: ids,
+              force_unpin: Boolean(forcePinChoice)
+            });
+            const removedIds = Array.isArray(res.deleted_ids) ? res.deleted_ids : ids;
+            removedIds.forEach(id => selectedMemoryIds.delete(String(id)));
+            const skippedPinCnt = Array.isArray(res.skipped_pinned) ? res.skipped_pinned.length : 0;
+            showToast(skippedPinCnt > 0
+              ? `已批量删除 ${res.deleted || 0} 条断开记忆（已保护保留 ${skippedPinCnt} 条置顶记忆）`
+              : `已批量删除 ${res.deleted || 0} 条断开记忆`);
+            await fetchStatus(false, true);
+            await fetchSessionMemory(true);
+            renderDashboard();
+          } catch (err) {
+            showToast(err.message || "批量删除会话记忆失败");
+          }
+        });
+        return;
+      }
       const delMemBtn = e.target.closest("[data-del-mem]");
       if (delMemBtn) {
         const memId = String(delMemBtn.dataset.delMem || "");
@@ -16709,6 +17019,7 @@
         const execDel = (forceUnpin) => {
           apiFetch("/api/session-memory/delete", "POST", { memory_id: memId, force_unpin: Boolean(forceUnpin) })
             .then(() => {
+              selectedMemoryIds.delete(memId);
               showToast("已从项目记忆中移除该会话");
               fetchStatus(false, true);
               return fetchSessionMemory(true);

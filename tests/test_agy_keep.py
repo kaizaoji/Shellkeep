@@ -8005,6 +8005,40 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
             self.assertNotIn("conversation_id", d_it, "MCP/AI 网关不得暴露原始会话 UUID")
             self.assertNotIn("full_resume_command", d_it)
 
+        # 7) 原子批量删除断开记忆（memory_ids）：默认保护已置顶与在线会话，force_unpin=True 可一并移除置顶会话
+        from core import session_memory
+        view_before = session_memory.build_memory_view(live_instances=[], unmanaged_procs=[], limit=200)
+        batch_ids = [
+            it["memory_id"]
+            for p in (view_before.get("projects") or [])
+            if p.get("project_key") == "pk_batch:api_proj"
+            for it in (p.get("items") or [])
+        ]
+        self.assertGreaterEqual(len(batch_ids), 3)
+        pin_target = batch_ids[0]
+        del_target_1 = batch_ids[1]
+        del_target_2 = batch_ids[2]
+        c_pin, _ = svc.patch_session_memory({"memory_id": pin_target, "pinned": True})
+        self.assertEqual(c_pin, 200)
+
+        with mock.patch.object(engine, "load_live_instances", return_value=[]):
+            c_bdel1, res_bdel1 = svc.delete_session_memory({
+                "memory_ids": [pin_target, del_target_1, del_target_2],
+                "force_unpin": False,
+            })
+        self.assertEqual(c_bdel1, 200, res_bdel1)
+        self.assertEqual(res_bdel1.get("deleted"), 2)
+        self.assertEqual(res_bdel1.get("skipped_pinned"), [pin_target])
+
+        with mock.patch.object(engine, "load_live_instances", return_value=[]):
+            c_bdel2, res_bdel2 = svc.delete_session_memory({
+                "memory_ids": [pin_target],
+                "force_unpin": True,
+            })
+        self.assertEqual(c_bdel2, 200, res_bdel2)
+        self.assertEqual(res_bdel2.get("deleted"), 1)
+        self.assertEqual(res_bdel2.get("deleted_ids"), [pin_target])
+
     def test_v032_managed_wrap_hot_reload_not_misclassified_as_unmanaged(self) -> None:
         """v0.3.2 线上事故专项回归：
         1) os.execv 热重载后内核进程启动时间早于 started_at_ms，绝不可被 _is_wrap_instance_alive 误杀；
