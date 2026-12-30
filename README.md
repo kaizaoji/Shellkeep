@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/kaizaoji/Shellkeep?color=3f6ee8&label=Release)](https://github.com/kaizaoji/Shellkeep/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-129%20Passed-2e9549.svg)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-130%20Passed-2e9549.svg)](#development--testing)
 [![macOS](https://img.shields.io/badge/macOS-13%2B-111827.svg)](#installation)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20Stdlib%20Only-3776AB.svg)](#installation)
 [![Website](https://img.shields.io/badge/Website-shellkeep.kaizaoji.com-2563eb.svg)](https://shellkeep.kaizaoji.com)
@@ -26,7 +26,7 @@
 ### 30-Second Quick Start
 
 ```bash
-# Option A: Download ShellKeep-v0.5.2-macOS.dmg from Releases & drag to Applications
+# Option A: Download ShellKeep-v0.5.3-macOS.dmg from Releases & drag to Applications
 # Option B: Run directly from source (Web console only, no DMG needed)
 git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
@@ -67,7 +67,7 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ## Visual Tour
 
 ### 5-Tab AI Access Hub: Bidirectional `Gemini.app (#G1)` AX Bridge, One Master Switch & Cross-Project AI Bus (`ai_bus.v1`)
-The v0.5.2 **AI Access Hub** has five tabs (`Clients` / `Remote & Bridge` / `Project Permissions` / `Recent Activity` / `Advanced & Global Rules`), built on a zero-dependency Stdio + loopback Streamable HTTP MCP server (`shellkeep mcp` / `POST /mcp`), standalone signed Mach-O proxy (`~/.local/bin/shellkeep-mcp`), native Swift AX background driver (`~/.local/bin/shellkeep-gemini-ax`), and transparent inner-PTY bus (`WrapPtyBus`). Connect **Antigravity (`agy`)**, **Claude Desktop**, **Claude Code**, **Codex**, **Pi**, **Gemini CLI**, **Cursor**, and **official `Gemini.app` (`#G1` on macOS) + Web / Mobile Gemini** bidirectionally with any terminal across projects (**Terminal.app, iTerm2, iGhostVT, Ghostty, tmux, WezTerm, Agux**):
+The v0.5.3 **AI Access Hub** has five tabs (`Clients` / `Remote & Bridge` / `Project Permissions` / `Recent Activity` / `Advanced & Global Rules`), built on a zero-dependency Stdio + loopback Streamable HTTP MCP server (`shellkeep mcp` / `POST /mcp`), standalone signed Mach-O proxy (`~/.local/bin/shellkeep-mcp`), native Swift AX background driver (`~/.local/bin/shellkeep-gemini-ax`), and transparent inner-PTY bus (`WrapPtyBus`). Connect **Antigravity (`agy`)**, **Claude Desktop**, **Claude Code**, **Codex**, **Pi**, **Gemini CLI**, **Cursor**, and **official `Gemini.app` (`#G1` on macOS) + Web / Mobile Gemini** bidirectionally with any terminal across projects (**Terminal.app, iTerm2, iGhostVT, Ghostty, tmux, WezTerm, Agux**):
 - **True Bidirectional `Gemini.app (#G1)` Silent AX Bridge & Compute Offload**:
   - **Reverse Proactive Channel (`#Kxx Terminals → /Applications/Gemini.app #G1`)**: Native Swift Accessibility driver operates `Gemini.app` completely in the background (**0 window activation, 0 focus theft, 0 clipboard mutation, 0 `CGEvent` keystrokes**). Any terminal agent (`agy` / `claude` / `codex` / `pi`) can call `ask_terminal(target="#G1", ...)` or `ask_gemini_app(text="...", conv_action="new"|"followup"|"steer", conv_id="...")` for architectural sign-off, multi-turn follow-ups, or background compute offload when CLI quota is tight (`>8KB` long replies automatically persist & paginate via `read_message(offset, limit)`).
   - **Default-Deny Ownership Ledger GC (`gemini_app_gc`)**: Strict `gemini_app_ledger.json` records `owned_by_shellkeep=True` **only** for conversations created by ShellKeep (`action=="new"` + prompt fingerprint match), cleaning temporary chats in the background with zero risk to your personal Gemini chats.
@@ -154,7 +154,7 @@ Every switch, pause, resume, snapshot, adoption event, and cross-project AI-to-A
 
 ### Option 1: macOS DMG App (Recommended)
 
-1. Download **`ShellKeep-v0.5.2-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
+1. Download **`ShellKeep-v0.5.3-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
 2. Open the DMG and drag `ShellKeep.app` into `Applications`.
 3. **First-launch Gatekeeper note:** Because this open-source build is not Apple-notarized, right-click `ShellKeep.app` → **Open** on first launch (or run `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`).
 4. `ShellKeep.app` bundles ShellKeep's Python source runtime (calling your local `python3`), automatically installs `~/.local/bin/shellkeep`, and starts the local Web server (`127.0.0.1:19527`) powering both the desktop app and browser Web console.
@@ -174,7 +174,7 @@ shellkeep ui                     # Opens http://127.0.0.1:19527 in your browser
 ```bash
 bash macos-menubar/build_app.sh            # Build local .app (incl. gemini-ax-driver & shellkeep-mcp)
 bash macos-menubar/build_app.sh --install  # Install to /Applications/ShellKeep.app & ~/.local/bin
-bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.5.2-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.5.3-macOS.dmg
 ```
 
 ---

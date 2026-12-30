@@ -84,10 +84,14 @@ class AgyAdapter(AgentAdapter):
         while idx < len(argv):
             arg = argv[idx]
             if arg in ("--conversation", "--resume", "-r") and idx + 1 < len(argv):
-                return argv[idx + 1]
+                cand = str(argv[idx + 1]).strip()
+                if cand and cand.lower() not in ("{id}", "{uuid}", "<id>", "<uuid>") and not any(c in cand for c in "{}<> "):
+                    return cand
             for prefix in ("--conversation=", "--resume="):
                 if arg.startswith(prefix):
-                    return arg.split("=", 1)[1]
+                    cand = arg.split("=", 1)[1].strip()
+                    if cand and cand.lower() not in ("{id}", "{uuid}", "<id>", "<uuid>") and not any(c in cand for c in "{}<> "):
+                        return cand
             idx += 1
         return None
 

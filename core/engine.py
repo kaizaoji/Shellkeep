@@ -158,19 +158,56 @@ def resolve_agy_binary() -> str:
     raise FileNotFoundError("未找到可用的 agy 可执行文件，请确认 ~/.local/bin/agy 存在或设置 AGY_REAL_BIN。")
 
 
+def _is_template_placeholder_cid(raw: str | None) -> bool:
+    val = str(raw or "").strip()
+    if not val:
+        return True
+    if val.lower() in ("{id}", "{uuid}", "<id>", "<uuid>", "id", "uuid"):
+        return True
+    return any(ch in val for ch in ("{", "}", "<", ">", " ", "\t", "\n", "\r"))
+
+
+def strip_placeholder_conversation_args(argv: list[str]) -> list[str]:
+    """剥离用户从恢复命令模板误粘进来的 `--conversation {id}` / `--resume {id}` / `resume {id}` 占位符，保留其余真实参数。"""
+    out: list[str] = []
+    i = 0
+    val_flags = set(CONVERSATION_VALUE_FLAGS) | {"--resume", "-r", "--session-id"}
+    while i < len(argv):
+        arg = argv[i]
+        if arg in val_flags and i + 1 < len(argv) and _is_template_placeholder_cid(argv[i + 1]):
+            i += 2
+            continue
+        matched_eq = False
+        for vf in val_flags:
+            if arg.startswith(f"{vf}=") and _is_template_placeholder_cid(arg[len(vf) + 1 :]):
+                matched_eq = True
+                break
+        if matched_eq:
+            i += 1
+            continue
+        if arg == "resume" and i + 1 < len(argv) and _is_template_placeholder_cid(argv[i + 1]):
+            i += 2
+            continue
+        out.append(arg)
+        i += 1
+    return out
+
+
 def extract_conversation_id_from_argv(argv: list[str]) -> str | None:
     i = 0
     while i < len(argv):
         arg = argv[i]
         if arg in CONVERSATION_VALUE_FLAGS:
-            if i + 1 < len(argv) and argv[i + 1]:
+            if i + 1 < len(argv) and argv[i + 1] and not _is_template_placeholder_cid(argv[i + 1]):
                 return argv[i + 1]
             i += 2
             continue
         for flag in CONVERSATION_VALUE_FLAGS:
             prefix = f"{flag}="
             if arg.startswith(prefix) and len(arg) > len(prefix):
-                return arg[len(prefix):]
+                cand = arg[len(prefix):]
+                if not _is_template_placeholder_cid(cand):
+                    return cand
         i += 1
     return None
 
@@ -927,16 +964,32 @@ def _agents_md_project_identity(real: str) -> dict[str, Any]:
     home_real = os.path.realpath(str(HOME))
     cur = real
     root = real
+    found_agents_md = False
     for _ in range(32):
         if cur in (home_real, os.sep) or not cur:
             break
         if os.path.isfile(os.path.join(cur, "AGENTS.md")):
             root = cur
+            found_agents_md = True
             break
         parent = os.path.dirname(cur)
         if parent == cur:
             break
         cur = parent
+    # 若当前目录为同名外层包装目录（如 .../Projects/comparemark 内含真实仓库 .../Projects/comparemark/comparemark），
+    # 自动对齐到内层同名仓库的项目身份，避免同项目因外层/内层启动分裂成两个同名分组。
+    if not found_agents_md and root == real and real not in (home_real, os.sep):
+        base_n = os.path.basename(real.rstrip(os.sep))
+        inner_same = os.path.join(real, base_n) if base_n else ""
+        if inner_same and os.path.isdir(inner_same) and (
+            os.path.exists(os.path.join(inner_same, ".git")) or os.path.isfile(os.path.join(inner_same, "AGENTS.md"))
+        ):
+            delegated = _git_project_identity(os.path.realpath(inner_same))
+            if delegated is not None:
+                delegated["realpath"] = real
+                return delegated
+            root = os.path.realpath(inner_same)
+            found_agents_md = os.path.isfile(os.path.join(root, "AGENTS.md"))
     display = os.path.basename(root.rstrip(os.sep)) or root
     return {
         "project_key": _project_key_for(root, display),
@@ -946,7 +999,7 @@ def _agents_md_project_identity(real: str) -> dict[str, Any]:
         "worktree_branch": "",
         "is_worktree": False,
         "project_unknown": False,
-        "source": "agents_md" if root != real or os.path.isfile(os.path.join(root, "AGENTS.md")) else "path",
+        "source": "agents_md" if (root != real or found_agents_md) else "path",
     }
 
 
@@ -2105,6 +2158,178 @@ def _salvage_dead_instance_to_memory(
         pass
 
 
+_ACTIVE_PROJECT_DRIFT_LOCK = threading.Lock()
+# key: (agent, cid_lower) -> (mtime_ns, size, startup_canon, inferred_cwd)
+_ACTIVE_PROJECT_DRIFT_CACHE: OrderedDict[tuple[str, str], tuple[int, int, str, str]] = OrderedDict()
+_CLAUDE_LOG_PATH_CACHE: OrderedDict[str, tuple[float, str]] = OrderedDict()
+
+_TRANSCRIPT_WORKSPACE_ROOT_RE = re.compile(
+    r"(/(?:Users|Volumes|private/var/folders|var/folders|private/tmp|tmp|home)/[^\s\"'`<>\\]+?/(?:Projects|projects|repos|Repos|workspace|workspaces|skill|codex(?:/network)?|claude(?:/network)?)/([A-Za-z0-9_.-]+)"
+    r"|/Users/[^/\s\"'`<>\\]+/\.agux-dev/([^/\s\"'`<>\\]+)/([A-Za-z0-9_.-]+)"
+    r")(?=/([A-Za-z0-9_.-]+))"
+)
+_SHARED_SKILL_PACK_PREFIXES = (
+    "kaizaoji-", "ui-", "impeccable", "design-md", "pi-worker", "skills-hub",
+    "agy-", "antigravity", "conversations", "run-workflow", "swarm_",
+)
+
+
+def clear_active_project_drift_cache() -> None:
+    with _ACTIVE_PROJECT_DRIFT_LOCK:
+        _ACTIVE_PROJECT_DRIFT_CACHE.clear()
+
+
+def _locate_session_transcript_file(agent: str, cid: str) -> Path | None:
+    ag = normalize_agent_id(agent)
+    cid_low = cid.strip().lower()
+    if not cid_low:
+        return None
+    if ag == "agy":
+        p = AGY_CLI_HOME / "brain" / cid_low / ".system_generated" / "logs" / "transcript.jsonl"
+        return p if p.is_file() else None
+    if ag == "claude":
+        now_m = time.monotonic()
+        with _ACTIVE_PROJECT_DRIFT_LOCK:
+            hit = _CLAUDE_LOG_PATH_CACHE.get(cid_low)
+            if hit is not None and (now_m - hit[0]) < 120.0:
+                return Path(hit[1]) if hit[1] else None
+        cl_projects = HOME / ".claude" / "projects"
+        found_str = ""
+        try:
+            if cl_projects.is_dir():
+                for cand in cl_projects.glob(f"*/{cid_low}.jsonl"):
+                    if cand.is_file():
+                        found_str = str(cand)
+                        break
+        except OSError:
+            found_str = ""
+        with _ACTIVE_PROJECT_DRIFT_LOCK:
+            _lru_put(_CLAUDE_LOG_PATH_CACHE, cid_low, (now_m, found_str), max_entries=256)
+        return Path(found_str) if found_str else None
+    return None
+
+
+def _detect_drifted_project_cwd(agent: str, cid: str, startup_cwd: str, startup_display: str) -> str:
+    """零误判检测跨目录启动导致的项目归属偏移（例如在旧标签按 Cmd+T 未 cd 直接启动，对话内全程操作另一项目）：
+    - 基于会话日志 `(st_mtime_ns, st_size)` O(1) 缓存，稳态 0 I/O、0 TCC 目录 stat；
+    - 只要启动项目在最近 96KB 会话日志中有任意 1 次命中（含同名仓库、`~/.agux-dev/<项目>/...` 工作树、`agy-keep`/`shellkeep` 历史别名），立即保持原项目不变；
+    - 仅当启动项目近期 0 命中，且唯一目标项目占比 >= 85% 且命中 >= 8 次时，才无感修正项目归属。
+    """
+    if not cid or not startup_cwd:
+        return ""
+    ag = normalize_agent_id(agent)
+    cid_low = cid.strip().lower()
+    tf = _locate_session_transcript_file(ag, cid_low)
+    if tf is None:
+        return ""
+    try:
+        st = tf.stat()
+    except OSError:
+        return ""
+    startup_canon = _canon_path_str(startup_cwd).rstrip(os.sep)
+    cache_k = (ag, cid_low)
+    with _ACTIVE_PROJECT_DRIFT_LOCK:
+        cached = _ACTIVE_PROJECT_DRIFT_CACHE.get(cache_k)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size and cached[2] == startup_canon:
+            return cached[3]
+
+    inferred = ""
+    try:
+        with open(tf, "rb") as handle:
+            read_from = max(0, st.st_size - 98304)
+            handle.seek(read_from)
+            tail_txt = handle.read(98304).decode("utf-8", errors="ignore")
+        from collections import Counter
+
+        root_counts: Counter[str] = Counter()
+        nested_same_counts: Counter[str] = Counter()
+        startup_hits = 0
+        s_disp_low = (startup_display or Path(startup_canon).name).strip().lower()
+
+        for m in _TRANSCRIPT_WORKSPACE_ROOT_RE.finditer(tail_txt):
+            cand_root = _canon_path_str(m.group(1)).rstrip(os.sep)
+            std_proj = (m.group(2) or "").strip()
+            agux_parent = (m.group(3) or "").strip()
+            agux_sub = (m.group(4) or "").strip()
+            next_seg = (m.group(5) or "").strip()
+            proj_leaf = (std_proj or agux_sub or Path(cand_root).name).lower()
+            if "/skill/" in cand_root and any(proj_leaf.startswith(pref) for pref in _SHARED_SKILL_PACK_PREFIXES):
+                continue
+            is_startup_match = (
+                cand_root == startup_canon
+                or cand_root.startswith(startup_canon + os.sep)
+                or startup_canon.startswith(cand_root + os.sep)
+                or (s_disp_low and proj_leaf == s_disp_low)
+                or (s_disp_low and agux_parent and agux_parent.lower() == s_disp_low)
+                or ({proj_leaf, s_disp_low} == {"agy-keep", "shellkeep"})
+            )
+            if is_startup_match:
+                startup_hits += 1
+                break
+            root_counts[cand_root] += 1
+            if next_seg and next_seg.lower() == proj_leaf:
+                nested_same_counts[cand_root] += 1
+
+        if startup_hits == 0 and root_counts:
+            top_root, top_cnt = root_counts.most_common(1)[0]
+            total_cnt = sum(root_counts.values())
+            if top_cnt >= 8 and (top_cnt / max(1, total_cnt)) >= 0.85:
+                if nested_same_counts[top_root] * 2 >= top_cnt:
+                    inferred = os.path.join(top_root, Path(top_root).name)
+                else:
+                    inferred = top_root
+    except OSError:
+        inferred = ""
+
+    with _ACTIVE_PROJECT_DRIFT_LOCK:
+        _lru_put(_ACTIVE_PROJECT_DRIFT_CACHE, cache_k, (st.st_mtime_ns, st.st_size, startup_canon, inferred), max_entries=256)
+    return inferred
+
+
+def _apply_effective_instance_project(data: dict[str, Any]) -> None:
+    """结合手动项目绑定（`conversation_overrides[cid].project_cwd`）与跨目录会话偏移检测，无感修正实例项目归属（不重启终端）。"""
+    cid = str(data.get("last_conversation_id") or "").strip()
+    startup_cwd = str(data.get("startup_cwd") or data.get("cwd") or "").strip()
+    if not cid or _is_template_placeholder_cid(cid):
+        return
+    override_cwd = ""
+    try:
+        from . import config as _ui_cfg
+
+        cfg = _ui_cfg.peek_ui_config_readonly()
+        ov_map = cfg.get("conversation_overrides") or {}
+        if isinstance(ov_map, dict):
+            ov_entry = ov_map.get(cid) or ov_map.get(cid.lower())
+            if isinstance(ov_entry, dict):
+                raw_ov = str(ov_entry.get("project_cwd") or "").strip()
+                if raw_ov and os.path.isabs(os.path.expanduser(raw_ov)):
+                    override_cwd = os.path.normpath(os.path.expanduser(raw_ov))
+    except Exception:
+        override_cwd = ""
+
+    target_cwd = override_cwd or _detect_drifted_project_cwd(
+        str(data.get("agent") or "agy"),
+        cid,
+        startup_cwd,
+        str(data.get("project_display") or ""),
+    )
+    if not target_cwd:
+        return
+    pinfo = normalize_project_identity(target_cwd, allow_fs=not is_tcc_protected_user_path(target_cwd))
+    if not pinfo.get("project_key") or pinfo.get("project_key") == "project_unknown":
+        return
+    data["startup_cwd"] = startup_cwd
+    data["cwd"] = target_cwd
+    data["project_key"] = pinfo.get("project_key")
+    data["project_display"] = pinfo.get("project_display")
+    data["project_root"] = pinfo.get("project_root")
+    data["main_root"] = pinfo.get("main_root") or pinfo.get("project_root")
+    data["worktree_branch"] = pinfo.get("worktree_branch") or ""
+    data["is_worktree"] = bool(pinfo.get("is_worktree"))
+    data["project_inferred"] = not bool(override_cwd)
+    data["project_overridden"] = bool(override_cwd)
+
+
 def load_live_instances(
     cleanup_stale: bool = True,
     refresh_cid: bool = False,
@@ -2211,6 +2436,8 @@ def load_live_instances(
                     else adapter.rebuild_resume_argv(data.get("argv") or [], cid)
                 )
                 data["resume_command"] = adapter.format_resume_command(rebuilt)
+            _apply_effective_instance_project(data)
+            if cid:
                 # 同步写入旁路项目记忆（内置脏检查抑制，稳态 0 磁盘写，且绝不反向覆盖 wrap 进程持有的实例文件）
                 try:
                     from . import session_memory as _sm
@@ -2240,9 +2467,25 @@ def load_live_instances(
                     )
                 except Exception:
                     pass
+        else:
+            _apply_effective_instance_project(data)
         if filter_agent is not None and inst_agent != filter_agent:
             continue
         instances.append(data)
+
+    # 同名外层包装目录与内层真实仓库目录（如 .../comparemark 与 .../comparemark/comparemark）在线无感合并为同一项目组
+    inner_key_by_outer_root: dict[str, str] = {}
+    for inst_item in instances:
+        pr_c = _canon_path_str(str(inst_item.get("project_root") or inst_item.get("cwd") or "")).rstrip(os.sep)
+        p_disp = str(inst_item.get("project_display") or "").strip()
+        pk_cur = str(inst_item.get("project_key") or "").strip()
+        if pr_c and p_disp and pk_cur and os.path.basename(pr_c) == p_disp and os.path.basename(os.path.dirname(pr_c)) == p_disp:
+            inner_key_by_outer_root[os.path.dirname(pr_c)] = pk_cur
+    if inner_key_by_outer_root:
+        for inst_item in instances:
+            pr_c = _canon_path_str(str(inst_item.get("project_root") or inst_item.get("cwd") or "")).rstrip(os.sep)
+            if pr_c in inner_key_by_outer_root:
+                inst_item["project_key"] = inner_key_by_outer_root[pr_c]
 
     if cleanup_stale and dead_records:
         for file_path, dead_data, is_member_dir in dead_records:
@@ -2717,14 +2960,86 @@ def restore_terminal_attrs(attrs: list[Any] | None) -> None:
         pass
 
 
-def set_terminal_title(title: str) -> None:
-    """通过标准 OSC 0 转义序列设置终端标签页标题（仅在 TTY 时生效）。"""
+import socket
+import urllib.parse
+
+_OSC7_HOSTNAME = socket.gethostname()
+_ENGINE_TTY_NAME_RE = re.compile(r"^(?:/dev/)?(tty[A-Za-z0-9]{1,16})$")
+_SYNCED_TTY_TITLES_LOCK = threading.Lock()
+_SYNCED_TTY_TITLES: OrderedDict[tuple[int, str], tuple[str, str]] = OrderedDict()
+
+
+def normalize_tty_path(raw: Any) -> str:
+    match = _ENGINE_TTY_NAME_RE.match(str(raw or "").strip())
+    return f"/dev/{match.group(1)}" if match else ""
+
+
+def format_osc_title_and_cwd(title: str, cwd: str | None = None) -> str:
+    """组装标准 `OSC 7`（当前工作目录，驱动 iGhostVT/Ghostty/Terminal/iTerm2 标签副标题）+ `OSC 0`（标签主标题）。"""
+    clean_title = "".join(ch for ch in str(title or "") if ch >= " " and ch != "\x7f")
+    seq = ""
+    raw_cwd = str(cwd or "").strip()
+    if raw_cwd and os.path.isabs(raw_cwd):
+        norm_cwd = os.path.normpath(raw_cwd)
+        encoded_path = urllib.parse.quote(norm_cwd, safe="/._~-")
+        seq += f"\033]7;file://{_OSC7_HOSTNAME}{encoded_path}\007"
+    seq += f"\033]0;{clean_title}\007"
+    return seq
+
+
+def set_terminal_title(title: str, cwd: str | None = None) -> None:
+    """通过标准 OSC 7 + OSC 0 转义序列同步终端标签页工作目录副标题与主标题（仅在 TTY 时生效）。"""
     if sys.stdout.isatty():
         try:
-            sys.stdout.write(f"\033]0;{title}\007")
+            sys.stdout.write(format_osc_title_and_cwd(title, cwd=cwd))
             sys.stdout.flush()
         except OSError:
             pass
+
+
+def sync_outer_tty_title_if_needed(inst: dict[str, Any], *, note: str = "", force: bool = False) -> bool:
+    """对处于空闲态的在线受管终端，按需通过外层 TTY 单次无感同步 `OSC 7` 目录副标题与 `OSC 0` 标签标题：
+    - 仅写外层终端模拟器显示序列，0 触碰子进程 stdin / 内层 PTY、0 信号、0 打断运行中终端；
+    - 内存幂等去重，每个 (wrap_pid, tty) 仅在首次或项目名/备注变化时写一次。
+    """
+    if not force and (subprocess.run is not _DEFAULT_SUBPROCESS_RUN or os.environ.get("CI")):
+        return False
+    tty_path = normalize_tty_path(inst.get("tty"))
+    if not tty_path:
+        return False
+    wrap_pid = int(inst.get("wrap_pid") or 0)
+    proj_disp = str(inst.get("project_display") or inst.get("project") or Path(str(inst.get("cwd") or "")).name or "workspace").strip()
+    ag_lbl = get_adapter(inst.get("agent") or "agy").short_label
+    keep_id = str(inst.get("keep_id") or "").strip().lstrip("#")
+    parts = [proj_disp, ag_lbl]
+    if keep_id:
+        parts.append(f"#{keep_id}")
+    clean_note = "".join(ch for ch in str(note or "") if ch >= " " and ch != "\x7f").strip()
+    if clean_note:
+        parts.append(clean_note[:24])
+    title_str = " · ".join(parts)
+    eff_cwd = str(inst.get("project_root") or inst.get("cwd") or "").strip()
+    cache_key = (wrap_pid, tty_path)
+    state_val = (title_str, eff_cwd)
+    with _SYNCED_TTY_TITLES_LOCK:
+        if not force and _SYNCED_TTY_TITLES.get(cache_key) == state_val:
+            return False
+    payload = format_osc_title_and_cwd(title_str, cwd=eff_cwd).encode("utf-8", errors="ignore")
+    fd = -1
+    try:
+        fd = os.open(tty_path, os.O_WRONLY | getattr(os, "O_NOCTTY", 0) | os.O_NONBLOCK)
+        os.write(fd, payload)
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    with _SYNCED_TTY_TITLES_LOCK:
+        _lru_put(_SYNCED_TTY_TITLES, cache_key, state_val, max_entries=256)
+    return True
 
 
 def force_stop_child(child: subprocess.Popen[Any], kill_wait: float = 5.0) -> bool:
@@ -3018,7 +3333,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
         signal.signal(signal.SIGWINCH, on_sigwinch)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
-    current_argv = list(argv)
+    current_argv = strip_placeholder_conversation_args(list(argv))
     pending_interrupted_continue = False
     pending_interrupted_at = 0.0
     try:
@@ -3135,7 +3450,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
             pause_requested = False
             resume_signaled = False
             launch_ts = time.time()
-            set_terminal_title(_title())
+            set_terminal_title(_title(), cwd=cwd)
             iter_env = dict(base_child_env)
             launch_argv = list(current_argv)
             if adapter.agent_id == "copilot":
@@ -3487,7 +3802,7 @@ def run_wrap_loop(argv: list[str], agent: str = "agy") -> int:
                     else adapter.rebuild_resume_argv(current_argv, last_conversation_id)
                 )
             update_instance("resuming", None, last_conversation_id)
-            set_terminal_title(_title())
+            set_terminal_title(_title(), cwd=cwd)
             sys.stderr.write(
                 f"[{project_name} · {adapter.short_label}] 切号完成，正在恢复（{preset_name}）："
                 f"{adapter.format_resume_command(current_argv)}\n"

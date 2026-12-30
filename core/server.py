@@ -141,6 +141,7 @@ LOCAL_ONLY_PATHS = frozenset(
     {
         "/api/terminal/launch",
         "/api/terminal/focus",
+        "/api/terminal/project",
         "/api/terminal/adopt",
         "/api/unmanaged/adopt",
         "/api/shell-init/enable",
@@ -2612,6 +2613,9 @@ class AgyKeepStateService:
         for item in enriched_instances:
             ai_gateway.attach_activity(item, proc_graph=live_graph)
             item["project"] = item.get("project_display") or item.get("project") or "workspace"
+            ov_item = ui_config.get_override_for_session(cfg, item.get("last_conversation_id"), item.get("cwd"))
+            if item.get("state") == "running" and ai_gateway.is_instance_activity_sendable(item):
+                engine.sync_outer_tty_title_if_needed(item, note=str((ov_item or {}).get("note") or ""))
             has_drv = pty_bus.has_live_send_driver(item, engine.STATE_ROOT) or (item.get("capabilities") or {}).get("send") == "guarded"
             pk_l = str(item.get("project_key") or "").lower()
             pd_l = str(item.get("project_display") or "").lower()
@@ -4355,8 +4359,13 @@ class AgyKeepStateService:
         if app == "iGhostVT":
             cli_bin = engine.resolve_ighostvt_cli_bin()
             if cli_bin:
-                # 走纯 argv 数组（shell=False），并在交互登录 zsh 中执行已完整 shlex.quote 的受管命令，结束后保留交互 Shell
-                zsh_line = f"export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; {wrap_cmd_only}; exec /bin/zsh -i"
+                # 走纯 argv 数组（shell=False），先发送 OSC 7 锁定标签页目录副标题，再在交互登录 zsh 中执行受管命令
+                import urllib.parse as _url_p
+                osc7_path = shlex.quote(_url_p.quote(os.path.normpath(str(cwd_path)), safe="/._~-"))
+                zsh_line = (
+                    f"printf '\\033]7;file://%s%s\\007' \"$(hostname)\" {osc7_path}; "
+                    f"export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; {wrap_cmd_only}; exec /bin/zsh -i"
+                )
                 r1 = subprocess.run(
                     [cli_bin, "new", "--cwd", str(cwd_path), "--attach", "--", "/bin/zsh", "-ilc", zsh_line],
                     capture_output=True,
@@ -6707,6 +6716,52 @@ class AgyKeepStateService:
             "message": detail or f"已复制定位路径（{app} · {safe_tty or project}）",
         }
 
+    def set_terminal_project(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """在线无感改绑受管会话的项目目录（不重启、不暂停正在运行的终端，立即刷新界面分组与记忆归属）。"""
+        cid = str(body.get("conversation_id") or "").strip()
+        if not cid or len(cid) > 80 or engine._is_template_placeholder_cid(cid):
+            return 400, {"ok": False, "error": "无效的会话 ID。"}
+        raw_cwd = str(body.get("project_cwd") or "").strip()
+        if raw_cwd:
+            if any(ord(c) < 32 or ord(c) == 127 for c in raw_cwd):
+                return 400, {"ok": False, "error": "目录路径包含非法控制字符。"}
+            expanded = os.path.expanduser(raw_cwd)
+            if not os.path.isabs(expanded):
+                return 400, {"ok": False, "error": "项目目录必须是绝对路径。"}
+            norm_cwd = os.path.normpath(expanded)
+            if norm_cwd in session_memory._FORBIDDEN_CWD_ROOTS:
+                return 400, {"ok": False, "error": "不允许绑定系统根目录。"}
+            if not engine.is_tcc_protected_user_path(norm_cwd) and not Path(norm_cwd).is_dir():
+                return 400, {"ok": False, "error": f"目录不存在：{raw_cwd}"}
+            pinfo = engine.normalize_project_identity(norm_cwd, allow_fs=not engine.is_tcc_protected_user_path(norm_cwd))
+
+            def _apply_ov(c: dict[str, Any]) -> None:
+                c.setdefault("conversation_overrides", {}).setdefault(cid, {})["project_cwd"] = norm_cwd
+
+            ui_config.update_ui_config_atomic(_apply_ov)
+            engine.clear_active_project_drift_cache()
+            self._invalidate_procs_cache()
+            self._bump_state_rev()
+            return 200, {
+                "ok": True,
+                "conversation_id": cid,
+                "project_cwd": norm_cwd,
+                "project_key": pinfo.get("project_key"),
+                "project_display": pinfo.get("project_display"),
+                "message": f"已将该会话无感绑定到项目 {pinfo.get('project_display')}（终端保持在线运行）。",
+            }
+
+        def _clear_ov(c: dict[str, Any]) -> None:
+            ov = (c.get("conversation_overrides") or {}).get(cid)
+            if isinstance(ov, dict):
+                ov.pop("project_cwd", None)
+
+        ui_config.update_ui_config_atomic(_clear_ov)
+        engine.clear_active_project_drift_cache()
+        self._invalidate_procs_cache()
+        self._bump_state_rev()
+        return 200, {"ok": True, "conversation_id": cid, "project_cwd": "", "message": "已恢复自动项目归属识别。"}
+
     def _cleanup_login_proc(
         self,
         remove_temp_home: bool = True,
@@ -8371,6 +8426,10 @@ def create_http_server(
                 return
             if path == "/api/terminal/focus":
                 code, res = service.focus_terminal(body)
+                self._send_json(code, res)
+                return
+            if path == "/api/terminal/project":
+                code, res = service.set_terminal_project(body)
                 self._send_json(code, res)
                 return
             if path in ("/api/unmanaged/adopt", "/api/terminal/adopt"):

@@ -11760,8 +11760,16 @@
         const flagsChips = (mapped.flags || []).map(f => `<span class="boundary-chip">${escapeHtml(f)}</span>`).join("");
 
         const canCopyCmd = Boolean(previewCmd && !preset.preserve_original);
+        const copyLaunchCmd = canCopyCmd
+          ? previewCmd
+              .replace(/\s+--conversation(?:=|\s+)\{id\}/g, "")
+              .replace(/\s+(?:--resume|-r|--session-id)(?:=|\s+)\{id\}/g, "")
+              .replace(/\s+resume\s+\{id\}/g, "")
+              .replace(/\s{2,}/g, " ")
+              .trim()
+          : "";
         const cmdBoxHtml = canCopyCmd
-          ? `<div class="cmd-box copyable" data-copy-cmd="${escapeHtml(previewCmd)}" title="点击复制：${escapeHtml(previewCmd)}"><span class="cmd-box-text">${formatCommandHtml(previewCmd)}</span><span class="cmd-copy-ico">${icon("copy", "xs")}</span></div>`
+          ? `<div class="cmd-box copyable" data-copy-cmd="${escapeHtml(copyLaunchCmd)}" title="点击复制新建启动命令：${escapeHtml(copyLaunchCmd)}（恢复已有会话时自动带入真实 UUID）"><span class="cmd-box-text">${formatCommandHtml(previewCmd)}</span><span class="cmd-copy-ico">${icon("copy", "xs")}</span></div>`
           : `<div class="cmd-box" title="${escapeHtml(previewCmd)}"><span class="cmd-box-text">${formatCommandHtml(previewCmd)}</span></div>`;
 
         return `

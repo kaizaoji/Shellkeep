@@ -11559,6 +11559,115 @@ json.dump(result, sys.stdout)
         self.assertEqual(written_doc["claudeAiOauth"]["accessToken"], "new_hot_tok")
         self.assertEqual(written_doc["mcpOAuth"]["keep_me"], "yes")
 
+    def test_project_drift_osc7_subtitle_sync_and_placeholder_stripping(self) -> None:
+        """实证回归测试：
+        1) OSC 7 + OSC 0 联合输出确保 iGhostVT / Terminal 标签目录副标题与项目主标题严格同步；
+        2) `--conversation {id}` 等模板占位符被剥离且绝不当成真实会话 ID；
+        3) 跨目录启动（如在 comparemark 旧标签按 Cmd+T 启动却全程开发 markstackai）自动无感修正为 markstackai，
+           而启动目录仍有任意 1 次命中的正常会话（如 shellkeep 排查其他仓库）100% 保持原项目不误漂移；
+        4) 外层同名包装目录（comparemark/comparemark）自动归一到同一 project_key，且 POST /api/terminal/project 支持在线无感改绑。
+        """
+        from unittest import mock
+        from core import adapters, engine, server
+
+        # 1) OSC 7 + OSC 0 格式校验
+        osc_seq = engine.format_osc_title_and_cwd("markstackai · AGY · #K115", "/Users/demo/Ai/Projects/markstackai")
+        self.assertIn("\033]7;file://", osc_seq)
+        self.assertIn("/Users/demo/Ai/Projects/markstackai\007", osc_seq)
+        self.assertTrue(osc_seq.endswith("\033]0;markstackai · AGY · #K115\007"))
+
+        # 2) `{id}` 占位符拦截与剥离
+        self.assertIsNone(engine.extract_conversation_id_from_argv(["--conversation", "{id}", "--dangerously-skip-permissions"]))
+        self.assertIsNone(adapters.get_adapter("agy").extract_cid_from_argv(["--conversation", "{id}"]))
+        self.assertIsNone(adapters.get_adapter("claude").extract_cid_from_argv(["--resume", "{id}"]))
+        self.assertEqual(
+            engine.strip_placeholder_conversation_args(["--conversation", "{id}", "--dangerously-skip-permissions"]),
+            ["--dangerously-skip-permissions"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            # 3) 外层同名包装目录 comparemark vs comparemark/comparemark 归一
+            outer_cm = tmp / "Projects" / "comparemark"
+            inner_cm = outer_cm / "comparemark"
+            inner_cm.mkdir(parents=True)
+            (inner_cm / "AGENTS.md").write_text("# CompareMark\n", encoding="utf-8")
+            mark_dir = tmp / "Projects" / "markstackai"
+            mark_dir.mkdir(parents=True)
+            (mark_dir / "AGENTS.md").write_text("# MarkStackAI\n", encoding="utf-8")
+
+            p_outer = engine.normalize_project_identity(str(outer_cm), allow_fs=True, ttl_sec=0)
+            p_inner = engine.normalize_project_identity(str(inner_cm), allow_fs=True, ttl_sec=0)
+            self.assertEqual(p_outer["project_key"], p_inner["project_key"])
+            self.assertEqual(p_outer["project_display"], "comparemark")
+
+            # 4) 跨目录会话偏移检测：启动于 comparemark，但日志 100% 操作 markstackai（>=8 次，comparemark 0 次）-> 自动修正为 markstackai
+            fake_agy_home = tmp / "agy_home"
+            cid_drifted = "c47535c9-52b2-4170-b806-d4de778ef7d4"
+            cid_steady = "7ef0fac4-d465-4e60-acee-c72c6172c527"
+            tf_drift = fake_agy_home / "brain" / cid_drifted / ".system_generated" / "logs" / "transcript.jsonl"
+            tf_steady = fake_agy_home / "brain" / cid_steady / ".system_generated" / "logs" / "transcript.jsonl"
+            tf_drift.parent.mkdir(parents=True)
+            tf_steady.parent.mkdir(parents=True)
+
+            sk_dir = tmp / "Projects" / "shellkeep"
+            sk_dir.mkdir(parents=True)
+            (sk_dir / "AGENTS.md").write_text("# ShellKeep\n", encoding="utf-8")
+            fake_mark_path = os.path.realpath(str(mark_dir))
+            fake_cm_path = os.path.realpath(str(outer_cm))
+            fake_sk_path = os.path.realpath(str(sk_dir))
+            tf_drift.write_text(
+                "\n".join([f'{{"path":"{fake_mark_path}/web/src/file{i}.ts"}}' for i in range(12)]),
+                encoding="utf-8",
+            )
+            # 正常会话：虽提及 markstackai 12 次，但自身启动目录 shellkeep 有 1 次命中 -> 绝不误漂移！
+            tf_steady.write_text(
+                "\n".join(
+                    [f'{{"path":"{fake_mark_path}/web/src/file{i}.ts"}}' for i in range(12)]
+                    + [f'{{"path":"{fake_sk_path}/core/engine.py"}}']
+                ),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(engine, "AGY_CLI_HOME", fake_agy_home):
+                engine.clear_active_project_drift_cache()
+                inst_drift = {
+                    "agent": "agy",
+                    "cwd": fake_cm_path,
+                    "project_display": "comparemark",
+                    "project_key": "deadbeef:comparemark",
+                    "last_conversation_id": cid_drifted,
+                }
+                engine._apply_effective_instance_project(inst_drift)
+                self.assertEqual(inst_drift["project_display"], "markstackai")
+                self.assertEqual(inst_drift["cwd"], fake_mark_path)
+                self.assertEqual(inst_drift["startup_cwd"], fake_cm_path)
+                self.assertTrue(inst_drift.get("project_inferred"))
+
+                inst_steady = {
+                    "agent": "agy",
+                    "cwd": fake_sk_path,
+                    "project_display": "shellkeep",
+                    "project_key": "cafebabe:shellkeep",
+                    "last_conversation_id": cid_steady,
+                }
+                engine._apply_effective_instance_project(inst_steady)
+                self.assertEqual(inst_steady["project_display"], "shellkeep")
+                self.assertEqual(inst_steady["cwd"], fake_sk_path)
+                self.assertFalse(inst_steady.get("project_inferred", False))
+
+                # 5) POST /api/terminal/project 在线无感手动改绑立即覆盖，清空后恢复自动识别
+                svc = server.AgyKeepStateService(preferred_provider="native")
+                code_set, body_set = svc.set_terminal_project({
+                    "conversation_id": cid_steady,
+                    "project_cwd": str(mark_dir),
+                })
+                self.assertEqual(code_set, 200, body_set)
+                self.assertEqual(body_set.get("project_display"), "markstackai")
+                engine._apply_effective_instance_project(inst_steady)
+                self.assertEqual(inst_steady["project_display"], "markstackai")
+                self.assertTrue(inst_steady.get("project_overridden"))
+
 
 if __name__ == "__main__":
     unittest.main()
