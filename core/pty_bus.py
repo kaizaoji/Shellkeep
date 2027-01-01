@@ -119,26 +119,218 @@ def _ensure_short_socket_dir() -> Path | None:
 
 
 class VirtualTerminalScreen:
-    """轻量级 CSI 逻辑屏幕行跟踪器（默认 48 行 × 220 列）：
-    将内层 PTY 原始输出还原为干净的当前可见文本行，供空闲提示符分类器精准判读，不受 TUI 重绘碎片干扰。"""
+    """VT100/xterm 2D 逻辑屏幕仿真器（纯标准库，默认跟踪外层真实窗口 rows × cols）：
+    支持主/备用屏幕缓冲（1049/1047/47）、滚动区（DECSTBM）、延迟换行（xenl）、
+    3 字节字符集转义（ESC ( B 等）、DCS/APC/OSC 串、宽字符与零宽组合符，
+    以及 Ink / BubbleTea / Ratatui / Claude / AGY 常用全部 CSI/ESC 光标与擦除指令。"""
 
-    def __init__(self, max_rows: int = 48, max_cols: int = 220) -> None:
-        self.max_rows = max_rows
-        self.max_cols = max_cols
+    VT_VERSION = 2
+    _STR_ESC_PREFIXES = ("P", "_", "^", "X")
+    _THREE_BYTE_ESC_PREFIXES = ("(", ")", "*", "+", "-", ".", "/", "#", "%", " ")
+    _STR_ESC_OSC_END_RE = re.compile(r"[\x07\x1b\x9c\x18\x1a]")
+    _STR_ESC_ST_END_RE = re.compile(r"[\x1b\x9c\x18\x1a]")
+
+    def __init__(
+        self,
+        rows: int = 48,
+        cols: int = 160,
+        *,
+        max_rows: int | None = None,
+        max_cols: int | None = None,
+    ) -> None:
+        eff_rows = rows if max_rows is None else max_rows
+        eff_cols = cols if max_cols is None else max_cols
+        self.rows = max(4, min(200, int(eff_rows or 48)))
+        self.cols = max(20, min(500, int(eff_cols or 160)))
+        self.max_rows = self.rows
+        self.max_cols = self.cols
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        self._rows: list[list[str]] = [[]]
+        self._main_grid: list[list[str]] = self._blank_grid(self.rows, self.cols)
+        self._alt_grid: list[list[str]] = self._blank_grid(self.rows, self.cols)
+        self._in_alt = False
         self._row = 0
         self._col = 0
+        self._pending_wrap = False
+        self._scroll_top = 0
+        self._scroll_bottom = self.rows - 1
+        self._lnm = False
+        self._saved_main: tuple[int, int, bool] = (0, 0, False)
+        self._saved_alt: tuple[int, int, bool] = (0, 0, False)
+        self._last_ch = ""
         self._esc_buf = ""
+        self._str_esc_mode = ""
+        self._str_esc_saw_esc = False
         self._lock = threading.Lock()
 
-    def _ensure_row(self, idx: int) -> None:
-        while len(self._rows) <= idx:
-            self._rows.append([])
-        if len(self._rows) > self.max_rows * 2:
-            drop = len(self._rows) - self.max_rows
-            del self._rows[:drop]
-            self._row = max(0, self._row - drop)
+    @staticmethod
+    def _blank_row(cols: int) -> list[str]:
+        return [" "] * cols
+
+    @classmethod
+    def _blank_grid(cls, rows: int, cols: int) -> list[list[str]]:
+        return [cls._blank_row(cols) for _ in range(rows)]
+
+    @property
+    def _grid(self) -> list[list[str]]:
+        return self._alt_grid if self._in_alt else self._main_grid
+
+    def _resize_grid(self, grid: list[list[str]], new_rows: int, new_cols: int, cur_row: int) -> tuple[list[list[str]], int]:
+        out: list[list[str]] = []
+        for row in grid:
+            if len(row) >= new_cols:
+                trimmed = row[:new_cols]
+                if new_cols > 0 and trimmed[-1] != "" and unicodedata.east_asian_width(trimmed[-1]) in ("W", "F"):
+                    # 宽字符恰好在右边界被截断：清空残余半格
+                    if len(row) > new_cols and row[new_cols] == "":
+                        trimmed[-1] = " "
+                out.append(trimmed)
+            else:
+                out.append(row + [" "] * (new_cols - len(row)))
+        adj_row = cur_row
+        if len(out) < new_rows:
+            out.extend(self._blank_row(new_cols) for _ in range(new_rows - len(out)))
+        elif len(out) > new_rows:
+            if adj_row >= new_rows:
+                drop_top = min(len(out) - new_rows, adj_row - (new_rows - 1))
+                if drop_top > 0:
+                    del out[:drop_top]
+                    adj_row -= drop_top
+            if len(out) > new_rows:
+                del out[new_rows:]
+        return out, max(0, min(new_rows - 1, adj_row))
+
+    def resize(self, rows: int, cols: int) -> None:
+        new_rows = max(4, min(200, int(rows or self.rows)))
+        new_cols = max(20, min(500, int(cols or self.cols)))
+        with self._lock:
+            if new_rows == self.rows and new_cols == self.cols:
+                return
+            if self._in_alt:
+                self._alt_grid, self._row = self._resize_grid(self._alt_grid, new_rows, new_cols, self._row)
+                self._main_grid, sm_r = self._resize_grid(self._main_grid, new_rows, new_cols, self._saved_main[0])
+                self._saved_main = (sm_r, min(new_cols - 1, self._saved_main[1]), False)
+            else:
+                self._main_grid, self._row = self._resize_grid(self._main_grid, new_rows, new_cols, self._row)
+                self._alt_grid, sa_r = self._resize_grid(self._alt_grid, new_rows, new_cols, self._saved_alt[0])
+                self._saved_alt = (sa_r, min(new_cols - 1, self._saved_alt[1]), False)
+            self.rows = self.max_rows = new_rows
+            self.cols = self.max_cols = new_cols
+            self._col = max(0, min(new_cols - 1, self._col))
+            self._pending_wrap = False
+            self._scroll_top = 0
+            self._scroll_bottom = new_rows - 1
+
+    def _clear_grid(self, grid: list[list[str]]) -> None:
+        cols = self.cols
+        for idx in range(len(grid)):
+            grid[idx] = [" "] * cols
+
+    def _scroll_up(self, count: int, top: int | None = None, bottom: int | None = None) -> None:
+        t = self._scroll_top if top is None else max(0, top)
+        b = self._scroll_bottom if bottom is None else min(self.rows - 1, bottom)
+        if t > b:
+            return
+        span = b - t + 1
+        n = min(span, max(1, count))
+        grid = self._grid
+        del grid[t : t + n]
+        for _ in range(n):
+            grid.insert(b - n + 1, self._blank_row(self.cols))
+
+    def _scroll_down(self, count: int, top: int | None = None, bottom: int | None = None) -> None:
+        t = self._scroll_top if top is None else max(0, top)
+        b = self._scroll_bottom if bottom is None else min(self.rows - 1, bottom)
+        if t > b:
+            return
+        span = b - t + 1
+        n = min(span, max(1, count))
+        grid = self._grid
+        del grid[b - n + 1 : b + 1]
+        for _ in range(n):
+            grid.insert(t, self._blank_row(self.cols))
+
+    def _linefeed(self) -> None:
+        self._pending_wrap = False
+        if self._row == self._scroll_bottom:
+            self._scroll_up(1)
+        elif self._row < self.rows - 1:
+            self._row += 1
+
+    def _reverse_index(self) -> None:
+        self._pending_wrap = False
+        if self._row == self._scroll_top:
+            self._scroll_down(1)
+        elif self._row > 0:
+            self._row -= 1
+
+    def _save_cursor(self) -> None:
+        state = (self._row, self._col, self._pending_wrap)
+        if self._in_alt:
+            self._saved_alt = state
+        else:
+            self._saved_main = state
+
+    def _restore_cursor(self) -> None:
+        r, c, pw = self._saved_alt if self._in_alt else self._saved_main
+        self._row = max(0, min(self.rows - 1, r))
+        self._col = max(0, min(self.cols - 1, c))
+        self._pending_wrap = bool(pw)
+
+    def _reset_full(self) -> None:
+        self._in_alt = False
+        self._clear_grid(self._main_grid)
+        self._clear_grid(self._alt_grid)
+        self._row = 0
+        self._col = 0
+        self._pending_wrap = False
+        self._scroll_top = 0
+        self._scroll_bottom = self.rows - 1
+        self._lnm = False
+        self._saved_main = (0, 0, False)
+        self._saved_alt = (0, 0, False)
+        self._last_ch = ""
+        self._str_esc_mode = ""
+        self._str_esc_saw_esc = False
+
+    def _clear_cell_overlap(self, line: list[str], col: int) -> None:
+        if col < 0 or col >= self.cols:
+            return
+        if line[col] == "" and col > 0:
+            line[col - 1] = " "
+            line[col] = " "
+        elif col + 1 < self.cols and line[col + 1] == "":
+            line[col] = " "
+            line[col + 1] = " "
+
+    def _put_char(self, ch: str) -> None:
+        cat = unicodedata.category(ch)
+        if cat in ("Mn", "Me", "Cf") or ("\ufe00" <= ch <= "\ufe0f") or ch == "\u200d":
+            # 零宽组合符 / 变体选择符 / ZWJ：不推进列位置，避免 Emoji（如 🤖 / ⏵⏵）导致整行错位
+            return
+        ch_w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if self._pending_wrap:
+            self._col = 0
+            self._linefeed()
+            self._pending_wrap = False
+        if ch_w == 2 and self._col == self.cols - 1:
+            line_cur = self._grid[self._row]
+            self._clear_cell_overlap(line_cur, self._col)
+            line_cur[self._col] = " "
+            self._col = 0
+            self._linefeed()
+        line = self._grid[self._row]
+        self._clear_cell_overlap(line, self._col)
+        if ch_w == 2 and self._col + 1 < self.cols:
+            self._clear_cell_overlap(line, self._col + 1)
+        line[self._col] = ch
+        if ch_w == 2 and self._col + 1 < self.cols:
+            line[self._col + 1] = ""
+        self._last_ch = ch
+        if self._col + ch_w >= self.cols:
+            self._col = self.cols - 1
+            self._pending_wrap = True
+        else:
+            self._col += ch_w
 
     def feed(self, raw_bytes: bytes) -> None:
         if not raw_bytes:
@@ -147,13 +339,46 @@ class VirtualTerminalScreen:
         if not text:
             return
         with self._lock:
-            i = 0
-            n = len(text)
             if self._esc_buf:
                 text = self._esc_buf + text
                 self._esc_buf = ""
-                n = len(text)
+            i = 0
+            n = len(text)
             while i < n:
+                if self._str_esc_mode:
+                    # 流式丢弃任意长度/分片到达的 OSC / DCS / APC / PM / SOS 正文直到终止符（不缓存正文、不漏字）
+                    if self._str_esc_saw_esc:
+                        self._str_esc_saw_esc = False
+                        if text[i] == "\\":
+                            self._str_esc_mode = ""
+                            i += 1
+                            continue
+                        # 紧跟在 ESC 后不是 \：结束未闭合串序列，把该 ESC 与当前字符交回主解析器
+                        self._str_esc_mode = ""
+                        text = "\x1b" + text[i:]
+                        i = 0
+                        n = len(text)
+                        continue
+                    end_re = self._STR_ESC_OSC_END_RE if self._str_esc_mode == "osc" else self._STR_ESC_ST_END_RE
+                    m_end = end_re.search(text, i)
+                    if m_end is None:
+                        break
+                    pos = m_end.start()
+                    hit = text[pos]
+                    if hit == "\x1b":
+                        if pos + 1 < n:
+                            if text[pos + 1] == "\\":
+                                self._str_esc_mode = ""
+                                i = pos + 2
+                                continue
+                            self._str_esc_mode = ""
+                            i = pos
+                            continue
+                        self._str_esc_saw_esc = True
+                        break
+                    self._str_esc_mode = ""
+                    i = pos + 1
+                    continue
                 ch = text[i]
                 if ch == "\x1b":
                     if i + 1 >= n:
@@ -166,7 +391,7 @@ class VirtualTerminalScreen:
                         while j < n and not ("\x40" <= text[j] <= "\x7e"):
                             j += 1
                         if j >= n:
-                            if n - i < 64:
+                            if n - i < 128:
                                 self._esc_buf = text[i:]
                                 break
                             i += 2
@@ -177,100 +402,273 @@ class VirtualTerminalScreen:
                         i = j + 1
                         continue
                     if nxt == "]":
-                        # OSC: ESC ] ... BEL or ESC \
-                        bel = text.find("\x07", i + 2)
-                        st_pos = text.find("\x1b\\", i + 2)
-                        end_candidates = [p for p in (bel, st_pos) if p >= 0]
-                        if not end_candidates:
-                            if n - i < 256:
-                                self._esc_buf = text[i:]
-                                break
-                            i += 2
-                            continue
-                        end_p = min(end_candidates)
-                        i = end_p + (2 if end_p == st_pos else 1)
+                        # OSC: ESC ] ... BEL / ST（流式丢弃，不设长度上限）
+                        self._str_esc_mode = "osc"
+                        i += 2
                         continue
-                    # 2-char escape (e.g. ESC 7, ESC 8, ESC M)
+                    if nxt in self._STR_ESC_PREFIXES:
+                        # DCS / APC / PM / SOS: ESC <P|_|^|X> ... ST（流式丢弃，不设长度上限）
+                        self._str_esc_mode = "st"
+                        i += 2
+                        continue
+                    if nxt in self._THREE_BYTE_ESC_PREFIXES:
+                        # 3 字节转义（如 ESC ( B / ESC ) 0 / ESC # 8），避免把第 3 字节漏写到输入框
+                        if i + 2 >= n:
+                            self._esc_buf = text[i:]
+                            break
+                        i += 3
+                        continue
+                    # 2 字节转义指令
+                    if nxt == "7":
+                        self._save_cursor()
+                    elif nxt == "8":
+                        self._restore_cursor()
+                    elif nxt == "D":
+                        self._linefeed()
+                    elif nxt == "E":
+                        self._col = 0
+                        self._linefeed()
+                    elif nxt == "M":
+                        self._reverse_index()
+                    elif nxt == "c":
+                        self._reset_full()
                     i += 2
                     continue
                 if ch == "\r":
                     self._col = 0
-                elif ch == "\n":
-                    self._row += 1
-                    self._col = 0
-                    self._ensure_row(self._row)
+                    self._pending_wrap = False
+                elif ch in ("\n", "\x0b", "\x0c"):
+                    if self._lnm:
+                        self._col = 0
+                    self._linefeed()
                 elif ch == "\x08":
-                    self._col = max(0, self._col - 1)
-                elif ch >= " " or ch == "\t":
-                    if ch == "\t":
-                        ch = " "
-                    ch_w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-                    self._ensure_row(self._row)
-                    line = self._rows[self._row]
-                    if self._col < self.max_cols:
-                        need_len = min(self.max_cols, self._col + ch_w)
-                        while len(line) < need_len:
-                            line.append(" ")
-                        if self._col > 0 and line[self._col] == "":
-                            line[self._col - 1] = " "
-                        line[self._col] = ch
-                        if ch_w == 2 and self._col + 1 < self.max_cols:
-                            line[self._col + 1] = ""
-                        self._col = min(self.max_cols, self._col + ch_w)
+                    if self._pending_wrap:
+                        self._pending_wrap = False
+                    else:
+                        self._col = max(0, self._col - 1)
+                elif ch == "\t":
+                    self._pending_wrap = False
+                    self._col = min(self.cols - 1, ((self._col // 8) + 1) * 8)
+                elif ch >= " " and ch != "\x7f":
+                    self._put_char(ch)
                 i += 1
-            if len(self._rows) > self.max_rows:
-                drop = len(self._rows) - self.max_rows
-                del self._rows[:drop]
-                self._row = max(0, self._row - drop)
 
     def _apply_csi(self, params_s: str, cmd: str) -> None:
-        clean_p = params_s.lstrip("?>=")
+        private = ""
+        rest = params_s
+        if rest and rest[0] in ("?", ">", "="):
+            private = rest[0]
+            rest = rest[1:]
+        # 去掉末尾中间字节（如 `CSI 2 q` / `CSI 0 SP q`）
+        clean_p = rest.rstrip(" !\"#$%&'()*+,-./")
         nums: list[int] = []
-        for part in clean_p.split(";"):
-            nums.append(int(part) if part.isdigit() else 0)
+        if clean_p:
+            for part in clean_p.split(";"):
+                sub = part.split(":", 1)[0]
+                nums.append(int(sub) if sub.isdigit() else 0)
         n0 = nums[0] if nums else 0
+
+        if private == "?":
+            if cmd in ("h", "l"):
+                enable = cmd == "h"
+                for mode in nums:
+                    if mode == 1049:
+                        if enable:
+                            if not self._in_alt:
+                                self._save_cursor()
+                            self._in_alt = True
+                            self._clear_grid(self._alt_grid)
+                            self._row = 0
+                            self._col = 0
+                            self._pending_wrap = False
+                            self._scroll_top = 0
+                            self._scroll_bottom = self.rows - 1
+                        else:
+                            self._in_alt = False
+                            self._scroll_top = 0
+                            self._scroll_bottom = self.rows - 1
+                            self._restore_cursor()
+                    elif mode == 1047:
+                        if enable:
+                            self._in_alt = True
+                            self._clear_grid(self._alt_grid)
+                        else:
+                            self._clear_grid(self._alt_grid)
+                            self._in_alt = False
+                        self._scroll_top = 0
+                        self._scroll_bottom = self.rows - 1
+                    elif mode == 47:
+                        self._in_alt = enable
+                        self._scroll_top = 0
+                        self._scroll_bottom = self.rows - 1
+                    elif mode == 1048:
+                        if enable:
+                            self._save_cursor()
+                        else:
+                            self._restore_cursor()
+            return
+        if private:
+            return
+
         if cmd == "K":
             # EL: 0=cursor to end, 1=start to cursor, 2=entire line
-            self._ensure_row(self._row)
-            line = self._rows[self._row]
+            self._pending_wrap = False
+            line = self._grid[self._row]
             if n0 == 0:
-                del line[self._col :]
+                if self._col < self.cols:
+                    self._clear_cell_overlap(line, self._col)
+                    for k in range(self._col, self.cols):
+                        line[k] = " "
             elif n0 == 1:
-                for k in range(min(self._col + 1, len(line))):
+                end_c = min(self._col, self.cols - 1)
+                self._clear_cell_overlap(line, end_c)
+                for k in range(0, end_c + 1):
                     line[k] = " "
             elif n0 == 2:
-                line.clear()
+                self._grid[self._row] = self._blank_row(self.cols)
         elif cmd == "J":
+            self._pending_wrap = False
+            grid = self._grid
             if n0 in (2, 3):
-                self._rows = [[]]
-                self._row = 0
-                self._col = 0
+                self._clear_grid(grid)
             elif n0 == 0:
-                self._ensure_row(self._row)
-                del self._rows[self._row][self._col :]
-                del self._rows[self._row + 1 :]
+                line = grid[self._row]
+                if self._col < self.cols:
+                    self._clear_cell_overlap(line, self._col)
+                    for k in range(self._col, self.cols):
+                        line[k] = " "
+                for r_i in range(self._row + 1, self.rows):
+                    grid[r_i] = self._blank_row(self.cols)
+            elif n0 == 1:
+                for r_i in range(0, self._row):
+                    grid[r_i] = self._blank_row(self.cols)
+                line = grid[self._row]
+                end_c = min(self._col, self.cols - 1)
+                self._clear_cell_overlap(line, end_c)
+                for k in range(0, end_c + 1):
+                    line[k] = " "
+        elif cmd == "X":
+            # ECH: erase n chars from cursor without moving cursor
+            self._pending_wrap = False
+            cnt = max(1, n0)
+            line = self._grid[self._row]
+            end_c = min(self.cols, self._col + cnt)
+            if self._col < self.cols:
+                self._clear_cell_overlap(line, self._col)
+            if end_c - 1 < self.cols and end_c > self._col:
+                self._clear_cell_overlap(line, end_c - 1)
+            for k in range(self._col, end_c):
+                line[k] = " "
+        elif cmd == "P":
+            # DCH: delete n chars at cursor, shifting remainder left
+            self._pending_wrap = False
+            cnt = max(1, n0)
+            line = self._grid[self._row]
+            self._clear_cell_overlap(line, self._col)
+            cut = min(self.cols, self._col + cnt)
+            if cut < self.cols:
+                self._clear_cell_overlap(line, cut)
+            del line[self._col : cut]
+            line.extend([" "] * (self.cols - len(line)))
+        elif cmd == "@":
+            # ICH: insert n blank chars at cursor, shifting remainder right
+            self._pending_wrap = False
+            cnt = min(self.cols - self._col, max(1, n0))
+            if cnt > 0:
+                line = self._grid[self._row]
+                self._clear_cell_overlap(line, self._col)
+                line[self._col : self._col] = [" "] * cnt
+                del line[self.cols :]
+                if self.cols > 0 and line[-1] != "" and unicodedata.east_asian_width(line[-1]) in ("W", "F"):
+                    line[-1] = " "
+        elif cmd == "L":
+            # IL: insert n blank lines at cursor inside scroll region（VT102/xterm 光标列归左边界）
+            self._pending_wrap = False
+            if self._scroll_top <= self._row <= self._scroll_bottom:
+                self._col = 0
+                self._scroll_down(max(1, n0), top=self._row, bottom=self._scroll_bottom)
+        elif cmd == "M":
+            # DL: delete n lines at cursor inside scroll region（VT102/xterm 光标列归左边界）
+            self._pending_wrap = False
+            if self._scroll_top <= self._row <= self._scroll_bottom:
+                self._col = 0
+                self._scroll_up(max(1, n0), top=self._row, bottom=self._scroll_bottom)
+        elif cmd == "S":
+            # SU: scroll up
+            self._scroll_up(max(1, n0))
+        elif cmd == "T":
+            # SD: scroll down
+            self._scroll_down(max(1, n0))
         elif cmd == "A":
-            self._row = max(0, self._row - max(1, n0))
+            self._pending_wrap = False
+            min_r = self._scroll_top if self._row >= self._scroll_top else 0
+            self._row = max(min_r, self._row - max(1, n0))
         elif cmd == "B":
-            self._row = min(self.max_rows - 1, self._row + max(1, n0))
-            self._ensure_row(self._row)
+            self._pending_wrap = False
+            max_r = self._scroll_bottom if self._row <= self._scroll_bottom else self.rows - 1
+            self._row = min(max_r, self._row + max(1, n0))
         elif cmd == "C":
-            self._col = min(self.max_cols - 1, self._col + max(1, n0))
+            self._pending_wrap = False
+            self._col = min(self.cols - 1, self._col + max(1, n0))
         elif cmd == "D":
+            self._pending_wrap = False
             self._col = max(0, self._col - max(1, n0))
-        elif cmd == "G":
-            self._col = min(self.max_cols - 1, max(0, (n0 or 1) - 1))
+        elif cmd == "E":
+            # CNL: cursor next line, col 0
+            self._pending_wrap = False
+            self._col = 0
+            self._row = min(self.rows - 1, self._row + max(1, n0))
+        elif cmd == "F":
+            # CPL: cursor previous line, col 0
+            self._pending_wrap = False
+            self._col = 0
+            self._row = max(0, self._row - max(1, n0))
+        elif cmd in ("G", "`"):
+            self._pending_wrap = False
+            self._col = min(self.cols - 1, max(0, (n0 or 1) - 1))
+        elif cmd == "d":
+            self._pending_wrap = False
+            self._row = min(self.rows - 1, max(0, (n0 or 1) - 1))
         elif cmd in ("H", "f"):
+            self._pending_wrap = False
             r_target = max(0, (nums[0] if nums and nums[0] > 0 else 1) - 1)
             c_target = max(0, (nums[1] if len(nums) > 1 and nums[1] > 0 else 1) - 1)
-            self._row = min(self.max_rows - 1, r_target)
-            self._col = min(self.max_cols - 1, c_target)
-            self._ensure_row(self._row)
+            self._row = min(self.rows - 1, r_target)
+            self._col = min(self.cols - 1, c_target)
+        elif cmd == "r":
+            # DECSTBM: set top/bottom scroll region
+            self._pending_wrap = False
+            top = max(0, (nums[0] if nums and nums[0] > 0 else 1) - 1)
+            bot = min(self.rows - 1, (nums[1] if len(nums) > 1 and nums[1] > 0 else self.rows) - 1)
+            if top < bot:
+                self._scroll_top = top
+                self._scroll_bottom = bot
+            else:
+                self._scroll_top = 0
+                self._scroll_bottom = self.rows - 1
+            self._row = 0
+            self._col = 0
+        elif cmd == "b":
+            # REP: repeat preceding graphic character
+            if self._last_ch:
+                rep_n = min(self.cols * 2, max(1, n0))
+                ch_rep = self._last_ch
+                for _ in range(rep_n):
+                    self._put_char(ch_rep)
+        elif cmd == "s":
+            self._save_cursor()
+        elif cmd == "u":
+            self._restore_cursor()
+        elif cmd in ("h", "l"):
+            if 20 in nums:
+                self._lnm = cmd == "h"
 
     def snapshot(self, tail_lines: int = 24) -> str:
         with self._lock:
-            lines = ["".join(r).rstrip() for r in self._rows[-max(1, tail_lines) :]]
-        return "\n".join(lines)
+            lines = ["".join(r).rstrip() for r in self._grid]
+        while lines and not lines[-1]:
+            lines.pop()
+        return "\n".join(lines[-max(1, tail_lines) :])
 
 
 def verify_tty_agent_foreground(
@@ -448,6 +846,7 @@ class WrapPtySession:
         self.key_file: Path | None = None
         self._auth_token: str = secrets.token_hex(32)
         self.screen = VirtualTerminalScreen()
+        self._pending_winsize: tuple[int, int] | None = None
         self.last_human_input_mono: float = 0.0
         self.child_pid: int = 0
         self.child_pgid: int = 0
@@ -469,7 +868,7 @@ class WrapPtySession:
         self.slave_fd = slave_fd
         self.inner_tty = os.ttyname(slave_fd)
         os.set_blocking(master_fd, False)
-        self.sync_winsize()
+        self.sync_winsize(immediate=True)
 
         # 建立短路径 0600 Unix Socket + STATE_ROOT/bus/<wrap_pid>.key
         sock_dir = _ensure_short_socket_dir()
@@ -543,14 +942,28 @@ class WrapPtySession:
                 pass
             self.slave_fd = -1
 
-    def sync_winsize(self) -> None:
+    def sync_winsize(self, *, immediate: bool = False) -> None:
         if self.master_fd < 0:
             return
         try:
             packed = fcntl.ioctl(self.outer_stdin_fd, termios.TIOCGWINSZ, b"\x00" * 8)
             fcntl.ioctl(self.master_fd, termios.TIOCSWINSZ, packed)
+            ws_rows, ws_cols = struct.unpack("HHHH", packed)[:2]
+            if ws_rows > 0 and ws_cols > 0:
+                if immediate:
+                    self.screen.resize(ws_rows, ws_cols)
+                else:
+                    # 信号处理函数内不抢锁：原子记录新尺寸并唤醒 I/O 线程同步
+                    self._pending_winsize = (ws_rows, ws_cols)
+                    self._wake()
         except OSError:
             pass
+
+    def _apply_pending_winsize(self) -> None:
+        pws = self._pending_winsize
+        if pws is not None:
+            self._pending_winsize = None
+            self.screen.resize(pws[0], pws[1])
 
     def _wake(self) -> None:
         if self._wake_w >= 0:
@@ -563,6 +976,7 @@ class WrapPtySession:
         stdin_open = True
         pending_in = bytearray()
         while not self._stop_flag and self.master_fd >= 0:
+            self._apply_pending_winsize()
             rlist: list[Any] = [self.master_fd]
             wlist: list[Any] = []
             if self._wake_r >= 0:
@@ -585,6 +999,7 @@ class WrapPtySession:
                     os.read(self._wake_r, 256)
                 except OSError:
                     pass
+                self._apply_pending_winsize()
                 if self._stop_flag:
                     break
 
@@ -686,6 +1101,9 @@ class WrapPtySession:
                 human_age = (time.monotonic() - self.last_human_input_mono) if self.last_human_input_mono > 0 else 999999.0
                 resp = {
                     "ok": True,
+                    "vt_version": VirtualTerminalScreen.VT_VERSION,
+                    "rows": self.screen.rows,
+                    "cols": self.screen.cols,
                     "wrap_pid": self.wrap_pid,
                     "started_at_ms": self.started_at_ms,
                     "child_pid": self.child_pid,
@@ -1017,6 +1435,7 @@ def host_capture_screen(
     ighostvt_cli: str | None = None,
     ighostvt_sid: str = "",
     tmux_pane: str = "",
+    full: bool = False,
 ) -> tuple[str | None, str]:
     """多宿主统一读屏（供空闲提示符正面核验）：返回 `(screen_text_or_None, err_reason)`。"""
     norm_tty = normalize_tty(tty_path)
@@ -1026,7 +1445,10 @@ def host_capture_screen(
         if not ighostvt_cli or not re.fullmatch(r"\d{1,8}", ighostvt_sid or ""):
             return None, "缺少精确的 iGhostVT 会话编号"
         try:
-            proc = subprocess.run([ighostvt_cli, "capture", ighostvt_sid], capture_output=True, text=True, timeout=3.0, check=False)
+            cmd = [ighostvt_cli, "capture", ighostvt_sid]
+            if full:
+                cmd.append("--full")
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False)
             if proc.returncode == 0:
                 return proc.stdout, ""
             return None, (proc.stderr or "读取 iGhostVT 画面失败").strip()

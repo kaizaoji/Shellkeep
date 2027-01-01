@@ -158,7 +158,7 @@ DEFAULT_IDLE_PROMPTS: dict[str, tuple[str, ...]] = {
 # 「这一行是输入提示行」的通用形状（用于在没匹配白名单时判断是不是用户正在输入）
 _PROMPT_LINE_RE = re.compile(r"^[│┃|]?\s*[>❯›]\s?(?P<rest>.*?)\s*[│┃|]?$")
 _BORDER_CHARS = set("─━═-╭╮╰╯┌┐└┘│┃|▔▁ ")
-_CTX_BORDER_RE = re.compile(r"^[─━═-]{4,}\s*ctx\s+\d{1,3}%\s*[─━═-]{2,}$", re.IGNORECASE)
+_CTX_BORDER_RE = re.compile(r"^[─━═-]{4,}\s*ctx\s+\d{1,3}%\s*[─━═-]*$", re.IGNORECASE)
 _CODEX_STATUS_HEAD_RE = re.compile(r"^(?:GPT-|o[134]-|codex-|claude-|gemini-)[^\n]{1,64}\s+·\s+[^\n]{1,48}\s+·\s+(?:~|/)", re.IGNORECASE)
 _PI_COST_FOOTER_RE = re.compile(r"\$\d+\.\d+.*\b\d+(?:\.\d+)?%/\d+(?:\.\d+)?[KMG]\b", re.IGNORECASE)
 _PI_CWD_FOOTER_RE = re.compile(r"^(?:~|/)[/\w.@+-][^\n]{0,200}$")
@@ -179,17 +179,36 @@ _FOOTER_LINE_RES: tuple[re.Pattern[str], ...] = tuple(
         r"(?:Gemini\s+\w+|Claude\s+\w+|GPT-[\d.]+|Opus\s+[\d.]+).*?·\s*(?:low|medium|high|xhigh|max)\s*·.*?\d{1,3}%\(\d+[hd]\)",
         r"^(?:GPT-|o[134]-|codex-|claude-|gemini-)[^\n]{1,64}\s+·\s+[^\n]{1,48}\s+·\s+(?:~|/)[^\n]+$",
         r"\$\d+\.\d+.*\b\d+(?:\.\d+)?%/\d+(?:\.\d+)?[KMG]\b",
+        # Claude Code 后台 shell/任务状态底栏（主对话已空闲、仅提示按 ↓ 管理后台任务）
+        r"·\s*\d+\s+(?:background\s+)?(?:shell|bash|task|agent|local\s+agent)s?\s*·\s*[↓↑]?\s*to\s+(?:manage|view)\b",
     )
 )
+# AGY 主对话空闲但存在后台任务/子智能体时，渲染在 `>` 输入框下方的托盘条目（仅在底栏无 `esc to cancel` 时放行）
+_AGY_BG_TRAY_RES: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"^[●○•]\s*\[\d{2}:\d{2}:\d{2}\]\s+",
+        r"^[●○•]\s*Agent\(",
+        r"^[●○•]?\s*\+\d+\s+more\b",
+    )
+)
+# 明确表示主对话正在主动运行/生成中的取消提示：命中绝不判 IDLE（防止把运行中的 AGY 误判空闲）
+_ACTIVE_BUSY_FOOTER_RE = re.compile(r"(?:^\s*esc\s+to\s+cancel\b|\besc\s+to\s+interrupt\b)", re.IGNORECASE)
 
 
 def _is_border_line(stripped: str) -> bool:
     return bool(stripped) and (set(stripped) <= _BORDER_CHARS or bool(_CTX_BORDER_RE.fullmatch(stripped)))
 
 
-def _is_footer_line(stripped: str) -> bool:
+def _is_footer_line(stripped: str, *, agent: str = "", allow_agy_bg_tray: bool = False) -> bool:
     inner = stripped.strip("│┃| ").strip()
-    return any(p.search(inner) for p in _FOOTER_LINE_RES)
+    if _ACTIVE_BUSY_FOOTER_RE.search(inner):
+        return False
+    if any(p.search(inner) for p in _FOOTER_LINE_RES):
+        return True
+    if allow_agy_bg_tray and agent == "agy":
+        return any(p.match(inner) for p in _AGY_BG_TRAY_RES)
+    return False
 
 
 _APPROVAL_MARKERS = (
@@ -372,17 +391,23 @@ def classify_prompt_screen(screen: str, agent: str, idle_prompts: dict[str, tupl
                         return "IDLE"
                 return "USER_TYPING"
     # 从下往上找输入提示行：只允许跳过空行、纯边框线和已明确识别的底部状态栏 / 快捷键提示；
-    # 遇到任何其他文字（模型正在思考、草稿续行、普通输出）立即停止，判为无法确认，绝不越过正文去命中上方历史里的 >
+    # 遇到任何其他文字（模型正在思考、草稿续行、普通输出、esc to cancel / esc to interrupt）立即停止，判为无法确认，绝不越过正文去命中上方历史里的 >
+    saw_agy_idle_shortcuts = False
     for line in reversed(tail):
         stripped = line.strip()
         if not stripped or _is_border_line(stripped):
             continue
+        inner_chk = stripped.strip("│┃| ").strip()
+        if _ACTIVE_BUSY_FOOTER_RE.search(inner_chk):
+            return "UNKNOWN_STATE"
         if any(p.match(stripped) for p in patterns):
             return "IDLE"
         m_prompt = _PROMPT_LINE_RE.match(stripped)
         if m_prompt and m_prompt.group("rest").strip():
             return "USER_TYPING"
-        if _is_footer_line(stripped):
+        if ag == "agy" and re.search(r"\?\s*for shortcuts\b", inner_chk, re.IGNORECASE):
+            saw_agy_idle_shortcuts = True
+        if _is_footer_line(stripped, agent=ag, allow_agy_bg_tray=saw_agy_idle_shortcuts):
             continue
         return "UNKNOWN_STATE"
     return "UNKNOWN_STATE"
@@ -3438,30 +3463,21 @@ class AiGateway:
                 if float(insp.get("human_idle_sec") or 0.0) < 1.2:
                     return False, "wrap_pty_bus", "USER_TYPING", "检测到用户正在目标终端敲击键盘，已安全避让。"
                 scr_pty = str(insp.get("screen") or "")
+                vt_ver = int(insp.get("vt_version") or 1)
                 verdict_p = classify_prompt_screen(scr_pty, ag, self.idle_prompts)
-                if verdict_p == "UNKNOWN_STATE":
-                    # 全屏 Ink/TUI 光标覆写可能让轻量 VT 缓冲页脚错位：交叉核对宿主真 2D 屏幕，仅当真 2D 屏幕正面确认 IDLE 时才放行
-                    app_h = str(target_inst.get("app") or "")
-                    tty_h = engine_tty(str(target_inst.get("tty") or ""))
-                    sid_h = ""
-                    cli_h = None
-                    if app_h.strip().lower() == "ighostvt" and tty_h:
-                        cli_h = engine.resolve_ighostvt_cli_bin()
-                        sd_h = (self.sid_details_loader() or {}).get(tty_h) or {}
-                        if sd_h.get("exact") and sd_h.get("state") == "attached":
-                            sid_h = str(sd_h.get("sid") or "")
-                    if tty_h and (sid_h or app_h.strip().lower() in ("iterm2", "iterm", "terminal", "tmux")):
-                        s_host, _ = pty_bus.host_capture_screen(
-                            app_h,
-                            tty_h,
-                            ighostvt_cli=cli_h,
-                            ighostvt_sid=sid_h,
-                            tmux_pane=str(target_inst.get("native_terminal_id") or ""),
-                        )
-                        if s_host:
-                            verdict_host = classify_prompt_screen(s_host, ag, self.idle_prompts)
-                            if verdict_host != "UNKNOWN_STATE":
-                                verdict_p = verdict_host
+                need_host_crosscheck = verdict_p == "UNKNOWN_STATE" or (vt_ver < 2 and verdict_p == "USER_TYPING")
+                if need_host_crosscheck:
+                    # 存量老 wrap（vt_version<2）或全屏 TUI 光标覆写可能让内层 VT 缓冲残留旧字/错位：
+                    # 仅做只读宿主真 2D 屏幕交叉核验（投递仍严格走当前 wrap_pid 的私有内层 PTY，绝不串台）
+                    s_host = _capture_verified_host_screen_for_pty(
+                        target_inst,
+                        scr_pty,
+                        sid_details_loader=self.sid_details_loader,
+                    )
+                    if s_host:
+                        verdict_host = classify_prompt_screen(s_host, ag, self.idle_prompts)
+                        if verdict_host != "UNKNOWN_STATE":
+                            verdict_p = verdict_host
                 if verdict_p != "IDLE":
                     p_msgs = {
                         "USER_TYPING": "目标输入框内有未提交草稿，拒绝覆盖。",
@@ -3845,6 +3861,124 @@ def enrich_terminal_identities(
         inst["capabilities"] = caps
 
 
+def _extract_pty_screen_anchors(scr_pty: str) -> list[str]:
+    """从 WrapPtyBus 内层画面中提取具备内容辨识度的锚点行，供只读交叉核验唯一确认同目录多窗口 iGhostVT SID。"""
+    anchors: list[str] = []
+    seen: set[str] = set()
+    for raw_ln in strip_ansi(scr_pty).replace("\r", "").splitlines():
+        s = raw_ln.strip()
+        if len(s) < 14 or _is_border_line(s) or _is_footer_line(s):
+            continue
+        if _PROMPT_LINE_RE.match(s) or _ACTIVE_BUSY_FOOTER_RE.search(s):
+            continue
+        # 剔除通用微调动画/加载行，保留真实对话或命令内容
+        if re.fullmatch(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣷⣯⣟⡿⣾⣽⣻⢿○●•✻]\s*(?:Generating|Thinking|Running command|Loading|Working)[\s.…0-9smh]*", s, re.IGNORECASE):
+            continue
+        key = re.sub(r"\s+", " ", s)
+        if len(key) < 14 or key in seen:
+            continue
+        seen.add(key)
+        anchors.append(key)
+        if len(anchors) >= 12:
+            break
+    return anchors
+
+
+def _capture_verified_host_screen_for_pty(
+    target_inst: dict[str, Any],
+    scr_pty: str,
+    *,
+    sid_details_loader: Callable[[], dict[str, dict[str, Any]]] | None = None,
+    allow_apple_script: bool = True,
+) -> str | None:
+    """只读读取与当前 WrapPtyBus 严格匹配的宿主真实 2D 屏幕：
+    - iTerm2 / Terminal / tmux / WezTerm 直接按唯一 TTY / pane 读取；
+    - iGhostVT：若 `exact=True` 直接按该 SID 读取；若同目录存在多个窗口导致 `exact=False`，
+      则仅在同目录 attached 候选窗口里用 `scr_pty` 内容指纹唯一命中（>=2 个独立内容锚点且严格领先其他候选 >=2 分或次高分为 0）时才采信，
+      否则 fail-closed 返回 None。本函数全程只读，绝不用于写入注入。"""
+    app_h = str(target_inst.get("app") or "").strip().lower()
+    tty_h = engine_tty(str(target_inst.get("tty") or ""))
+    if not tty_h:
+        return None
+    if app_h in ("iterm2", "iterm", "terminal"):
+        if not allow_apple_script:
+            return None
+        s_h, _ = pty_bus.host_capture_screen(app_h, tty_h)
+        return s_h
+    if app_h in ("tmux", "wezterm"):
+        s_h, _ = pty_bus.host_capture_screen(
+            app_h,
+            tty_h,
+            tmux_pane=str(target_inst.get("native_terminal_id") or ""),
+        )
+        return s_h
+    if app_h != "ighostvt":
+        return None
+
+    cli_h = engine.resolve_ighostvt_cli_bin()
+    if not cli_h:
+        return None
+    details = (sid_details_loader() if sid_details_loader is not None else ((engine.resolve_ighostvt_sid_details(ttl_sec=2.0) or {}).get("details") or {})) or {}
+    sd_h = details.get(tty_h) or {}
+    if sd_h.get("exact") and sd_h.get("state") == "attached" and sd_h.get("sid"):
+        s_h, _ = pty_bus.host_capture_screen("ighostvt", tty_h, ighostvt_cli=cli_h, ighostvt_sid=str(sd_h["sid"]))
+        return s_h
+
+    # 同目录多窗口：只读内容指纹唯一确认 SID（仅在当前已持有 wrap_pid 的内层 PTY 样本时使用）
+    anchors = _extract_pty_screen_anchors(scr_pty)
+    if len(anchors) < 2:
+        return None
+    scan = engine.resolve_ighostvt_sid_details(ttl_sec=2.0) or {}
+    rows = scan.get("rows") or []
+    cand_sids: list[str] = []
+    # 优先限定在同 CWD 的 attached 窗口集合内，避免全机扫描
+    target_cwds: set[str] = set()
+    for raw_c in (target_inst.get("cwd"), target_inst.get("project_root")):
+        if raw_c:
+            target_cwds.add(engine._canon_path_str(os.path.normpath(str(Path(str(raw_c)).expanduser()))))
+    pref_sid = str(sd_h.get("sid") or "")
+    for row in rows:
+        if len(row) < 4:
+            continue
+        r_sid, _, r_cwd_raw, r_state = str(row[0]), str(row[1]), str(row[2]), str(row[3])
+        if r_state != "attached" or not re.fullmatch(r"\d{1,8}", r_sid):
+            continue
+        r_cwd = engine._ighostvt_row_cwd(r_cwd_raw)
+        if not target_cwds or r_cwd in target_cwds or r_sid == pref_sid:
+            if r_sid not in cand_sids:
+                cand_sids.append(r_sid)
+    if not cand_sids or len(cand_sids) > 12:
+        return None
+    # 把按创建时间对齐的候选放首位
+    if pref_sid and pref_sid in cand_sids:
+        cand_sids.remove(pref_sid)
+        cand_sids.insert(0, pref_sid)
+
+    scored: list[tuple[int, str]] = []
+    for c_sid in cand_sids:
+        s_full, _ = pty_bus.host_capture_screen("ighostvt", tty_h, ighostvt_cli=cli_h, ighostvt_sid=c_sid, full=True)
+        if not s_full:
+            s_full, _ = pty_bus.host_capture_screen("ighostvt", tty_h, ighostvt_cli=cli_h, ighostvt_sid=c_sid)
+        if not s_full:
+            continue
+        norm_full = re.sub(r"\s+", " ", strip_ansi(s_full))
+        hits = 0
+        for anc in anchors:
+            probe = anc[:48] if len(anc) > 48 else anc
+            if probe in norm_full:
+                hits += 1
+        scored.append((hits, c_sid))
+    if not scored:
+        return None
+    scored.sort(key=lambda x: x[0], reverse=True)
+    best_score, best_sid = scored[0]
+    second_score = scored[1][0] if len(scored) > 1 else 0
+    if best_score < 2 or not (second_score == 0 or best_score >= second_score + 2):
+        return None
+    s_live, _ = pty_bus.host_capture_screen("ighostvt", tty_h, ighostvt_cli=cli_h, ighostvt_sid=best_sid)
+    return s_live
+
+
 def _probe_screen_verdict_nonintrusive(
     inst: dict[str, Any],
     *,
@@ -3853,38 +3987,53 @@ def _probe_screen_verdict_nonintrusive(
 ) -> str:
     """零抢焦点、零 AppleScript 的非侵入式屏幕提示行分类：
     1) 优先直读内层 WrapPtyBus 环形缓冲（0.3ms 内存 Socket，全终端通用）；
-    2) 存量未套内层 PTY 的会话在 allow_host_probe=True 时支持 iGhostVT / tmux 后台读屏（带 8 秒缓存防高频子进程开销）。"""
+    2) 存量老 wrap（vt_version<2）出现 UNKNOWN_STATE/USER_TYPING 或未套内层 PTY 的会话，
+       在 allow_host_probe=True 时支持 iGhostVT / tmux 后台只读交叉核验（带 8 秒缓存防高频子进程开销）。"""
     ag = normalize_agent_id(inst.get("agent") or "agy")
     wpid = int(inst.get("wrap_pid") or 0)
     cpid = int(inst.get("child_pid") or 0)
     sock_p = str(inst.get("pty_bus_socket") or "")
+    scr_pty_legacy = ""
+    verdict_pty = ""
+    pty_fg_verified = False
     if wpid > 1 and sock_p:
         insp = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "inspect", timeout=0.25)
         if insp is not None and insp.get("ok"):
             if insp.get("paused") or not insp.get("is_agent_foreground"):
                 return "UNKNOWN_STATE"
-            return classify_prompt_screen(str(insp.get("screen") or ""), ag, idle_prompts)
+            pty_fg_verified = True
+            scr_pty_legacy = str(insp.get("screen") or "")
+            vt_ver = int(insp.get("vt_version") or 1)
+            verdict_pty = classify_prompt_screen(scr_pty_legacy, ag, idle_prompts)
+            if verdict_pty == "IDLE" or (vt_ver >= 2 and verdict_pty != "UNKNOWN_STATE"):
+                return verdict_pty
+            if not allow_host_probe:
+                return verdict_pty
 
     if not allow_host_probe or cpid <= 1:
-        return ""
+        return verdict_pty
     app_low = str(inst.get("app") or "").strip().lower()
     if app_low not in ("ighostvt", "tmux"):
-        return ""
+        return verdict_pty
     sig_key = str(inst.get("activity_signal") or "")
     cache_key = (wpid, cpid, sig_key)
     now_mono = time.monotonic()
     with _SCREEN_RECONCILE_LOCK:
         hit = _SCREEN_RECONCILE_CACHE.get(cache_key)
         if hit is not None and (now_mono - hit[0]) < 8.0:
-            return hit[1]
+            return hit[1] or verdict_pty
 
     verdict = ""
     tty_norm = engine_tty(str(inst.get("tty") or ""))
     if tty_norm:
-        ok_fg, _ = pty_bus.verify_tty_agent_foreground(tty_norm, expected_child_pid=cpid, expected_agent=ag)
+        # 内层 WrapPtyBus 已通过 inner_tty 核验 is_agent_foreground=True 时，外层 TTY 前台是 Python wrap，
+        # 不得再用外层 TTY 调 verify_tty_agent_foreground 误拦宿主只读核验；无内层 PTY 的老会话保留原外层核验。
+        ok_fg = True if pty_fg_verified else pty_bus.verify_tty_agent_foreground(tty_norm, expected_child_pid=cpid, expected_agent=ag)[0]
         if ok_fg:
             scr: str | None = None
-            if app_low == "ighostvt":
+            if pty_fg_verified:
+                scr = _capture_verified_host_screen_for_pty(inst, scr_pty_legacy, allow_apple_script=False)
+            elif app_low == "ighostvt":
                 sid_d = ((engine.resolve_ighostvt_sid_details() or {}).get("details") or {}).get(tty_norm) or {}
                 sid_s = str(sid_d.get("sid") or "")
                 if sid_s and sid_d.get("state") == "attached" and sid_d.get("exact"):
@@ -3905,7 +4054,7 @@ def _probe_screen_verdict_nonintrusive(
         if len(_SCREEN_RECONCILE_CACHE) > 256:
             _SCREEN_RECONCILE_CACHE.clear()
         _SCREEN_RECONCILE_CACHE[cache_key] = (now_mono, verdict)
-    return verdict
+    return verdict if verdict and verdict != "UNKNOWN_STATE" else (verdict_pty or verdict)
 
 
 def reconcile_activity_with_screen(

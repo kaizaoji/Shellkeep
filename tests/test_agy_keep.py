@@ -11668,6 +11668,237 @@ json.dump(result, sys.stdout)
                 self.assertEqual(inst_steady["project_display"], "markstackai")
                 self.assertTrue(inst_steady.get("project_overridden"))
 
+    def test_virtual_terminal_screen_2d_and_prompt_classifier_and_host_rescue(self) -> None:
+        from unittest import mock
+        from core import ai_gateway, pty_bus
+
+        # 1) 61 行 × 145 列大窗口重绘（精确复现 K135 场景：Generating + esc to cancel 被 CSI F / CSI H / CSI X 擦除后绝无残留）
+        vt = pty_bus.VirtualTerminalScreen(rows=61, cols=145)
+        border_full = "─" * 145
+        vt.feed(
+            (
+                f"\x1b[56;1H已完成分析并输出结论。\r\n"
+                f"\x1b[57;1H⣷ Generating...\r\n"
+                f"\x1b[58;1H{border_full}\r\n"
+                f"\x1b[59;1H>\r\n"
+                f"\x1b[60;1H{'─' * 134} ctx 69% ──\r\n"
+                f"\x1b[61;1Hesc to cancel{' ' * 90}auto · Gemini Neon · high · ▃ 36%(5d)"
+            ).encode("utf-8")
+        )
+        # 运行中：含 esc to cancel 绝不能误判 IDLE
+        self.assertEqual(ai_gateway.classify_prompt_screen(vt.snapshot(24), "agy"), "UNKNOWN_STATE")
+
+        # 回合结束：用 CSI F + CSI 2K 擦除 Generating...，CSI X + 重写更新 ctx 70% 与 ? for shortcuts
+        vt.feed(
+            (
+                f"\x1b[61;1H\x1b[2K? for shortcuts{' ' * 88}auto · Gemini Neon · high · ▃ 36%(5d)"
+                f"\x1b[60;136H\x1b[10Xctx 70% ──"
+                f"\x1b[58;1H\x1b[1F\x1b[2K"
+            ).encode("utf-8")
+        )
+        snap_idle = vt.snapshot(24)
+        self.assertNotIn("Generating", snap_idle)
+        self.assertNotIn("esc to cancel", snap_idle)
+        self.assertIn("ctx 70%", snap_idle)
+        self.assertEqual(ai_gateway.classify_prompt_screen(snap_idle, "agy"), "IDLE")
+
+        # 2) 3 字节字符集转义 ESC ( B / ESC ) 0 绝不能把 B/0 漏写到输入框（精确复现 K132 假 USER_TYPING）
+        vt_c = pty_bus.VirtualTerminalScreen(rows=55, cols=174)
+        vt_c.feed(b"\x1b[?1049h\x1b[50;1H" + ("─" * 174).encode("utf-8"))
+        vt_c.feed(b"\x1b[51;1H\xe2\x9d\xaf\xc2\xa0\x1b(B\x1b)0")
+        vt_c.feed(b"\x1b[52;1H" + ("─" * 174).encode("utf-8"))
+        vt_c.feed("\x1b[53;1H  🤖 Opus 5.6 | 💰 $0.00 session / $12.00 today | 🧠 0 (16%)".encode("utf-8"))
+        vt_c.feed("\x1b[54;1H  ⏵⏵ auto mode on (shift+tab to cycle)".encode("utf-8"))
+        snap_c = vt_c.snapshot(24)
+        self.assertNotIn("❯\xa0B", snap_c)
+        self.assertEqual(ai_gateway.classify_prompt_screen(snap_c, "claude"), "IDLE")
+        # 退出备用屏幕恢复主屏幕且保留原始主屏幕内容
+        vt_c.feed(b"\x1b[?1049l")
+        self.assertNotIn("Opus 5.6", vt_c.snapshot(24))
+
+        # 3) 延迟换行（xenl）+ 宽字符 + REP(CSI b) + resize 同步验证
+        vt_w = pty_bus.VirtualTerminalScreen(rows=10, cols=20)
+        vt_w.feed(b"\x1b[1;1H-\x1b[19b\r\n> \r\n")
+        self.assertEqual(vt_w.snapshot(10).splitlines(), ["-" * 20, ">"])
+        vt_w.resize(61, 145)
+        self.assertEqual((vt_w.rows, vt_w.cols), (61, 145))
+
+        # 3b) K132 交叉复审回归：CSI L / CSI M 光标列归左边界 + 超长/分片 OSC 52 / DCS / APC 流式丢弃零漏字
+        vt_il = pty_bus.VirtualTerminalScreen(rows=5, cols=20)
+        vt_il.feed(b"abc\x1b[Lx")
+        self.assertEqual(vt_il.snapshot(5), "x\nabc")
+
+        vt_dl = pty_bus.VirtualTerminalScreen(rows=5, cols=20)
+        vt_dl.feed(b"abc\r\ndef\x1b[A\x1b[Mx")
+        self.assertEqual(vt_dl.snapshot(5), "xef")
+
+        vt_osc = pty_bus.VirtualTerminalScreen(rows=5, cols=40)
+        vt_osc.feed(b">\r\n")
+        vt_osc.feed(b"\x1b]52;c;" + b"A" * 1500)
+        vt_osc.feed(b"B" * 1500 + b"\x07")
+        self.assertEqual(vt_osc.snapshot(5), ">")
+
+        vt_apc = pty_bus.VirtualTerminalScreen(rows=5, cols=40)
+        vt_apc.feed(b"\x1b_G" + b"C" * 1500 + b"\x1b")
+        vt_apc.feed(b"\\>")
+        self.assertEqual(vt_apc.snapshot(5), ">")
+
+        vt_dcs = pty_bus.VirtualTerminalScreen(rows=5, cols=40)
+        vt_dcs.feed(b"\x1bP1$r" + b"D" * 2048)
+        vt_dcs.feed(b"E" * 2048 + b"\x1b\\OK")
+        self.assertEqual(vt_dcs.snapshot(5), "OK")
+
+        # 4) 分类器全量边界回归：ctx 100% 单破折号、AGY 后台任务托盘、esc to cancel 硬拦、Claude 后台 shell 底栏
+        cl = ai_gateway.classify_prompt_screen
+        self.assertEqual(
+            cl(
+                "────────────\n>\n────────────── ctx 100% ─\n? for shortcuts   auto · Gemini Neon · high · ▄ 43%(5d)\n",
+                "agy",
+            ),
+            "IDLE",
+        )
+        self.assertEqual(
+            cl(
+                "任务已派发。\n────────────\n>\n────────────\n  ● [23:11:03] cd /tmp && claude -p ...\n────────────\n? for shortcuts   auto · Gemini Neon · high · ▃ 37%(5d) · 1 task(s)\n",
+                "agy",
+            ),
+            "IDLE",
+        )
+        self.assertEqual(
+            cl(
+                "────────────\n>\n────────────\n  ● Agent(self: Verifier) · Gemini Carbon Waiting for 1 background task · 17m38s\n────────────\n? for shortcuts   auto · Gemini Carbon · high · ▄ 49%(4h) · 1 subagent\n",
+                "agy",
+            ),
+            "IDLE",
+        )
+        self.assertEqual(
+            cl(
+                "⢿ Running command...\n────────────\n>\n────────────\nesc to cancel     auto · Gemini Neon · high · ▃ 36%(5d)\n",
+                "agy",
+            ),
+            "UNKNOWN_STATE",
+        )
+        self.assertEqual(
+            cl(
+                "✻ Cogitated for 42s\n\n❯\xa0\n\n  · 1 shell · ↓ to manage\n",
+                "claude",
+            ),
+            "IDLE",
+        )
+        self.assertEqual(
+            cl(
+                "❯\xa0\n  Working... (esc to interrupt)\n",
+                "claude",
+            ),
+            "UNKNOWN_STATE",
+        )
+
+        # 5) 存量老 wrap（vt_version=1）在同目录多窗口 iGhostVT（exact=False）下的只读内容指纹交叉核验
+        target_inst = {
+            "app": "ighostvt",
+            "tty": "/dev/ttys040",
+            "cwd": "/tmp/demo_proj",
+            "project_root": "/tmp/demo_proj",
+            "agent": "agy",
+        }
+        stale_pty = (
+            "已完成 1B 窗口会话与 3B 状态推送全部两项核心修复并通过隔离测试。\n"
+            "完整报告写入 /tmp/demo_proj/perf-baseline/10-write-fix-d-result.md。\n"
+            "⣷ Generating...\n"
+            ">\n"
+            "──────────── ct70%9% ──\n"
+            "esc to cancel   auto · Gemini Neon · high · ▃ 36%(5d)\n"
+        )
+        fake_scan = {
+            "rows": [
+                ("226", "Python", "/tmp/demo_proj", "attached"),
+                ("227", "Python", "/tmp/demo_proj", "attached"),
+            ],
+            "details": {
+                "/dev/ttys040": {"sid": "226", "state": "attached", "exact": False, "reason": "same_cwd_order", "pid": 111},
+            },
+        }
+        clean_226 = (
+            "已完成 1B 窗口会话与 3B 状态推送全部两项核心修复并通过隔离测试。\n"
+            "完整报告写入 /tmp/demo_proj/perf-baseline/10-write-fix-d-result.md。\n"
+            "────────────\n>\n──────────── ctx 70% ──\n? for shortcuts   auto · Gemini Neon · high · ▃ 36%(5d)\n"
+        )
+        other_227 = "另一个完全不相关窗口的输出内容。\n────────────\n>\n────────────\n? for shortcuts\n"
+
+        def _fake_cap(app, tty_path, *, ighostvt_cli=None, ighostvt_sid="", tmux_pane="", full=False):
+            if ighostvt_sid == "226":
+                return clean_226, ""
+            if ighostvt_sid == "227":
+                return other_227, ""
+            return None, "missing"
+
+        with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value="/fake/ighostvt-cli"), \
+             mock.patch.object(engine, "resolve_ighostvt_sid_details", return_value=fake_scan), \
+             mock.patch.object(pty_bus, "host_capture_screen", side_effect=_fake_cap):
+            rescued = ai_gateway._capture_verified_host_screen_for_pty(
+                target_inst,
+                stale_pty,
+                sid_details_loader=lambda: fake_scan["details"],
+            )
+            self.assertIsNotNone(rescued)
+            self.assertEqual(cl(rescued or "", "agy"), "IDLE")
+
+        # 两个同目录窗口内容打平 -> 严格 fail-closed 返回 None，绝不瞎猜
+        def _fake_cap_tie(app, tty_path, *, ighostvt_cli=None, ighostvt_sid="", tmux_pane="", full=False):
+            return clean_226, ""
+
+        with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value="/fake/ighostvt-cli"), \
+             mock.patch.object(engine, "resolve_ighostvt_sid_details", return_value=fake_scan), \
+             mock.patch.object(pty_bus, "host_capture_screen", side_effect=_fake_cap_tie):
+            self.assertIsNone(
+                ai_gateway._capture_verified_host_screen_for_pty(
+                    target_inst,
+                    stale_pty,
+                    sid_details_loader=lambda: fake_scan["details"],
+                )
+            )
+
+        # 6) K132 实机复审回归：_probe_screen_verdict_nonintrusive 在内层 WrapPtyBus 已确认 is_agent_foreground=True 时，
+        #    不得再用外层 TTY（前台是 Python wrap）调 verify_tty_agent_foreground 拦掉宿主只读交叉核验；
+        #    无内层 PTY 的老会话仍必须保留外层 verify_tty_agent_foreground 门禁。
+        probe_inst = {
+            **target_inst,
+            "wrap_pid": 78112,
+            "child_pid": 78199,
+            "pty_bus_socket": "/tmp/sk-test/w_78112.sock",
+            "activity": "unknown",
+            "activity_signal": "probe_test_pty_fg",
+            "state": "running",
+            "turn_finished": None,
+        }
+        fake_insp_legacy = {
+            "ok": True,
+            "vt_version": 1,
+            "paused": False,
+            "is_agent_foreground": True,
+            "screen": stale_pty,
+        }
+        with ai_gateway._SCREEN_RECONCILE_LOCK:
+            ai_gateway._SCREEN_RECONCILE_CACHE.clear()
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=fake_insp_legacy), \
+             mock.patch.object(pty_bus, "verify_tty_agent_foreground", return_value=(False, "outer foreground is Python")) as m_fg, \
+             mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value="/fake/ighostvt-cli"), \
+             mock.patch.object(engine, "resolve_ighostvt_sid_details", return_value=fake_scan), \
+             mock.patch.object(pty_bus, "host_capture_screen", side_effect=_fake_cap):
+            verdict_reconcile = ai_gateway._probe_screen_verdict_nonintrusive(probe_inst, allow_host_probe=True)
+            self.assertEqual(verdict_reconcile, "IDLE")
+            m_fg.assert_not_called()
+
+        # 无内层 PTY 时：外层 verify_tty_agent_foreground 返回 False 必须拦住，绝不走宿主抓屏
+        no_pty_inst = {**probe_inst, "pty_bus_socket": "", "activity_signal": "probe_test_no_pty"}
+        with ai_gateway._SCREEN_RECONCILE_LOCK:
+            ai_gateway._SCREEN_RECONCILE_CACHE.clear()
+        with mock.patch.object(pty_bus, "verify_tty_agent_foreground", return_value=(False, "foreground is zsh")) as m_fg2, \
+             mock.patch.object(pty_bus, "host_capture_screen", side_effect=_fake_cap) as m_cap2:
+            self.assertEqual(ai_gateway._probe_screen_verdict_nonintrusive(no_pty_inst, allow_host_probe=True), "")
+            m_fg2.assert_called_once()
+            m_cap2.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
