@@ -26,7 +26,7 @@
 ### 30-Second Quick Start
 
 ```bash
-# Option A: Download ShellKeep-v0.5.4-macOS.dmg from Releases & drag to Applications
+# Option A: Download ShellKeep-v0.5.5-macOS.dmg from Releases & drag to Applications
 # Option B: Run directly from source (Web console only, no DMG needed)
 git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ./install.sh && eval "$(shellkeep shell-init)" && shellkeep ui
@@ -67,7 +67,7 @@ git clone https://github.com/kaizaoji/Shellkeep.git && cd Shellkeep
 ## Visual Tour
 
 ### 5-Tab AI Access Hub: Bidirectional `Gemini.app (#G1)` AX Bridge, One Master Switch & Cross-Project AI Bus (`ai_bus.v1`)
-The v0.5.4 **AI Access Hub** has five tabs (`Clients` / `Remote & Bridge` / `Project Permissions` / `Recent Activity` / `Advanced & Global Rules`), built on a zero-dependency Stdio + loopback Streamable HTTP MCP server (`shellkeep mcp` / `POST /mcp`), standalone signed Mach-O proxy (`~/.local/bin/shellkeep-mcp`), native Swift AX background driver (`~/.local/bin/shellkeep-gemini-ax`), and transparent inner-PTY bus (`WrapPtyBus` with a 2D VT100/xterm screen emulator that stays synced to real terminal geometry without ever needing manual window drags). Connect **Antigravity (`agy`)**, **Claude Desktop**, **Claude Code**, **Codex**, **Pi**, **Gemini CLI**, **Cursor**, and **official `Gemini.app` (`#G1` on macOS) + Web / Mobile Gemini** bidirectionally with any terminal across projects (**Terminal.app, iTerm2, iGhostVT, Ghostty, tmux, WezTerm, Agux**):
+The v0.5.5 **AI Access Hub** has five tabs (`Clients` / `Remote & Bridge` / `Project Permissions` / `Recent Activity` / `Advanced & Global Rules`), built on a zero-dependency Stdio + loopback Streamable HTTP MCP server (`shellkeep mcp` / `POST /mcp`), standalone signed Mach-O proxy (`~/.local/bin/shellkeep-mcp`), native Swift AX background driver (`~/.local/bin/shellkeep-gemini-ax`), and transparent inner-PTY bus (`WrapPtyBus` with a 2D VT100/xterm screen emulator that stays synced to real terminal geometry without ever needing manual window drags). Connect **Antigravity (`agy`)**, **Claude Desktop**, **Claude Code**, **Codex**, **Pi**, **Gemini CLI**, **Cursor**, and **official `Gemini.app` (`#G1` on macOS) + Web / Mobile Gemini** bidirectionally with any terminal across projects (**Terminal.app, iTerm2, iGhostVT, Ghostty, tmux, WezTerm, Agux**):
 - **True Bidirectional `Gemini.app (#G1)` Silent AX Bridge & Compute Offload**:
   - **Reverse Proactive Channel (`#Kxx Terminals → /Applications/Gemini.app #G1`)**: Native Swift Accessibility driver operates `Gemini.app` completely in the background (**0 window activation, 0 focus theft, 0 clipboard mutation, 0 `CGEvent` keystrokes**). Any terminal agent (`agy` / `claude` / `codex` / `pi`) can call `ask_terminal(target="#G1", ...)` or `ask_gemini_app(text="...", conv_action="new"|"followup"|"steer", conv_id="...")` for architectural sign-off, multi-turn follow-ups, or background compute offload when CLI quota is tight (`>8KB` long replies automatically persist & paginate via `read_message(offset, limit)`).
   - **Default-Deny Ownership Ledger GC (`gemini_app_gc`)**: Strict `gemini_app_ledger.json` records `owned_by_shellkeep=True` **only** for conversations created by ShellKeep (`action=="new"` + prompt fingerprint match), cleaning temporary chats in the background with zero risk to your personal Gemini chats.
@@ -86,8 +86,11 @@ The v0.5.4 **AI Access Hub** has five tabs (`Clients` / `Remote & Bridge` / `Pro
 > 1. Open **AI Access Hub** → **Clients**: click **Mount All** to connect all 7 local CLI/desktop tools, copy `~/.local/bin/shellkeep-mcp` into `Gemini.app → Customize → Connected Apps → Local MCP`, grant Accessibility once to `ShellKeep`, and click **Test Both Directions (`双向自检`)** to verify silent round-trip + auto-GC.
 > 2. Open **Remote & Bridge** → check the projects you want to allow → enable either **Local Folder Bridge (`.bridge/`)** or **Online HTTPS Connector (OAuth 2.1 + 6-digit PIN)** for cloud/mobile Gemini or dual-insurance local delivery.
 
-### Web Console & Hybrid Account Pool
-Both the native macOS desktop window and browser Web console (`http://127.0.0.1:19527`) share the same glassmorphic UI. Manage Magpie accounts and local Keychain slots in one unified Hybrid Pool with official decimal quota precision, live per-account batch refresh progress, independent **Auto Refresh** switches (auto-pausing `0%` / near-zero accounts until reset), low-quota auto-switching (`≤5% / ≤10% / ≤20%`), and inline plan calibration.
+### Web Console, Hybrid Account Pool & Task-Safe Switching (v0.5.5)
+Both the native macOS desktop window and browser Web console (`http://127.0.0.1:19527`) share the same glassmorphic UI. Manage Magpie accounts and local Keychain slots in one unified Hybrid Pool with official decimal quota precision, live per-account batch refresh progress, independent **Auto Refresh** switches (auto-pausing `0%` / near-zero accounts until reset), low-quota auto-switching (`≤5% / ≤10% / ≤20%`), inline plan calibration, and **v0.5.5 Task-Safe Switching**:
+- **4-Signal In-Flight Task Detection**: Detects running background commands, subagents, active generation, and unsent drafts across AGY terminals (with mtime-cached read-only SQLite inspection, `IsDaemon` exemption, non-blocking timer rebuilds, and zero-byte `-wal` immunity).
+- **Safe Defer & Low-Impact Valley Selection**: Auto-switching uses burn-rate ETA to start waiting early, politely defers until busy terminals finish or hits a safe low-impact window (never interrupting side-effect, uncertain, or draft terminals unless hitting hard floor / timeout with desktop alerts), and serializes per-CLI evaluations against background quota refreshes.
+- **No Silent Force-Switching & Verified Recovery**: Console, menubar popover, API, and CLI (`--wait` / `--force-immediate`) all default to waiting for active tasks instead of abruptly interrupting them. Pre-pause sanitized snapshots (never leaking raw commands/secrets) support first-switch legacy wrap hot-reload, rollback auto-continuation, and strict post-resume verification (`steps.idx` + batch marker + model step).
 
 ![ShellKeep Account Management](docs/screenshots/accounts.png)
 
@@ -154,7 +157,7 @@ Every switch, pause, resume, snapshot, adoption event, and cross-project AI-to-A
 
 ### Option 1: macOS DMG App (Recommended)
 
-1. Download **`ShellKeep-v0.5.4-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
+1. Download **`ShellKeep-v0.5.5-macOS.dmg`** from [GitHub Releases](https://github.com/kaizaoji/Shellkeep/releases/latest) (or [shellkeep.kaizaoji.com](https://shellkeep.kaizaoji.com)).
 2. Open the DMG and drag `ShellKeep.app` into `Applications`.
 3. **First-launch Gatekeeper note:** Because this open-source build is not Apple-notarized, right-click `ShellKeep.app` → **Open** on first launch (or run `xattr -dr com.apple.quarantine /Applications/ShellKeep.app`).
 4. `ShellKeep.app` bundles ShellKeep's Python source runtime (calling your local `python3`), automatically installs `~/.local/bin/shellkeep`, and starts the local Web server (`127.0.0.1:19527`) powering both the desktop app and browser Web console.
@@ -174,7 +177,7 @@ shellkeep ui                     # Opens http://127.0.0.1:19527 in your browser
 ```bash
 bash macos-menubar/build_app.sh            # Build local .app (incl. gemini-ax-driver & shellkeep-mcp)
 bash macos-menubar/build_app.sh --install  # Install to /Applications/ShellKeep.app & ~/.local/bin
-bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.5.4-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.5.5-macOS.dmg
 ```
 
 ---

@@ -468,7 +468,28 @@
   .feedback:has(.block-alert:not([hidden])) :is(.banner.warn,.pop-rf-bar),
   .feedback:has(.ai-confirm-wrap.show) .pop-rf-bar { display:none; }
   .seg-nav { -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px); box-shadow:inset 0 1px 0 var(--line); }
+  .feedback:has(.block-alert.inflight-notice:not([hidden])) { max-height: 62%; }
   .feedback .block-alert { background:var(--red-soft); border-color:var(--red); }
+  .feedback .block-alert.inflight-notice {
+    background: var(--sheet); border-color: var(--rim); color: var(--ink);
+    box-shadow: 0 10px 26px var(--shadow), inset 0 1px 0 var(--rim);
+    padding: 11px 12px; border-radius: 14px;
+  }
+  .block-alert.inflight-notice .ba-head { color: var(--ink); font-weight: 700; font-size: 13px; }
+  .block-alert.inflight-notice .ba-close { color: var(--secondary); background: var(--fog); border-color: var(--line); font-weight: 600; }
+  .block-alert.inflight-notice .ba-close:hover { color: var(--ink); }
+  .block-alert.inflight-notice .ba-desc { color: var(--secondary); font-size: 11.5px; line-height: 1.55; margin: 6px 0 8px; }
+  .block-alert.inflight-notice ul { list-style: none; padding-left: 0; margin: 0 0 10px; display: flex; flex-direction: column; gap: 5px; }
+  .block-alert.inflight-notice li { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 6px 8px; border-radius: 9px; background: var(--fog); border: 1px solid var(--line); font-size: 11.5px; color: var(--ink); }
+  .block-alert.inflight-notice .ba-se-tag { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600; background: var(--amber-soft); color: var(--gold); border: 1px solid color-mix(in srgb, var(--gold) 32%, transparent); }
+  .block-alert.inflight-notice .ba-inflight-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: nowrap; }
+  .block-alert.inflight-notice .ba-sec-btn { border: 1px solid var(--line); background: var(--fog); color: var(--ink); border-radius: 999px; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+  .block-alert.inflight-notice .ba-pri-btn { padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+  @media (max-width: 320px) {
+    .block-alert.inflight-notice .ba-inflight-actions { flex-direction: column-reverse; align-items: stretch; }
+    .block-alert.inflight-notice .ba-sec-btn,
+    .block-alert.inflight-notice .ba-pri-btn { width: 100%; justify-content: center; text-align: center; }
+  }
   .pop-progress { display:none; border:1px solid var(--rim); border-radius:16px; padding:10px 12px; background:var(--sheet); }
   .pop-progress.show { display:block; }
   .progress-caption { display:flex; justify-content:space-between; font-size:13px; gap:8px; }
@@ -1941,10 +1962,22 @@
     }
   }
 
-  function hideSwitchBlock() {
+  let inflightBlockCleanup = null;
+
+  function hideSwitchBlock(restoreFocus = false) {
     const el = document.getElementById('switchBlockAlert');
+    const prev = el._prevFocus;
+    if (typeof inflightBlockCleanup === 'function') {
+      inflightBlockCleanup();
+      inflightBlockCleanup = null;
+    }
+    el._prevFocus = null;
+    el.classList.remove('inflight-notice');
     el.hidden = true;
     el.innerHTML = '';
+    if (restoreFocus && prev && prev.isConnected) {
+      try { prev.focus(); } catch (_) {}
+    }
   }
 
   // 切号/升级被野生进程拦下时，写清楚「没有切换」和是哪几个窗口挡住，支持定位与一键纳管
@@ -1993,12 +2026,61 @@
     showToast(`${actionLabel}被拦截，操作未执行`);
   }
 
+  function showInflightBlock(busyTerminals, path, origBody, actionLabel = '切号') {
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    hideSwitchBlock(false);
+    const el = document.getElementById('switchBlockAlert');
+    el._prevFocus = prevFocus;
+    el.classList.add('inflight-notice');
+    const items = (busyTerminals || []).map(b => {
+      const lbl = b.label || (b.keep_id ? `#${b.keep_id}` : `终端 ${b.wrap_pid || ''}`);
+      const se = b.has_side_effect ? '<span class="ba-se-tag">可能涉及发布、删除等操作</span>' : '';
+      return `<li><strong>${esc(lbl)}</strong><span>·</span><span>${esc(b.project || '工作区')}</span><span>·</span><span>${esc(b.summary_text || '正在处理任务')}</span>${se}</li>`;
+    }).join('');
+    const canWait = path === '/api/switch' || path === '/api/upgrade';
+    el.innerHTML = `
+      <div class="ba-head"><span>有 ${busyTerminals.length} 个终端有正在进行的任务</span><button type="button" class="ba-close" id="inflightCloseBtn">取消</button></div>
+      <div class="ba-desc">${esc(actionLabel)}会暂时重启 AGY 并中断以下任务，建议等结束后自动${esc(actionLabel)}：</div>
+      <ul>${items}</ul>
+      <div class="ba-inflight-actions">
+        <button type="button" class="ba-sec-btn" id="inflightImmBtn">立即${esc(actionLabel)}</button>
+        ${canWait ? `<button type="button" class="pill-btn primary ba-pri-btn" id="inflightWaitBtn">等任务结束再${esc(actionLabel)}</button>` : ''}
+      </div>`;
+    el.hidden = false;
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        hideSwitchBlock(true);
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+    inflightBlockCleanup = () => document.removeEventListener('keydown', onKey, true);
+    document.getElementById('inflightCloseBtn').addEventListener('click', () => hideSwitchBlock(true));
+    document.getElementById('inflightImmBtn').addEventListener('click', () => {
+      hideSwitchBlock(true);
+      const nextBody = path === '/api/pause' ? { ...origBody, force: true } : { ...origBody, busy_policy: 'immediate' };
+      runPost(path, nextBody);
+    });
+    const wBtn = document.getElementById('inflightWaitBtn');
+    if (wBtn) {
+      wBtn.addEventListener('click', () => {
+        hideSwitchBlock(true);
+        runPost(path, { ...origBody, busy_policy: 'wait' });
+      });
+    }
+    requestAnimationFrame(() => {
+      const defBtn = wBtn || document.getElementById('inflightCloseBtn');
+      if (defBtn) defBtn.focus();
+    });
+    showToast(`有正在进行的任务，暂未${actionLabel}`);
+  }
+
 
   // 轮询只处理本次操作的进度，旧响应不能覆盖最终状态。
   function beginPopProgress(progressId, upgrade, hotSwitch = false) {
     const panel = document.querySelector('.pop-progress');
-    const labels = upgrade ? ['预检', '暂停', '升级', '恢复'] : (hotSwitch ? ['核验', '免退', '热切', '同步'] : ['预检', '暂停', '切换', '恢复']);
-    const title = upgrade ? '无损升级' : (hotSwitch ? '免退出热切' : '切换账号');
+    const labels = upgrade ? ['检查', '暂停', '升级', '恢复'] : (hotSwitch ? ['核验', '免退', '热切', '同步'] : ['检查', '暂停', '切换', '恢复']);
+    const title = upgrade ? '升级 AGY' : (hotSwitch ? '免退出热切' : '切换账号');
     let closed = false;
     let timer;
     clearTimeout(panel.hideTimer);
@@ -2072,7 +2154,11 @@
       postNative('refreshBadge');
     } catch (e) {
       const blockers = e.data && Array.isArray(e.data.unmanaged) ? e.data.unmanaged : [];
-      if (trackProgress && e.status === 409 && blockers.length) {
+      const busyTerms = e.data && e.data.code === 'INFLIGHT_WORK_ACTIVE' && Array.isArray(e.data.busy_terminals) ? e.data.busy_terminals : [];
+      if (e.status === 409 && busyTerms.length) {
+        const lbl = path === '/api/upgrade' ? '升级' : (path === '/api/pause' ? '暂停' : '切号');
+        showInflightBlock(busyTerms, path, body, lbl);
+      } else if (trackProgress && e.status === 409 && blockers.length) {
         showSwitchBlock(blockers, path === '/api/upgrade' ? '升级' : '切号');
       } else {
         showToast(e.message, false);

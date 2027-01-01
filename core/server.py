@@ -927,6 +927,11 @@ class AgyKeepStateService:
         self._last_manual_refresh_at: float = 0.0
         self._quota_refresh_at: dict[str, float] = {}
         self._auto_switch_lock = threading.Lock()
+        self._auto_switch_eval_locks: dict[str, threading.Lock] = {}
+        self._auto_switch_decision_epoch: dict[str, int] = {}
+        self._auto_switch_decided_at: dict[str, float] = {}
+        self._bg_threads_lock = threading.Lock()
+        self._bg_threads: set[threading.Thread] = set()
         self._last_auto_switch_at: dict[str, float] = {}
         self._deferred_auto_switch: dict[str, dict[str, Any]] = {}
         self._recently_switched_from: dict[str, float] = {}
@@ -1037,6 +1042,8 @@ class AgyKeepStateService:
         err_code: str = "",
     ) -> None:
         ag = normalize_agent_id(agent)
+        if getattr(self, "_stopping", False):
+            return
         now = time.time()
         mr_lock = getattr(self, "_manual_refresh_lock", None)
         if mr_lock is None:
@@ -1203,20 +1210,30 @@ class AgyKeepStateService:
         }
 
     def _run_auto_quota_tick(self, fallback_agent: str | None = None) -> None:
-        """独立定时与后台徽标共用的全平台自动刷额调度节拍：不依赖任何前端窗口聚焦或 HTTP 请求触发。"""
+        """独立定时与后台徽标共用的全平台自动刷额 + 延后切号调度节拍：不依赖前端聚焦或 HTTP 轮询。"""
         if getattr(self, "_stopping", False):
             return
+        if self._switch_window or self._busy:
+            return
         now = time.time()
+        # 优先推进延后中的自动切号与手动等待队列（独立 5s/15s 节奏，不依赖 20s 刷额节拍）
+        try:
+            self._tick_deferred_switches(now)
+        except Exception:
+            pass
         if now < getattr(self, "_next_auto_quota_check_at", 0.0):
             return
+        # 若活跃账号处于消耗预警加速期，允许最短 20s 节拍复查，否则常规 20s 节拍
         self._next_auto_quota_check_at = now + 20.0
         cfg_bg = ui_config.load_ui_config(readonly=True)
         sp_bg = cfg_bg.get("switch_policy") or {}
-        if int(sp_bg.get("quota_auto_refresh_minutes") or 0) <= 0:
+        has_urgent = bool(getattr(self, "_deferred_auto_switch", None) or getattr(self, "_quota_urgent_refresh_until", 0.0) > now)
+        if int(sp_bg.get("quota_auto_refresh_minutes") or 0) <= 0 and not has_urgent:
             return
-        if self._cached_accounts_by_agent is None or (now - self._cached_accounts_at >= 90.0):
+        acc_ttl = 45.0 if has_urgent else 90.0
+        if self._cached_accounts_by_agent is None or (now - self._cached_accounts_at >= acc_ttl):
             self._trigger_accounts_refresh_async()
-        if self._cached_instances is None or (now - self._cached_procs_at >= 30.0):
+        if self._cached_instances is None or (now - self._cached_procs_at >= (15.0 if has_urgent else 30.0)):
             self._trigger_procs_refresh_async(lite=True)
         prov_bg = self._resolve_provider(cfg_bg)
         cmap = self._cached_accounts_by_agent or {}
@@ -1316,19 +1333,80 @@ class AgyKeepStateService:
                         reap_stale_temp_dirs(max_age_sec=1200.0, active_paths=active_td)
                 except Exception:
                     pass
-                if self._bg_stop_event.wait(25.0):
+                has_waiting = bool(
+                    getattr(self, "_pending_manual_switch", None) or getattr(self, "_deferred_auto_switch", None)
+                )
+                if self._bg_stop_event.wait(5.0 if has_waiting else 25.0):
                     break
 
-        threading.Thread(target=_warmup, daemon=True).start()
-        threading.Thread(target=_auto_quota_daemon, daemon=True).start()
+        self._spawn_bg_thread(_warmup, name="sk-warmup")
+        self._spawn_bg_thread(_auto_quota_daemon, name="sk-auto-quota-daemon")
         self._trigger_accounts_refresh_async()
         self._trigger_procs_refresh_async()
 
-    def shutdown_background_tasks(self) -> None:
+    def _get_auto_switch_eval_lock(self, ag: str) -> threading.Lock:
+        norm = normalize_agent_id(ag)
+        with self._auto_switch_lock:
+            locks = getattr(self, "_auto_switch_eval_locks", None)
+            if locks is None:
+                locks = {}
+                self._auto_switch_eval_locks = locks
+            lk = locks.get(norm)
+            if lk is None:
+                lk = threading.Lock()
+                locks[norm] = lk
+            return lk
+
+    def _mark_auto_switch_decided(self, ag: str) -> int:
+        norm = normalize_agent_id(ag)
+        with self._auto_switch_lock:
+            ep_map = getattr(self, "_auto_switch_decision_epoch", None)
+            if ep_map is None:
+                ep_map = {}
+                self._auto_switch_decision_epoch = ep_map
+            ts_map = getattr(self, "_auto_switch_decided_at", None)
+            if ts_map is None:
+                ts_map = {}
+                self._auto_switch_decided_at = ts_map
+            new_ep = int(ep_map.get(norm, 0)) + 1
+            ep_map[norm] = new_ep
+            ts_map[norm] = time.monotonic()
+            return new_ep
+
+    def _spawn_bg_thread(self, target: Any, *, name: str = "sk-bg") -> threading.Thread | None:
+        if getattr(self, "_stopping", False):
+            return None
+        bg_lock = getattr(self, "_bg_threads_lock", None)
+        if bg_lock is None:
+            bg_lock = threading.Lock()
+            self._bg_threads_lock = bg_lock
+        bg_set = getattr(self, "_bg_threads", None)
+        if bg_set is None:
+            bg_set = set()
+            self._bg_threads = bg_set
+
+        def _wrapped() -> None:
+            cur_t = threading.current_thread()
+            try:
+                target()
+            finally:
+                with bg_lock:
+                    bg_set.discard(cur_t)
+
+        t = threading.Thread(target=_wrapped, name=name, daemon=True)
+        with bg_lock:
+            if getattr(self, "_stopping", False):
+                return None
+            bg_set.add(t)
+        t.start()
+        return t
+
+    def shutdown_background_tasks(self, join_timeout: float = 2.0) -> None:
         """按严格安全顺序优雅关闭服务：
         1) 最优先快速终止所有外部探测进程组与 setsid 后代（防超时被上层 SIGKILL 截断留下孤儿）；
-        2) 清理临时登录子进程并无损回滚任何未完成的 Keychain 暂存原凭据；
-        3) 若本服务进程正持有未完成的暂停/切号租约，立即回滚唤醒全部受管终端，绝不将用户终端留在永久挂起态。
+        2) 等待已启动的后台线程结束，确保停机后不再读写状态目录；
+        3) 清理临时登录子进程并无损回滚任何未完成的 Keychain 暂存原凭据；
+        4) 若本服务进程正持有未完成的暂停/切号租约，立即回滚唤醒全部受管终端，绝不将用户终端留在永久挂起态。
         """
         self._stopping = True
         if hasattr(self, "_bg_stop_event"):
@@ -1358,6 +1436,25 @@ class AgyKeepStateService:
             shutdown_active_native_probes(grace_sec=0.25)
         except Exception:
             pass
+        # 等待所有被追踪的后台线程收尾（排除当前线程防自锁），杜绝停机/测试结束后继续写状态目录
+        bg_lock = getattr(self, "_bg_threads_lock", None)
+        bg_set = getattr(self, "_bg_threads", None)
+        if bg_lock is not None and isinstance(bg_set, set):
+            deadline_j = time.monotonic() + max(0.1, float(join_timeout))
+            me = threading.current_thread()
+            while True:
+                with bg_lock:
+                    alive = [t for t in list(bg_set) if t is not me and t.is_alive()]
+                if not alive:
+                    break
+                rem = deadline_j - time.monotonic()
+                if rem <= 0:
+                    break
+                for t in alive:
+                    rem_i = deadline_j - time.monotonic()
+                    if rem_i <= 0:
+                        break
+                    t.join(timeout=min(0.25, rem_i))
         try:
             self._cleanup_login_proc(remove_temp_home=True, rollback_stash=True)
         except Exception:
@@ -1506,6 +1603,8 @@ class AgyKeepStateService:
         steps: list[dict[str, Any]] | None = None,
         sessions: list[dict[str, Any]] | None = None,
     ) -> None:
+        if getattr(self, "_stopping", False):
+            return
         entry = {
             "id": f"log-{time.time_ns()}",
             "date": time.strftime("%m-%d"),
@@ -1741,6 +1840,7 @@ class AgyKeepStateService:
     ) -> None:
         if getattr(self, "_stopping", False):
             return
+        fetch_mono = time.monotonic()
         with self._accounts_lock:
             start_gen = self._accounts_gen if expected_gen is None else expected_gen
         c = cfg if cfg is not None else ui_config.load_ui_config()
@@ -1757,6 +1857,8 @@ class AgyKeepStateService:
                     single_items = provider.list_accounts(target_ag)
             except Exception as exc:
                 single_err = str(exc)
+            if getattr(self, "_stopping", False):
+                return
             changed_single = False
             with self._accounts_lock:
                 if self._accounts_gen != start_gen and expected_gen is not None:
@@ -1778,7 +1880,8 @@ class AgyKeepStateService:
                 snap_errors = dict(self._cached_errors_by_agent)
             if changed_single:
                 self._bump_state_rev()
-            self._maybe_auto_switch(snap_accounts, snap_errors, c, async_run=True)
+            if not getattr(self, "_stopping", False):
+                self._maybe_auto_switch(snap_accounts, snap_errors, c, async_run=True, snapshot_mono=fetch_mono)
             return
 
         accounts_by_agent: dict[str, list[dict[str, Any]]] = {ag: [] for ag in AGENT_ORDER}
@@ -1793,6 +1896,8 @@ class AgyKeepStateService:
                 accounts_by_agent["agy"] = provider.list_accounts()
         except Exception as exc:
             errors_by_agent["agy"] = str(exc)
+        if getattr(self, "_stopping", False):
+            return
         changed_all = False
         with self._accounts_lock:
             if self._accounts_gen != start_gen:
@@ -1807,7 +1912,8 @@ class AgyKeepStateService:
             self._cached_accounts_at = time.time()
         if changed_all:
             self._bump_state_rev()
-        self._maybe_auto_switch(accounts_by_agent, errors_by_agent, c, async_run=True)
+        if not getattr(self, "_stopping", False):
+            self._maybe_auto_switch(accounts_by_agent, errors_by_agent, c, async_run=True, snapshot_mono=fetch_mono)
 
     def _quarantined_users(self, ag: str) -> set[str]:
         """当前仍在隔离期内的账号（小写），过期条目顺手清理。"""
@@ -1861,6 +1967,300 @@ class AgyKeepStateService:
             if removed and hasattr(self, "_bump_state_rev"):
                 self._bump_state_rev()
 
+    def _notify_desktop(self, title: str, message: str) -> None:
+        """向 macOS 通知中心发送轻量告警（测试可 mock，绝不阻塞主流程）。"""
+        safe_title = str(title or "ShellKeep").replace("\\", "\\\\").replace('"', "'").replace("\n", " ")[:80]
+        safe_msg = str(message or "").replace("\\", "\\\\").replace('"', "'").replace("\n", " ")[:220]
+        if not safe_msg:
+            return
+        try:
+            subprocess.run(
+                ["osascript", "-e", f'display notification "{safe_msg}" with title "{safe_title}"'],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    def _scan_agent_inflight_work(
+        self,
+        ag: str,
+        instances: list[dict[str, Any]] | None = None,
+        *,
+        bypass_cache: bool = False,
+        proc_graph: dict[int, tuple[int, str, int]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """扫描指定平台所有运行中受管终端的在途工作（单一真源）：
+        - bypass_cache=False 时走文件 mtime 缓存，0 额外数据库打开；
+        - 切号暂停窗（_switch_window）内且非 bypass_cache 时直接返回上次缓存结果，零慢查询。"""
+        norm_ag = normalize_agent_id(ag)
+        if self._switch_window and not bypass_cache:
+            cached = getattr(self, "_last_inflight_scan", {}).get(norm_ag)
+            return [dict(x) for x in cached] if isinstance(cached, list) else []
+        live_list = instances if instances is not None else engine.load_live_instances(cleanup_stale=True, agent=norm_ag)
+        running_ag = [
+            i for i in (live_list or [])
+            if normalize_agent_id(i.get("agent") or "agy") == norm_ag and i.get("state") == "running"
+        ]
+        if not running_ag:
+            if not hasattr(self, "_last_inflight_scan"):
+                self._last_inflight_scan = {}
+            self._last_inflight_scan[norm_ag] = []
+            return []
+
+        ad = get_adapter(norm_ag)
+        graph = proc_graph if proc_graph is not None else (engine._snapshot_proc_graph() if bypass_cache else (engine._LAST_PROC_GRAPH or None))
+        summaries_map: dict[str, dict[str, Any]] = {}
+        if norm_ag == "agy":
+            try:
+                from .adapters import agy as agy_mod
+
+                summaries_map = agy_mod._query_agy_summaries_snapshot(bypass_cache=bypass_cache)
+            except Exception:
+                summaries_map = {}
+
+        results: list[dict[str, Any]] = []
+        for inst in running_ag:
+            cid = str(inst.get("last_conversation_id") or "").strip()
+            cpid = int(inst.get("child_pid") or 0)
+            wpid = int(inst.get("wrap_pid") or 0)
+            inf = ad.inspect_inflight_work(
+                cid or None,
+                child_pid=cpid if cpid > 1 else None,
+                state="running",
+                proc_graph=graph,
+                bypass_cache=bypass_cache,
+                summary_row=summaries_map.get(cid) if cid else None,
+            )
+            proj_lbl = str(inst.get("project_display") or inst.get("project") or (Path(str(inst.get("cwd") or "")).name if inst.get("cwd") else "workspace"))
+            kid = str(inst.get("keep_id") or "")
+            had_draft = engine._detect_terminal_has_user_draft(inst) if norm_ag == "agy" else False
+            sum_txt = str(inf.get("summary_text") or "")
+            if had_draft:
+                inf = {**inf, "had_user_draft": True}
+                if "草稿" not in sum_txt:
+                    sum_txt = f"{sum_txt}、有未发草稿" if sum_txt else "有未发草稿"
+            results.append(
+                {
+                    "wrap_pid": wpid,
+                    "child_pid": cpid,
+                    "keep_id": kid,
+                    "label": f"#{kid}" if kid else f"PID {wpid}",
+                    "project": proj_lbl,
+                    "conversation_id": cid,
+                    "blocking_busy": bool(inf.get("blocking_busy") or had_draft),
+                    "needs_resume": bool(inf.get("needs_resume")),
+                    "has_side_effect": bool(inf.get("has_side_effect")),
+                    "uncertain": bool(inf.get("uncertain")),
+                    "had_user_draft": bool(had_draft),
+                    "summary_text": sum_txt,
+                    "inflight": inf,
+                }
+            )
+        if not hasattr(self, "_last_inflight_scan"):
+            self._last_inflight_scan = {}
+        self._last_inflight_scan[norm_ag] = [dict(x) for x in results]
+        return results
+
+    def _record_and_estimate_burn(
+        self,
+        ag: str,
+        user: str,
+        rem: float | None,
+        *,
+        hard_floor: float,
+        threshold: float,
+        now: float,
+    ) -> dict[str, Any]:
+        """按最近有效下降读数估算消耗速率与触底 ETA，动态决定是否提前预警与提速刷新。"""
+        out = {"burn_rate_per_min": 0.0, "eta_to_floor_min": None, "pre_warn": False, "urgent": False}
+        if rem is None or not user:
+            return out
+        if not hasattr(self, "_quota_burn_history"):
+            self._quota_burn_history = {}
+        key = f"{ag}:{user.strip().lower()}"
+        hist: list[tuple[float, float]] = self._quota_burn_history.setdefault(key, [])
+        if not hist or abs(now - hist[-1][0]) >= 25.0 or abs(rem - hist[-1][1]) >= 0.05:
+            if hist and rem > hist[-1][1] + 5.0:
+                # 配额刚发生周期重置：清空旧窗口斜率
+                hist.clear()
+            hist.append((now, float(rem)))
+            if len(hist) > 6:
+                del hist[:-6]
+        # 找最近 30 分钟内最早且高于当前余量的点计算消耗速率
+        rate = 0.0
+        for ts_old, rem_old in hist[:-1]:
+            dt_min = (now - ts_old) / 60.0
+            drop = rem_old - float(rem)
+            if dt_min >= 0.5 and dt_min <= 45.0 and drop > 0.05:
+                rate = max(rate, drop / dt_min)
+        eta_min = None
+        if rate > 0.01 and rem > hard_floor:
+            eta_min = (float(rem) - hard_floor) / rate
+        pre_warn = bool(
+            rem <= max(threshold + 5.0, threshold * 1.5)
+            or (eta_min is not None and eta_min <= 25.0)
+        )
+        urgent = bool(
+            rem <= threshold
+            or (eta_min is not None and eta_min <= 10.0)
+        )
+        if pre_warn:
+            self._quota_urgent_refresh_until = max(getattr(self, "_quota_urgent_refresh_until", 0.0), now + 180.0)
+        out.update(
+            {
+                "burn_rate_per_min": round(rate, 4),
+                "eta_to_floor_min": round(eta_min, 1) if eta_min is not None else None,
+                "pre_warn": pre_warn,
+                "urgent": urgent,
+            }
+        )
+        return out
+
+    def _tick_deferred_switches(self, now: float | None = None) -> None:
+        """后台高频轻巡检：推进手动排队「等任务结束再切」与自动切号「15s 低谷抓窗」，绝不卡住主锁。"""
+        if self._busy or self._switch_window or getattr(self, "_stopping", False):
+            return
+        cur_now = time.time() if now is None else float(now)
+
+        # 1) 手动排队等待切号（每 5s 复查一次；绝不在成功前过早移除队列，且全程保留原 since/deadline）
+        pend_map = getattr(self, "_pending_manual_switch", None)
+        if isinstance(pend_map, dict) and pend_map:
+            for ag_k, item in list(pend_map.items()):
+                if not isinstance(item, dict):
+                    pend_map.pop(ag_k, None)
+                    continue
+                if item.get("in_flight"):
+                    continue
+                if cur_now < float(item.get("next_check_at") or 0.0):
+                    continue
+                item["next_check_at"] = cur_now + 5.0
+                scan = self._scan_agent_inflight_work(ag_k, bypass_cache=True)
+                blockers = [x for x in scan if x["blocking_busy"]]
+                item["busy_terminals"] = [
+                    {
+                        "keep_id": x["keep_id"],
+                        "label": x["label"],
+                        "project": x["project"],
+                        "summary_text": x["summary_text"],
+                        "has_side_effect": x["has_side_effect"],
+                        "had_user_draft": bool(x.get("had_user_draft")),
+                    }
+                    for x in blockers
+                ]
+                deadline = float(item.get("deadline") or 0.0)
+                orig_since = float(item.get("since") or cur_now)
+                if not blockers:
+                    item["in_flight"] = True
+                    target_u = item.get("target")
+                    auto_b = bool(item.get("auto_best"))
+                    kind_m = str(item.get("kind") or "switch")
+
+                    def _exec_queued(
+                        ag_q: str = ag_k,
+                        t_q: Any = target_u,
+                        ab_q: bool = auto_b,
+                        k_q: str = kind_m,
+                        s_q: float = orig_since,
+                        dl_q: float = deadline,
+                    ) -> None:
+                        try:
+                            if k_q == "upgrade":
+                                code_q, res_q = self.upgrade_agy(
+                                    busy_policy="wait",
+                                    _preserve_wait_since=s_q,
+                                    _preserve_wait_deadline=dl_q,
+                                )
+                            else:
+                                code_q, res_q = self.switch_account(
+                                    target=t_q,
+                                    auto_best=ab_q,
+                                    agent=ag_q,
+                                    busy_policy="wait",
+                                    _preserve_wait_since=s_q,
+                                    _preserve_wait_deadline=dl_q,
+                                )
+                        except Exception as exc_q:
+                            code_q, res_q = 500, {"ok": False, "error": str(exc_q)}
+                        pm = getattr(self, "_pending_manual_switch", None)
+                        if not isinstance(pm, dict):
+                            return
+                        if code_q == 200:
+                            pm.pop(ag_q, None)
+                        elif code_q == 202:
+                            cur_entry = pm.get(ag_q)
+                            if isinstance(cur_entry, dict):
+                                cur_entry["in_flight"] = False
+                                cur_entry["since"] = s_q
+                                if dl_q > 0:
+                                    cur_entry["deadline"] = dl_q
+                        elif code_q == 409 and isinstance(res_q, dict) and res_q.get("busy_lock"):
+                            cur_entry = pm.get(ag_q)
+                            if isinstance(cur_entry, dict):
+                                cur_entry["in_flight"] = False
+                                cur_entry["next_check_at"] = time.time() + 5.0
+                        else:
+                            pm.pop(ag_q, None)
+                            err_q = str((res_q or {}).get("error") or f"HTTP {code_q}") if isinstance(res_q, dict) else f"HTTP {code_q}"
+                            op_lbl = "等待升级" if k_q == "upgrade" else "等待切号"
+                            self._add_log(
+                                "switch",
+                                "error",
+                                f"{op_lbl}执行失败（{get_adapter(ag_q).short_label}）",
+                                err_q,
+                            )
+                            self._notify_desktop(f"ShellKeep {op_lbl}失败", err_q[:160])
+                        self._bump_state_rev()
+
+                    self._spawn_bg_thread(_exec_queued, name=f"sk-wait-exec-{ag_k}")
+                    return
+                if deadline > 0 and cur_now >= deadline:
+                    pend_map.pop(ag_k, None)
+                    names = "、".join(f"{b['label']}({b['project']})" for b in blockers[:4])
+                    self._add_log(
+                        "switch",
+                        "warn",
+                        f"等待切号超时已取消（{get_adapter(ag_k).short_label}）",
+                        f"超过最长等待时限，以下终端仍有正在进行的任务：{names}；如需立即切换请手动选择「立即切号」。",
+                    )
+                    self._notify_desktop("ShellKeep 等待切号超时", f"{names} 仍有正在进行的任务，已取消自动排队，请决定是否立即切号。")
+                    self._bump_state_rev()
+
+        # 2) 自动切号延后复查（独立 15s 节拍，不污染真正切号冷却）
+        def_map = getattr(self, "_deferred_auto_switch", None)
+        if isinstance(def_map, dict) and def_map:
+            need_eval = any(
+                isinstance(v, dict) and cur_now >= float(v.get("next_check_at") or 0.0)
+                for v in def_map.values()
+            )
+            if need_eval and self._cached_accounts_by_agent:
+                cfg_d = ui_config.load_ui_config(readonly=True)
+                self._maybe_auto_switch(
+                    dict(self._cached_accounts_by_agent),
+                    dict(self._cached_errors_by_agent or {}),
+                    cfg_d,
+                    async_run=True,
+                )
+
+    def cancel_pending_switch(self, agent: str | None = None) -> tuple[int, dict[str, Any]]:
+        pend_map = getattr(self, "_pending_manual_switch", None)
+        if not isinstance(pend_map, dict) or not pend_map:
+            return 200, {"ok": True, "cancelled": False, "message": "当前没有等待中的切号队列。"}
+        removed = 0
+        if agent:
+            ag_k = normalize_agent_id(agent)
+            if pend_map.pop(ag_k, None) is not None:
+                removed = 1
+        else:
+            removed = len(pend_map)
+            pend_map.clear()
+        if removed:
+            self._add_log("switch", "info", "已取消等待切号", f"已取消 {removed} 项排队等待中的切号任务。")
+            self._bump_state_rev()
+        return 200, {"ok": True, "cancelled": bool(removed), "message": "已取消等待切号。" if removed else "当前没有等待中的切号队列。"}
+
     def _maybe_auto_switch(
         self,
         accounts_by_agent: dict[str, list[dict[str, Any]]],
@@ -1868,9 +2268,11 @@ class AgyKeepStateService:
         cfg: dict[str, Any],
         *,
         async_run: bool = True,
+        snapshot_mono: float | None = None,
     ) -> list[tuple[str, str]]:
         """低额度自动切号检查：
         - 仅在用户显式开启 switch_policy.auto_switch_enabled 且阈值 > 0 时触发；
+        - 同一 CLI 同一时刻严格经 `_get_auto_switch_eval_lock(ag)` 串行评估，并用 `_auto_switch_decided_at` 拦截陈旧快照回写；
         - 带防风控冷却（默认 300s）与防乒乓保护（目标号可用余量必须高于阈值）；
         - 复用完整 switch_account 流程：自动暂停受管终端 → 切号 → 原位恢复；遇野生进程自动拦截跳过。
         """
@@ -1887,340 +2289,504 @@ class AgyKeepStateService:
         provider = self._resolve_provider(cfg)
         if not provider.supports_direct_switch or not provider.supports_multi_quota:
             return []
-        if self._busy:
+        if self._busy or getattr(self, "_stopping", False):
             return []
 
         triggered: list[tuple[str, str]] = []
-        now = time.time()
         for ag in AGENT_ORDER:
             if errors_by_agent.get(ag):
                 continue
-            ag_adapter_cur = get_adapter(ag)
-            is_hot_switch_ag = bool(ag_adapter_cur.hot_switch_without_restart)
-            with self._auto_switch_lock:
-                last_at = self._last_auto_switch_at.get(ag, 0.0)
-                if now - last_at < cooldown:
+            runner_fn: Any = None
+            need_stale_refresh = False
+            with self._get_auto_switch_eval_lock(ag):
+                if self._busy or self._switch_window or getattr(self, "_stopping", False):
                     continue
-                blk_map = getattr(self, "_auto_switch_blocked_state", None)
-                if blk_map is None:
-                    blk_map = {}
-                    self._auto_switch_blocked_state = blk_map
-                if is_hot_switch_ag:
-                    blk_map.pop(ag, None)
-                else:
-                    blk_entry = blk_map.get(ag)
-                    if isinstance(blk_entry, dict) and now < float(blk_entry.get("until") or 0.0):
-                        # 若已知该平台的未受管进程已清空，立刻解除退避；否则在指数退避窗口内直接跳过
-                        cached_unm_chk = getattr(self, "_cached_unmanaged", None)
-                        if cached_unm_chk is not None:
-                            ag_still_unm = [u for u in cached_unm_chk if normalize_agent_id(u.get("agent") or "agy") == ag]
-                            if not ag_still_unm:
-                                blk_map.pop(ag, None)
+                now = time.time()
+                decided_at = float(getattr(self, "_auto_switch_decided_at", {}).get(ag, 0.0))
+                if snapshot_mono is not None and decided_at > 0.0 and float(snapshot_mono) < decided_at:
+                    # 这份账号快照采集于本 CLI 已做切号决定之前，绝不写回延后记录或重复切号
+                    continue
+                ag_adapter_cur = get_adapter(ag)
+                is_hot_switch_ag = bool(ag_adapter_cur.hot_switch_without_restart)
+                with self._auto_switch_lock:
+                    last_at = self._last_auto_switch_at.get(ag, 0.0)
+                    if now - last_at < cooldown:
+                        continue
+                    blk_map = getattr(self, "_auto_switch_blocked_state", None)
+                    if blk_map is None:
+                        blk_map = {}
+                        self._auto_switch_blocked_state = blk_map
+                    if is_hot_switch_ag:
+                        blk_map.pop(ag, None)
+                    else:
+                        blk_entry = blk_map.get(ag)
+                        if isinstance(blk_entry, dict) and now < float(blk_entry.get("until") or 0.0):
+                            cached_unm_chk = getattr(self, "_cached_unmanaged", None)
+                            if cached_unm_chk is not None:
+                                ag_still_unm = [u for u in cached_unm_chk if normalize_agent_id(u.get("agent") or "agy") == ag]
+                                if not ag_still_unm:
+                                    blk_map.pop(ag, None)
+                                else:
+                                    continue
                             else:
                                 continue
-                        else:
-                            continue
-            merged_ag = self._merge_hybrid_accounts(accounts_by_agent.get(ag) or [], cfg, ag, provider.name)
-            enr = self._enrich_accounts(merged_ag, cfg, ag)
-            active_acc = next((a for a in enr if a.get("active")), None)
-            if not active_acc:
-                continue
-            active_rem = _account_bottleneck_remaining(active_acc, dimension)
-            need_switch = bool(active_acc.get("sign_in_expired")) or (
-                active_rem is not None and active_rem <= float(threshold)
-            )
-            if not need_switch:
-                if getattr(self, "_deferred_auto_switch", None) and ag in self._deferred_auto_switch:
-                    self._deferred_auto_switch.pop(ag, None)
-                    self._bump_state_rev()
-                continue
-            # 选号时直接排除 10 分钟内刚切走的账号与过期超过 15 分钟的本地独立槽位，让次优健康备选账号自然接替（避免饿死其他备选）
-            recent_excluded: set[str] = set()
-            for rk, rts in getattr(self, "_recently_switched_from", {}).items():
-                if rk.startswith(f"{ag}:") and (now - rts) < 600.0:
-                    recent_excluded.add(rk[len(ag) + 1 :])
-            recent_excluded |= self._quarantined_users(ag)
-            best = self._select_recommended_account(
-                enr,
-                cfg,
-                ag=ag,
-                exclude_users=recent_excluded,
-                skip_stale_native=True,
-                stale_max_age_sec=900.0,
-            )
-            if not best:
-                last_nb = getattr(self, "_last_no_backup_log_at", {}).get(ag, 0.0)
-                if now - last_nb >= 900.0:
-                    self._last_no_backup_log_at[ag] = now
-                    self._add_log(
-                        "switch",
-                        "warn",
-                        f"{get_adapter(ag).short_label} 低额度提醒（暂无可切换健康备选）",
-                        f"当前账号 {active_acc.get('user') or ''} 余量偏低或已过期，但其余备选账号均已耗尽、缓存过期或刚切离",
-                    )
-                continue
-            best_acc = next((a for a in enr if a.get("user") == best), None)
-            # 防乒乓与防切入 0% 池：
-            # - 若当前号仅单一模型池触及阈值，或目标号瓶颈余量 ≤ 阈值，禁止切入同样存在 0% 池的账号；
-            # - 即使当前号全池耗尽，目标号也必须严格优于当前号且有效余量 > 阈值。
-            active_eff = _account_effective_remaining(active_acc, dimension)
-            best_bottleneck = _account_bottleneck_remaining(best_acc, dimension) if best_acc else None
-            best_eff = _account_effective_remaining(best_acc, dimension) if best_acc else None
-            if active_eff is not None and active_eff > float(threshold) and not active_acc.get("sign_in_expired"):
-                best_check = best_bottleneck
-            else:
-                best_check = best_eff
-            if best_check is not None and best_check <= float(threshold):
-                continue
-            if (
-                not active_acc.get("sign_in_expired")
-                and best_bottleneck is not None
-                and active_rem is not None
-                and best_bottleneck <= active_rem
-                and (best_eff is None or active_eff is None or best_eff <= active_eff)
-            ):
-                continue
-            def _quota_is_stale(acc_obj: dict[str, Any] | None, max_age_sec: float = 900.0) -> bool:
-                if not isinstance(acc_obj, dict):
-                    return False
-                raw_ts = str(acc_obj.get("quota_read_at") or acc_obj.get("readAt") or acc_obj.get("asOf") or "").strip()
-                if not raw_ts:
-                    return True if acc_obj.get("source") == "native" else False
-                try:
-                    from datetime import datetime
-                    dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-                    return (time.time() - dt.timestamp()) > max_age_sec
-                except Exception:
-                    return False
+                merged_ag = self._merge_hybrid_accounts(accounts_by_agent.get(ag) or [], cfg, ag, provider.name)
+                enr = self._enrich_accounts(merged_ag, cfg, ag)
+                active_acc = next((a for a in enr if a.get("active")), None)
+                if not active_acc:
+                    continue
+                active_rem = _account_bottleneck_remaining(active_acc, dimension)
+                hard_floor_cfg = float(policy.get("auto_switch_hard_floor_pct") or 1.5)
+                hard_floor = max(0.5, min(hard_floor_cfg, max(0.5, float(threshold) * 0.5) if threshold <= hard_floor_cfg else hard_floor_cfg))
+                max_defer_sec = max(60.0, min(3600.0, float(policy.get("auto_switch_max_defer_sec") or 900)))
 
-            best_is_native = bool(best_acc and best_acc.get("source") == "native")
-            best_is_stale = _quota_is_stale(best_acc, max_age_sec=900.0)
-            if best_is_native and best_is_stale:
-                continue
-
-            need_live_verify = (
-                provider.name == "magpie"
-                and not best_is_native
-                and hasattr(provider, "refresh_quota")
-                and best_is_stale
-            )
-            # 忙碌终端礼貌避让：若当前号尚未触及硬下限（max(1.5%, min(3%, 阈值*0.4))）且未登录过期，
-            # 检测当前平台是否有正在流式生成的受管终端（零子进程 stat 检测）；若有则最多礼貌等待 5 分钟（每 30s 复查），避免中途打断长任务输出！
-            hard_floor = max(1.5, min(3.0, float(threshold) * 0.4))
-            def_map = getattr(self, "_deferred_auto_switch", None)
-            if def_map is None:
-                def_map = {}
-                self._deferred_auto_switch = def_map
-            if (
-                not active_acc.get("sign_in_expired")
-                and active_rem is not None
-                and active_rem > hard_floor
-            ):
-                live_insts = getattr(self, "_cached_instances", None) or []
-                ag_adapter = get_adapter(ag)
-                busy_terms = sum(
-                    1
-                    for inst in live_insts
-                    if normalize_agent_id(inst.get("agent") or "agy") == ag
-                    and inst.get("state") == "running"
-                    and ag_adapter.detect_activity(inst.get("last_conversation_id"), active_window_sec=8.0) == "generating"
+                burn_info = self._record_and_estimate_burn(
+                    ag,
+                    str(active_acc.get("user") or ""),
+                    active_rem,
+                    hard_floor=hard_floor,
+                    threshold=float(threshold),
+                    now=now,
                 )
-                prev_def = def_map.get(ag)
-                since_ts = float(prev_def["since"]) if isinstance(prev_def, dict) and prev_def.get("since") else now
-                deadline_ts = since_ts + 300.0
-                if busy_terms > 0 and now < deadline_ts:
-                    with self._auto_switch_lock:
-                        self._last_auto_switch_at[ag] = now - max(0, cooldown - 30)
-                    def_map[ag] = {
-                        "busy_terminals": busy_terms,
-                        "target": best,
-                        "since": since_ts,
-                        "deadline": deadline_ts,
-                        "active_rem": _format_quota_pct_num(active_rem),
-                    }
-                    if not prev_def:
-                        self._add_log(
-                            "switch",
-                            "info",
-                            f"礼貌延后自动切号（{ag_adapter.short_label}）",
-                            f"当前余量 {_format_quota_pct_str(active_rem)}% 高于硬下限 {_format_quota_pct_str(hard_floor)}%，等待 {busy_terms} 个生成中终端空闲后再切至 {best}（最多等 5 分钟）",
-                        )
-                    self._bump_state_rev()
-                    continue
-            if ag in def_map:
-                def_map.pop(ag, None)
-                self._bump_state_rev()
 
-            # 预检前置：仅针对切号必须停机的平台（如 agy，hot_switch_without_restart=False），在写日志或实测目标号额度前，
-            # 先查进程缓存是否存在挡路的未受管野生进程；Claude / Codex 支持免退出热切，未受管窗口绝不拦截自动切号。
-            cached_unm_all = getattr(self, "_cached_unmanaged", None)
-            if (not is_hot_switch_ag) and cached_unm_all is not None:
-                ag_unm = [u for u in cached_unm_all if normalize_agent_id(u.get("agent") or "agy") == ag]
-                if ag_unm:
-                    pids = frozenset(int(u.get("pid") or 0) for u in ag_unm if u.get("pid"))
-                    should_log_block = True
-                    with self._auto_switch_lock:
-                        blk_map = getattr(self, "_auto_switch_blocked_state", None)
-                        if blk_map is None:
-                            blk_map = {}
-                            self._auto_switch_blocked_state = blk_map
-                        prev_blk = blk_map.get(ag)
-                        if (
-                            isinstance(prev_blk, dict)
-                            and pids
-                            and prev_blk.get("pids")
-                            and pids.issubset(prev_blk["pids"])
-                        ):
-                            streak = int(prev_blk.get("streak") or 1) + 1
-                            backoff_sec = min(3600, cooldown * (2 ** min(streak - 1, 4)))
-                            blk_map[ag] = {"pids": prev_blk["pids"], "streak": streak, "until": now + backoff_sec}
-                            self._last_auto_switch_at[ag] = now
-                            should_log_block = False
-                        else:
-                            blk_map[ag] = {"pids": pids, "streak": 1, "until": now + cooldown}
-                            self._last_auto_switch_at[ag] = now
-                    if should_log_block:
-                        ag_ad = get_adapter(ag)
-                        block_desc = "、".join(
-                            f"{u.get('project') or '未知项目'}(PID {u.get('pid')}{' · ' + str(u.get('tty')) if u.get('tty') else ''})"
-                            for u in ag_unm[:4]
-                        )
-                        if len(ag_unm) > 4:
-                            block_desc += f" 等 {len(ag_unm)} 个"
-                        self._add_log(
-                            "switch",
-                            "warn",
-                            f"{ag_ad.short_label} 切号预检拦截",
-                            f"发现 {len(ag_unm)} 个未受管 {ag_ad.bin_name} 进程：{block_desc}",
-                        )
-                        self._notify_auto_switch_blocked(ag, ag_unm)
-                    continue
-                else:
-                    with self._auto_switch_lock:
-                        blk_map = getattr(self, "_auto_switch_blocked_state", None)
-                        if isinstance(blk_map, dict):
-                            blk_map.pop(ag, None)
-
-            with self._auto_switch_lock:
-                if now - self._last_auto_switch_at.get(ag, 0.0) < cooldown:
-                    continue
-                self._last_auto_switch_at[ag] = now
-            triggered.append((ag, best))
-            reason = (
-                "当前账号登录已过期"
-                if active_acc.get("sign_in_expired")
-                else f"当前账号余量 {_format_quota_pct_str(active_rem or 0)}% ≤ 阈值 {threshold}%"
-            )
-            self._add_log(
-                "switch",
-                "info",
-                f"触发低额度自动切号（{get_adapter(ag).short_label}）",
-                f"{reason}，准备{'先复核实时额度再' if need_live_verify else ''}切换至 {best}（冷却 {cooldown}s）",
-            )
-            def _run_auto_switch(
-                target_u: str = best,
-                target_ag: str = ag,
-                cd: int = cooldown,
-                verify_stale: bool = need_live_verify,
-                dim: str = dimension,
-                thr: int = threshold,
-                act_eff: float | None = active_eff,
-                act_expired: bool = bool(active_acc.get("sign_in_expired")),
-            ) -> None:
-                # 切号前防脏数据门禁：若目标候选账号额度读数超过 15 分钟未更新，必须先实时刷新复核一次，
-                # 严禁仅凭数小时前的 100% 旧缓存盲目切入实际已 0% 的账号！
-                if verify_stale:
+                def _account_quota_age_sec(acc_obj: dict[str, Any] | None) -> float | None:
+                    if not isinstance(acc_obj, dict):
+                        return None
+                    raw_ts = str(acc_obj.get("quota_read_at") or acc_obj.get("readAt") or acc_obj.get("asOf") or "").strip()
+                    if not raw_ts:
+                        return None
                     try:
-                        ref_ok, ref_msg = provider.refresh_quota(target_ag, user=target_u)
-                        if not ref_ok:
-                            self._add_log(
-                                "switch",
-                                "warn",
-                                "自动切号已取消（无法复核目标号实时额度）",
-                                f"复核 {target_u} 失败（{ref_msg}），拒绝凭过期缓存盲目切入",
-                            )
-                            return
-                        fresh_cfg = ui_config.load_ui_config()
-                        fresh_raw = provider.list_accounts(target_ag)
-                        fresh_merged = self._merge_hybrid_accounts(fresh_raw, fresh_cfg, target_ag, provider.name)
-                        fresh_enr = self._enrich_accounts(fresh_merged, fresh_cfg, target_ag)
-                        with self._accounts_lock:
-                            if self._cached_accounts_by_agent is None:
-                                self._cached_accounts_by_agent = {k: [] for k in AGENT_ORDER}
-                            # 仅存 provider 原始列表，避免将 native 槽位混入 _cached_accounts_by_agent 污染 Magpie 批量刷新
-                            self._cached_accounts_by_agent[target_ag] = fresh_raw
-                            self._cached_accounts_at = time.time()
-                        target_fresh = next((a for a in fresh_enr if a.get("user") == target_u), None)
-                        t_bn = _account_bottleneck_remaining(target_fresh, dim) if target_fresh else None
-                        t_eff = _account_effective_remaining(target_fresh, dim) if target_fresh else None
-                        t_check = t_bn if (act_eff is not None and act_eff > float(thr) and not act_expired) else t_eff
-                        if (
-                            not target_fresh
-                            or target_fresh.get("error")
-                            or target_fresh.get("readError")
-                            or target_fresh.get("sign_in_expired")
-                            or (t_check is not None and t_check <= float(thr))
-                        ):
-                            real_pct = _format_quota_pct_str(t_check or 0) if t_check is not None else "0"
-                            self._add_log(
-                                "switch",
-                                "warn",
-                                f"自动切号已取消（目标号实时额度不足）",
-                                f"实时复核 {target_u} 后余量为 {real_pct}% ≤ 阈值 {thr}%（旧缓存已过期），已拒绝切入并落盘最新额度",
-                            )
-                            # 缩短冷却至 30s 以便尽快评估下一个有效备选账号
-                            with self._auto_switch_lock:
-                                self._last_auto_switch_at[target_ag] = time.time() - max(0, cd - 30)
-                            return
-                    except Exception as exc:
-                        # 异常时 fail-closed，绝不凭未核实的过期缓存继续盲切
+                        from datetime import datetime
+                        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                        return max(0.0, now - dt.timestamp())
+                    except Exception:
+                        return None
+
+                refresh_min = max(1, int(policy.get("quota_auto_refresh_minutes") or 30))
+                active_quota_age = _account_quota_age_sec(active_acc)
+                active_quota_stale = bool(
+                    active_quota_age is not None and active_quota_age > max(900.0, refresh_min * 60.0 * 1.5)
+                )
+                need_switch = bool(active_acc.get("sign_in_expired")) or (
+                    active_rem is not None and active_rem <= float(threshold)
+                ) or bool(
+                    not is_hot_switch_ag
+                    and active_rem is not None
+                    and burn_info.get("eta_to_floor_min") is not None
+                    and float(burn_info["eta_to_floor_min"]) <= 12.0
+                    and active_rem <= max(float(threshold) + 5.0, float(threshold) * 1.5)
+                )
+                if not need_switch:
+                    if getattr(self, "_deferred_auto_switch", None) and ag in self._deferred_auto_switch:
+                        self._deferred_auto_switch.pop(ag, None)
+                        self._bump_state_rev()
+                    continue
+                recent_excluded: set[str] = set()
+                for rk, rts in getattr(self, "_recently_switched_from", {}).items():
+                    if rk.startswith(f"{ag}:") and (now - rts) < 600.0:
+                        recent_excluded.add(rk[len(ag) + 1 :])
+                recent_excluded |= self._quarantined_users(ag)
+                best = self._select_recommended_account(
+                    enr,
+                    cfg,
+                    ag=ag,
+                    exclude_users=recent_excluded,
+                    skip_stale_native=True,
+                    stale_max_age_sec=900.0,
+                )
+                if not best:
+                    last_nb = getattr(self, "_last_no_backup_log_at", {}).get(ag, 0.0)
+                    if now - last_nb >= 900.0:
+                        self._last_no_backup_log_at[ag] = now
                         self._add_log(
                             "switch",
                             "warn",
-                            "自动切号已取消（复核实时额度异常）",
-                            f"复核 {target_u} 时发生异常（{exc}），已中止切换以防切入 0% 账号",
+                            f"{get_adapter(ag).short_label} 低额度提醒（暂无可切换健康备选）",
+                            f"当前账号 {active_acc.get('user') or ''} 余量偏低或已过期，但其余备选账号均已耗尽、缓存过期或刚切离",
                         )
-                        return
+                    continue
+                best_acc = next((a for a in enr if a.get("user") == best), None)
+                active_eff = _account_effective_remaining(active_acc, dimension)
+                best_bottleneck = _account_bottleneck_remaining(best_acc, dimension) if best_acc else None
+                best_eff = _account_effective_remaining(best_acc, dimension) if best_acc else None
+                if active_eff is not None and active_eff > float(threshold) and not active_acc.get("sign_in_expired"):
+                    best_check = best_bottleneck
+                else:
+                    best_check = best_eff
+                if best_check is not None and best_check <= float(threshold):
+                    continue
+                if (
+                    not active_acc.get("sign_in_expired")
+                    and best_bottleneck is not None
+                    and active_rem is not None
+                    and best_bottleneck <= active_rem
+                    and (best_eff is None or active_eff is None or best_eff <= active_eff)
+                ):
+                    continue
 
-                code, res = self.switch_account(target=target_u, auto_best=False, agent=target_ag)
-                err_txt = str((res or {}).get("error") or "").lower() if isinstance(res, dict) else ""
-                # 1) 仅当因并发抢锁（busy_lock=True）导致 409 时清空冷却；受管子进程卡死（stuck_managed）保留完整冷却防死循环暂停
-                # 2) 因「in the middle of a turn」（Antigravity 正在生成中）失败时缩短为 30s 后自动重试，而不是白等 5 分钟；
-                # 3) 若被未纳管窗口拦截则保持完整冷却，并发送 macOS 系统通知（每 10 分钟最多一次）提醒用户去点「一键纳管」。
-                if code == 409 and isinstance(res, dict) and res.get("busy_lock"):
-                    with self._auto_switch_lock:
-                        self._last_auto_switch_at.pop(target_ag, None)
-                elif code == 409 and isinstance(res, dict) and res.get("unmanaged"):
-                    unm_list = res.get("unmanaged") or []
-                    pids = frozenset(int(u.get("pid") or 0) for u in unm_list if isinstance(u, dict) and u.get("pid"))
-                    now_b = time.time()
-                    with self._auto_switch_lock:
-                        blk_map = getattr(self, "_auto_switch_blocked_state", None)
-                        if blk_map is None:
-                            blk_map = {}
-                            self._auto_switch_blocked_state = blk_map
-                        prev_blk = blk_map.get(target_ag)
-                        if isinstance(prev_blk, dict) and pids and prev_blk.get("pids") and pids.issubset(prev_blk["pids"]):
-                            streak = int(prev_blk.get("streak") or 1) + 1
-                            backoff_sec = min(3600, cd * (2 ** min(streak - 1, 4)))
-                            blk_map[target_ag] = {"pids": prev_blk["pids"], "streak": streak, "until": now_b + backoff_sec}
+                def _quota_is_stale(acc_obj: dict[str, Any] | None, max_age_sec: float = 900.0) -> bool:
+                    if not isinstance(acc_obj, dict):
+                        return False
+                    raw_ts = str(acc_obj.get("quota_read_at") or acc_obj.get("readAt") or acc_obj.get("asOf") or "").strip()
+                    if not raw_ts:
+                        return True if acc_obj.get("source") == "native" else False
+                    try:
+                        from datetime import datetime
+                        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                        return (time.time() - dt.timestamp()) > max_age_sec
+                    except Exception:
+                        return False
+
+                best_is_native = bool(best_acc and best_acc.get("source") == "native")
+                best_is_stale = _quota_is_stale(best_acc, max_age_sec=900.0)
+                if best_is_native and best_is_stale:
+                    continue
+
+                need_live_verify = (
+                    provider.name == "magpie"
+                    and not best_is_native
+                    and hasattr(provider, "refresh_quota")
+                    and best_is_stale
+                )
+                def_map = getattr(self, "_deferred_auto_switch", None)
+                if def_map is None:
+                    def_map = {}
+                    self._deferred_auto_switch = def_map
+                auto_forced_fallback = False
+                auto_valley_wraps: frozenset[int] = frozenset()
+                defer_since_saved = now
+                defer_deadline_saved = now + max_defer_sec
+                if not is_hot_switch_ag:
+                    live_insts = getattr(self, "_cached_instances", None)
+                    scan_items = self._scan_agent_inflight_work(ag, instances=live_insts, bypass_cache=True)
+                    blockers = [x for x in scan_items if x["blocking_busy"]]
+                    side_effect_blockers = [x for x in blockers if x["has_side_effect"]]
+                    uncertain_blockers = [x for x in blockers if x.get("uncertain")]
+                    draft_blockers = [x for x in blockers if x.get("had_user_draft")]
+                    prev_def = def_map.get(ag)
+                    since_ts = float(prev_def["since"]) if isinstance(prev_def, dict) and prev_def.get("since") else now
+                    eff_max_defer = min(max_defer_sec, 120.0) if active_quota_stale else max_defer_sec
+                    deadline_ts = float(prev_def["deadline"]) if isinstance(prev_def, dict) and prev_def.get("deadline") else (since_ts + eff_max_defer)
+                    if active_quota_stale:
+                        deadline_ts = min(deadline_ts, since_ts + eff_max_defer)
+                    defer_since_saved = since_ts
+                    defer_deadline_saved = deadline_ts
+                    if active_quota_stale and not getattr(self, "_accounts_refreshing", False):
+                        need_stale_refresh = True
+
+                    in_soft_zone = bool(
+                        not active_acc.get("sign_in_expired")
+                        and active_rem is not None
+                        and active_rem > hard_floor
+                        and now < deadline_ts
+                    )
+                    elapsed_ratio = ((now - since_ts) / max(1.0, eff_max_defer)) if eff_max_defer > 0 else 1.0
+                    valley_candidate = bool(
+                        blockers
+                        and not side_effect_blockers
+                        and not uncertain_blockers
+                        and not draft_blockers
+                        and len(blockers) <= 1
+                        and (
+                            elapsed_ratio >= 0.6
+                            or (active_rem is not None and active_rem <= max(hard_floor + 1.5, float(threshold) * 0.7))
+                        )
+                    )
+                    valley_since = float(prev_def.get("valley_since") or 0.0) if isinstance(prev_def, dict) else 0.0
+                    if valley_candidate:
+                        if valley_since <= 0.0:
+                            valley_since = now
+                    else:
+                        valley_since = 0.0
+                    hit_valley = bool(valley_candidate and (now - valley_since) >= 15.0)
+
+                    if blockers and in_soft_zone and not hit_valley:
+                        ag_adapter = get_adapter(ag)
+                        busy_brief = [
+                            {
+                                "keep_id": x["keep_id"],
+                                "label": x["label"],
+                                "project": x["project"],
+                                "summary_text": x["summary_text"],
+                                "has_side_effect": x["has_side_effect"],
+                                "uncertain": bool(x.get("uncertain")),
+                                "had_user_draft": bool(x.get("had_user_draft")),
+                            }
+                            for x in blockers[:6]
+                        ]
+                        def_map[ag] = {
+                            "busy_terminals": len(blockers),
+                            "busy_items": busy_brief,
+                            "side_effect_count": len(side_effect_blockers),
+                            "target": best,
+                            "since": since_ts,
+                            "deadline": deadline_ts,
+                            "next_check_at": now + 15.0,
+                            "valley_since": valley_since,
+                            "active_rem": _format_quota_pct_num(active_rem),
+                            "eta_to_floor_min": burn_info.get("eta_to_floor_min"),
+                            "quota_stale": active_quota_stale,
+                        }
+                        if not prev_def:
+                            names_s = "、".join(f"{x['label']}({x['summary_text'] or '正在处理任务'})" for x in blockers[:4])
+                            self._add_log(
+                                "switch",
+                                "info",
+                                f"已延后自动切号（{ag_adapter.short_label}）",
+                                f"当前余量 {_format_quota_pct_str(active_rem)}% 高于保底线 {_format_quota_pct_str(hard_floor)}%，等待 {len(blockers)} 个有正在进行任务的终端（{names_s}）空闲后再切至 {best}（每 15 秒复查，最多等 {int(round(eff_max_defer / 60))} 分钟）",
+                            )
+                        self._bump_state_rev()
+                        if need_stale_refresh:
+                            self._trigger_accounts_refresh_async()
+                        continue
+
+                    if blockers:
+                        if hit_valley:
+                            auto_valley_wraps = frozenset(int(x.get("wrap_pid") or 0) for x in blockers if int(x.get("wrap_pid") or 0) > 1)
+                            self._add_log(
+                                "switch",
+                                "info",
+                                f"等待期间遇到较空闲时机，开始自动切号（{get_adapter(ag).short_label}）",
+                                f"当前仅 {len(blockers)} 个可安全继续的终端（{blockers[0]['label']}），开始切至 {best} 并在恢复后自动继续",
+                            )
                         else:
-                            blk_map[target_ag] = {"pids": pids, "streak": 1, "until": now_b + cd}
-                    self._notify_auto_switch_blocked(target_ag, unm_list)
-                elif code != 200 and ("middle of a turn" in err_txt or "once it has finished" in err_txt):
-                    with self._auto_switch_lock:
-                        self._last_auto_switch_at[target_ag] = time.time() - max(0, cd - 30)
-                elif code != 200 and isinstance(res, dict) and res.get("quarantined"):
-                    # 坏号已隔离，下一轮必然改选其他账号；60s 后再试，既不白等 5 分钟也不连续暂停终端
-                    with self._auto_switch_lock:
-                        self._last_auto_switch_at[target_ag] = time.time() - max(0, cd - 60)
+                            auto_forced_fallback = True
+                            if side_effect_blockers:
+                                se_names = "、".join(f"{x['label']}({x['project']})" for x in side_effect_blockers[:4])
+                                self._add_log(
+                                    "switch",
+                                    "warn",
+                                    f"兜底切号提醒：存在可能涉及发布、删除等操作的任务（{get_adapter(ag).short_label}）",
+                                    f"已触及兜底条件（余量 {_format_quota_pct_str(active_rem or 0)}% / 超期），以下终端存在可能涉及发布、删除等操作的任务：{se_names}；切号恢复后不会自动重跑这些操作，请及时核实。",
+                                )
+                                self._notify_desktop(
+                                    "ShellKeep 自动切号操作提醒",
+                                    f"兜底切号将暂停 {se_names}（可能涉及发布、删除等操作），恢复后不会自动重跑，请确认状态。",
+                                )
+                            if draft_blockers:
+                                dr_names = "、".join(f"{x['label']}({x['project']})" for x in draft_blockers[:4])
+                                self._add_log(
+                                    "switch",
+                                    "warn",
+                                    f"兜底切号告警：存在未发送草稿（{get_adapter(ag).short_label}）",
+                                    f"已触及兜底条件，以下终端输入框检测到未发送草稿：{dr_names}；重启 agy 无法保留未发草稿，请留意保存。",
+                                )
+                                self._notify_desktop(
+                                    "ShellKeep 切号草稿提醒",
+                                    f"兜底切号将重启 {dr_names}，输入框未发送草稿重启后将丢失，请及时保存。",
+                                )
+                if ag in def_map:
+                    def_map.pop(ag, None)
+                    self._bump_state_rev()
 
-            if async_run:
-                threading.Thread(target=_run_auto_switch, daemon=True).start()
-            else:
-                _run_auto_switch()
-            # 单次检查最多触发一个 CLI 的切换，避免多端并发抢锁
-            break
+                cached_unm_all = getattr(self, "_cached_unmanaged", None)
+                if (not is_hot_switch_ag) and cached_unm_all is not None:
+                    ag_unm = [u for u in cached_unm_all if normalize_agent_id(u.get("agent") or "agy") == ag]
+                    if ag_unm:
+                        pids = frozenset(int(u.get("pid") or 0) for u in ag_unm if u.get("pid"))
+                        should_log_block = True
+                        with self._auto_switch_lock:
+                            blk_map = getattr(self, "_auto_switch_blocked_state", None)
+                            if blk_map is None:
+                                blk_map = {}
+                                self._auto_switch_blocked_state = blk_map
+                            prev_blk = blk_map.get(ag)
+                            if (
+                                isinstance(prev_blk, dict)
+                                and pids
+                                and prev_blk.get("pids")
+                                and pids.issubset(prev_blk["pids"])
+                            ):
+                                streak = int(prev_blk.get("streak") or 1) + 1
+                                backoff_sec = min(3600, cooldown * (2 ** min(streak - 1, 4)))
+                                blk_map[ag] = {"pids": prev_blk["pids"], "streak": streak, "until": now + backoff_sec}
+                                self._last_auto_switch_at[ag] = now
+                                should_log_block = False
+                            else:
+                                blk_map[ag] = {"pids": pids, "streak": 1, "until": now + cooldown}
+                                self._last_auto_switch_at[ag] = now
+                        if should_log_block:
+                            ag_ad = get_adapter(ag)
+                            block_desc = "、".join(
+                                f"{u.get('project') or '未知项目'}(PID {u.get('pid')}{' · ' + str(u.get('tty')) if u.get('tty') else ''})"
+                                for u in ag_unm[:4]
+                            )
+                            if len(ag_unm) > 4:
+                                block_desc += f" 等 {len(ag_unm)} 个"
+                            self._add_log(
+                                "switch",
+                                "warn",
+                                f"{ag_ad.short_label} 切号预检拦截",
+                                f"发现 {len(ag_unm)} 个未纳管 {ag_ad.bin_name} 窗口：{block_desc}",
+                            )
+                            self._notify_auto_switch_blocked(ag, ag_unm)
+                        continue
+                    else:
+                        with self._auto_switch_lock:
+                            blk_map = getattr(self, "_auto_switch_blocked_state", None)
+                            if isinstance(blk_map, dict):
+                                blk_map.pop(ag, None)
+
+                with self._auto_switch_lock:
+                    if now - self._last_auto_switch_at.get(ag, 0.0) < cooldown:
+                        continue
+                    self._last_auto_switch_at[ag] = now
+                decision_epoch = self._mark_auto_switch_decided(ag)
+                triggered.append((ag, best))
+                reason = (
+                    "当前账号登录已过期"
+                    if active_acc.get("sign_in_expired")
+                    else f"当前账号余量 {_format_quota_pct_str(active_rem or 0)}% ≤ 阈值 {threshold}%"
+                )
+                self._add_log(
+                    "switch",
+                    "info",
+                    f"触发低额度自动切号（{get_adapter(ag).short_label}）",
+                    f"{reason}，准备{'先复核实时额度再' if need_live_verify else ''}切换至 {best}（冷却 {cooldown}s）",
+                )
+
+                def _run_auto_switch(
+                    target_u: str = best,
+                    target_ag: str = ag,
+                    cd: int = cooldown,
+                    verify_stale: bool = need_live_verify,
+                    dim: str = dimension,
+                    thr: int = threshold,
+                    act_eff: float | None = active_eff,
+                    act_expired: bool = bool(active_acc.get("sign_in_expired")),
+                    forced_fb: bool = auto_forced_fallback,
+                    valley_wraps: frozenset[int] = auto_valley_wraps,
+                    saved_since: float = defer_since_saved,
+                    saved_deadline: float = defer_deadline_saved,
+                    my_epoch: int = decision_epoch,
+                    act_rem_val: float | None = active_rem,
+                ) -> None:
+                    if verify_stale:
+                        try:
+                            ref_ok, ref_msg = provider.refresh_quota(target_ag, user=target_u)
+                            if not ref_ok:
+                                self._add_log(
+                                    "switch",
+                                    "warn",
+                                    "自动切号已取消（无法复核目标号实时额度）",
+                                    f"复核 {target_u} 失败（{ref_msg}），拒绝凭过期缓存盲目切入",
+                                )
+                                return
+                            fresh_cfg = ui_config.load_ui_config()
+                            fresh_raw = provider.list_accounts(target_ag)
+                            fresh_merged = self._merge_hybrid_accounts(fresh_raw, fresh_cfg, target_ag, provider.name)
+                            fresh_enr = self._enrich_accounts(fresh_merged, fresh_cfg, target_ag)
+                            with self._accounts_lock:
+                                if self._cached_accounts_by_agent is None:
+                                    self._cached_accounts_by_agent = {k: [] for k in AGENT_ORDER}
+                                self._cached_accounts_by_agent[target_ag] = fresh_raw
+                                self._cached_accounts_at = time.time()
+                            target_fresh = next((a for a in fresh_enr if a.get("user") == target_u), None)
+                            t_bn = _account_bottleneck_remaining(target_fresh, dim) if target_fresh else None
+                            t_eff = _account_effective_remaining(target_fresh, dim) if target_fresh else None
+                            t_check = t_bn if (act_eff is not None and act_eff > float(thr) and not act_expired) else t_eff
+                            if (
+                                not target_fresh
+                                or target_fresh.get("error")
+                                or target_fresh.get("readError")
+                                or target_fresh.get("sign_in_expired")
+                                or (t_check is not None and t_check <= float(thr))
+                            ):
+                                real_pct = _format_quota_pct_str(t_check or 0) if t_check is not None else "0"
+                                self._add_log(
+                                    "switch",
+                                    "warn",
+                                    f"自动切号已取消（目标号实时额度不足）",
+                                    f"实时复核 {target_u} 后余量为 {real_pct}% ≤ 阈值 {thr}%（旧缓存已过期），已拒绝切入并落盘最新额度",
+                                )
+                                with self._auto_switch_lock:
+                                    self._last_auto_switch_at[target_ag] = time.time() - max(0, cd - 30)
+                                return
+                        except Exception as exc:
+                            self._add_log(
+                                "switch",
+                                "warn",
+                                "自动切号已取消（复核实时额度异常）",
+                                f"复核 {target_u} 时发生异常（{exc}），已中止切换以防切入 0% 账号",
+                            )
+                            return
+
+                    if forced_fb:
+                        eff_bp = "immediate"
+                    elif valley_wraps:
+                        eff_bp = "auto_valley"
+                    else:
+                        eff_bp = "auto_safe"
+                    sw_kwargs: dict[str, Any] = {
+                        "target": target_u,
+                        "auto_best": False,
+                        "agent": target_ag,
+                        "busy_policy": eff_bp,
+                        "_auto_triggered": True,
+                    }
+                    if valley_wraps:
+                        sw_kwargs["_allowed_valley_wraps"] = set(valley_wraps)
+                    code, res = self.switch_account(**sw_kwargs)
+                    err_txt = str((res or {}).get("error") or "").lower() if isinstance(res, dict) else ""
+                    if code == 409 and isinstance(res, dict) and res.get("busy_recheck_deferred"):
+                        with self._get_auto_switch_eval_lock(target_ag):
+                            cur_ep = int(getattr(self, "_auto_switch_decision_epoch", {}).get(target_ag, 0))
+                            if cur_ep != my_epoch:
+                                return
+                            with self._auto_switch_lock:
+                                self._last_auto_switch_at.pop(target_ag, None)
+                            dm = getattr(self, "_deferred_auto_switch", None)
+                            if dm is None:
+                                dm = {}
+                                self._deferred_auto_switch = dm
+                            now_r = time.time()
+                            dm[target_ag] = {
+                                "busy_terminals": len(res.get("busy_terminals") or []),
+                                "busy_items": list(res.get("busy_terminals") or [])[:6],
+                                "target": target_u,
+                                "since": saved_since,
+                                "deadline": saved_deadline,
+                                "next_check_at": now_r + 15.0,
+                                "valley_since": 0.0,
+                                "active_rem": _format_quota_pct_num(act_rem_val),
+                            }
+                        self._bump_state_rev()
+                        return
+                    if code == 409 and isinstance(res, dict) and res.get("busy_lock"):
+                        with self._auto_switch_lock:
+                            self._last_auto_switch_at.pop(target_ag, None)
+                    elif code == 409 and isinstance(res, dict) and res.get("unmanaged"):
+                        unm_list = res.get("unmanaged") or []
+                        pids = frozenset(int(u.get("pid") or 0) for u in unm_list if isinstance(u, dict) and u.get("pid"))
+                        now_b = time.time()
+                        with self._auto_switch_lock:
+                            blk_map = getattr(self, "_auto_switch_blocked_state", None)
+                            if blk_map is None:
+                                blk_map = {}
+                                self._auto_switch_blocked_state = blk_map
+                            prev_blk = blk_map.get(target_ag)
+                            if isinstance(prev_blk, dict) and pids and prev_blk.get("pids") and pids.issubset(prev_blk["pids"]):
+                                streak = int(prev_blk.get("streak") or 1) + 1
+                                backoff_sec = min(3600, cd * (2 ** min(streak - 1, 4)))
+                                blk_map[target_ag] = {"pids": prev_blk["pids"], "streak": streak, "until": now_b + backoff_sec}
+                            else:
+                                blk_map[target_ag] = {"pids": pids, "streak": 1, "until": now_b + cd}
+                        self._notify_auto_switch_blocked(target_ag, unm_list)
+                    elif code != 200 and ("middle of a turn" in err_txt or "once it has finished" in err_txt):
+                        with self._auto_switch_lock:
+                            self._last_auto_switch_at[target_ag] = time.time() - max(0, cd - 30)
+                    elif code != 200 and isinstance(res, dict) and res.get("quarantined"):
+                        with self._auto_switch_lock:
+                            self._last_auto_switch_at[target_ag] = time.time() - max(0, cd - 60)
+
+                runner_fn = _run_auto_switch
+
+            if runner_fn is not None:
+                if async_run:
+                    self._spawn_bg_thread(runner_fn, name=f"sk-auto-switch-{ag}")
+                else:
+                    runner_fn()
+                break
         return triggered
 
     def _notify_auto_switch_blocked(self, ag: str, unmanaged: list[dict[str, Any]]) -> None:
@@ -2272,7 +2838,7 @@ class AgyKeepStateService:
                     self._accounts_refreshing = False
                     self._accounts_refresh_pending = False
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._spawn_bg_thread(_worker, name="sk-accounts-refresh")
 
     def _refresh_procs_sync(
         self,
@@ -2313,7 +2879,7 @@ class AgyKeepStateService:
                 with self._procs_lock:
                     self._procs_refreshing = False
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._spawn_bg_thread(_worker, name="sk-procs-refresh")
 
     def _merge_hybrid_accounts(
         self,
@@ -2611,7 +3177,8 @@ class AgyKeepStateService:
         bus_halted_now = self.ai_gateway.bus.is_halted()
         blocked_projs = {str(x).strip().lower() for x in (ai_cfg.get("blocked_projects") or []) if str(x).strip()}
         for item in enriched_instances:
-            ai_gateway.attach_activity(item, proc_graph=live_graph)
+            if not self._switch_window:
+                ai_gateway.attach_activity(item, proc_graph=live_graph)
             item["project"] = item.get("project_display") or item.get("project") or "workspace"
             ov_item = ui_config.get_override_for_session(cfg, item.get("last_conversation_id"), item.get("cwd"))
             if item.get("state") == "running" and ai_gateway.is_instance_activity_sendable(item):
@@ -2720,6 +3287,9 @@ class AgyKeepStateService:
             "instances": enriched_instances,
             "unmanaged": unmanaged,
             "switch_state": _read_switch_state_cached(req_agent),
+            "deferred_auto_switch": dict(getattr(self, "_deferred_auto_switch", None) or {}),
+            "pending_manual_switch": dict(getattr(self, "_pending_manual_switch", None) or {}),
+            "last_switch_recovery": dict(getattr(self, "_last_switch_recovery", None) or {}) if getattr(self, "_last_switch_recovery", None) else None,
             "snapshot_path": str(engine.SNAPSHOT_FILE),
             "config": {
                 "theme": cfg.get("theme", "light"),
@@ -3292,6 +3862,16 @@ class AgyKeepStateService:
                         cfg["switch_policy"]["auto_switch_cooldown_sec"] = max(60, min(3600, int(sp["auto_switch_cooldown_sec"])))
                     except (TypeError, ValueError):
                         pass
+                if "auto_switch_max_defer_sec" in sp:
+                    try:
+                        cfg["switch_policy"]["auto_switch_max_defer_sec"] = max(60, min(3600, int(sp["auto_switch_max_defer_sec"])))
+                    except (TypeError, ValueError):
+                        pass
+                if "auto_switch_hard_floor_pct" in sp:
+                    try:
+                        cfg["switch_policy"]["auto_switch_hard_floor_pct"] = round(max(0.5, min(5.0, float(sp["auto_switch_hard_floor_pct"]))), 2)
+                    except (TypeError, ValueError):
+                        pass
                 if "quota_auto_refresh_minutes" in sp:
                     cfg["switch_policy"]["quota_auto_refresh_minutes"] = ui_config._safe_quota_refresh_minutes(
                         sp["quota_auto_refresh_minutes"], 30
@@ -3506,14 +4086,43 @@ class AgyKeepStateService:
             "message": msg,
         }
 
-    def pause_instances(self, wrap_pid: int | None = None, agent: str | None = None) -> tuple[int, dict[str, Any]]:
+    def pause_instances(
+        self,
+        wrap_pid: int | None = None,
+        agent: str | None = None,
+        *,
+        force: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
         if not self._op_lock.acquire(blocking=False):
             return 409, {"ok": False, "error": "当前已有切号或暂停操作正在进行，请稍候。"}
         self._busy = True
         t0 = time.time()
         try:
             if wrap_pid:
-                inst = engine.pause_single_instance(int(wrap_pid))
+                wpid_i = int(wrap_pid)
+                live_all = engine.load_live_instances(cleanup_stale=True, agent=None)
+                target_inst = next((i for i in live_all if int(i.get("wrap_pid") or 0) == wpid_i), None)
+                if target_inst and normalize_agent_id(target_inst.get("agent") or "agy") == "agy":
+                    scan_one = self._scan_agent_inflight_work("agy", instances=[target_inst], bypass_cache=True)
+                    blockers_one = [x for x in scan_one if x["blocking_busy"]]
+                    if blockers_one and not force:
+                        return 409, {
+                            "ok": False,
+                            "code": "INFLIGHT_WORK_ACTIVE",
+                            "busy_terminals": [
+                                {"wrap_pid": x["wrap_pid"], "keep_id": x["keep_id"], "label": x["label"], "project": x["project"], "summary_text": x["summary_text"], "has_side_effect": x["has_side_effect"]}
+                                for x in blockers_one
+                            ],
+                            "error": f"终端 {blockers_one[0]['label']} 有正在进行的任务（{blockers_one[0]['summary_text']}），确认中断请传 force=true。",
+                        }
+                    base_g = int(engine.read_switch_state("agy").get("generation") or 0)
+                    engine.capture_terminal_interrupted_work(
+                        target_inst,
+                        paused_gen=base_g,
+                        source="server_pre_pause_single",
+                        inflight_override=scan_one[0]["inflight"] if scan_one else None,
+                    )
+                inst = engine.pause_single_instance(wpid_i)
                 ms = int((time.time() - t0) * 1000)
                 if not inst:
                     return 404, {"ok": False, "error": f"未找到受管终端 PID={wrap_pid}"}
@@ -3522,7 +4131,27 @@ class AgyKeepStateService:
                 self._add_log("terminal", "info", "暂停单个终端", f"已暂停 wrap_pid={wrap_pid}", duration_ms=ms, sessions=self._build_log_sessions([inst]))
                 return 200, {"ok": True, "message": f"已暂停终端 {wrap_pid}。"}
 
-            _, instances = engine.pause_all_instances(agent=agent)
+            norm_ag_p = normalize_agent_id(agent) if agent else "agy"
+            if not force and (agent is None or norm_ag_p == "agy"):
+                scan_p = self._scan_agent_inflight_work("agy", bypass_cache=True)
+                blockers_p = [x for x in scan_p if x["blocking_busy"]]
+                if blockers_p:
+                    names_p = "、".join(f"{x['label']}({x['summary_text'] or '正在处理任务'})" for x in blockers_p[:4])
+                    return 409, {
+                        "ok": False,
+                        "code": "INFLIGHT_WORK_ACTIVE",
+                        "busy_terminals": [
+                            {"wrap_pid": x["wrap_pid"], "keep_id": x["keep_id"], "label": x["label"], "project": x["project"], "summary_text": x["summary_text"], "has_side_effect": x["has_side_effect"]}
+                            for x in blockers_p
+                        ],
+                        "error": f"有 {len(blockers_p)} 个 AGY 终端有正在进行的任务（{names_p}），如需强制暂停请确认。",
+                    }
+
+            try:
+                _, instances = engine.pause_all_instances(agent=agent, pre_record_inflight=True, strict_snapshot=(not force))
+            except engine.SnapshotWriteError as exc_sn:
+                self._add_log("terminal", "error", "暂停终端中止（中断快照写入失败）", str(exc_sn))
+                return 500, {"ok": False, "error": str(exc_sn)}
             not_paused = [i for i in instances if i.get("state") not in ("paused",)]
             ms = int((time.time() - t0) * 1000)
             scope_lbl = get_adapter(agent).short_label if agent else "全部"
@@ -3649,20 +4278,211 @@ class AgyKeepStateService:
         except Exception:
             return False
 
+    def _verify_switch_recovery(
+        self,
+        *,
+        ag: str,
+        target: str,
+        expected_gen: int,
+        paused_instances: list[dict[str, Any]],
+        interrupted_by_wrap: dict[int, dict[str, Any]],
+        resumed_at: float,
+        timeout_sec: float = 25.0,
+        poll_interval_sec: float = 1.0,
+        is_rollback: bool = False,
+    ) -> dict[str, Any]:
+        """切号/升级恢复后两级核验：
+        1) 进程恢复：每个参与暂停的受管 wrap_pid 回到 running、child_pid 存活且保留原 conversation_id；
+        2) 续跑开工：对被中断且无草稿的终端，核实恢复后会话产生新写入或进入 RUNNING；
+           若发现旧 wrap 未触发热重载导致 dispatched_gen==0，在确认安全空闲后走 ai_gateway 补发一次脱敏续跑；
+           超期仍恢复失败或续跑未开工，记 warn/error 日志并推送桌面通知，绝不静默假装成功。"""
+        from .adapters import agy as agy_mod
+
+        norm_ag = normalize_agent_id(ag)
+        expected_map: dict[int, dict[str, Any]] = {
+            int(i["wrap_pid"]): dict(i)
+            for i in (paused_instances or [])
+            if int(i.get("wrap_pid") or 0) > 1
+        }
+        need_resume_wraps: set[int] = {
+            wp
+            for wp, snap in (interrupted_by_wrap or {}).items()
+            if isinstance(snap, dict)
+            and bool((snap.get("inflight") or {}).get("needs_resume"))
+            and not bool(snap.get("had_user_draft"))
+        }
+        draft_skipped_wraps: set[int] = {
+            wp
+            for wp, snap in (interrupted_by_wrap or {}).items()
+            if isinstance(snap, dict)
+            and bool((snap.get("inflight") or {}).get("needs_resume"))
+            and bool(snap.get("had_user_draft"))
+        }
+        verified_running: set[int] = set()
+        verified_continued: set[int] = set()
+        fallback_sent_wraps: set[int] = set()
+
+        deadline = time.time() + max(0.5, float(timeout_sec))
+        while True:
+            live_now = engine.load_live_instances(cleanup_stale=False, agent=norm_ag)
+            live_by_wrap = {int(i.get("wrap_pid") or 0): i for i in live_now if int(i.get("wrap_pid") or 0) > 1}
+
+            for wpid, old_inst in expected_map.items():
+                cur = live_by_wrap.get(wpid)
+                old_cid = str(old_inst.get("last_conversation_id") or "").strip()
+                if (
+                    cur is not None
+                    and cur.get("state") == "running"
+                    and int(cur.get("child_pid") or 0) > 1
+                    and engine.is_pid_alive(int(cur["child_pid"]))
+                    and (not old_cid or str(cur.get("last_conversation_id") or "").strip() == old_cid)
+                ):
+                    verified_running.add(wpid)
+                else:
+                    verified_running.discard(wpid)
+
+                if wpid not in need_resume_wraps or wpid in verified_continued or wpid not in verified_running:
+                    continue
+
+                snap_disk = engine.read_interrupted_work(wpid) or interrupted_by_wrap.get(wpid) or {}
+                cid = str(snap_disk.get("conversation_id") or old_cid or "").strip()
+                disp_gen = int(snap_disk.get("dispatched_gen") or 0)
+                pre_max_idx = int(snap_disk.get("pre_pause_max_step_idx") or (interrupted_by_wrap.get(wpid) or {}).get("pre_pause_max_step_idx") or 0)
+                nonce_m = str(snap_disk.get("continue_nonce") or (interrupted_by_wrap.get(wpid) or {}).get("continue_nonce") or "").strip()
+                batch_markers = tuple(m for m in (f"批次 #{int(expected_gen)}", nonce_m) if m)
+                # 严格核实开工：必须出现 > pre_pause_max_step_idx 且带本批次标记的新 USER_INPUT(14)，且其后已出现模型/工具步(15/132)；
+                # .db-wal 启动写入、SYSTEM_MESSAGE(101)、conversation_summaries 时间变化一律不算开工。
+                started = False
+                if cid and norm_ag == "agy":
+                    started = agy_mod.verify_agy_continue_started(cid, pre_max_idx, batch_markers)
+                if started:
+                    verified_continued.add(wpid)
+                    if isinstance(snap_disk, dict):
+                        snap_disk["verified_started"] = True
+                        if disp_gen == 0:
+                            snap_disk["dispatched_gen"] = int(expected_gen)
+                        try:
+                            engine.write_interrupted_work(wpid, snap_disk)
+                        except OSError:
+                            pass
+                    continue
+
+                # 第三道保险：若旧 wrap 未触发 os.execv 重载（或快照写盘失败）导致快照尚未消费（dispatched_gen==0），
+                # 在恢复满 6 秒后走现有 ai_gateway 安全总线（仍严格要求正面确认 IDLE 才发）补发一次脱敏续跑
+                if (
+                    disp_gen == 0
+                    and wpid not in fallback_sent_wraps
+                    and (time.time() - resumed_at) >= min(6.0, max(0.5, float(timeout_sec) * 0.35))
+                    and cur is not None
+                ):
+                    fallback_sent_wraps.add(wpid)
+                    try:
+                        prompt_fb = engine.build_interrupted_continue_prompt(
+                            snap_disk,
+                            expected_gen,
+                            is_rollback=is_rollback,
+                        )
+                        ok_fb, _, _, _ = self.ai_gateway._deliver_bus_doorbell_local(
+                            cur,
+                            prompt_fb.replace("\n", " "),
+                        )
+                        if ok_fb and isinstance(snap_disk, dict):
+                            snap_disk["dispatched_gen"] = int(expected_gen)
+                            snap_disk["dispatched_at"] = round(time.time(), 3)
+                            snap_disk["dispatched_via"] = "server_bus_fallback"
+                            try:
+                                engine.write_interrupted_work(wpid, snap_disk)
+                            except OSError:
+                                pass
+                    except Exception:
+                        pass
+
+            if len(verified_running) == len(expected_map) and verified_continued == need_resume_wraps:
+                break
+            if time.time() >= deadline:
+                break
+            time.sleep(max(0.05, float(poll_interval_sec)))
+
+        failed_recover = [
+            (f"#{old_inst.get('keep_id')}" if old_inst.get("keep_id") else f"PID {wpid}")
+            for wpid, old_inst in expected_map.items()
+            if wpid not in verified_running
+        ]
+        failed_continue = [
+            (f"#{expected_map[wpid].get('keep_id')}" if expected_map.get(wpid, {}).get("keep_id") else f"PID {wpid}")
+            for wpid in sorted(need_resume_wraps)
+            if wpid not in verified_continued
+        ]
+        report = {
+            "agent": norm_ag,
+            "target": target,
+            "generation": int(expected_gen),
+            "checked_at": round(time.time(), 3),
+            "total": len(expected_map),
+            "recovered": len(verified_running),
+            "interrupted": len(need_resume_wraps) + len(draft_skipped_wraps),
+            "continued_expected": len(need_resume_wraps),
+            "continued_verified": len(verified_continued),
+            "draft_skipped": len(draft_skipped_wraps),
+            "failed_recover": failed_recover,
+            "failed_continue": failed_continue,
+            "ok": not failed_recover and not failed_continue,
+        }
+        self._last_switch_recovery = report
+        self._bump_state_rev()
+
+        if failed_recover or failed_continue:
+            parts_err: list[str] = []
+            if failed_recover:
+                parts_err.append(f"恢复失败 {len(failed_recover)} 个（{'、'.join(failed_recover[:6])}）")
+            if failed_continue:
+                parts_err.append(f"续跑未确认开工 {len(failed_continue)} 个（{'、'.join(failed_continue[:6])}）")
+            detail_err = "；".join(parts_err)
+            self._add_log(
+                "switch",
+                "error" if failed_recover else "warn",
+                f"{get_adapter(norm_ag).short_label} 切号恢复核对告警",
+                f"恢复 {len(verified_running)}/{len(expected_map)} 个终端；{detail_err}，请检查对应终端窗口。",
+            )
+            self._notify_desktop("ShellKeep 切号恢复告警", detail_err)
+        elif need_resume_wraps:
+            self._add_log(
+                "switch",
+                "ok",
+                f"{get_adapter(norm_ag).short_label} 切号恢复核对通过",
+                f"已核实全部 {len(verified_running)}/{len(expected_map)} 个终端恢复运行，且 {len(verified_continued)}/{len(need_resume_wraps)} 个被中断终端已开始续跑。",
+            )
+        return report
+
     def switch_account(
         self,
         target: str | None = None,
         auto_best: bool = False,
         agent: str = "agy",
         progress_id: str = "",
+        busy_policy: str | None = None,
+        _auto_triggered: bool = False,
+        _allowed_valley_wraps: set[int] | None = None,
+        _preserve_wait_since: float | None = None,
+        _preserve_wait_deadline: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """按 CLI 分池隔离切号：
-        - `agy`（`hot_switch_without_restart=False`）：运行中进程会把旧账号写回覆盖凭据，因此走「预检未纳管 → SIGUSR1 暂停 → 切凭据 → SIGUSR2 原位恢复」；
-        - `claude` / `codex` 等（`hot_switch_without_restart=True`）：与 Magpie 一致，直接免退出原地热切凭据，不拦截未纳管窗口、不退出重启任何正在运行的终端。
+        - `agy`（`hot_switch_without_restart=False`）：运行中进程会把旧账号写回覆盖凭据，因此走「预检未纳管 → 在途任务门禁 → 暂停前瞬时复查并落盘中断快照 → SIGUSR1 暂停 → 切凭据 → SIGUSR2 原位恢复 → 两级恢复核对」；
+        - `claude` / `codex` 等（`hot_switch_without_restart=True`）：直接免退出原地热切凭据；
+        - `busy_policy`（仅对 `hot_switch=False` 生效）：
+          * 未传 / `"reject"`：默认安全模式，有阻塞在途任务时返回 409 + `busy_terminals`，绝不默默立即切；
+          * `"wait"`：有阻塞任务时进入托管等待队列（每 5s 复查，保留原截止时间），无阻塞任务时立刻切号；
+          * `"auto_safe"`：自动切号空闲进入，发信号前瞬时复查，若冒出新阻塞任务则退回延后队列；
+          * `"auto_valley"`：自动切号命中低谷进入，暂停前复查仅放行 `_allowed_valley_wraps` 中已确认的无副作用/确定态/无草稿终端，出现其他阻塞项立即退回延后队列；
+          * `"immediate"`：明确确认立即切，暂停前瞬时复查并落盘完整中断快照以便恢复后自动续跑。
         """
         ag = normalize_agent_id(agent)
         adapter = get_adapter(ag)
         hot_switch = bool(adapter.hot_switch_without_restart)
+        eff_policy = str(busy_policy or "reject").strip().lower()
+        if eff_policy not in ("reject", "wait", "immediate", "auto_safe", "auto_valley"):
+            eff_policy = "reject"
+        allowed_valley_set = {int(x) for x in (_allowed_valley_wraps or set()) if int(x) > 1}
         if not self._op_lock.acquire(blocking=False):
             return 409, {"ok": False, "busy_lock": True, "error": "已有切号操作正在执行中，请勿重复点击。"}
         succeeded = False
@@ -3674,6 +4494,11 @@ class AgyKeepStateService:
         steps: list[dict[str, Any]] = []
         prep_guard = ExitStack()  # 持有切号准备阶段的槽位锁，写入完成或任何中止路径都必须释放
         prepared: dict[str, Any] = {}
+        pre_pause_interrupted: dict[int, dict[str, Any]] = {}
+        prev_active_user = ""
+        prev_active_is_native = False
+        prev_active_acc: dict[str, Any] | None = None
+        instances: list[dict[str, Any]] = []
         try:
             self._busy = True
             self._switch_window = True
@@ -3688,7 +4513,7 @@ class AgyKeepStateService:
                 ])
             else:
                 self._progress_begin(progress_id, "switch", [
-                    f"预检 {lbl} 野生进程", f"暂停并捕获 {lbl} 会话", "切换账号凭据", f"原位恢复 {lbl} 终端",
+                    f"检查 {lbl} 终端与正在进行的任务", f"暂停并捕获 {lbl} 会话", "切换账号凭据", f"原位恢复 {lbl} 终端",
                 ])
             self._progress_mark(0, "running")
             cfg = ui_config.load_ui_config()
@@ -3699,7 +4524,7 @@ class AgyKeepStateService:
                     "error": "当前为无 Magpie 独立模式：请先点「仅暂停全部终端」，完成官方登录后再点「全部恢复」。",
                 }
 
-            # 1. 扫描当前 CLI 终端：仅当 hot_switch=False（如 agy）时才拦截未受管进程；Claude / Codex 直接在线保持免退出热切
+            # 1. 扫描当前 CLI 终端：仅当 hot_switch=False（如 agy）时才拦截未受管进程与检查在途任务；Claude / Codex 直接在线保持免退出热切
             instances = engine.load_live_instances(cleanup_stale=True, agent=ag)
             unmanaged = engine.get_unmanaged_processes(instances, agent=ag)
             if not hot_switch:
@@ -3727,6 +4552,71 @@ class AgyKeepStateService:
                         "error": f"检测到 {len(unmanaged)} 个未通过 {adapter.wrap_cmd} 启动的 {adapter.bin_name} 进程，请先手动退出后再切号（其他 CLI 终端不受影响）。",
                         "unmanaged": unmanaged,
                     }
+                # 1a. 在途任务预检（未传 busy_policy 默认 reject，绝不默默强切）
+                if instances and eff_policy in ("reject", "wait"):
+                    pre_scan = self._scan_agent_inflight_work(ag, instances=instances, bypass_cache=True)
+                    pre_blockers = [x for x in pre_scan if x["blocking_busy"]]
+                    if pre_blockers:
+                        brief_busy = [
+                            {
+                                "wrap_pid": x["wrap_pid"],
+                                "keep_id": x["keep_id"],
+                                "label": x["label"],
+                                "project": x["project"],
+                                "summary_text": x["summary_text"],
+                                "has_side_effect": x["has_side_effect"],
+                            }
+                            for x in pre_blockers
+                        ]
+                        names_b = "、".join(f"{x['label']}({x['summary_text'] or '正在处理任务'})" for x in brief_busy[:4])
+                        if eff_policy == "wait":
+                            if not hasattr(self, "_pending_manual_switch"):
+                                self._pending_manual_switch = {}
+                            max_wait_s = max(60.0, min(3600.0, float((cfg.get("switch_policy") or {}).get("auto_switch_max_defer_sec") or 900)))
+                            now_w = time.time()
+                            prev_q = self._pending_manual_switch.get(ag) if isinstance(self._pending_manual_switch.get(ag), dict) else None
+                            eff_since = float(_preserve_wait_since) if _preserve_wait_since else (float(prev_q.get("since") or now_w) if prev_q else now_w)
+                            eff_deadline = float(_preserve_wait_deadline) if _preserve_wait_deadline else (float(prev_q.get("deadline") or (eff_since + max_wait_s)) if prev_q else (now_w + max_wait_s))
+                            if eff_deadline > 0 and now_w >= eff_deadline:
+                                self._pending_manual_switch.pop(ag, None)
+                                self._add_log("switch", "warn", f"等待切号超时已取消（{adapter.short_label}）", f"超过最长等待时限，仍有正在进行的任务（{names_b}）。")
+                                self._notify_desktop("ShellKeep 等待切号超时", f"{names_b} 仍有正在进行的任务，请决定是否立即切号。")
+                                return 408, {"ok": False, "code": "WAIT_TIMEOUT", "error": f"等待切号已超期，仍有正在进行的任务（{names_b}）。"}
+                            self._pending_manual_switch[ag] = {
+                                "kind": "switch",
+                                "agent": ag,
+                                "target": target,
+                                "auto_best": bool(auto_best),
+                                "since": eff_since,
+                                "deadline": eff_deadline,
+                                "next_check_at": now_w + 5.0,
+                                "in_flight": False,
+                                "busy_terminals": brief_busy,
+                            }
+                            self._add_log(
+                                "switch",
+                                "info",
+                                f"已排队等待任务结束后切号（{adapter.short_label}）",
+                                f"当前有 {len(brief_busy)} 个终端有正在进行的任务（{names_b}），将在任务结束后自动切至 {target or '最佳账号'}（最多等 {int(round(max_wait_s / 60))} 分钟）。",
+                            )
+                            self._bump_state_rev()
+                            return 202, {
+                                "ok": True,
+                                "queued": True,
+                                "agent": ag,
+                                "target": target,
+                                "busy_terminals": brief_busy,
+                                "message": f"已进入等待队列：待 {len(brief_busy)} 个正在运行的终端（{names_b}）结束后自动切号。",
+                            }
+                        return 409, {
+                            "ok": False,
+                            "code": "INFLIGHT_WORK_ACTIVE",
+                            "agent": ag,
+                            "target": target,
+                            "auto_best": bool(auto_best),
+                            "busy_terminals": brief_busy,
+                            "error": f"有 {len(brief_busy)} 个 {adapter.short_label} 终端有正在进行的任务（{names_b}），建议等任务结束再切号。",
+                        }
                 steps.append({"label": f"1. 预检 {adapter.short_label} 野生进程", "status": "ok", "detail": f"0 野生，{len(instances)} 个受管终端"})
                 self._progress_mark(0, "ok", f"{len(instances)} 个受管终端")
             else:
@@ -3914,10 +4804,126 @@ class AgyKeepStateService:
                 self._progress_mark(1, "ok", f"保持 {total_live_terms} 个终端在线")
             else:
                 if instances:
-                    paused_any = True
+                    # 2a. 发 SIGUSR1 前瞬时复查（消除判定空闲/低谷到发信号之间的竞态窗口）
+                    recheck_scan = self._scan_agent_inflight_work(ag, instances=instances, bypass_cache=True)
+                    recheck_blockers = [x for x in recheck_scan if x["blocking_busy"]]
+                    if eff_policy == "auto_valley":
+                        # 低谷模式只允许打断先前确认过的那 1 个无副作用/确定态/无草稿终端；
+                        # 一旦冒出新阻塞终端、副作用任务、状态不确定或未发草稿，立即退回等待队列！
+                        unexpected_blockers = [
+                            x for x in recheck_blockers
+                            if (int(x.get("wrap_pid") or 0) not in allowed_valley_set)
+                            or x.get("has_side_effect")
+                            or x.get("uncertain")
+                            or x.get("had_user_draft")
+                        ]
+                    else:
+                        unexpected_blockers = recheck_blockers
+                    if unexpected_blockers and eff_policy in ("reject", "wait", "auto_safe", "auto_valley"):
+                        brief_rc = [
+                            {
+                                "wrap_pid": x["wrap_pid"],
+                                "keep_id": x["keep_id"],
+                                "label": x["label"],
+                                "project": x["project"],
+                                "summary_text": x["summary_text"],
+                                "has_side_effect": x["has_side_effect"],
+                                "uncertain": bool(x.get("uncertain")),
+                                "had_user_draft": bool(x.get("had_user_draft")),
+                            }
+                            for x in unexpected_blockers
+                        ]
+                        names_rc = "、".join(f"{x['label']}({x['summary_text'] or '正在处理任务'})" for x in brief_rc[:4])
+                        if eff_policy == "wait":
+                            if not hasattr(self, "_pending_manual_switch"):
+                                self._pending_manual_switch = {}
+                            max_wait_s = max(60.0, min(3600.0, float((cfg.get("switch_policy") or {}).get("auto_switch_max_defer_sec") or 900)))
+                            now_rc = time.time()
+                            prev_q_rc = self._pending_manual_switch.get(ag) if isinstance(self._pending_manual_switch.get(ag), dict) else None
+                            eff_since_rc = float(_preserve_wait_since) if _preserve_wait_since else (float(prev_q_rc.get("since") or now_rc) if prev_q_rc else now_rc)
+                            eff_deadline_rc = float(_preserve_wait_deadline) if _preserve_wait_deadline else (float(prev_q_rc.get("deadline") or (eff_since_rc + max_wait_s)) if prev_q_rc else (now_rc + max_wait_s))
+                            if eff_deadline_rc > 0 and now_rc >= eff_deadline_rc:
+                                self._pending_manual_switch.pop(ag, None)
+                                self._add_log("switch", "warn", f"等待切号超时已取消（{adapter.short_label}）", f"暂停前复查发现新任务（{names_rc}）且已超期。")
+                                self._notify_desktop("ShellKeep 等待切号超时", f"复查发现 {names_rc} 且已超时，已取消自动排队。")
+                                return 408, {"ok": False, "code": "WAIT_TIMEOUT", "error": f"等待切号已超期，仍有正在进行的任务（{names_rc}）。"}
+                            self._pending_manual_switch[ag] = {
+                                "kind": "switch",
+                                "agent": ag,
+                                "target": target,
+                                "auto_best": bool(auto_best),
+                                "since": eff_since_rc,
+                                "deadline": eff_deadline_rc,
+                                "next_check_at": now_rc + 5.0,
+                                "in_flight": False,
+                                "busy_terminals": brief_rc,
+                            }
+                            self._bump_state_rev()
+                            return 202, {
+                                "ok": True,
+                                "queued": True,
+                                "agent": ag,
+                                "target": target,
+                                "busy_terminals": brief_rc,
+                                "message": f"暂停前复查发现新开始的正在进行任务（{names_rc}），已重新排队等待。",
+                            }
+                        return 409, {
+                            "ok": False,
+                            "code": "INFLIGHT_WORK_ACTIVE",
+                            "busy_recheck_deferred": eff_policy in ("auto_safe", "auto_valley"),
+                            "agent": ag,
+                            "target": target,
+                            "busy_terminals": brief_rc,
+                            "error": f"暂停前复查发现新开始的正在进行任务（{names_rc}），已安全延后切号。",
+                        }
+                    inflight_by_wrap = {int(x["wrap_pid"]): x["inflight"] for x in recheck_scan if int(x.get("wrap_pid") or 0) > 1}
+                    strict_snap = eff_policy != "immediate"
                     paused_at = time.time()
-                    base_gen, instances = engine.pause_all_instances(agent=ag)
-                    steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"已暂停 {len(instances)} 个 {adapter.short_label} 终端并写入快照"})
+                    try:
+                        if not strict_snap:
+                            if inflight_by_wrap:
+                                base_gen, instances = engine.pause_all_instances(
+                                    agent=ag,
+                                    inflight_by_wrap=inflight_by_wrap,
+                                    strict_snapshot=False,
+                                )
+                            else:
+                                base_gen, instances = engine.pause_all_instances(
+                                    agent=ag,
+                                    strict_snapshot=False,
+                                )
+                        elif inflight_by_wrap:
+                            base_gen, instances = engine.pause_all_instances(
+                                agent=ag,
+                                inflight_by_wrap=inflight_by_wrap,
+                            )
+                        else:
+                            base_gen, instances = engine.pause_all_instances(agent=ag)
+                    except engine.SnapshotWriteError as exc_sn:
+                        steps.append({"label": "2. 暂停前写入中断快照", "status": "error", "detail": str(exc_sn)})
+                        self._add_log("switch", "error", f"{adapter.short_label} 切号中止（快照写入失败）", str(exc_sn), steps=steps)
+                        return 500, {"ok": False, "error": str(exc_sn)}
+                    paused_any = True
+                    snap_fail_labels: list[str] = []
+                    for inst_p in instances:
+                        wp_p = int(inst_p.get("wrap_pid") or 0)
+                        if wp_p > 1:
+                            snap_p = inst_p.get("interrupted_snapshot") or engine.read_interrupted_work(wp_p)
+                            if isinstance(snap_p, dict):
+                                pre_pause_interrupted[wp_p] = snap_p
+                            if inst_p.get("snapshot_write_error"):
+                                kid_f = str(inst_p.get("keep_id") or "")
+                                snap_fail_labels.append(f"#{kid_f}" if kid_f else f"PID {wp_p}")
+                    if snap_fail_labels:
+                        sf_txt = "、".join(snap_fail_labels[:4])
+                        self._add_log(
+                            "switch",
+                            "warn",
+                            f"强制切号中断快照写入失败（{adapter.short_label}）",
+                            f"{sf_txt} 写入中断快照失败，已按「状态待确认」安排恢复后续跑核对，请检查磁盘空间与对应终端。",
+                        )
+                        self._notify_desktop("ShellKeep 中断快照写入告警", f"{sf_txt} 快照写入失败，已按状态待确认安排续跑，请检查终端。")
+                    steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"已暂停 {len(instances)} 个 {adapter.short_label} 终端并写入中断与恢复快照"})
                 else:
                     steps.append({"label": "2. 暂停并捕获会话 ID", "status": "ok", "detail": f"无运行中 {adapter.short_label} 受管终端"})
 
@@ -4016,13 +5022,12 @@ class AgyKeepStateService:
             self._progress_mark(2, "running")
             engine.write_switch_state("switching", base_gen, reason=f"ui_switch:{ag}:{target}", agent=ag)
             wrote_switching_state = True
-            # 记录切号前活跃账号（用于防乒乓 + 离开本地槽位前落盘最新额度）
-            prev_active_user = ""
-            prev_active_is_native = False
+            # 记录切号前活跃账号（用于防乒乓 + 离开本地槽位前落盘最新额度 + 回滚时检测原账号是否失效/耗尽）
             try:
                 prev_merged = self._merge_hybrid_accounts(cached_ag_list, cfg, ag, provider.name)
                 prev_act = next((a for a in prev_merged if a.get("active")), None)
                 if prev_act:
+                    prev_active_acc = dict(prev_act)
                     prev_active_user = str(prev_act.get("user") or "").strip()
                     prev_active_is_native = prev_act.get("source") == "native"
             except Exception:
@@ -4174,6 +5179,7 @@ class AgyKeepStateService:
                 self._last_auto_switch_at[ag] = now_done
                 if prev_active_user and prev_active_user != target:
                     self._recently_switched_from[f"{ag}:{prev_active_user}"] = now_done
+            self._mark_auto_switch_decided(ag)
             refresh_after: list[str] = []
             if (use_standalone_switch or provider.name == "native") and ag in ("agy", "codex", "claude", "copilot"):
                 refresh_after.append(str(target or ""))
@@ -4182,6 +5188,8 @@ class AgyKeepStateService:
             if refresh_after:
                 def _refresh_after_switch(sw_ag: str = ag, users: tuple[str, ...] = tuple(refresh_after)) -> None:
                     for u_after in users:
+                        if getattr(self, "_stopping", False):
+                            return
                         try:
                             _call_native_refresh_quota(
                                 sw_ag, u_after or None, also_in_magpie=(u_after.strip().lower() in magpie_known)
@@ -4190,7 +5198,7 @@ class AgyKeepStateService:
                             self._trigger_accounts_refresh_async()
                         except Exception:
                             pass
-                threading.Thread(target=_refresh_after_switch, daemon=True).start()
+                self._spawn_bg_thread(_refresh_after_switch, name=f"sk-refresh-after-{ag}")
 
             # 乐观更新内存缓存中的 active 标记，避免切号后页面在后台刷新完成前短暂空白
             with self._accounts_lock:
@@ -4199,6 +5207,8 @@ class AgyKeepStateService:
                         item["active"] = str(item.get("user") or "").strip().lower() == target_low
             if getattr(self, "_deferred_auto_switch", None):
                 self._deferred_auto_switch.pop(ag, None)
+            if getattr(self, "_pending_manual_switch", None):
+                self._pending_manual_switch.pop(ag, None)
             self._invalidate_accounts_cache(drop_data=False)
             self._trigger_accounts_refresh_async()
             if hot_switch:
@@ -4206,9 +5216,9 @@ class AgyKeepStateService:
                 succeeded = True
                 steps.append({"label": "4. 同步在线状态与配额", "status": "ok", "detail": f"{total_live_after} 个在线 {adapter.short_label} 终端保持原位运行，无需退出重启"})
             else:
-                self._progress_mark(3, "ok", f"已恢复 {len(instances)} 个终端")
+                self._progress_mark(3, "ok", f"已唤醒 {len(instances)} 个终端")
                 succeeded = True
-                steps.append({"label": "4. 原位恢复全部终端", "status": "ok", "detail": f"已按当前恢复预设唤醒 {len(instances)} 个 {adapter.short_label} 终端"})
+                steps.append({"label": "4. 原位恢复全部终端", "status": "ok", "detail": f"已按当前恢复预设唤醒 {len(instances)} 个 {adapter.short_label} 终端并启动恢复核对"})
             ms = int((time.time() - t0) * 1000)
             if hot_switch:
                 codex_direct_note = (
@@ -4233,13 +5243,93 @@ class AgyKeepStateService:
                     "message": f"已免退出将 {adapter.short_label} 无缝切换到 {target}（{total_live_after} 个在线终端保持运行，无需退出重启{codex_direct_note}）。",
                     "steps": steps,
                 }
-            self._add_log("switch", "ok", f"{adapter.short_label} 切号成功 → {target}", f"已无损恢复 {len(instances)} 个终端" + (f"（终端暂停 {max(1, round(paused_ms / 1000))} 秒）" if paused_ms else ""), duration_ms=ms, steps=steps, sessions=self._build_log_sessions(instances))
-            return 200, {"ok": True, "agent": ag, "target": target, "hot_switched": False, "message": f"已将 {adapter.short_label} 切换到 {target} 并原位恢复 {len(instances)} 个终端。", "steps": steps}
+            interrupted_wraps = [
+                wp for wp, sn in pre_pause_interrupted.items()
+                if bool((sn.get("inflight") or {}).get("needs_resume"))
+            ]
+            draft_wraps = [
+                wp for wp in interrupted_wraps
+                if bool((pre_pause_interrupted.get(wp) or {}).get("had_user_draft"))
+            ]
+            continue_wraps = [wp for wp in interrupted_wraps if wp not in draft_wraps]
+            if interrupted_wraps:
+                summary_honest = (
+                    f"已恢复 {len(instances)} 个终端，其中 {len(interrupted_wraps)} 个终端有正在进行的任务被中断、"
+                    f"已安排恢复后自动继续 {len(continue_wraps)} 个"
+                    + (f"、{len(draft_wraps)} 个切号前含未发草稿（重启无法保留，已跳过自动继续）" if draft_wraps else "")
+                )
+            else:
+                summary_honest = f"已恢复 {len(instances)} 个终端（切号前均空闲，无任务中断）"
+            if paused_ms:
+                summary_honest += f"（终端暂停 {max(1, round(paused_ms / 1000))} 秒）"
+            self._add_log("switch", "ok", f"{adapter.short_label} 切号成功 → {target}", summary_honest, duration_ms=ms, steps=steps, sessions=self._build_log_sessions(instances))
+            if instances and not getattr(self, "_skip_async_recovery_verify", False):
+                resumed_ts = time.time()
+                paused_copy = [dict(i) for i in instances]
+                inter_copy = {k: dict(v) for k, v in pre_pause_interrupted.items()}
+                self._spawn_bg_thread(
+                    lambda: self._verify_switch_recovery(
+                        ag=ag,
+                        target=str(target or ""),
+                        expected_gen=base_gen + 1,
+                        paused_instances=paused_copy,
+                        interrupted_by_wrap=inter_copy,
+                        resumed_at=resumed_ts,
+                    ),
+                    name=f"sk-verify-recovery-{ag}",
+                )
+            return 200, {
+                "ok": True,
+                "agent": ag,
+                "target": target,
+                "hot_switched": False,
+                "interrupted_count": len(interrupted_wraps),
+                "continued_count": len(continue_wraps),
+                "draft_skipped_count": len(draft_wraps),
+                "message": f"已将 {adapter.short_label} 切换到 {target}；{summary_honest}。",
+                "steps": steps,
+            }
         finally:
+            rollback_verify_payload: dict[str, Any] | None = None
             try:
                 if paused_any:
                     engine.wake_all_instances(base_gen + 1, reason="ui_switch_rollback", agent=ag)
-                    self._progress_mark(3, "ok", "操作未完成，已自动恢复全部终端")
+                    self._progress_mark(3, "ok", "操作未完成，已自动恢复全部终端并安排续跑核对")
+                    # 切号失败回滚时 agy 同样经历了重启，被中断任务必须续跑并核对；若原账号已失效或耗尽，明确通知用户！
+                    rb_interrupted = {
+                        wp: dict(sn)
+                        for wp, sn in pre_pause_interrupted.items()
+                        if isinstance(sn, dict) and bool((sn.get("inflight") or {}).get("needs_resume"))
+                    }
+                    prev_unusable_reason = ""
+                    if isinstance(prev_active_acc, dict):
+                        if prev_active_acc.get("sign_in_expired") or prev_active_acc.get("lapsed"):
+                            prev_unusable_reason = "原账号登录已过期"
+                        else:
+                            p_rem = _account_effective_remaining(prev_active_acc, "combined")
+                            if p_rem is not None and p_rem <= 0.5:
+                                prev_unusable_reason = f"原账号余量已耗尽（{_format_quota_pct_str(p_rem)}%）"
+                    if prev_unusable_reason and (rb_interrupted or instances):
+                        self._add_log(
+                            "switch",
+                            "warn",
+                            f"{adapter.short_label} 切号回滚告警：{prev_unusable_reason}",
+                            f"切号失败回滚后原账号（{prev_active_user or '当前账号'}）{prev_unusable_reason}，回滚恢复的终端可能无法完成自动续跑，请尽快手动切换可用账号并检查被中断任务。",
+                        )
+                        self._notify_desktop(
+                            "ShellKeep 切号回滚告警",
+                            f"切号失败已回滚，但{prev_unusable_reason}，中断任务可能无法自动续跑，请手动切号并检查终端。",
+                        )
+                    if instances and not getattr(self, "_skip_async_recovery_verify", False):
+                        rollback_verify_payload = {
+                            "ag": ag,
+                            "target": prev_active_user or str(target or ""),
+                            "expected_gen": base_gen + 1,
+                            "paused_instances": [dict(i) for i in instances],
+                            "interrupted_by_wrap": {k: dict(v) for k, v in pre_pause_interrupted.items()},
+                            "resumed_at": time.time(),
+                            "is_rollback": True,
+                        }
                 elif wrote_switching_state:
                     engine.write_switch_state(
                         "idle",
@@ -4254,9 +5344,23 @@ class AgyKeepStateService:
                 self._switch_window = False
                 self._busy = False
                 self._op_lock.release()
+            if rollback_verify_payload is not None:
+                self._spawn_bg_thread(
+                    lambda payload_rb=rollback_verify_payload: self._verify_switch_recovery(**payload_rb),
+                    name=f"sk-verify-rollback-{ag}",
+                )
 
-    def upgrade_agy(self, progress_id: str = "") -> tuple[int, dict[str, Any]]:
-        """无损升级 agy：预检 → 暂停全部终端 → agy update → 校验版本 → 自动原位恢复。"""
+    def upgrade_agy(
+        self,
+        progress_id: str = "",
+        busy_policy: str | None = None,
+        _preserve_wait_since: float | None = None,
+        _preserve_wait_deadline: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """升级 agy：预检野生进程与在途任务 → 暂停全部终端并落盘中断快照 → agy update → 校验版本 → 原位恢复并核对。"""
+        eff_policy = str(busy_policy or "reject").strip().lower()
+        if eff_policy not in ("reject", "wait", "immediate"):
+            eff_policy = "reject"
         if not self._op_lock.acquire(blocking=False):
             return 409, {"ok": False, "error": "当前有操作正在进行，请稍候。"}
         succeeded = False
@@ -4265,23 +5369,89 @@ class AgyKeepStateService:
         base_gen = 0
         t0 = time.time()
         steps: list[dict[str, Any]] = []
+        pre_pause_interrupted: dict[int, dict[str, Any]] = {}
         try:
             self._busy = True
-            self._progress_begin(progress_id, "upgrade", ["预检野生进程", "暂停全部终端", "执行 agy update", "原位恢复全部终端"])
+            self._switch_window = True
+            self._progress_begin(progress_id, "upgrade", ["检查终端与正在进行的任务", "暂停全部终端", "执行 agy update", "原位恢复全部终端"])
             self._progress_mark(0, "running")
             base_gen = int(engine.read_switch_state("agy").get("generation") or 0)
             instances = engine.load_live_instances(cleanup_stale=True, agent="agy")
             unmanaged = engine.get_unmanaged_agy_processes(instances)
             if unmanaged:
                 return 409, {"ok": False, "error": f"升级前检测到 {len(unmanaged)} 个未受管 agy 进程，请先手动退出。", "unmanaged": unmanaged}
+            upg_scan = self._scan_agent_inflight_work("agy", instances=instances, bypass_cache=True) if instances else []
+            upg_blockers = [x for x in upg_scan if x["blocking_busy"]]
+            if upg_blockers and eff_policy in ("reject", "wait"):
+                brief_u = [
+                    {
+                        "wrap_pid": x["wrap_pid"],
+                        "keep_id": x["keep_id"],
+                        "label": x["label"],
+                        "project": x["project"],
+                        "summary_text": x["summary_text"],
+                        "has_side_effect": x["has_side_effect"],
+                    }
+                    for x in upg_blockers
+                ]
+                names_u = "、".join(f"{x['label']}({x['summary_text'] or '正在处理任务'})" for x in brief_u[:4])
+                if eff_policy == "wait":
+                    if not hasattr(self, "_pending_manual_switch"):
+                        self._pending_manual_switch = {}
+                    now_u = time.time()
+                    prev_qu = self._pending_manual_switch.get("agy") if isinstance(self._pending_manual_switch.get("agy"), dict) else None
+                    eff_since_u = float(_preserve_wait_since) if _preserve_wait_since else (float(prev_qu.get("since") or now_u) if prev_qu else now_u)
+                    eff_deadline_u = float(_preserve_wait_deadline) if _preserve_wait_deadline else (float(prev_qu.get("deadline") or (eff_since_u + 900.0)) if prev_qu else (now_u + 900.0))
+                    if eff_deadline_u > 0 and now_u >= eff_deadline_u:
+                        self._pending_manual_switch.pop("agy", None)
+                        return 408, {"ok": False, "code": "WAIT_TIMEOUT", "error": f"等待升级已超期，仍有正在进行的任务（{names_u}）。"}
+                    self._pending_manual_switch["agy"] = {
+                        "kind": "upgrade",
+                        "agent": "agy",
+                        "target": None,
+                        "auto_best": False,
+                        "since": eff_since_u,
+                        "deadline": eff_deadline_u,
+                        "next_check_at": now_u + 5.0,
+                        "in_flight": False,
+                        "busy_terminals": brief_u,
+                    }
+                    self._bump_state_rev()
+                    return 202, {
+                        "ok": True,
+                        "queued": True,
+                        "busy_terminals": brief_u,
+                        "message": f"已进入升级等待队列：待 {len(brief_u)} 个正在运行的终端（{names_u}）结束后自动升级。",
+                    }
+                return 409, {
+                    "ok": False,
+                    "code": "INFLIGHT_WORK_ACTIVE",
+                    "busy_terminals": brief_u,
+                    "error": f"有 {len(brief_u)} 个 AGY 终端有正在进行的任务（{names_u}），建议等任务结束后再升级。",
+                }
             steps.append({"label": "1. 预检野生进程", "status": "ok", "detail": "0 野生进程"})
             self._progress_mark(0, "ok")
             self._progress_mark(1, "running")
 
             before_ver = read_agy_version()
             if instances:
+                inflight_by_wrap = {int(x["wrap_pid"]): x["inflight"] for x in upg_scan if int(x.get("wrap_pid") or 0) > 1}
+                try:
+                    base_gen, instances = engine.pause_all_instances(
+                        agent="agy",
+                        pre_record_inflight=True,
+                        inflight_by_wrap=inflight_by_wrap,
+                        strict_snapshot=(eff_policy != "immediate"),
+                    )
+                except engine.SnapshotWriteError as exc_usn:
+                    return 500, {"ok": False, "error": str(exc_usn)}
                 paused_any = True
-                base_gen, instances = engine.pause_all_instances(agent="agy")
+                for inst_p in instances:
+                    wp_p = int(inst_p.get("wrap_pid") or 0)
+                    if wp_p > 1:
+                        snap_p = inst_p.get("interrupted_snapshot") or engine.read_interrupted_work(wp_p)
+                        if isinstance(snap_p, dict):
+                            pre_pause_interrupted[wp_p] = snap_p
             scan_ok_upg, remaining_live = engine.list_live_processes_checked("agy")
             if not scan_ok_upg:
                 return 503, {"ok": False, "error": "升级前系统进程表查询超时，已安全中止升级并恢复终端。"}
@@ -4310,14 +5480,29 @@ class AgyKeepStateService:
 
             self._progress_mark(3, "running")
             if paused_any:
-                engine.wake_all_instances(base_gen + 1, reason="ui_upgrade_complete", agent="agy")
+                engine.wake_all_instances(base_gen + 1, reason="ui_wake", agent="agy")
                 paused_any = False
             self._progress_mark(3, "ok")
             succeeded = True
             steps.append({"label": "4. 原位恢复全部终端", "status": "ok", "detail": f"已唤醒 {len(instances)} 个 agy 终端"})
             ms = int((time.time() - t0) * 1000)
-            self._add_log("terminal", "ok", "无损升级 agy 完成", f"{before_ver} → {after_ver}", duration_ms=ms, steps=steps)
-            return 200, {"ok": True, "message": f"升级完成（{before_ver} → {after_ver}），已自动恢复 {len(instances)} 个 agy 终端。", "steps": steps}
+            inter_u = [wp for wp, sn in pre_pause_interrupted.items() if bool((sn.get("inflight") or {}).get("needs_resume"))]
+            upg_note = f"{before_ver} → {after_ver}；已恢复 {len(instances)} 个终端" + (f"（其中 {len(inter_u)} 个有正在进行任务的终端已安排恢复后自动继续）" if inter_u else "（升级前均空闲）")
+            self._add_log("terminal", "ok", "升级 agy 完成", upg_note, duration_ms=ms, steps=steps)
+            if instances and not getattr(self, "_skip_async_recovery_verify", False):
+                upg_verify_kw = {
+                    "ag": "agy",
+                    "target": after_ver,
+                    "expected_gen": base_gen + 1,
+                    "paused_instances": [dict(i) for i in instances],
+                    "interrupted_by_wrap": {k: dict(v) for k, v in pre_pause_interrupted.items()},
+                    "resumed_at": time.time(),
+                }
+                self._spawn_bg_thread(
+                    lambda kw_u=upg_verify_kw: self._verify_switch_recovery(**kw_u),
+                    name="sk-verify-upgrade-agy",
+                )
+            return 200, {"ok": True, "message": f"升级完成（{upg_note}）。", "steps": steps}
         finally:
             try:
                 if paused_any:
@@ -4326,6 +5511,7 @@ class AgyKeepStateService:
                 self._progress_end(succeeded)
                 self._invalidate_procs_cache()
             finally:
+                self._switch_window = False
                 self._busy = False
                 self._op_lock.release()
 
@@ -5262,7 +6448,7 @@ class AgyKeepStateService:
                 with self._auto_quota_lock:
                     self._auto_quota_running = False
 
-        threading.Thread(target=_bg, daemon=True).start()
+        self._spawn_bg_thread(_bg, name=f"sk-auto-quota-{target_agent}")
 
     def adopt_unmanaged(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """优雅结束指定的未纳管 CLI 进程并在原项目目录以受管 wrap 命令恢复同一会话（仅本机回环可用）。"""
@@ -7714,7 +8900,7 @@ class AgyKeepStateService:
                     self._last_manual_refresh_at = fin_now
                 self._record_last_quota_refresh(ag, "manual_all", ok_cnt, len(fail_msgs))
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._spawn_bg_thread(_worker, name=f"sk-staggered-refresh-{ag}")
         return 200, {
             "ok": True,
             "staggered": True,
@@ -8387,13 +9573,19 @@ def create_http_server(
                     auto_best=bool(body.get("auto_best")),
                     agent=str(body.get("agent") or "agy"),
                     progress_id=str(body.get("progress_id") or ""),
+                    busy_policy=body.get("busy_policy"),
                 )
+                self._send_json(code, res)
+                return
+            if path == "/api/switch/cancel-wait":
+                code, res = service.cancel_pending_switch(agent=body.get("agent"))
                 self._send_json(code, res)
                 return
             if path == "/api/pause":
                 code, res = service.pause_instances(
                     wrap_pid=body.get("wrap_pid"),
                     agent=body.get("agent"),
+                    force=bool(body.get("force")),
                 )
                 self._send_json(code, res)
                 return
@@ -8417,7 +9609,10 @@ def create_http_server(
                 self._send_json(code, res)
                 return
             if path == "/api/upgrade":
-                code, res = service.upgrade_agy(progress_id=str(body.get("progress_id") or ""))
+                code, res = service.upgrade_agy(
+                    progress_id=str(body.get("progress_id") or ""),
+                    busy_policy=body.get("busy_policy"),
+                )
                 self._send_json(code, res)
                 return
             if path == "/api/terminal/launch":

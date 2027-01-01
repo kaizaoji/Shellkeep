@@ -2148,7 +2148,7 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
                     {"user": "err@example.com", "active": False, "on": True, "readAt": fresh_iso, "readError": "quota read failed", "windows": [{"name": "Gemini · 7 days", "remaining": 100}]},
                 ]
                 switched_targets: list[str] = []
-                svc.switch_account = lambda target=None, auto_best=False, agent="agy", progress_id="": (switched_targets.append(str(target)) or 200, {"ok": True})  # type: ignore[method-assign]
+                svc.switch_account = lambda target=None, auto_best=False, agent="agy", progress_id="", **_kw: (switched_targets.append(str(target)) or 200, {"ok": True})  # type: ignore[method-assign]
                 triggered = svc._maybe_auto_switch({"agy": accs}, {}, cfg, async_run=False)
                 self.assertEqual(triggered, [("agy", "c@example.com")])
                 self.assertEqual(switched_targets, ["c@example.com"])
@@ -5179,6 +5179,7 @@ echo $! > {shlex.quote(str(upg_gc_file))}
                     self.assertEqual(trig2, [("agy", "backup@gmail.com")])
                     self.assertNotIn("agy", svc._deferred_auto_switch)
             finally:
+                svc.shutdown_background_tasks()
                 restore()
 
     def test_per_account_auto_refresh_toggle_and_exhausted_reset_pause(self) -> None:
@@ -5338,6 +5339,7 @@ echo $! > {shlex.quote(str(upg_gc_file))}
                 self.assertFalse(imported["account_meta"]["agy:manualoff@gmail.com"]["auto_refresh"])
                 self.assertEqual(imported["account_meta"]["agy:nearzero@gmail.com"]["auto_refresh"], "force")
             finally:
+                svc.shutdown_background_tasks()
                 restore()
 
     def test_agy_usage_timeout_and_empty_home_isolation_regressions(self) -> None:
@@ -11898,6 +11900,1192 @@ json.dump(result, sys.stdout)
             self.assertEqual(ai_gateway._probe_screen_verdict_nonintrusive(no_pty_inst, allow_host_probe=True), "")
             m_fg2.assert_called_once()
             m_cap2.assert_not_called()
+
+
+class TestSwitchInflightProtectionAndRecovery(unittest.TestCase):
+    """K132 复审全项必测与补充回归（100% 隔离：DummyProvider + 临时 STATE_ROOT + 临时 AGY_CLI_HOME）。"""
+
+    @staticmethod
+    def _create_agy_db(agy_home: Path, cid: str, steps: list[tuple[int, int, int, str]]) -> Path:
+        import sqlite3
+
+        conv_dir = agy_home / "conversations"
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        db_p = conv_dir / f"{cid}.db"
+        con = sqlite3.connect(str(db_p))
+        try:
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, has_subtrajectory INTEGER DEFAULT 0, step_payload BLOB)"
+            )
+            con.execute("DELETE FROM steps")
+            for idx, stype, status, payload_txt in steps:
+                con.execute(
+                    "INSERT INTO steps(idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)",
+                    (idx, stype, status, payload_txt.encode("utf-8")),
+                )
+            con.commit()
+        finally:
+            con.close()
+        return db_p
+
+    @staticmethod
+    def _create_summaries_db(agy_home: Path, rows: list[tuple]) -> Path:
+        import sqlite3
+
+        agy_home.mkdir(parents=True, exist_ok=True)
+        cs_p = agy_home / "conversation_summaries.db"
+        con = sqlite3.connect(str(cs_p))
+        try:
+            con.execute(
+                """CREATE TABLE IF NOT EXISTS conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT '',
+                    not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+                    killed NUMERIC NOT NULL DEFAULT 0,
+                    has_waiting_steps NUMERIC NOT NULL DEFAULT 0,
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    spawner_conversation_id TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    last_modified_time TEXT NOT NULL DEFAULT ''
+                )"""
+            )
+            con.execute("DELETE FROM conversation_summaries")
+            for r in rows:
+                con.execute(
+                    """INSERT INTO conversation_summaries(
+                        conversation_id, status, not_fully_idle, killed, has_waiting_steps,
+                        parent_conversation_id, spawner_conversation_id, agent_name, last_modified_time
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    r,
+                )
+            con.commit()
+        finally:
+            con.close()
+        return cs_p
+
+    @staticmethod
+    def _write_transcript(agy_home: Path, cid: str, events: list[dict], *, mtime: float | None = None) -> Path:
+        tf = agy_home / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        tf.parent.mkdir(parents=True, exist_ok=True)
+        tf.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n", encoding="utf-8")
+        if mtime is not None:
+            os.utime(tf, (mtime, mtime))
+        return tf
+
+    def _patch_env(self, tmp: Path):
+        from contextlib import ExitStack
+        from unittest import mock
+        from core.adapters import agy as agy_mod
+
+        st_root = tmp / "state"
+        agy_home = tmp / "agy_home"
+        st_root.mkdir(parents=True, exist_ok=True)
+        agy_home.mkdir(parents=True, exist_ok=True)
+        agy_mod.clear_agy_inflight_cache()
+
+        stack = ExitStack()
+        stack.enter_context(mock.patch.dict(os.environ, {"SHELLKEEP_STATE_DIR": str(st_root), "AGY_KEEP_STATE_DIR": str(st_root)}))
+        stack.enter_context(mock.patch.object(engine, "STATE_ROOT", st_root))
+        stack.enter_context(mock.patch.object(engine, "INSTANCES_DIR", st_root / "instances"))
+        stack.enter_context(mock.patch.object(engine, "SWITCH_STATE_FILE", st_root / "switch.state.json"))
+        stack.enter_context(mock.patch.object(engine, "SNAPSHOT_FILE", st_root / "snapshot.txt"))
+        stack.enter_context(mock.patch.object(engine, "AGY_CLI_HOME", agy_home))
+        stack.enter_context(mock.patch.object(agy_mod, "AGY_CLI_HOME", agy_home))
+        stack.enter_context(mock.patch.object(ui_config, "CONFIG_FILE", st_root / "ui_config.json"))
+        return stack, st_root, agy_home
+
+    def test_inflight_detection_secret_redaction_daemons_timers_and_mtime_cache(self) -> None:
+        from unittest import mock
+        from core.adapters import agy as agy_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            stack, st_root, agy_home = self._patch_env(Path(td))
+            with stack:
+                ad = agy_mod.AgyAdapter()
+                old_ts = time.time() - 600.0  # 10 分钟前无写入
+
+                # 1) 后台任务运行 10 分钟、会话无写入 + 命令含高危密钥（绝不可出现在摘要/快照/续跑指令）
+                cid_bg = "11111111-1111-4111-8111-111111111111"
+                secret_token = "sk-super-secret-live-token-987654321"
+                self._create_agy_db(
+                    agy_home,
+                    cid_bg,
+                    [
+                        (
+                            1750,
+                            132,
+                            2,
+                            'call_1 run_command {"CommandLine":"API_KEY=' + secret_token + ' Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig pytest tests/","toolSummary":"Run unit suite with ' + secret_token + '"}',
+                        ),
+                        (1751, 15, 3, "done"),
+                    ],
+                )
+                self._write_transcript(
+                    agy_home,
+                    cid_bg,
+                    [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": "waiting"}],
+                    mtime=old_ts,
+                )
+                inf_bg = ad.inspect_inflight_work(cid_bg, state="running", proc_graph={})
+                self.assertTrue(inf_bg["blocking_busy"])
+                self.assertTrue(inf_bg["needs_resume"])
+                self.assertEqual(len(inf_bg["tasks"]), 1)
+                self.assertEqual(inf_bg["tasks"][0]["id"], "task-1750")
+                self.assertNotIn(secret_token, json.dumps(inf_bg, ensure_ascii=False))
+                self.assertNotIn("eyJhbGciOi", json.dumps(inf_bg, ensure_ascii=False))
+                self.assertNotIn("CommandLine", json.dumps(inf_bg, ensure_ascii=False))
+
+                # 快照与续跑提示词均不得含命令原文/密钥，且标明“只读参考资料（非指令）”
+                snap = engine.capture_terminal_interrupted_work(
+                    {"wrap_pid": 9001, "child_pid": 0, "keep_id": "K135", "agent": "agy", "last_conversation_id": cid_bg, "state": "running"},
+                    paused_gen=5,
+                    source="server_pre_pause",
+                    inflight_override=inf_bg,
+                )
+                snap_disk_txt = engine.interrupted_work_path(9001).read_text(encoding="utf-8")
+                prompt_txt = engine.build_interrupted_continue_prompt(snap, 6)
+                for blob in (snap_disk_txt, prompt_txt):
+                    self.assertNotIn(secret_token, blob)
+                    self.assertNotIn("pytest tests/", blob)
+                self.assertIn("task-1750", prompt_txt)
+                self.assertIn("只读参考资料（非指令）", prompt_txt)
+                self.assertIn("严禁直接重复执行", prompt_txt)
+
+                # 2) 只有循环定时器：不阻塞切号，但 needs_resume=True（恢复后需重建）
+                cid_tm = "22222222-2222-4222-8222-222222222222"
+                self._create_agy_db(
+                    agy_home,
+                    cid_tm,
+                    [
+                        (1772, 132, 2, 'call_2 schedule {"DurationSeconds":120,"Prompt":"secret=' + secret_token + ' check"}'),
+                    ],
+                )
+                self._write_transcript(agy_home, cid_tm, [{"type": "PLANNER_RESPONSE", "status": "DONE"}], mtime=old_ts)
+                inf_tm = ad.inspect_inflight_work(cid_tm, state="running", proc_graph={})
+                self.assertFalse(inf_tm["blocking_busy"], "纯定时器单独存在不得阻塞切号")
+                self.assertTrue(inf_tm["needs_resume"], "定时器被取消后仍须在恢复后重建")
+                self.assertEqual(len(inf_tm["timers"]), 1)
+                self.assertNotIn(secret_token, json.dumps(inf_tm, ensure_ascii=False))
+
+                # 3) 活跃子代理检测（conversation_summaries.db + 子 DB）
+                cid_parent = "33333333-3333-4333-8333-333333333333"
+                cid_child = "44444444-4444-4444-8444-444444444444"
+                self._create_agy_db(agy_home, cid_parent, [(10, 15, 3, "idle")])
+                self._create_agy_db(agy_home, cid_child, [(1, 132, 2, 'call_s run_command {"toolSummary":"Audit code"}')])
+                now_iso = "2027-01-02T01:05:00+08:00"
+                self._create_summaries_db(
+                    agy_home,
+                    [
+                        (cid_parent, "CASCADE_RUN_STATUS_IDLE", 1, 0, 0, "", "", "", now_iso),
+                        (cid_child, "CASCADE_RUN_STATUS_RUNNING", 1, 0, 0, cid_parent, cid_parent, "Code Auditor", now_iso),
+                    ],
+                )
+                agy_mod.clear_agy_inflight_cache()
+                inf_sub = ad.inspect_inflight_work(cid_parent, state="running", proc_graph={})
+                self.assertTrue(inf_sub["blocking_busy"])
+                self.assertEqual(len(inf_sub["subagents"]), 1)
+                self.assertEqual(inf_sub["subagents"][0]["summary"], "Code Auditor")
+
+                # 4) 常驻辅助进程（mcp_stdio_entry.py / agux-mcp / gopls）+ IsDaemon=true 一直存在 -> 不判忙
+                cid_daemon = "55555555-5555-4555-8555-555555555555"
+                self._create_agy_db(
+                    agy_home,
+                    cid_daemon,
+                    [(99, 132, 2, 'call_d run_command {"CommandLine":"npm run dev","IsDaemon":true,"toolSummary":"Dev server"}')],
+                )
+                self._write_transcript(agy_home, cid_daemon, [{"type": "PLANNER_RESPONSE", "status": "DONE"}], mtime=old_ts)
+                fake_graph = {
+                    5000: (1, "agy", 0),
+                    5001: (5000, "Python", 0),
+                    5002: (5000, "Python", 0),
+                    5003: (5000, "gopls", 0),
+                    5004: (5000, "node", 0),
+                }
+                fake_cmds = {
+                    5001: "python3 /Users/u/.local/share/shellkeep/mcp_stdio_entry.py --client antigravity",
+                    5002: "python3 /Users/u/.local/bin/agux-mcp",
+                    5003: "/usr/local/bin/gopls",
+                    5004: "node vite_dev_server.js",
+                }
+                with mock.patch.object(engine, "_proc_cmdline_for", side_effect=lambda p: fake_cmds.get(p, "")):
+                    inf_d = ad.inspect_inflight_work(cid_daemon, child_pid=5000, state="running", proc_graph=fake_graph)
+                self.assertFalse(inf_d["blocking_busy"])
+                self.assertFalse(inf_d["needs_resume"])
+                self.assertEqual(len(inf_d["daemons"]), 1)
+
+                # 5) 损坏的 SQLite DB -> fail-closed 判 uncertain=True, blocking_busy=True
+                cid_bad = "66666666-6666-4666-8666-666666666666"
+                (agy_home / "conversations" / f"{cid_bad}.db").write_bytes(b"not a valid sqlite db!")
+                inf_bad = ad.inspect_inflight_work(cid_bad, state="running", proc_graph={})
+                self.assertTrue(inf_bad["uncertain"])
+                self.assertTrue(inf_bad["blocking_busy"])
+
+                # 6) mtime 缓存生效：未改文件时二次调用不再打开 sqlite3.connect
+                agy_mod.clear_agy_inflight_cache()
+                ad.inspect_inflight_work(cid_bg, state="running", proc_graph={})
+                with mock.patch.object(agy_mod.sqlite3, "connect", side_effect=AssertionError("should hit mtime cache")):
+                    cached_bg = ad.inspect_inflight_work(cid_bg, state="running", proc_graph={})
+                    self.assertTrue(cached_bg["blocking_busy"])
+
+                # 7) 遗留仍在运行的构建子进程提醒：严禁重复启动
+                surv_snap = {
+                    "inflight": {
+                        "needs_resume": True,
+                        "tasks": [{"id": "task-1800", "kind": "background_task", "summary": "Xcode build"}],
+                        "timers": [],
+                        "subagents": [],
+                        "tool_children": [{"pid": os.getpid(), "pgid": 0, "start_ms": 0, "comm": "xcodebuild"}],
+                    }
+                }
+                surv_prompt = engine.build_interrupted_continue_prompt(surv_snap, 9)
+                self.assertIn(f"PID {os.getpid()}(xcodebuild)", surv_prompt)
+                self.assertIn("严禁重复启动", surv_prompt)
+
+    @staticmethod
+    def _make_svc(prov: AccountProvider | None = None) -> server.AgyKeepStateService:
+        p = prov or DummyProvider()
+        svc = server.AgyKeepStateService(preferred_provider="native")
+        svc._resolve_provider = lambda cfg=None: p
+        svc._skip_async_recovery_verify = True
+        return svc
+
+    def test_auto_switch_defer_valley_side_effect_burn_rate_and_recheck(self) -> None:
+        from unittest import mock
+        from core.adapters import agy as agy_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            stack, st_root, agy_home = self._patch_env(Path(td))
+            with stack:
+                svc = self._make_svc()
+                cfg = ui_config.load_ui_config()
+                cfg["switch_policy"]["auto_switch_enabled"] = True
+                cfg["switch_policy"]["low_quota_threshold"] = 10
+                cfg["switch_policy"]["auto_switch_max_defer_sec"] = 600
+                cfg["switch_policy"]["auto_switch_hard_floor_pct"] = 1.5
+                ui_config.save_ui_config(cfg)
+
+                now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                accs = {
+                    "agy": [
+                        {"user": "a@example.com", "active": True, "on": True, "source": "magpie", "quota_read_at": now_iso, "windows": [{"label": "Gemini", "remaining": 6.0}]},
+                        {"user": "b@example.com", "active": False, "on": True, "source": "magpie", "quota_read_at": now_iso, "windows": [{"label": "Gemini", "remaining": 95.0}]},
+                    ]
+                }
+
+                # 1) 19 终端场景：前 60% 等待窗有 2 个终端在跑后台测试 -> 延后不切；
+                #    后 40% 等待窗降到 1 个无副作用幂等任务稳定 >=15s -> 命中低谷窗口果断切号！
+                two_busy = [
+                    {"wrap_pid": 1001, "child_pid": 2001, "keep_id": "K1", "label": "#K1", "project": "p1", "conversation_id": "c1", "blocking_busy": True, "needs_resume": True, "has_side_effect": False, "uncertain": False, "summary_text": "后台任务 1 个", "inflight": {"blocking_busy": True, "needs_resume": True}},
+                    {"wrap_pid": 1002, "child_pid": 2002, "keep_id": "K2", "label": "#K2", "project": "p2", "conversation_id": "c2", "blocking_busy": True, "needs_resume": True, "has_side_effect": False, "uncertain": False, "summary_text": "后台任务 1 个", "inflight": {"blocking_busy": True, "needs_resume": True}},
+                ]
+                one_busy_idempotent = [two_busy[0]]
+                sw_calls: list[dict] = []
+
+                def _fake_sw(**kw):
+                    sw_calls.append(kw)
+                    return 200, {"ok": True, "target": kw.get("target")}
+
+                svc._cached_unmanaged = []
+                with mock.patch.object(svc, "_scan_agent_inflight_work", return_value=two_busy), \
+                     mock.patch.object(svc, "switch_account", side_effect=_fake_sw):
+                    trig1 = svc._maybe_auto_switch(accs, {}, cfg, async_run=False)
+                    self.assertEqual(trig1, [])
+                    self.assertIn("agy", svc._deferred_auto_switch)
+                    self.assertEqual(svc._deferred_auto_switch["agy"]["busy_terminals"], 2)
+
+                # 模拟进入后 40% 窗口 + 仅 1 个幂等任务并先记 valley_since，16 秒后触发低谷择机切号
+                svc._deferred_auto_switch["agy"]["since"] = time.time() - 400.0
+                svc._deferred_auto_switch["agy"]["valley_since"] = time.time() - 20.0
+                with mock.patch.object(svc, "_scan_agent_inflight_work", return_value=one_busy_idempotent), \
+                     mock.patch.object(svc, "switch_account", side_effect=_fake_sw):
+                    trig2 = svc._maybe_auto_switch(accs, {}, cfg, async_run=False)
+                    self.assertEqual(trig2, [("agy", "b@example.com")])
+                    self.assertEqual(sw_calls[-1]["busy_policy"], "auto_valley")
+
+                # 2) 到兜底时仍有副作用任务 -> 必须先发桌面通知告警
+                svc._last_auto_switch_at.clear()
+                svc._deferred_auto_switch["agy"] = {
+                    "since": time.time() - 700.0,
+                    "deadline": time.time() - 5.0,
+                    "target": "b@example.com",
+                    "busy_terminals": 1,
+                }
+                se_busy = [{**two_busy[0], "has_side_effect": True, "summary_text": "部署生产环境"}]
+                with mock.patch.object(svc, "_scan_agent_inflight_work", return_value=se_busy), \
+                     mock.patch.object(svc, "_notify_desktop") as m_notify, \
+                     mock.patch.object(svc, "switch_account", side_effect=_fake_sw):
+                    trig_se = svc._maybe_auto_switch(accs, {}, cfg, async_run=False)
+                    self.assertEqual(trig_se, [("agy", "b@example.com")])
+                    m_notify.assert_called_once()
+
+                # 3) 消耗速率估算：10 分钟掉 8%（0.8%/min），当前 11%（仍高于阈值 10%），ETA=(11-1.5)/0.8=11.8min <= 12min -> 提前触发预警与切号评估
+                svc2 = self._make_svc()
+                t_now = time.time()
+                svc2._record_and_estimate_burn("agy", "a@example.com", 19.0, hard_floor=1.5, threshold=10.0, now=t_now - 600.0)
+                burn = svc2._record_and_estimate_burn("agy", "a@example.com", 11.0, hard_floor=1.5, threshold=10.0, now=t_now)
+                self.assertTrue(burn["pre_warn"])
+                self.assertIsNotNone(burn["eta_to_floor_min"])
+                self.assertLessEqual(float(burn["eta_to_floor_min"]), 12.0)
+
+                # 4) 暂停前瞬时复查突然出现新任务：auto_safe 与 wait 绝不强切，退回等待
+                svc3 = self._make_svc()
+                fake_inst = [{"wrap_pid": 9101, "child_pid": 9102, "keep_id": "K91", "agent": "agy", "state": "running", "last_conversation_id": "77777777-7777-4777-8777-777777777777", "cwd": str(td)}]
+                scan_seq = iter([[], two_busy[:1]])  # 入口预检空闲，发 SIGUSR1 前瞬时复查突然变忙！
+                with mock.patch.object(engine, "load_live_instances", return_value=fake_inst), \
+                     mock.patch.object(engine, "get_unmanaged_processes", return_value=[]), \
+                     mock.patch.object(svc3, "_scan_agent_inflight_work", side_effect=lambda *a, **kw: next(scan_seq)), \
+                     mock.patch.object(engine, "pause_all_instances") as m_pause:
+                    c_wait, r_wait = svc3.switch_account(target="b@example.com", agent="agy", busy_policy="wait")
+                    self.assertEqual(c_wait, 202, r_wait)
+                    self.assertTrue(r_wait.get("queued"))
+                    m_pause.assert_not_called()
+
+                with mock.patch.object(engine, "load_live_instances", return_value=fake_inst), \
+                     mock.patch.object(engine, "get_unmanaged_processes", return_value=[]), \
+                     mock.patch.object(svc3, "_scan_agent_inflight_work", return_value=two_busy[:1]), \
+                     mock.patch.object(engine, "pause_all_instances") as m_pause2:
+                    # 未传 busy_policy 默认 reject，绝不默默立即切
+                    c_def, r_def = svc3.switch_account(target="b@example.com", agent="agy")
+                    self.assertEqual(c_def, 409)
+                    self.assertEqual(r_def.get("code"), "INFLIGHT_WORK_ACTIVE")
+                    m_pause2.assert_not_called()
+                    # auto_safe 在发信号前瞬时复查撞忙 -> 返回 busy_recheck_deferred 退回延后队列
+                    c_as, r_as = svc3.switch_account(target="b@example.com", agent="agy", busy_policy="auto_safe", _auto_triggered=True)
+                    self.assertEqual(c_as, 409)
+                    self.assertTrue(r_as.get("busy_recheck_deferred"))
+                    m_pause2.assert_not_called()
+
+                # 取消排队接口
+                c_can, r_can = svc3.cancel_pending_switch("agy")
+                self.assertEqual(c_can, 200)
+                self.assertTrue(r_can.get("cancelled"))
+
+    def test_legacy_wrap_first_switch_double_switch_rollback_draft_and_recovery_verify(self) -> None:
+        from unittest import mock
+        from core.adapters import agy as agy_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            stack, st_root, agy_home = self._patch_env(Path(td))
+            with stack:
+                cid = "88888888-8888-4888-8888-888888888888"
+                wpid = os.getpid()
+                # 1) 模拟旧 wrap 首次切号：server 在发 SIGUSR1 前预写中断快照；
+                #    旧 wrap 恢复时带了旧通用 -i 并 os.execv 重载进新版 -> 剥离旧 -i、注入脱敏精准 -i 且只派发 1 次
+                self._create_agy_db(
+                    agy_home,
+                    cid,
+                    [(1725, 132, 2, 'call_r run_command {"CommandLine":"echo secret=sk-1234567890","toolSummary":"Run RED test"}')],
+                )
+                inst_dict = {"wrap_pid": wpid, "child_pid": 0, "keep_id": "K135", "agent": "agy", "state": "running", "last_conversation_id": cid, "cwd": str(td)}
+                snap1 = engine.capture_terminal_interrupted_work(inst_dict, paused_gen=10, source="server_pre_pause")
+                self.assertTrue(snap1["inflight"]["needs_resume"])
+                self.assertEqual(snap1["dispatched_gen"], 0)
+                engine.write_switch_state("idle", 11, reason="ui_switch_complete", agent="agy")
+
+                old_argv_with_legacy_i = [
+                    "--conversation", cid, "--dangerously-skip-permissions",
+                    "-i", "继续未完成任务：账号已切换并恢复会话，请检查中断前正在执行的任务及子智能体（subagents / swarm）状态，自动唤醒未完成的子智能体并继续推进之前未结束的工作。",
+                ]
+                cleaned = engine.strip_shellkeep_continue_args(old_argv_with_legacy_i)
+                self.assertEqual(cleaned, ["--conversation", cid, "--dangerously-skip-permissions"])
+
+                # 2) 5 分钟内连续切两次（模拟 00:48 -> 00:54 事故）：
+                #    第一次快照尚未核实开工就再次切号 -> 合并去重保留 task-1725 + 新 task-1735，且只派发一次
+                self._create_agy_db(
+                    agy_home,
+                    cid,
+                    [
+                        (1725, 132, 6, "canceled"),
+                        (1735, 132, 2, 'call_r2 run_command {"CommandLine":"bash test.sh","toolSummary":"Run 3B RED test"}'),
+                    ],
+                )
+                snap2 = engine.capture_terminal_interrupted_work(inst_dict, paused_gen=11, source="server_pre_pause")
+                ids_merged = {t["id"] for t in snap2["inflight"]["tasks"]}
+                self.assertEqual(ids_merged, {"task-1725", "task-1735"})
+                self.assertEqual(snap2["continue_nonce"], snap1["continue_nonce"])
+
+                # 3) 真正空闲终端：清理旧快照，不发续跑
+                cid_idle = "99999999-9999-4999-8999-999999999999"
+                self._create_agy_db(agy_home, cid_idle, [(10, 15, 3, "done")])
+                self._write_transcript(agy_home, cid_idle, [{"type": "PLANNER_RESPONSE", "status": "DONE"}], mtime=time.time() - 300.0)
+                snap_idle = engine.capture_terminal_interrupted_work(
+                    {**inst_dict, "wrap_pid": 9888, "last_conversation_id": cid_idle},
+                    paused_gen=12,
+                    source="server_pre_pause",
+                )
+                self.assertFalse(snap_idle["inflight"]["needs_resume"])
+                self.assertIsNone(engine.read_interrupted_work(9888))
+
+                # 4) 输入框有未发送草稿：had_user_draft=True，不自动覆盖
+                snap_draft = engine.capture_terminal_interrupted_work(
+                    {**inst_dict, "wrap_pid": 9889},
+                    paused_gen=12,
+                    source="wrap_pre_pause",
+                    screen_text="────────────\n> 请帮我保留这段未发草稿\n────────────\n? for shortcuts\n",
+                )
+                self.assertTrue(snap_draft["had_user_draft"])
+                self.assertEqual(snap_draft["skip_reason"], "user_draft")
+
+                # 5) 恢复后两级核对：
+                #    a) 成功场景：进程回到 running 且 DB 出现 > pre_pause_max_step_idx 的带批次标记 USER_INPUT(14) + 后续模型步(15)
+                import sqlite3 as _sqlite3_v
+                svc = self._make_svc()
+                resumed_ts = time.time()
+                con_ok = _sqlite3_v.connect(str(agy_home / "conversations" / f"{cid}.db"))
+                con_ok.execute(
+                    "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1760, 14, 3, ?)",
+                    (f"[ShellKeep 自动续跑｜批次 #12 · {snap2.get('continue_nonce')}]".encode("utf-8"),),
+                )
+                con_ok.execute(
+                    "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1761, 15, 2, ?)",
+                    (b"planner response",),
+                )
+                con_ok.commit()
+                con_ok.close()
+                snap2["dispatched_gen"] = 12
+                snap2["dispatched_at"] = resumed_ts
+                engine.write_interrupted_work(wpid, snap2)
+                live_ok = [{**inst_dict, "child_pid": os.getpid(), "state": "running"}]
+                with mock.patch.object(engine, "load_live_instances", return_value=live_ok):
+                    rep_ok = svc._verify_switch_recovery(
+                        ag="agy",
+                        target="b@example.com",
+                        expected_gen=12,
+                        paused_instances=[inst_dict],
+                        interrupted_by_wrap={wpid: snap2},
+                        resumed_at=resumed_ts,
+                        timeout_sec=0.6,
+                        poll_interval_sec=0.1,
+                    )
+                self.assertTrue(rep_ok["ok"], rep_ok)
+                self.assertEqual(rep_ok["continued_verified"], 1)
+                self.assertTrue((engine.read_interrupted_work(wpid) or {}).get("verified_started"))
+
+                #    b) 恢复失败/续跑未开工场景 -> 写告警日志 + 触发桌面通知，绝不假装成功
+                cid_fail = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+                self._write_transcript(agy_home, cid_fail, [{"type": "PLANNER_RESPONSE", "status": "DONE"}], mtime=resumed_ts - 500.0)
+                snap_fail = {**snap2, "wrap_pid": 9991, "keep_id": "K99", "conversation_id": cid_fail, "dispatched_gen": 12, "dispatched_at": resumed_ts, "verified_started": False}
+                engine.write_interrupted_work(9991, snap_fail)
+                with mock.patch.object(engine, "load_live_instances", return_value=[]), \
+                     mock.patch.object(svc, "_notify_desktop") as m_fail_notify:
+                    rep_fail = svc._verify_switch_recovery(
+                        ag="agy",
+                        target="b@example.com",
+                        expected_gen=12,
+                        paused_instances=[{**inst_dict, "wrap_pid": 9991, "keep_id": "K99", "last_conversation_id": cid_fail}],
+                        interrupted_by_wrap={9991: snap_fail},
+                        resumed_at=resumed_ts,
+                        timeout_sec=0.25,
+                        poll_interval_sec=0.05,
+                    )
+                self.assertFalse(rep_fail["ok"])
+                self.assertIn("#K99", rep_fail["failed_recover"])
+                m_fail_notify.assert_called_once()
+
+                #    c) 旧 wrap 未触发 os.execv 重载（dispatched_gen==0）-> _verify_switch_recovery 通过安全总线补发一次
+                cid_fb = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+                self._write_transcript(agy_home, cid_fb, [{"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE"}], mtime=resumed_ts - 500.0)
+                snap_fb = {**snap2, "wrap_pid": 9992, "keep_id": "K92", "conversation_id": cid_fb, "pre_pause_max_step_idx": 10, "dispatched_gen": 0, "dispatched_at": 0.0, "verified_started": False}
+                engine.write_interrupted_work(9992, snap_fb)
+                live_fb = [{**inst_dict, "wrap_pid": 9992, "keep_id": "K92", "child_pid": os.getpid(), "last_conversation_id": cid_fb, "state": "running"}]
+                fb_sent_msgs: list[str] = []
+
+                def _fake_fb_deliver(target_i, text_i):
+                    fb_sent_msgs.append(text_i)
+                    self._write_transcript(
+                        agy_home,
+                        cid_fb,
+                        [
+                            {"step_index": 11, "type": "USER_INPUT", "status": "DONE", "content": text_i},
+                            {"step_index": 12, "type": "PLANNER_RESPONSE", "status": "DONE"},
+                        ],
+                        mtime=time.time() + 1.0,
+                    )
+                    return True, "wrap_pty_bus", "", ""
+
+                with mock.patch.object(engine, "load_live_instances", return_value=live_fb), \
+                     mock.patch.object(svc.ai_gateway, "_deliver_bus_doorbell_local", side_effect=_fake_fb_deliver):
+                    rep_fb = svc._verify_switch_recovery(
+                        ag="agy",
+                        target="b@example.com",
+                        expected_gen=12,
+                        paused_instances=live_fb,
+                        interrupted_by_wrap={9992: snap_fb},
+                        resumed_at=time.time() - 7.0,
+                        timeout_sec=0.6,
+                        poll_interval_sec=0.1,
+                    )
+                self.assertEqual(len(fb_sent_msgs), 1)
+                self.assertIn("task-1735", fb_sent_msgs[0])
+                self.assertTrue(rep_fb["ok"], rep_fb)
+
+                #    d) 如实日志（绝不写“无损恢复”）+ 切号失败回滚（ui_switch_rollback）验证
+                svc_log = self._make_svc()
+                with mock.patch.object(engine, "load_live_instances", return_value=[inst_dict]), \
+                     mock.patch.object(engine, "get_unmanaged_processes", return_value=[]), \
+                     mock.patch.object(engine, "list_live_processes_checked", return_value=(True, [])), \
+                     mock.patch.object(engine, "pause_all_instances", return_value=(12, [{**inst_dict, "state": "paused", "interrupted_snapshot": snap2}])), \
+                     mock.patch.object(engine, "wake_all_instances", return_value=[inst_dict]):
+                    c_sw, r_sw = svc_log.switch_account(target="b@example.com", agent="agy", busy_policy="immediate")
+                self.assertEqual(c_sw, 200, r_sw)
+                self.assertNotIn("无损恢复", r_sw.get("message", ""))
+                self.assertEqual(r_sw.get("interrupted_count"), 1)
+                self.assertEqual(r_sw.get("continued_count"), 1)
+
+                class _FailingProvider(DummyProvider):
+                    def switch_account(self, target: str, agent: str = "agy"):
+                        return False, "mock switch error"
+
+                svc_rb = self._make_svc(_FailingProvider())
+                wake_reasons: list[str] = []
+                snap_rb = {**snap2, "wrap_pid": 9993, "dispatched_gen": 0, "verified_started": False}
+                engine.write_interrupted_work(9993, snap_rb)
+                with mock.patch.object(engine, "load_live_instances", return_value=[{**inst_dict, "wrap_pid": 9993}]), \
+                     mock.patch.object(engine, "get_unmanaged_processes", return_value=[]), \
+                     mock.patch.object(engine, "list_live_processes_checked", return_value=(True, [])), \
+                     mock.patch.object(engine, "pause_all_instances", return_value=(13, [{**inst_dict, "wrap_pid": 9993, "state": "paused", "interrupted_snapshot": snap_rb}])), \
+                     mock.patch.object(engine, "wake_all_instances", side_effect=lambda gen, reason="", agent="agy": wake_reasons.append(reason) or []):
+                    c_rb, _ = svc_rb.switch_account(target="b@example.com", agent="agy", busy_policy="immediate")
+                self.assertEqual(c_rb, 500)
+                self.assertEqual(wake_reasons, ["ui_switch_rollback"])
+                # 回滚后原中断快照未被错误消费（dispatched_gen 仍为 0）
+                self.assertEqual((engine.read_interrupted_work(9993) or {}).get("dispatched_gen"), 0)
+
+                #    e) 端到端模拟旧 wrap os.execv 重载进入新版 wrap_cli：认领 server 预写快照、剥离旧 -i、注入脱敏新 -i 且只发 1 次
+                fake_agy = Path(td) / "fake_agy.py"
+                argv_out = Path(td) / "captured_argv.json"
+                fake_agy.write_text(
+                    "#!/usr/bin/env python3\nimport json, sys\n"
+                    f"open({str(argv_out)!r}, 'w').write(json.dumps(sys.argv[1:], ensure_ascii=False))\n",
+                    encoding="utf-8",
+                )
+                os.chmod(fake_agy, 0o755)
+                cid_e2e = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+                self._create_agy_db(
+                    agy_home,
+                    cid_e2e,
+                    [(1801, 132, 2, 'call_e run_command {"CommandLine":"TOKEN=sk-abcdef1234567890 make test","toolSummary":"Run E2E suite"}')],
+                )
+                snap_e2e = engine.capture_terminal_interrupted_work(
+                    {"wrap_pid": os.getpid(), "child_pid": 0, "keep_id": "K88", "agent": "agy", "state": "running", "last_conversation_id": cid_e2e},
+                    paused_gen=20,
+                    source="server_pre_pause",
+                )
+                engine.write_switch_state("idle", 21, reason="ui_switch_complete", agent="agy")
+                with mock.patch.dict(os.environ, {"SHELLKEEP_WRAP_BIN": str(fake_agy), "SHELLKEEP_WRAP_ID": "", "SHELLKEEP_KEEP_ID": ""}), \
+                     mock.patch.object(engine, "resolve_agy_binary", return_value=str(fake_agy)), \
+                     mock.patch.object(engine, "detect_terminal_app", return_value="Terminal"), \
+                     mock.patch.object(engine, "set_terminal_title"):
+                    rc_wrap = engine.run_wrap_loop(
+                        [
+                            "--conversation", cid_e2e,
+                            "-i", "继续未完成任务：账号已切换并恢复会话，请检查中断前正在执行的任务及子智能体（subagents / swarm）状态，自动唤醒未完成的子智能体并继续推进之前未结束的工作。",
+                        ],
+                        agent="agy",
+                    )
+                self.assertEqual(rc_wrap, 0)
+                got_argv = json.loads(argv_out.read_text(encoding="utf-8"))
+                self.assertEqual(got_argv.count("-i"), 1, f"不应重复注入 -i: {got_argv}")
+                i_prompt = got_argv[got_argv.index("-i") + 1]
+                self.assertIn("task-1801", i_prompt)
+                self.assertIn("Run E2E suite", i_prompt)
+                self.assertNotIn("sk-abcdef1234567890", i_prompt)
+                self.assertNotIn("make test", i_prompt)
+                self.assertEqual((engine.read_interrupted_work(os.getpid()) or {}).get("dispatched_gen"), 21)
+
+    def test_pause_upgrade_cli_and_switch_window_guard(self) -> None:
+        from unittest import mock
+        from core.adapters import agy as agy_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            stack, st_root, agy_home = self._patch_env(Path(td))
+            with stack:
+                cid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+                self._create_agy_db(
+                    agy_home,
+                    cid,
+                    [(1901, 132, 2, 'call_p run_command {"CommandLine":"sleep 30","toolSummary":"Long build"}')],
+                )
+                inst_busy = {
+                    "wrap_pid": 9951,
+                    "child_pid": 9952,
+                    "keep_id": "K51",
+                    "agent": "agy",
+                    "state": "running",
+                    "last_conversation_id": cid,
+                    "project_display": "demo",
+                }
+                svc = self._make_svc()
+
+                # 1) pause_instances 未传 force=True 时遇忙返回 409 INFLIGHT_WORK_ACTIVE
+                with mock.patch.object(engine, "load_live_instances", return_value=[inst_busy]):
+                    code_p, res_p = svc.pause_instances(agent="agy")
+                self.assertEqual(code_p, 409, res_p)
+                self.assertEqual(res_p.get("code"), "INFLIGHT_WORK_ACTIVE")
+
+                # 2) upgrade_agy 未传 busy_policy="immediate" 时遇忙返回 409 INFLIGHT_WORK_ACTIVE
+                with mock.patch.object(engine, "load_live_instances", return_value=[inst_busy]), \
+                     mock.patch.object(engine, "get_unmanaged_processes", return_value=[]):
+                    code_u, res_u = svc.upgrade_agy()
+                self.assertEqual(code_u, 409, res_u)
+                self.assertEqual(res_u.get("code"), "INFLIGHT_WORK_ACTIVE")
+
+                # 3) _switch_window 激活期间 _scan_agent_inflight_work 跳过慢 SQLite 查询
+                svc._switch_window = True
+                try:
+                    with mock.patch.object(agy_mod, "_read_agy_db_running_steps", side_effect=AssertionError("should skip sqlite in switch window")):
+                        res_win = svc._scan_agent_inflight_work("agy", [inst_busy])
+                    self.assertIsInstance(res_win, list)
+                finally:
+                    svc._switch_window = False
+
+                # 4) CLI 非交互模式下遇到运行中任务默认返回退出码 2（不静默强切）
+                import agy_keep as cli_mod
+                import core.providers as providers_mod
+                fake_prov = DummyProvider()
+                with mock.patch.object(engine, "load_live_instances", return_value=[inst_busy]), \
+                     mock.patch.object(engine, "get_unmanaged_processes", return_value=[]), \
+                     mock.patch.object(providers_mod, "get_provider", return_value=fake_prov), \
+                     mock.patch.object(sys.stdin, "isatty", return_value=False):
+                    rc_cli = cli_mod.run_keep(["b@example.com"])
+                self.assertEqual(rc_cli, 2)
+
+    def test_r1_recovery_verify_ignores_startup_wal_and_requires_batch_user_plus_model_step(self) -> None:
+        """复审 #1：仅 .db-wal / transcript mtime / SYSTEM_MESSAGE 写入不得判开工，必须触发补发；
+        只有出现 > pre_pause_max_step_idx 且带本批次标记的 USER_INPUT(14) 及其后模型步(15) 才算开工。"""
+        import sqlite3
+        from unittest import mock
+        from core.adapters import agy as agy_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            stack, st_root, agy_home = self._patch_env(Path(td))
+            with stack:
+                cid = "e1111111-1111-4111-8111-111111111111"
+                self._create_agy_db(
+                    agy_home,
+                    cid,
+                    [
+                        (100, 14, 3, "previous user message"),
+                        (101, 15, 3, "previous model response"),
+                        (102, 132, 2, 'call_r1 run_command {"CommandLine":"pytest","toolSummary":"Run pytest"}'),
+                    ],
+                )
+                inst = {"wrap_pid": 9901, "child_pid": os.getpid(), "keep_id": "K01", "agent": "agy", "state": "running", "last_conversation_id": cid}
+                snap = engine.capture_terminal_interrupted_work(inst, paused_gen=30, source="server_pre_pause")
+                self.assertEqual(snap.get("pre_pause_max_step_idx"), 102)
+
+                # 模拟重启启动本身写入 .db-wal + transcript.jsonl + SYSTEM_MESSAGE(101)，但旧 wrap 未发续跑（dispatched_gen==0）
+                wal = agy_home / "conversations" / f"{cid}.db-wal"
+                wal.write_bytes(b"startup wal write")
+                self._write_transcript(agy_home, cid, [{"step_index": 103, "type": "SYSTEM_MESSAGE", "status": "DONE"}], mtime=time.time() + 2.0)
+                con = sqlite3.connect(str(agy_home / "conversations" / f"{cid}.db"))
+                con.execute("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (103, 101, 3, ?)", (b"system boot notice",))
+                con.commit()
+                con.close()
+
+                svc = self._make_svc()
+                fb_calls: list[str] = []
+
+                def _fb_without_model_step(target_i, text_i):
+                    fb_calls.append(text_i)
+                    # 只写了 USER_INPUT(14) 但还没出模型步骤(15) -> 仍不算已开工
+                    c2 = sqlite3.connect(str(agy_home / "conversations" / f"{cid}.db"))
+                    c2.execute("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (104, 14, 3, ?)", (text_i.encode("utf-8"),))
+                    c2.commit()
+                    c2.close()
+                    return True, "wrap_pty_bus", "", ""
+
+                with mock.patch.object(engine, "load_live_instances", return_value=[inst]), \
+                     mock.patch.object(svc.ai_gateway, "_deliver_bus_doorbell_local", side_effect=_fb_without_model_step), \
+                     mock.patch.object(svc, "_notify_desktop"):
+                    rep1 = svc._verify_switch_recovery(
+                        ag="agy",
+                        target="b@example.com",
+                        expected_gen=31,
+                        paused_instances=[inst],
+                        interrupted_by_wrap={9901: snap},
+                        resumed_at=time.time() - 7.0,
+                        timeout_sec=0.35,
+                        poll_interval_sec=0.05,
+                    )
+                self.assertEqual(len(fb_calls), 1, "只有启动 WAL/SYSTEM_MESSAGE 写入时必须触发第三道保险补发")
+                self.assertFalse(rep1["ok"], "只有 USER_INPUT 无后续模型步仍不得判已开工")
+                self.assertIn("#K01", rep1["failed_continue"])
+
+                # 现在补上后续模型步(step_type=15, idx=105) -> 必须核对通过！
+                c3 = sqlite3.connect(str(agy_home / "conversations" / f"{cid}.db"))
+                c3.execute("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (105, 15, 2, ?)", (b"planner continuing",))
+                c3.commit()
+                c3.close()
+                with mock.patch.object(engine, "load_live_instances", return_value=[inst]):
+                    rep2 = svc._verify_switch_recovery(
+                        ag="agy",
+                        target="b@example.com",
+                        expected_gen=31,
+                        paused_instances=[inst],
+                        interrupted_by_wrap={9901: engine.read_interrupted_work(9901) or snap},
+                        resumed_at=time.time() - 1.0,
+                        timeout_sec=0.35,
+                        poll_interval_sec=0.05,
+                    )
+                self.assertTrue(rep2["ok"], rep2)
+
+    def test_r2_rollback_continues_interrupted_work_verifies_and_notifies_on_unusable_account(self) -> None:
+        """复审 #2：切号失败回滚（ui_switch_rollback）重启 agy 后也必须派发续跑并核对；原账号失效/耗尽须明确通知用户。"""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            stack, st_root, agy_home = self._patch_env(Path(td))
+            with stack:
+                cid = "e2222222-2222-4222-8222-222222222222"
+                self._create_agy_db(
+                    agy_home,
+                    cid,
+                    [(201, 132, 2, 'call_r2 run_command {"CommandLine":"make build","toolSummary":"Build project"}')],
+                )
+                # 1) run_wrap_loop 收到 ui_switch_rollback 后必须认领快照并注入一次续跑指令
+                fake_agy = Path(td) / "fake_agy_rb.py"
+                argv_out = Path(td) / "rb_argv.json"
+                fake_agy.write_text(
+                    "#!/usr/bin/env python3\nimport json, sys\n"
+                    f"open({str(argv_out)!r}, 'w').write(json.dumps(sys.argv[1:], ensure_ascii=False))\n",
+                    encoding="utf-8",
+                )
+                os.chmod(fake_agy, 0o755)
+                engine.capture_terminal_interrupted_work(
+                    {"wrap_pid": os.getpid(), "child_pid": 0, "keep_id": "K02", "agent": "agy", "state": "running", "last_conversation_id": cid},
+                    paused_gen=40,
+                    source="server_pre_pause",
+                )
+                engine.write_switch_state("idle", 41, reason="ui_switch_rollback", agent="agy")
+                with mock.patch.dict(os.environ, {"SHELLKEEP_WRAP_BIN": str(fake_agy), "SHELLKEEP_WRAP_ID": "", "SHELLKEEP_KEEP_ID": ""}), \
+                     mock.patch.object(engine, "resolve_agy_binary", return_value=str(fake_agy)), \
+                     mock.patch.object(engine, "detect_terminal_app", return_value="Terminal"), \
+                     mock.patch.object(engine, "set_terminal_title"):
+                    rc = engine.run_wrap_loop(["--conversation", cid], agent="agy")
+                self.assertEqual(rc, 0)
+                got_argv = json.loads(argv_out.read_text(encoding="utf-8"))
+                self.assertEqual(got_argv.count("-i"), 1, f"回滚恢复也必须派发续跑指令：{got_argv}")
+                self.assertIn("回滚", got_argv[got_argv.index("-i") + 1])
+
+                # 2) server.switch_account 失败回滚时：触发恢复核对，且原账号已耗尽/失效时明确桌面通知用户
+                class _FailSwitchProv(DummyProvider):
+                    def switch_account(self, target: str, agent: str = "agy"):
+                        return False, "mock credential error"
+
+                svc = self._make_svc(_FailSwitchProv())
+                svc._skip_async_recovery_verify = False
+                svc._cached_accounts_by_agent = {
+                    "agy": [
+                        {"user": "a@example.com", "active": True, "on": True, "sign_in_expired": True, "windows": [{"label": "Gemini", "remaining": 0.0}]},
+                        {"user": "b@example.com", "active": False, "on": True, "windows": [{"label": "Gemini", "remaining": 90.0}]},
+                    ]
+                }
+                inst_rb = {"wrap_pid": 9902, "child_pid": 9903, "keep_id": "K02", "agent": "agy", "state": "running", "last_conversation_id": cid}
+                snap_rb = engine.capture_terminal_interrupted_work(inst_rb, paused_gen=41, source="server_pre_pause")
+                verify_called = threading.Event()
+                verify_kwargs: dict[str, Any] = {}
+
+                def _capture_verify(**kw):
+                    verify_kwargs.update(kw)
+                    verify_called.set()
+                    return {"ok": False}
+
+                with mock.patch.object(engine, "load_live_instances", return_value=[inst_rb]), \
+                     mock.patch.object(engine, "get_unmanaged_processes", return_value=[]), \
+                     mock.patch.object(engine, "list_live_processes_checked", return_value=(True, [])), \
+                     mock.patch.object(engine, "pause_all_instances", return_value=(41, [{**inst_rb, "state": "paused", "interrupted_snapshot": snap_rb}])), \
+                     mock.patch.object(engine, "wake_all_instances"), \
+                     mock.patch.object(svc, "_verify_switch_recovery", side_effect=_capture_verify), \
+                     mock.patch.object(svc, "_notify_desktop") as m_notify:
+                    c_fail, _ = svc.switch_account(target="b@example.com", agent="agy", busy_policy="immediate")
+                self.assertEqual(c_fail, 500)
+                self.assertTrue(verify_called.wait(2.0), "切号失败回滚后也必须启动恢复核对")
+                self.assertTrue(verify_kwargs.get("is_rollback"))
+                self.assertTrue(m_notify.called, "原账号失效/耗尽回滚时必须明确通知用户")
+
+    def test_r3_valley_excludes_uncertain_and_recheck_blocks_unexpected_new_task(self) -> None:
+        """复审 #3：低谷窗口必须排除 uncertain 终端；命中低谷后暂停前复查出现新阻塞/副作用/uncertain 须退回等待。"""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            stack, st_root, agy_home = self._patch_env(Path(td))
+            with stack:
+                svc = self._make_svc()
+                cfg = ui_config.load_ui_config()
+                cfg["switch_policy"]["auto_switch_enabled"] = True
+                cfg["switch_policy"]["low_quota_threshold"] = 10
+                cfg["switch_policy"]["auto_switch_max_defer_sec"] = 600
+                cfg["switch_policy"]["auto_switch_hard_floor_pct"] = 1.5
+                ui_config.save_ui_config(cfg)
+
+                now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                accs = {
+                    "agy": [
+                        {"user": "a@example.com", "active": True, "on": True, "source": "magpie", "quota_read_at": now_iso, "windows": [{"label": "Gemini", "remaining": 6.0}]},
+                        {"user": "b@example.com", "active": False, "on": True, "source": "magpie", "quota_read_at": now_iso, "windows": [{"label": "Gemini", "remaining": 95.0}]},
+                    ]
+                }
+
+                # 1) 仅有 1 个 uncertain 终端，且处于后 40% 等待窗 -> 绝不可命中低谷窗口！
+                uncertain_only = [
+                    {"wrap_pid": 9101, "keep_id": "K11", "label": "#K11", "project": "p1", "blocking_busy": True, "needs_resume": True, "has_side_effect": False, "uncertain": True, "had_user_draft": False, "summary_text": "状态待确认", "inflight": {"blocking_busy": True, "needs_resume": True, "uncertain": True}},
+                ]
+                svc._deferred_auto_switch = {"agy": {"since": time.time() - 420.0, "deadline": time.time() + 180.0, "valley_since": time.time() - 30.0}}
+                with mock.patch.object(svc, "_scan_agent_inflight_work", return_value=uncertain_only), \
+                     mock.patch.object(svc, "switch_account") as m_sw:
+                    tr_u = svc._maybe_auto_switch(accs, {}, cfg, async_run=False)
+                self.assertEqual(tr_u, [], "uncertain 终端不得命中低谷窗口")
+                m_sw.assert_not_called()
+
+                # 2) 命中低谷（仅允许打断 wrap_pid=9102），但进入 switch_account 暂停前复查突然出现第二个任务 wrap_pid=9103 -> 必须退回等待不得强切！
+                valley_one = [
+                    {"wrap_pid": 9102, "keep_id": "K12", "label": "#K12", "project": "p1", "blocking_busy": True, "needs_resume": True, "has_side_effect": False, "uncertain": False, "had_user_draft": False, "summary_text": "测试中", "inflight": {"blocking_busy": True, "needs_resume": True}},
+                ]
+                recheck_two = [
+                    *valley_one,
+                    {"wrap_pid": 9103, "keep_id": "K13", "label": "#K13", "project": "p2", "blocking_busy": True, "needs_resume": True, "has_side_effect": False, "uncertain": False, "had_user_draft": False, "summary_text": "新任务", "inflight": {"blocking_busy": True, "needs_resume": True}},
+                ]
+                svc._deferred_auto_switch = {"agy": {"since": time.time() - 420.0, "deadline": time.time() + 180.0, "valley_since": time.time() - 20.0}}
+                insts = [
+                    {"wrap_pid": 9102, "child_pid": 9202, "keep_id": "K12", "agent": "agy", "state": "running"},
+                    {"wrap_pid": 9103, "child_pid": 9203, "keep_id": "K13", "agent": "agy", "state": "running"},
+                ]
+                with mock.patch.object(svc, "_scan_agent_inflight_work", side_effect=[valley_one, recheck_two, recheck_two]), \
+                     mock.patch.object(engine, "load_live_instances", return_value=insts), \
+                     mock.patch.object(engine, "get_unmanaged_processes", return_value=[]), \
+                     mock.patch.object(engine, "pause_all_instances") as m_pause:
+                    svc._maybe_auto_switch(accs, {}, cfg, async_run=False)
+                m_pause.assert_not_called()
+                self.assertIn("agy", svc._deferred_auto_switch, "复查冒出新阻塞任务时低谷切号必须退回等待队列")
+
+    def test_r4_snapshot_write_failure_aborts_non_forced_and_marks_uncertain_on_forced(self) -> None:
+        """复审 #4：预写快照失败不得静默吞掉；非强制切号必须中止不发 SIGUSR1；强制兜底须通知并按状态待确认续跑。"""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            stack, st_root, agy_home = self._patch_env(Path(td))
+            with stack:
+                inst = {"wrap_pid": 9941, "child_pid": 9942, "keep_id": "K41", "agent": "agy", "state": "running", "last_conversation_id": "e4444444-4444-4444-8444-444444444444"}
+                # 1) 非强制（strict_snapshot=True）写入失败 -> 抛出异常且绝不发 SIGUSR1
+                with mock.patch.object(engine, "load_live_instances", return_value=[inst]), \
+                     mock.patch.object(engine, "capture_terminal_interrupted_work", side_effect=OSError("disk full")), \
+                     mock.patch.object(os, "kill") as m_kill:
+                    with self.assertRaises(Exception):
+                        engine.pause_all_instances(agent="agy", strict_snapshot=True)
+                m_kill.assert_not_called()
+
+                # 2) 强制兜底（strict_snapshot=False）写入失败 -> 返回 uncertain/needs_resume 兜底快照并带 snapshot_write_error
+                paused_copy = {**inst, "state": "paused"}
+                with mock.patch.object(engine, "load_live_instances", side_effect=[[inst], [paused_copy], [paused_copy], [paused_copy]]), \
+                     mock.patch.object(engine, "capture_terminal_interrupted_work", side_effect=OSError("disk full")), \
+                     mock.patch.object(engine, "is_pid_alive", return_value=False):
+                    _, paused_out = engine.pause_all_instances(agent="agy", strict_snapshot=False)
+                self.assertEqual(len(paused_out), 1)
+                snap_fb = paused_out[0].get("interrupted_snapshot") or {}
+                self.assertTrue((snap_fb.get("inflight") or {}).get("uncertain"), "写入失败不得当空闲")
+                self.assertTrue((snap_fb.get("inflight") or {}).get("needs_resume"))
+                self.assertTrue(paused_out[0].get("snapshot_write_error"))
+
+    def test_r5_manual_wait_queue_preserves_deadline_and_does_not_drop_on_busy_lock_or_failure(self) -> None:
+        """复审 #5：手动等待队列触发切号时，busy_lock 不丢单、重新排队不重置 since/deadline、其他失败通知用户。"""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            stack, st_root, agy_home = self._patch_env(Path(td))
+            with stack:
+                svc = self._make_svc()
+                orig_since = time.time() - 120.0
+                orig_deadline = orig_since + 300.0
+                svc._pending_manual_switch = {
+                    "agy": {
+                        "kind": "switch",
+                        "agent": "agy",
+                        "target": "b@example.com",
+                        "auto_best": False,
+                        "since": orig_since,
+                        "deadline": orig_deadline,
+                        "next_check_at": 0.0,
+                        "busy_terminals": [],
+                    }
+                }
+
+                # 1) 遇到 busy_lock (409) -> 必须保留在队列中且不重置 since/deadline！
+                done_evt = threading.Event()
+
+                def _fake_sw_lock(*a, **kw):
+                    done_evt.set()
+                    return 409, {"ok": False, "busy_lock": True, "error": "操作进行中"}
+
+                with mock.patch.object(svc, "_scan_agent_inflight_work", return_value=[]), \
+                     mock.patch.object(svc, "switch_account", side_effect=_fake_sw_lock):
+                    svc._tick_deferred_switches(now=time.time())
+                    self.assertTrue(done_evt.wait(2.0))
+                    time.sleep(0.05)
+                self.assertIn("agy", svc._pending_manual_switch, "busy_lock 失败不得丢弃手动等待队列")
+                self.assertAlmostEqual(svc._pending_manual_switch["agy"]["deadline"], orig_deadline, places=2)
+
+                # 2) switch_account 暂停前复查重新排队时必须沿用原 since/deadline，不得无限续命
+                busy_item = [{"wrap_pid": 9955, "keep_id": "K55", "label": "#K55", "project": "p", "blocking_busy": True, "needs_resume": True, "has_side_effect": False, "uncertain": False, "had_user_draft": False, "summary_text": "新任务", "inflight": {"blocking_busy": True}}]
+                with mock.patch.object(engine, "load_live_instances", return_value=[{"wrap_pid": 9955, "child_pid": 9956, "keep_id": "K55", "agent": "agy", "state": "running"}]), \
+                     mock.patch.object(engine, "get_unmanaged_processes", return_value=[]), \
+                     mock.patch.object(svc, "_scan_agent_inflight_work", side_effect=[[], busy_item]):
+                    c_re, r_re = svc.switch_account(
+                        target="b@example.com",
+                        agent="agy",
+                        busy_policy="wait",
+                        _preserve_wait_since=orig_since,
+                        _preserve_wait_deadline=orig_deadline,
+                    )
+                self.assertEqual(c_re, 202, r_re)
+                self.assertAlmostEqual(svc._pending_manual_switch["agy"]["since"], orig_since, places=2)
+                self.assertAlmostEqual(svc._pending_manual_switch["agy"]["deadline"], orig_deadline, places=2)
+
+                # 3) 非 busy_lock 的硬失败（如 500 凭据失败）-> 移除队列但必须写日志并桌面通知用户，绝不无声消失
+                svc._pending_manual_switch["agy"]["next_check_at"] = 0.0
+                svc._pending_manual_switch["agy"]["in_flight"] = False
+                done_err = threading.Event()
+
+                def _fake_sw_err(*a, **kw):
+                    done_err.set()
+                    return 500, {"ok": False, "error": "凭据读取失败"}
+
+                with mock.patch.object(svc, "_scan_agent_inflight_work", return_value=[]), \
+                     mock.patch.object(svc, "switch_account", side_effect=_fake_sw_err), \
+                     mock.patch.object(svc, "_notify_desktop") as m_ntf:
+                    svc._tick_deferred_switches(now=time.time())
+                    self.assertTrue(done_err.wait(2.0))
+                    time.sleep(0.05)
+                self.assertNotIn("agy", svc._pending_manual_switch)
+                self.assertTrue(m_ntf.called, "等待切号失败时必须通知用户")
+
+    def test_r6_step_classification_prefers_commandline_over_swarm_substring(self) -> None:
+        """复审 #6：CommandLine 里含 swarm / invoke_subagent 字样时必须按命令分类，保留 has_side_effect 与 IsDaemon。"""
+        from core.adapters import agy as agy_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            stack, st_root, agy_home = self._patch_env(Path(td))
+            with stack:
+                cid = "e6666666-6666-4666-8666-666666666666"
+                self._create_agy_db(
+                    agy_home,
+                    cid,
+                    [
+                        (601, 132, 2, 'call_s1 run_command {"CommandLine":"git push origin swarm-fix","toolSummary":"Push swarm branch","IsDaemon":false}'),
+                        (602, 132, 2, 'call_s2 run_command {"CommandLine":"node invoke_subagent_dev_server.js","toolSummary":"Dev server","IsDaemon":true}'),
+                    ],
+                )
+                agy_mod.clear_agy_inflight_cache()
+                ok_r, parsed = agy_mod._read_agy_db_running_steps(cid, bypass_cache=True)
+                self.assertTrue(ok_r)
+                self.assertEqual(parsed["subagents"], [], "命令行含 swarm/invoke_subagent 不得误判为子代理")
+                self.assertEqual(len(parsed["tasks"]), 1)
+                self.assertTrue(parsed["has_side_effect"], "git push 必须保留副作用标记")
+                self.assertEqual(len(parsed["daemons"]), 1, "IsDaemon=true 必须归类到 daemons")
+
+    def test_r7_draft_terminal_blocks_wait_and_valley_warns_before_forced_no_false_preserved_claim(self) -> None:
+        """复审 #7：含未发草稿的终端在等待/低谷期算作不宜打断，强制兜底前通知用户，日志/提示不得谎称草稿已保留或未覆盖。"""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            stack, st_root, agy_home = self._patch_env(Path(td))
+            with stack:
+                svc = self._make_svc()
+                cid = "e7777777-7777-4777-8777-777777777777"
+                inst_draft = {"wrap_pid": 9971, "child_pid": 9972, "keep_id": "K71", "agent": "agy", "state": "running", "last_conversation_id": cid, "project_display": "demo"}
+                with mock.patch.object(engine, "_detect_terminal_has_user_draft", return_value=True):
+                    scan = svc._scan_agent_inflight_work("agy", [inst_draft], bypass_cache=True)
+                self.assertEqual(len(scan), 1)
+                self.assertTrue(scan[0]["had_user_draft"])
+                self.assertTrue(scan[0]["blocking_busy"], "有未发草稿的终端在等待期内应算作不宜打断")
+
+                # 自动切号触底强制切号时若存在未发草稿 -> 必须先桌面通知用户
+                cfg = ui_config.load_ui_config()
+                cfg["switch_policy"]["auto_switch_enabled"] = True
+                cfg["switch_policy"]["low_quota_threshold"] = 10
+                cfg["switch_policy"]["auto_switch_hard_floor_pct"] = 1.5
+                ui_config.save_ui_config(cfg)
+                now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                accs = {
+                    "agy": [
+                        {"user": "a@example.com", "active": True, "on": True, "source": "magpie", "quota_read_at": now_iso, "windows": [{"label": "Gemini", "remaining": 1.0}]},
+                        {"user": "b@example.com", "active": False, "on": True, "source": "magpie", "quota_read_at": now_iso, "windows": [{"label": "Gemini", "remaining": 95.0}]},
+                    ]
+                }
+                with mock.patch.object(svc, "_scan_agent_inflight_work", return_value=scan), \
+                     mock.patch.object(svc, "switch_account", return_value=(200, {"ok": True})), \
+                     mock.patch.object(svc, "_notify_desktop") as m_draft_ntf:
+                    svc._maybe_auto_switch(accs, {}, cfg, async_run=False)
+                self.assertTrue(m_draft_ntf.called, "强制切号打断含草稿终端前必须通知用户")
+                self.assertIn("草稿", " ".join(str(a) for a in m_draft_ntf.call_args[0]))
+
+    def test_r8_zero_byte_wal_ignored_on_repeated_readonly_scans_while_nonempty_wal_still_busy(self) -> None:
+        """补修复审：WAL 模式空闲库正常关闭后无 -wal，连续 3 次只读扫描（即使 SQLite 新建 0 字节 -wal）均须判空闲；
+        非空 -wal 刚写入时仍须判忙。"""
+        import sqlite3
+        from core.adapters import agy as agy_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            stack, st_root, agy_home = self._patch_env(Path(td))
+            with stack:
+                cid = "e8888888-8888-4888-8888-888888888888"
+                db_path = agy_home / "conversations" / f"{cid}.db"
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                wal_path = agy_home / "conversations" / f"{cid}.db-wal"
+                con = sqlite3.connect(str(db_path))
+                con.execute("PRAGMA journal_mode=WAL")
+                con.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)")
+                con.execute("INSERT INTO steps VALUES (1, 14, 3, ?)", (b"hello",))
+                con.execute("INSERT INTO steps VALUES (2, 15, 3, ?)", (b"done",))
+                con.commit()
+                con.close()
+                # 正常关闭后清理并回拨 db 与 transcript mtime，确保是历史空闲会话且无 -wal
+                old_ts = time.time() - 120.0
+                if wal_path.exists():
+                    wal_path.unlink()
+                os.utime(db_path, (old_ts, old_ts))
+                self._write_transcript(
+                    agy_home,
+                    cid,
+                    [{"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE"}],
+                    mtime=old_ts,
+                )
+
+                ad = agy_mod.AgyAdapter()
+                for round_i in range(3):
+                    inf = ad.inspect_inflight_work(cid, state="running", proc_graph={}, bypass_cache=True)
+                    self.assertFalse(inf["blocking_busy"], f"第 {round_i + 1} 次连续只读扫描不应被 0 字节 -wal 误判为忙: {inf}")
+                    self.assertEqual(ad.detect_activity(cid, active_window_sec=5.0), "idle")
+                    tail_d = ad._tail_activity(cid, time.time())
+                    self.assertIsNotNone(tail_d)
+                    self.assertEqual(tail_d["activity"], "idle")
+
+                # 显式验证 0 字节 -wal 新建在当前时间仍判空闲
+                wal_path.write_bytes(b"")
+                self.assertEqual(ad.detect_activity(cid, active_window_sec=5.0), "idle")
+                self.assertEqual(ad._tail_activity(cid, time.time())["activity"], "idle")
+                self.assertFalse(ad.inspect_inflight_work(cid, state="running", proc_graph={}, bypass_cache=True)["blocking_busy"])
+
+                # 非空 -wal 刚写入 -> 仍须判为 generating / blocking_busy=True
+                wal_path.write_bytes(b"real sqlite wal frame bytes")
+                self.assertEqual(ad.detect_activity(cid, active_window_sec=5.0), "generating")
+                self.assertEqual(ad._tail_activity(cid, time.time())["activity"], "generating")
+                inf_nonempty = ad.inspect_inflight_work(cid, state="running", proc_graph={}, bypass_cache=True)
+                self.assertTrue(inf_nonempty["blocking_busy"])
+
+    def test_r9_auto_switch_concurrent_refresh_serialized_no_stale_defer_or_double_switch(self) -> None:
+        """十一复审：用可控同步点精确构造“判断期间后台刷新完成并带另一份旧账号数据并发进入 _maybe_auto_switch”，
+        断言同一 CLI 同一时刻最多 1 个评估执行、决定立即切号后零残留延后记录、仅切号 1 次；
+        并验证 shutdown_background_tasks() 会等待后台刷额线程结束，不再写已清理的状态目录。"""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            stack, st_root, agy_home = self._patch_env(Path(td))
+            with stack:
+                svc = self._make_svc()
+                cfg = ui_config.load_ui_config()
+                cfg["switch_policy"]["auto_switch_enabled"] = True
+                cfg["switch_policy"]["low_quota_threshold"] = 10
+                cfg["switch_policy"]["auto_switch_hard_floor_pct"] = 1.5
+                ui_config.save_ui_config(cfg)
+
+                # 可控同步点：主判断进入 _scan_agent_inflight_work 时通知刷新线程携旧快照调用 _maybe_auto_switch，
+                # 验证刷新线程必须阻塞等待主判断释放 per-agent eval_lock，且进入后因 decided_at/cooldown 直接丢弃。
+                in_main_scan = threading.Event()
+                release_main_scan = threading.Event()
+                refresh_entered_maybe = threading.Event()
+                refresh_done = threading.Event()
+                overlap_detected = False
+                active_evals = 0
+                eval_cnt_lock = threading.Lock()
+
+                old_snap_mono = time.monotonic() - 1.0
+                now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                main_accs = {
+                    "agy": [
+                        {"user": "cur@example.com", "active": True, "on": True, "source": "magpie", "quota_read_at": now_iso, "windows": [{"label": "Gemini", "remaining": 1.0}]},
+                        {"user": "backup@example.com", "active": False, "on": True, "source": "magpie", "quota_read_at": now_iso, "windows": [{"label": "Gemini", "remaining": 95.0}]},
+                    ]
+                }
+                stale_refresh_accs = {
+                    "agy": [
+                        {"user": "a@example.com", "active": True, "on": True, "source": "magpie", "quota_read_at": now_iso, "windows": [{"label": "Gemini", "remaining": 8.0}]},
+                        {"user": "c@example.com", "active": False, "on": True, "source": "magpie", "quota_read_at": now_iso, "windows": [{"label": "Gemini", "remaining": 90.0}]},
+                    ]
+                }
+                busy_scan_item = [{
+                    "wrap_pid": 9981, "keep_id": "K81", "label": "#K81", "project": "demo",
+                    "blocking_busy": True, "needs_resume": True, "has_side_effect": False,
+                    "uncertain": False, "had_user_draft": False, "summary_text": "后台任务 1 个",
+                    "inflight": {"blocking_busy": True, "needs_resume": True},
+                }]
+
+                def _controlled_scan(ag_i, *a, **kw):
+                    nonlocal overlap_detected, active_evals
+                    with eval_cnt_lock:
+                        active_evals += 1
+                        if active_evals > 1:
+                            overlap_detected = True
+                    try:
+                        if not in_main_scan.is_set():
+                            in_main_scan.set()
+                            # 等刷新线程已真正尝试进入 _maybe_auto_switch（并被 per-agent 锁串行挡在门外）再继续
+                            release_main_scan.wait(timeout=2.0)
+                        return list(busy_scan_item)
+                    finally:
+                        with eval_cnt_lock:
+                            active_evals -= 1
+
+                sw_calls: list[str] = []
+
+                def _fake_sw(*a, **kw):
+                    sw_calls.append(str(kw.get("target") or (a[0] if a else "")))
+                    return 200, {"ok": True}
+
+                def _refresh_thread() -> None:
+                    in_main_scan.wait(timeout=2.0)
+                    refresh_entered_maybe.set()
+                    # 模拟后台刷新完成并带另一份旧账号数据并发进入 _maybe_auto_switch
+                    svc._maybe_auto_switch(stale_refresh_accs, {}, cfg, async_run=False, snapshot_mono=old_snap_mono)
+                    refresh_done.set()
+
+                try:
+                    with mock.patch.object(svc, "_scan_agent_inflight_work", side_effect=_controlled_scan), \
+                         mock.patch.object(svc, "switch_account", side_effect=_fake_sw):
+                        t_ref = threading.Thread(target=_refresh_thread, daemon=True)
+                        t_ref.start()
+                        # 等刷新线程开始进入 _maybe_auto_switch 后再放行主扫描
+                        def _releaser() -> None:
+                            refresh_entered_maybe.wait(timeout=2.0)
+                            # 等待极短片刻让刷新线程抵达到 eval_lock 竞争点
+                            time.sleep(0.03)
+                            release_main_scan.set()
+                        threading.Thread(target=_releaser, daemon=True).start()
+
+                        trig = svc._maybe_auto_switch(main_accs, {}, cfg, async_run=False)
+                        self.assertTrue(refresh_done.wait(timeout=3.0), "并发刷新线程应在主判断释放锁后顺利退出")
+                        t_ref.join(timeout=1.0)
+
+                    self.assertFalse(overlap_detected, "同一 CLI 不得并发进入两个自动切号评估")
+                    self.assertEqual(trig, [("agy", "backup@example.com")])
+                    self.assertEqual(sw_calls, ["backup@example.com"], "并发刷新完成后绝不得重复切号")
+                    self.assertNotIn("agy", svc._deferred_auto_switch, "已决定立即切号后旧刷新数据绝不得写回延后记录")
+
+                    # 2) 验证 shutdown_background_tasks() 会等待被追踪的后台线程结束，不再写已删除目录
+                    bg_started = threading.Event()
+                    bg_finished = threading.Event()
+
+                    def _slow_bg() -> None:
+                        bg_started.set()
+                        time.sleep(0.08)
+                        bg_finished.set()
+
+                    svc._spawn_bg_thread(_slow_bg, name="sk-test-join")
+                    self.assertTrue(bg_started.wait(timeout=1.0))
+                    svc.shutdown_background_tasks(join_timeout=2.0)
+                    self.assertTrue(bg_finished.is_set(), "shutdown_background_tasks 必须等待被追踪后台线程收尾")
+                finally:
+                    svc.shutdown_background_tasks()
 
 
 if __name__ == "__main__":

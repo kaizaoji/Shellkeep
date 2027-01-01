@@ -691,6 +691,8 @@ def run_keep(argv: list[str]) -> int:
     hot_switch = bool(adapter.hot_switch_without_restart)
     pick_mode = "--pick" in cleaned_argv or "-p" in cleaned_argv
     gui_mode = "--gui" in cleaned_argv
+    wait_flag = "--wait" in cleaned_argv
+    force_immediate_flag = "--force-immediate" in cleaned_argv or "--immediate" in cleaned_argv
     positional = [a for a in cleaned_argv if not a.startswith("-")]
     target_account: str | None = positional[0] if positional else None
 
@@ -731,6 +733,64 @@ def run_keep(argv: list[str]) -> int:
         print(f"准备免退出热切 {adapter.short_label}：当前在线 {len(instances)} 个受管终端将保持运行无需重启（后端：{provider.display_name}）。")
     else:
         print(f"准备切号：当前检测到 {len(instances)} 个受管 {adapter.wrap_cmd} 终端（后端：{provider.display_name}）。")
+        # 切号前检查在途阻塞任务：未传 --force-immediate 时绝不默默强杀运行中的后台任务
+        if instances and not force_immediate_flag:
+            def _scan_cli_blockers(cur_insts: list[dict]) -> tuple[list[tuple[dict, dict]], dict[int, dict]]:
+                pg = engine._snapshot_proc_graph()
+                blk: list[tuple[dict, dict]] = []
+                inf_map: dict[int, dict] = {}
+                for it in cur_insts:
+                    if it.get("state") != "running":
+                        continue
+                    cid_i = str(it.get("last_conversation_id") or "").strip() or None
+                    cp_i = int(it.get("child_pid") or 0) or None
+                    inf = adapter.inspect_inflight_work(cid_i, child_pid=cp_i, state="running", proc_graph=pg, bypass_cache=True)
+                    wp_i = int(it.get("wrap_pid") or 0)
+                    if wp_i > 1:
+                        inf_map[wp_i] = inf
+                    if inf.get("blocking_busy"):
+                        blk.append((it, inf))
+                return blk, inf_map
+
+            blockers_cli, _ = _scan_cli_blockers(instances)
+            if blockers_cli:
+                print(f"\n有 {len(blockers_cli)} 个 {adapter.short_label} 终端有正在进行的任务：")
+                for b_inst, b_inf in blockers_cli:
+                    kid_s = f"#{b_inst.get('keep_id')}" if b_inst.get("keep_id") else f"PID {b_inst.get('wrap_pid')}"
+                    proj_s = b_inst.get("project_display") or Path(str(b_inst.get("cwd") or "")).name or "workspace"
+                    se_s = " [可能涉及发布、删除等操作]" if b_inf.get("has_side_effect") else ""
+                    print(f"  - {kid_s} · {proj_s} · {b_inf.get('summary_text') or '正在处理任务'}{se_s}")
+                chosen_wait = wait_flag
+                if not chosen_wait:
+                    if not sys.stdin.isatty():
+                        print("\n当前为非交互模式，默认不会直接中断正在进行的任务；请传入 --wait（等任务结束后再切号）或 --force-immediate（立即切号，恢复后尝试自动继续）。")
+                        return 2
+                    print("\n请选择处理方式：\n  [1] 等任务结束再切号（默认）\n  [2] 立即切号（中断后恢复会尝试自动继续）\n  [3] 取消")
+                    ans = input("请输入选项 [1]: ").strip() or "1"
+                    if ans == "3":
+                        print("已取消切号。")
+                        return 0
+                    if ans == "2":
+                        force_immediate_flag = True
+                    else:
+                        chosen_wait = True
+                if chosen_wait:
+                    print("正在等待正在进行的任务结束（每 5 秒复查，按 Ctrl+C 取消）...")
+                    wait_deadline = time.time() + 900.0
+                    while time.time() < wait_deadline:
+                        time.sleep(5.0)
+                        instances = (
+                            engine.load_live_instances(cleanup_stale=True)
+                            if cli_agent == "agy"
+                            else engine.load_live_instances(cleanup_stale=True, agent=cli_agent)
+                        )
+                        blockers_cli, _ = _scan_cli_blockers(instances)
+                        if not blockers_cli:
+                            print("正在进行的任务已全部结束，立即开始切号。")
+                            break
+                    else:
+                        print("等待超过 15 分钟仍有正在进行的任务，已自动取消切号（如需立即切号请传 --force-immediate）。")
+                        return 2
 
     paused_any = False
     wrote_switching_state = False

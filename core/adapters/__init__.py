@@ -63,6 +63,83 @@ STALLED_ACTIVITY_SEC = 300.0
 STALE_NONTERMINAL_SEC = 300.0
 _TAIL_STEPS = (4096, 65536, 262144)
 
+# 脱敏与副作用判定（绝不把命令原文写入快照、日志或 -i 进程参数）
+_SECRET_REDACT_RES: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"\b(?:sk|pk|ak|rk|gho|ghp|ghu|ghs|ghr|glpat|xox[baprs]|AIza)[A-Za-z0-9_\-.]{8,}\b",
+        r"\bBearer\s+[A-Za-z0-9_\-.~+/=]{8,}\b",
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?\b",
+        r"(?i)\b(?:api[_-]?key|token|secret|password|passwd|pwd|auth(?:orization)?|credential|cookie)\s*[:=]\s*['\"]?[^\s'\",;]{4,}",
+        r"://[^/\s:@]+:[^/\s@]+@",
+    )
+)
+_SIDE_EFFECT_KEYWORDS_RE = re.compile(
+    r"(?i)(?:\b(?:deploy|push|publish|release|rm\s+-[a-z]*[rf]|delete|drop\s+table|truncate|migrate|install|overwrite|send|broadcast|reboot|shutdown|kill\s+-9)\b|"
+    r"部署|推送|发布|删除|清空|迁移|覆盖安装|外发|群发|重启服务|重装)"
+)
+
+
+def sanitize_inflight_summary(raw: Any, limit: int = 60) -> str:
+    """脱敏任务摘要：去换行/控制字符、抹除潜在密钥与 Token、限长 <=60 字。"""
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", str(raw or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return ""
+    for pat in _SECRET_REDACT_RES:
+        text = pat.sub("[REDACTED]", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        return text[: max(1, limit - 1)].rstrip() + "…"
+    return text
+
+
+def detect_side_effect_hint(*texts: Any) -> bool:
+    """仅做只读布尔判定是否涉及不可逆/有副作用操作，绝不向外暴露源文本。"""
+    for item in texts:
+        if item and _SIDE_EFFECT_KEYWORDS_RE.search(str(item)):
+            return True
+    return False
+
+
+def make_empty_inflight_work() -> dict[str, Any]:
+    return {
+        "busy": False,
+        "blocking_busy": False,
+        "needs_resume": False,
+        "uncertain": False,
+        "generating": False,
+        "has_side_effect": False,
+        "tasks": [],
+        "timers": [],
+        "subagents": [],
+        "tool_children": [],
+        "daemons": [],
+        "reasons": [],
+        "summary_text": "",
+    }
+
+
+def format_inflight_summary_text(info: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if info.get("generating"):
+        parts.append("正在生成")
+    t_cnt = len(info.get("tasks") or [])
+    if t_cnt:
+        parts.append(f"后台任务 {t_cnt} 个")
+    tm_cnt = len(info.get("timers") or [])
+    if tm_cnt:
+        parts.append(f"定时器 {tm_cnt} 个")
+    sub_cnt = len(info.get("subagents") or [])
+    if sub_cnt:
+        parts.append(f"子代理 {sub_cnt} 个")
+    ch_cnt = len(info.get("tool_children") or [])
+    if ch_cnt and not t_cnt:
+        parts.append(f"工具进程 {ch_cnt} 个")
+    if info.get("uncertain") and not parts:
+        parts.append("状态待确认（保守按忙）")
+    return "、".join(parts)
+
 
 def read_jsonl_tail(
     path: Path | str,
@@ -206,6 +283,51 @@ class AgentAdapter:
         """子类按各自会话日志尾部语义判定；返回 None 表示没有可用日志，回退到文件修改时间。"""
         return None
 
+    def inspect_inflight_work(
+        self,
+        conversation_id: str | None,
+        *,
+        child_pid: int | None = None,
+        state: str = "running",
+        proc_graph: dict[int, tuple[int, str, int]] | None = None,
+        bypass_cache: bool = False,
+        summary_row: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """统一在途工作探测（基类默认实现，AgyAdapter 覆写完整 4 路信号融合）。"""
+        info = make_empty_inflight_work()
+        if str(state or "running") != "running":
+            return info
+        now = time.time()
+        detail = None
+        if conversation_id:
+            try:
+                detail = self._tail_activity(conversation_id, now)
+            except Exception:
+                detail = None
+        if detail is not None:
+            act = str(detail.get("activity") or "idle")
+            if act in ("generating", "thinking", "running_tool") or detail.get("turn_finished") is False:
+                info["generating"] = True
+                info["reasons"].append(act)
+        elif conversation_id and self.detect_activity(conversation_id, active_window_sec=5.0) == "generating":
+            info["generating"] = True
+            info["reasons"].append("generating")
+        if child_pid:
+            try:
+                from .. import engine as _engine
+
+                children_meta = _engine.list_active_tool_children_meta(int(child_pid), proc_graph=proc_graph)
+                if children_meta:
+                    info["tool_children"] = children_meta
+                    info["reasons"].append("tool_child")
+            except Exception:
+                pass
+        info["blocking_busy"] = bool(info["generating"] or info["tasks"] or info["subagents"] or info["tool_children"] or info["uncertain"])
+        info["needs_resume"] = bool(info["blocking_busy"] or info["timers"])
+        info["busy"] = info["needs_resume"]
+        info["summary_text"] = format_inflight_summary_text(info)
+        return info
+
     def detect_activity_detail(
         self,
         conversation_id: str | None,
@@ -213,7 +335,7 @@ class AgentAdapter:
         state: str = "running",
         proc_graph: dict[int, tuple[int, str, int]] | None = None,
     ) -> dict[str, Any]:
-        """多信号状态机：受管状态 → 活跃工具子进程 → 会话日志尾部语义 → 文件修改时间兜底。"""
+        """多信号状态机：受管状态 → 在途后台任务/子代理/工具子进程 → 会话日志尾部语义 → 文件修改时间兜底。"""
         st = str(state or "running")
         if st != "running":
             if st in ("paused", "pausing"):
@@ -229,14 +351,44 @@ class AgentAdapter:
                 detail = self._tail_activity(conversation_id, now)
             except Exception:
                 detail = None
-        # 若会话日志已正面确认本轮结束（turn_finished=True）且静默 >=15 秒，残留子进程属于后台常驻服务（如 IsDaemon dev server），不再误标 running_tool
+        inflight: dict[str, Any] | None = None
+        if self.agent_id == "agy":
+            try:
+                inflight = self.inspect_inflight_work(
+                    conversation_id,
+                    child_pid=child_pid,
+                    state=st,
+                    proc_graph=proc_graph,
+                )
+            except Exception:
+                inflight = None
+            if inflight and inflight.get("blocking_busy"):
+                idle_hint = detail.get("idle_seconds") if isinstance(detail, dict) else None
+                base_act = str(detail.get("activity") or "") if isinstance(detail, dict) else ""
+                if base_act in ("running_tool", "thinking"):
+                    out_act = base_act
+                    sig = str(detail.get("signal") or "agy_inflight_work")
+                elif inflight.get("tasks") or inflight.get("subagents"):
+                    out_act = "running_tool"
+                    sig = "agy_inflight_work"
+                elif inflight.get("tool_children"):
+                    out_act = "running_tool"
+                    sig = "tool_child"
+                else:
+                    out_act = "generating"
+                    sig = "agy_inflight_generating"
+                res = make_activity(out_act, idle_seconds=idle_hint, turn_finished=False, signal=sig)
+                res["inflight"] = inflight
+                return res
+        # 非 agy 平台：若会话日志已正面确认本轮结束（turn_finished=True）且静默 >=15 秒，残留子进程多为常驻服务
         turn_clearly_done = bool(
-            detail is not None
+            self.agent_id != "agy"
+            and detail is not None
             and detail.get("turn_finished") is True
             and isinstance(detail.get("idle_seconds"), (int, float))
             and float(detail["idle_seconds"]) >= 15.0
         )
-        if child_pid and not turn_clearly_done:
+        if child_pid and not turn_clearly_done and self.agent_id != "agy":
             try:
                 from .. import engine as _engine
 
@@ -246,11 +398,19 @@ class AgentAdapter:
             except Exception:
                 pass
         if not conversation_id:
-            return make_activity("unknown", signal="no_conversation")
+            out = make_activity("unknown", signal="no_conversation")
+            if inflight is not None:
+                out["inflight"] = inflight
+            return out
         if detail is not None:
+            if inflight is not None:
+                detail["inflight"] = inflight
             return detail
         legacy = self.detect_activity(conversation_id)
-        return make_activity("generating" if legacy == "generating" else "idle", signal="mtime")
+        out = make_activity("generating" if legacy == "generating" else "idle", signal="mtime")
+        if inflight is not None:
+            out["inflight"] = inflight
+        return out
 
     def to_meta_dict(self) -> dict[str, Any]:
         return {

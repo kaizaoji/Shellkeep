@@ -2,17 +2,370 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
+import threading
 import time
 from typing import Any
 
-from . import STALLED_ACTIVITY_SEC, STALE_NONTERMINAL_SEC, AgentAdapter, UUID_RE, _latest_mtime, make_activity, read_jsonl_tail
+from . import (
+    STALLED_ACTIVITY_SEC,
+    STALE_NONTERMINAL_SEC,
+    AgentAdapter,
+    UUID_RE,
+    _latest_mtime,
+    detect_side_effect_hint,
+    format_inflight_summary_text,
+    make_activity,
+    make_empty_inflight_work,
+    read_jsonl_tail,
+    sanitize_inflight_summary,
+)
 
 HOME = Path.home()
 AGY_CLI_HOME = HOME / ".gemini" / "antigravity-cli"
+
+_AGY_DB_INFLIGHT_CACHE_LOCK = threading.Lock()
+_AGY_DB_INFLIGHT_CACHE: dict[str, tuple[tuple[int, int, int, int], dict[str, Any]]] = {}
+_AGY_SUMMARY_CACHE_LOCK = threading.Lock()
+_AGY_SUMMARY_CACHE_KEY: tuple[str, int, int, int, int] = ("", 0, 0, 0, 0)
+_AGY_SUMMARY_CACHE_VAL: dict[str, dict[str, Any]] = {}
+_JSON_OBJ_START_RE = re.compile(r"\{")
+
+
+def clear_agy_inflight_cache() -> None:
+    """清空 AGY 在途扫描 mtime 缓存（供测试隔离或强制刷新使用）。"""
+    global _AGY_SUMMARY_CACHE_KEY, _AGY_SUMMARY_CACHE_VAL
+    with _AGY_DB_INFLIGHT_CACHE_LOCK:
+        _AGY_DB_INFLIGHT_CACHE.clear()
+    with _AGY_SUMMARY_CACHE_LOCK:
+        _AGY_SUMMARY_CACHE_KEY = ("", 0, 0, 0, 0)
+        _AGY_SUMMARY_CACHE_VAL = {}
+
+
+def _stat_sig(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+        return int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return 0, 0
+
+
+def _extract_first_json_dict(text: str) -> dict[str, Any]:
+    """从 agy SQLite step_payload（含 protobuf 头 + JSON args）中稳健抽取首个 JSON 对象。"""
+    dec = json.JSONDecoder()
+    for m in _JSON_OBJ_START_RE.finditer(text):
+        try:
+            obj, _ = dec.raw_decode(text, m.start())
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            continue
+    return {}
+
+
+def _parse_iso_ts(raw: str) -> float | None:
+    s = str(raw or "").strip()
+    if not s or s.startswith("0001-"):
+        return None
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(s.replace("Z", "+00:00").replace(" ", "T")).timestamp()
+    except Exception:
+        return None
+
+
+def _query_agy_summaries_snapshot(*, bypass_cache: bool = False) -> dict[str, dict[str, Any]]:
+    """单次只读批量加载 conversation_summaries.db（按文件 mtime+size 缓存，不逐终端重复打开）。"""
+    global _AGY_SUMMARY_CACHE_KEY, _AGY_SUMMARY_CACHE_VAL
+    cs_db = AGY_CLI_HOME / "conversation_summaries.db"
+    if not cs_db.is_file():
+        return {}
+    wal = AGY_CLI_HOME / "conversation_summaries.db-wal"
+    sig = (str(cs_db), *_stat_sig(cs_db), *_stat_sig(wal))
+    if not bypass_cache:
+        with _AGY_SUMMARY_CACHE_LOCK:
+            if sig == _AGY_SUMMARY_CACHE_KEY and _AGY_SUMMARY_CACHE_VAL:
+                return _AGY_SUMMARY_CACHE_VAL
+    out: dict[str, dict[str, Any]] = {}
+    children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    try:
+        con = sqlite3.connect(f"file:{cs_db}?mode=ro", uri=True, timeout=0.35)
+        try:
+            rows = con.execute(
+                """
+                SELECT conversation_id, status, not_fully_idle, killed, has_waiting_steps,
+                       parent_conversation_id, spawner_conversation_id, agent_name, last_modified_time
+                FROM conversation_summaries
+                WHERE not_fully_idle != 0
+                   OR has_waiting_steps != 0
+                   OR (status != '' AND status != 'CASCADE_RUN_STATUS_IDLE')
+                   OR (parent_conversation_id != '' AND killed = 0)
+                   OR (spawner_conversation_id != '' AND killed = 0)
+                """
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+    for row in rows:
+        cid = str(row[0] or "").strip()
+        if not cid:
+            continue
+        rec = {
+            "conversation_id": cid,
+            "status": str(row[1] or ""),
+            "not_fully_idle": bool(row[2]),
+            "killed": bool(row[3]),
+            "has_waiting_steps": bool(row[4]),
+            "parent_conversation_id": str(row[5] or "").strip(),
+            "spawner_conversation_id": str(row[6] or "").strip(),
+            "agent_name": sanitize_inflight_summary(row[7] or "", 36),
+            "last_modified_ts": _parse_iso_ts(str(row[8] or "")),
+            "active_subagents": [],
+        }
+        out[cid] = rec
+        if not rec["killed"] and (rec["not_fully_idle"] or rec["status"] == "CASCADE_RUN_STATUS_RUNNING"):
+            for p_cid in {rec["parent_conversation_id"], rec["spawner_conversation_id"]}:
+                if p_cid:
+                    children_by_parent.setdefault(p_cid, []).append(rec)
+    for p_cid, kids in children_by_parent.items():
+        holder = out.setdefault(
+            p_cid,
+            {
+                "conversation_id": p_cid,
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "not_fully_idle": False,
+                "killed": False,
+                "has_waiting_steps": False,
+                "parent_conversation_id": "",
+                "spawner_conversation_id": "",
+                "agent_name": "",
+                "last_modified_ts": None,
+                "active_subagents": [],
+            },
+        )
+        holder["active_subagents"] = kids
+    with _AGY_SUMMARY_CACHE_LOCK:
+        _AGY_SUMMARY_CACHE_KEY = sig
+        _AGY_SUMMARY_CACHE_VAL = out
+    return out
+
+
+def _read_agy_db_running_steps(conversation_id: str, *, bypass_cache: bool = False) -> tuple[bool, dict[str, Any]]:
+    """只读查询单个会话 SQLite 的未结束步骤（status IN (1, 2)），按 db+wal mtime/size 缓存。
+    返回 `(ok, parsed)`；ok=False 表示文件存在但读取/锁超时失败（调用方应按 fail-closed 判忙）。"""
+    db_path = AGY_CLI_HOME / "conversations" / f"{conversation_id}.db"
+    if not db_path.is_file():
+        return True, {"tasks": [], "timers": [], "subagents": [], "daemons": [], "generating": False, "has_side_effect": False}
+    wal_path = AGY_CLI_HOME / "conversations" / f"{conversation_id}.db-wal"
+    sig = (*_stat_sig(db_path), *_stat_sig(wal_path))
+    cache_key = str(db_path)
+    if not bypass_cache:
+        with _AGY_DB_INFLIGHT_CACHE_LOCK:
+            hit = _AGY_DB_INFLIGHT_CACHE.get(cache_key)
+            if hit is not None and hit[0] == sig:
+                return True, hit[1]
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.35)
+        try:
+            rows = con.execute(
+                "SELECT idx, step_type, status, step_payload FROM steps WHERE status IN (1, 2) ORDER BY idx ASC LIMIT 64"
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False, {"tasks": [], "timers": [], "subagents": [], "daemons": [], "generating": False, "has_side_effect": False}
+
+    tasks: list[dict[str, Any]] = []
+    timers: list[dict[str, Any]] = []
+    subagents: list[dict[str, Any]] = []
+    daemons: list[dict[str, Any]] = []
+    generating = False
+    has_side_effect = False
+
+    for idx, stype, status, payload in rows:
+        raw_txt = (payload or b"").decode("utf-8", errors="ignore")
+        args_obj = _extract_first_json_dict(raw_txt)
+        is_daemon = bool(args_obj.get("IsDaemon") is True)
+        # 先取 JSON 参数之前的工具名段（避免 CommandLine / Prompt 内容里的子串误伤分类）
+        brace_pos = raw_txt.find("{")
+        header_txt = raw_txt[:brace_pos] if brace_pos >= 0 else raw_txt[:160]
+        # 绝不从 CommandLine / Prompt 抽取摘要（防密钥泄露）；只用 toolSummary / 时长 / 角色名
+        # 1) 优先按结构化字段判定命令行任务（防止 CommandLine 含 swarm/invoke_subagent 丢掉副作用或 IsDaemon 标记）
+        if "CommandLine" in args_obj or ("run_command" in header_txt and "toolSummary" in args_obj):
+            summary_clean = sanitize_inflight_summary(args_obj.get("toolSummary") or "", 60) or "后台命令任务"
+            # 副作用标记只在内存里做布尔扫描，绝不输出 CommandLine 原文
+            se_flag = detect_side_effect_hint(args_obj.get("toolSummary"), args_obj.get("CommandLine"))
+            item = {
+                "id": f"task-{idx}",
+                "kind": "background_task",
+                "summary": summary_clean,
+                "is_daemon": is_daemon,
+                "has_side_effect": se_flag,
+            }
+            if is_daemon:
+                daemons.append(item)
+            else:
+                tasks.append(item)
+                if se_flag:
+                    has_side_effect = True
+            continue
+        # 2) 结构化字段判定定时器（schedule）
+        if ("DurationSeconds" in args_obj or "CronExpression" in args_obj) or ("schedule" in header_txt and "Prompt" in args_obj):
+            dur = args_obj.get("DurationSeconds")
+            cron = sanitize_inflight_summary(args_obj.get("CronExpression") or "", 24)
+            label = f"定时 {dur}s" if dur else (f"周期 {cron}" if cron else "定时提醒")
+            item = {"id": f"task-{idx}", "kind": "timer", "summary": label, "is_daemon": is_daemon}
+            if is_daemon:
+                daemons.append(item)
+            else:
+                timers.append(item)
+            continue
+        # 3) 结构化字段或工具头判定子代理（invoke_subagent / swarm）
+        is_subagent_step = (
+            ("TypeName" in args_obj and "Prompt" in args_obj)
+            or (str(args_obj.get("action") or "") in ("add", "model", "status", "kill") and ("brief" in args_obj or "swarm" in header_txt))
+            or ("invoke_subagent" in header_txt)
+            or (bool(re.search(r"\bswarm\b", header_txt)))
+        )
+        if is_subagent_step:
+            role_s = sanitize_inflight_summary(args_obj.get("Role") or args_obj.get("TypeName") or "子代理任务", 40)
+            subagents.append({"id": f"task-{idx}", "kind": "subagent", "summary": role_s or "子代理任务"})
+            continue
+        if "run_command" in header_txt or "toolSummary" in args_obj:
+            summary_clean = sanitize_inflight_summary(args_obj.get("toolSummary") or "", 60) or "后台命令任务"
+            se_flag = detect_side_effect_hint(args_obj.get("toolSummary"), args_obj.get("CommandLine"))
+            item = {
+                "id": f"task-{idx}",
+                "kind": "background_task",
+                "summary": summary_clean,
+                "is_daemon": is_daemon,
+                "has_side_effect": se_flag,
+            }
+            if is_daemon:
+                daemons.append(item)
+            else:
+                tasks.append(item)
+                if se_flag:
+                    has_side_effect = True
+            continue
+        if int(stype or 0) == 15:
+            generating = True
+            continue
+        # 其他未完成工具步骤（如 call_mcp_tool / edit_file / write_file）保守按后台任务处理，且不泄露参数正文
+        tool_tag = "工具调用"
+        for cand_tool in ("call_mcp_tool", "edit_file", "write_file", "run_workflow", "manage_task"):
+            if cand_tool in header_txt or cand_tool in raw_txt[:200]:
+                tool_tag = cand_tool
+                break
+        se_other = tool_tag in ("write_file", "edit_file", "call_mcp_tool") and detect_side_effect_hint(raw_txt[:400])
+        tasks.append({"id": f"task-{idx}", "kind": "tool", "summary": tool_tag, "is_daemon": False, "has_side_effect": se_other})
+        if se_other:
+            has_side_effect = True
+
+    parsed = {
+        "tasks": tasks,
+        "timers": timers,
+        "subagents": subagents,
+        "daemons": daemons,
+        "generating": generating,
+        "has_side_effect": has_side_effect,
+    }
+    with _AGY_DB_INFLIGHT_CACHE_LOCK:
+        if len(_AGY_DB_INFLIGHT_CACHE) > 256:
+            _AGY_DB_INFLIGHT_CACHE.clear()
+        _AGY_DB_INFLIGHT_CACHE[cache_key] = (sig, parsed)
+    return True, parsed
+
+
+def read_agy_db_max_step_idx(conversation_id: str | None) -> int:
+    """只读读取会话 DB 当前最大 steps.idx，用作暂停前基线（不存在或读取失败返回 0）。"""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return 0
+    db_path = AGY_CLI_HOME / "conversations" / f"{cid}.db"
+    if not db_path.is_file():
+        return 0
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.35)
+        try:
+            row = con.execute("SELECT COALESCE(MAX(idx), 0) FROM steps").fetchone()
+            return int(row[0] or 0) if row else 0
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return 0
+
+
+def verify_agy_continue_started(
+    conversation_id: str | None,
+    pre_pause_max_step_idx: int,
+    batch_markers: tuple[str, ...],
+) -> bool:
+    """严格核实 AGY 续跑是否真正开工（零 WAL/启动写入误报）：
+    必须同时满足：
+    1) 在 `idx > pre_pause_max_step_idx` 之后出现 `step_type == 14`（USER_INPUT）且负载含本批次标记；
+    2) 在该 USER_INPUT 之后已出现至少一条模型/工具步骤（`step_type IN (15, 132)`）。
+    SYSTEM_MESSAGE(101)、.db-wal 启动写入、conversation_summaries 时间变化一律不算开工。"""
+    cid = str(conversation_id or "").strip()
+    markers = tuple(m for m in (batch_markers or ()) if m)
+    if not cid or not markers:
+        return False
+    base_idx = max(0, int(pre_pause_max_step_idx or 0))
+    db_path = AGY_CLI_HOME / "conversations" / f"{cid}.db"
+    if db_path.is_file():
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.35)
+            try:
+                rows = con.execute(
+                    "SELECT idx, step_type, step_payload FROM steps WHERE idx > ? ORDER BY idx ASC LIMIT 128",
+                    (base_idx,),
+                ).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return False
+        matched_user_idx: int | None = None
+        for idx_i, stype_i, payload_b in rows:
+            st_int = int(stype_i or 0)
+            if matched_user_idx is None:
+                if st_int == 14:
+                    txt = (payload_b or b"").decode("utf-8", errors="ignore")
+                    if any(m in txt for m in markers):
+                        matched_user_idx = int(idx_i)
+            else:
+                if int(idx_i) > matched_user_idx and st_int in (15, 132):
+                    return True
+        return False
+
+    # 无 SQLite DB 时的纯 transcript 严格兜底（同样要求 > base_idx、带批次标记的 USER_INPUT + 后续 PLANNER_RESPONSE）
+    t_path = AGY_CLI_HOME / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    if not t_path.is_file():
+        return False
+    tail_rows = read_jsonl_tail(t_path, max_bytes=131072)
+    matched_t_idx: int | None = None
+    for pos, row in enumerate(tail_rows):
+        if not isinstance(row, dict):
+            continue
+        rtype = str(row.get("type") or "").upper()
+        sidx = int(row.get("step_index") or 0)
+        if sidx and sidx <= base_idx:
+            continue
+        if matched_t_idx is None:
+            if rtype == "USER_INPUT":
+                blob = str(row.get("content") or row.get("text") or "")
+                if any(m in blob for m in markers):
+                    matched_t_idx = pos
+        else:
+            if pos > matched_t_idx and rtype == "PLANNER_RESPONSE":
+                return True
+    return False
 
 
 class AgyAdapter(AgentAdapter):
@@ -240,7 +593,11 @@ class AgyAdapter(AgentAdapter):
         for path in candidates:
             try:
                 if path.exists():
-                    age = now - path.stat().st_mtime
+                    st = path.stat()
+                    # 只读连接 WAL 模式 SQLite 会在原无 -wal 时创建 0 字节 -wal，不能将其当作正在生成
+                    if path.name.endswith("-wal") and st.st_size <= 0:
+                        continue
+                    age = now - st.st_mtime
                     if 0 <= age <= active_window_sec:
                         return "generating"
             except OSError:
@@ -252,9 +609,18 @@ class AgyAdapter(AgentAdapter):
         wal = AGY_CLI_HOME / "conversations" / f"{conversation_id}.db-wal"
         if not transcript.exists():
             return None
-        last_write = _latest_mtime([transcript, wal])
+        wal_mt: float | None = None
+        try:
+            if wal.exists():
+                wal_st = wal.stat()
+                if wal_st.st_size > 0:
+                    wal_mt = wal_st.st_mtime
+        except OSError:
+            wal_mt = None
+        last_write = _latest_mtime([transcript])
+        if wal_mt is not None and (last_write is None or wal_mt > last_write):
+            last_write = wal_mt
         idle = (now - last_write) if last_write is not None else None
-        wal_mt = _latest_mtime([wal])
         wal_recent = wal_mt is not None and 0 <= (now - wal_mt) <= 5.0
         def _is_business(e: dict[str, Any]) -> bool:
             return str(e.get("type") or "") not in ("SYSTEM_MESSAGE", "CHECKPOINT")
@@ -289,3 +655,135 @@ class AgyAdapter(AgentAdapter):
         if ev_type == "PLANNER_RESPONSE":
             return make_activity("generating", idle_seconds=idle, turn_finished=False, signal="agy_planner_streaming")
         return make_activity("thinking", idle_seconds=idle, turn_finished=False, signal=f"agy_last_{ev_type.lower() or 'event'}")
+
+    def inspect_inflight_work(
+        self,
+        conversation_id: str | None,
+        *,
+        child_pid: int | None = None,
+        state: str = "running",
+        proc_graph: dict[int, tuple[int, str, int]] | None = None,
+        bypass_cache: bool = False,
+        summary_row: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """AGY 4 路信号融合在途探测（SQLite running steps + summaries 活跃/子代理 + transcript/WAL + 工具子进程）。
+        - 定时器单独存在时不置 blocking_busy（不阻塞切号），但置 needs_resume=True（恢复后重建）；
+        - IsDaemon=true 常驻服务不阻塞切号；
+        - 数据库读取异常/锁超时无法正面确认空闲时 fail-closed 置 uncertain=True -> blocking_busy=True。"""
+        info = make_empty_inflight_work()
+        if str(state or "running") != "running":
+            return info
+        now = time.time()
+        cid = str(conversation_id or "").strip()
+
+        # 1) SQLite 会话表 status IN (1, 2)
+        db_ok = True
+        if cid:
+            db_ok, db_info = _read_agy_db_running_steps(cid, bypass_cache=bypass_cache)
+            if not db_ok:
+                info["uncertain"] = True
+                info["reasons"].append("db_unreadable")
+            else:
+                info["tasks"].extend(dict(x) for x in db_info["tasks"])
+                info["timers"].extend(dict(x) for x in db_info["timers"])
+                info["subagents"].extend(dict(x) for x in db_info["subagents"])
+                info["daemons"].extend(dict(x) for x in db_info["daemons"])
+                if db_info["generating"]:
+                    info["generating"] = True
+                if db_info["has_side_effect"]:
+                    info["has_side_effect"] = True
+
+        # 2) 官方摘要库 conversation_summaries.db（状态 + 活跃子代理）
+        if cid:
+            s_row = summary_row
+            if s_row is None:
+                s_row = _query_agy_summaries_snapshot(bypass_cache=bypass_cache).get(cid)
+            if isinstance(s_row, dict):
+                s_status = str(s_row.get("status") or "")
+                s_mtime = s_row.get("last_modified_ts")
+                s_age = (now - float(s_mtime)) if isinstance(s_mtime, (int, float)) else None
+                if s_status == "CASCADE_RUN_STATUS_RUNNING" and (s_age is None or s_age <= STALLED_ACTIVITY_SEC):
+                    info["generating"] = True
+                elif s_row.get("has_waiting_steps") and (s_age is None or s_age <= STALLED_ACTIVITY_SEC):
+                    info["uncertain"] = True
+                    info["reasons"].append("summary_waiting")
+                # 活跃子代理：再做一次子 DB 核验防历史脏标
+                seen_subs = {str(x.get("id") or "") for x in info["subagents"]}
+                for kid_s in (s_row.get("active_subagents") or []):
+                    sub_cid = str(kid_s.get("conversation_id") or "").strip()
+                    if not sub_cid or sub_cid[:8] in seen_subs:
+                        continue
+                    sub_ok, sub_db = _read_agy_db_running_steps(sub_cid, bypass_cache=bypass_cache)
+                    sub_mt = kid_s.get("last_modified_ts")
+                    sub_recent = isinstance(sub_mt, (int, float)) and (now - float(sub_mt)) <= STALLED_ACTIVITY_SEC
+                    if (not sub_ok) or sub_db["tasks"] or sub_db["subagents"] or sub_db["generating"] or sub_recent:
+                        seen_subs.add(sub_cid[:8])
+                        info["subagents"].append(
+                            {
+                                "id": sub_cid[:8],
+                                "kind": "subagent",
+                                "summary": sanitize_inflight_summary(kid_s.get("agent_name") or "活跃子代理", 40) or "活跃子代理",
+                            }
+                        )
+                        if sub_db.get("has_side_effect"):
+                            info["has_side_effect"] = True
+
+        # 3) transcript.jsonl 尾部 + WAL 写入（捕获尚未刷入 steps 表的瞬态生成）
+        if cid:
+            tail = None
+            try:
+                tail = self._tail_activity(cid, now)
+            except Exception:
+                tail = None
+            if tail is not None:
+                t_act = str(tail.get("activity") or "idle")
+                if t_act in ("generating", "thinking", "running_tool"):
+                    info["generating"] = True
+                elif t_act == "unknown" and tail.get("turn_finished") is False and db_ok and not info["tasks"]:
+                    # 仅当近期（<=300s）未知未收尾才按不确定处理；历史僵死卡锁不永远阻塞切号
+                    t_idle = tail.get("idle_seconds")
+                    if t_idle is None or float(t_idle) < STALLED_ACTIVITY_SEC:
+                        info["uncertain"] = True
+                        info["reasons"].append(str(tail.get("signal") or "tail_unknown"))
+            elif self.detect_activity(cid, active_window_sec=5.0) == "generating":
+                info["generating"] = True
+
+        # 4) 内核进程树非 helper 工具子进程（排除已明确标记 IsDaemon=true 的纯常驻情况）
+        if child_pid:
+            try:
+                from .. import engine as _engine
+
+                children_meta = _engine.list_active_tool_children_meta(int(child_pid), proc_graph=proc_graph)
+                if children_meta:
+                    # 仅当完全没有非 daemon 后台任务、且存在明确 IsDaemon=true 守护进程并且对话已静默 >=15s 时才把子进程归为 daemon
+                    only_known_daemons = bool(
+                        info["daemons"]
+                        and not info["tasks"]
+                        and not info["generating"]
+                        and len(children_meta) <= len(info["daemons"])
+                    )
+                    if not only_known_daemons:
+                        info["tool_children"] = children_meta
+            except Exception:
+                pass
+
+        if info["generating"]:
+            info["reasons"].append("generating")
+        if info["tasks"]:
+            info["reasons"].append("background_task")
+        if info["subagents"]:
+            info["reasons"].append("subagent")
+        if info["tool_children"]:
+            info["reasons"].append("tool_child")
+        if info["timers"]:
+            info["reasons"].append("timer")
+        if info["uncertain"]:
+            info["reasons"].append("uncertain")
+        # 关键约束：定时器单独存在时不阻塞切号（避免循环巡检永远卡死），但 needs_resume=True 恢复后必重建
+        info["blocking_busy"] = bool(
+            info["generating"] or info["tasks"] or info["subagents"] or info["tool_children"] or info["uncertain"]
+        )
+        info["needs_resume"] = bool(info["blocking_busy"] or info["timers"])
+        info["busy"] = info["needs_resume"]
+        info["summary_text"] = format_inflight_summary_text(info)
+        return info

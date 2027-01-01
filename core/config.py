@@ -162,6 +162,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "low_quota_threshold": 10,
         "auto_switch_enabled": False,
         "auto_switch_cooldown_sec": 300,
+        "auto_switch_max_defer_sec": 900,
+        "auto_switch_hard_floor_pct": 1.5,
         "quota_auto_refresh_minutes": 30,
         "auto_continue_interrupted": True,
         "wild_policy": "block",
@@ -396,6 +398,16 @@ def load_ui_config(*, readonly: bool = False) -> dict[str, Any]:
                     sp["auto_switch_cooldown_sec"] = max(60, min(3600, int(raw["switch_policy"]["auto_switch_cooldown_sec"])))
                 except (TypeError, ValueError):
                     sp["auto_switch_cooldown_sec"] = 300
+            if "auto_switch_max_defer_sec" in raw["switch_policy"]:
+                try:
+                    sp["auto_switch_max_defer_sec"] = max(60, min(3600, int(raw["switch_policy"]["auto_switch_max_defer_sec"])))
+                except (TypeError, ValueError):
+                    sp["auto_switch_max_defer_sec"] = 900
+            if "auto_switch_hard_floor_pct" in raw["switch_policy"]:
+                try:
+                    sp["auto_switch_hard_floor_pct"] = round(max(0.5, min(5.0, float(raw["switch_policy"]["auto_switch_hard_floor_pct"]))), 2)
+                except (TypeError, ValueError):
+                    sp["auto_switch_hard_floor_pct"] = 1.5
             if "quota_auto_refresh_minutes" in raw["switch_policy"]:
                 sp["quota_auto_refresh_minutes"] = _safe_quota_refresh_minutes(raw["switch_policy"]["quota_auto_refresh_minutes"])
             if "auto_continue_interrupted" in raw["switch_policy"]:
@@ -696,6 +708,16 @@ def import_light_config(
             if "auto_switch_cooldown_sec" in sp:
                 try:
                     cfg["switch_policy"]["auto_switch_cooldown_sec"] = max(60, min(3600, int(sp["auto_switch_cooldown_sec"])))
+                except (TypeError, ValueError):
+                    pass
+            if "auto_switch_max_defer_sec" in sp:
+                try:
+                    cfg["switch_policy"]["auto_switch_max_defer_sec"] = max(60, min(3600, int(sp["auto_switch_max_defer_sec"])))
+                except (TypeError, ValueError):
+                    pass
+            if "auto_switch_hard_floor_pct" in sp:
+                try:
+                    cfg["switch_policy"]["auto_switch_hard_floor_pct"] = round(max(0.5, min(5.0, float(sp["auto_switch_hard_floor_pct"]))), 2)
                 except (TypeError, ValueError):
                     pass
             if "auto_continue_interrupted" in sp:

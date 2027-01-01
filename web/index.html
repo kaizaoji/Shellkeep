@@ -6591,6 +6591,24 @@
       body { padding:0; }
       .window-shell { border:0; border-radius:0; }
     }
+    /* 切号/升级/暂停遇正在进行的任务确认弹窗（复用现有模态与令牌体系，支持深浅色、窄屏纵排与焦点管理） */
+    #inflightBusyConfirmOverlay { z-index: 120; }
+    .inflight-busy-card { max-width: 500px; }
+    .inflight-busy-title-wrap { display: inline-flex; align-items: center; gap: 8px; }
+    .inflight-busy-desc { font-size: 13px; line-height: 1.65; color: var(--secondary); margin: 12px 0 10px; }
+    .inflight-busy-list { list-style: none; margin: 0 0 16px; padding: 0; display: flex; flex-direction: column; gap: 7px; max-height: 220px; overflow: auto; }
+    .inflight-busy-item { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 9px 12px; border-radius: 12px; background: var(--fog); border: 1px solid var(--line); font-size: 13px; line-height: 1.5; color: var(--ink); }
+    .inflight-busy-item .ib-id { font-weight: 700; color: var(--ink); }
+    .inflight-busy-item .ib-sep { color: var(--muted); }
+    .inflight-busy-item .ib-proj { color: var(--secondary); }
+    .inflight-busy-item .ib-sum { color: var(--muted); }
+    .inflight-busy-tag { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--amber-soft); color: var(--gold); border: 1px solid color-mix(in srgb, var(--gold) 32%, transparent); }
+    .inflight-busy-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: nowrap; }
+    .inflight-busy-foot .pill-btn { white-space: nowrap; flex-shrink: 0; }
+    @media (max-width:520px) {
+      .inflight-busy-foot { flex-direction: column-reverse; align-items: stretch; }
+      .inflight-busy-foot .pill-btn { width: 100%; justify-content: center; }
+    }
     @media (max-width:560px) {
       .modal-backdrop { padding:8px; }
       .topbar .footer-actions { gap:1px; }
@@ -12635,7 +12653,113 @@
       renderAll();
     }
 
-    async function performSwitchAccount({ target = null, autoBest = false, reasonLabel = "无缝切号" }) {
+    function openInflightBusyModal({ actionLabel = "切号", busyTerminals = [], onWait = null, onImmediate = null }) {
+      const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const existing = document.getElementById("inflightBusyConfirmOverlay");
+      if (existing) {
+        if (typeof existing._cleanup === "function") existing._cleanup();
+        existing.remove();
+      }
+      const overlay = document.createElement("div");
+      overlay.id = "inflightBusyConfirmOverlay";
+      overlay.className = "modal-backdrop open";
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      overlay.setAttribute("aria-labelledby", "inflightBusyTitle");
+      const safeAction = escapeHtml(actionLabel);
+      const itemsHtml = (busyTerminals || []).map(b => {
+        const lbl = escapeHtml(b.label || (b.keep_id ? `#${b.keep_id}` : `终端 ${b.wrap_pid || ""}`));
+        const proj = escapeHtml(b.project || "工作区");
+        const sum = escapeHtml(b.summary_text || "正在处理任务");
+        const se = b.has_side_effect ? '<span class="inflight-busy-tag">可能涉及发布、删除等操作</span>' : "";
+        return `<li class="inflight-busy-item"><span class="ib-id">${lbl}</span><span class="ib-sep">·</span><span class="ib-proj">${proj}</span><span class="ib-sep">·</span><span class="ib-sum">${sum}</span>${se}</li>`;
+      }).join("");
+      const descText = onWait
+        ? `现在${safeAction}会暂时重启 AGY 并中断下面正在进行的任务（如果立刻${safeAction}，恢复后会尝试自动继续）。建议等它们结束后再自动${safeAction}：`
+        : `现在${safeAction}会暂时中断下面正在进行的任务，确认要立即${safeAction}吗？`;
+      overlay.innerHTML = `
+        <div class="modal-card inflight-busy-card">
+          <div class="modal-head">
+            <span class="modal-title inflight-busy-title-wrap" id="inflightBusyTitle">
+              <span>有 ${busyTerminals.length} 个终端有正在进行的任务，暂未${safeAction}</span>
+            </span>
+            <button type="button" class="icon-btn" id="inflightCloseIconBtn" aria-label="关闭"><svg class="ui-icon md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>
+          </div>
+          <div class="inflight-busy-desc">${descText}</div>
+          <ul class="inflight-busy-list">${itemsHtml}</ul>
+          <div class="modal-foot inflight-busy-foot">
+            <button type="button" id="inflightCancelBtn" class="pill-btn neutral">取消</button>
+            ${onImmediate ? `<button type="button" id="inflightImmediateBtn" class="pill-btn neutral">立即${safeAction}</button>` : ""}
+            ${onWait ? `<button type="button" id="inflightWaitBtn" class="pill-btn primary">等任务结束再${safeAction}</button>` : ""}
+          </div>
+        </div>
+      `;
+      document.body.appendChild(overlay);
+      const card = overlay.querySelector(".inflight-busy-card");
+      const getFocusable = () => Array.from(card.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'));
+      let closed = false;
+      const onKeyDown = (ev) => {
+        if (closed) return;
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          close(true);
+          return;
+        }
+        if (ev.key === "Tab") {
+          const focusables = getFocusable();
+          if (!focusables.length) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          const cur = document.activeElement;
+          if (!card.contains(cur)) {
+            ev.preventDefault();
+            (ev.shiftKey ? last : first).focus();
+            return;
+          }
+          if (ev.shiftKey && cur === first) {
+            ev.preventDefault();
+            last.focus();
+          } else if (!ev.shiftKey && cur === last) {
+            ev.preventDefault();
+            first.focus();
+          }
+        }
+      };
+      const close = (restoreFocus = true) => {
+        if (closed) return;
+        closed = true;
+        document.removeEventListener("keydown", onKeyDown, true);
+        overlay.remove();
+        if (restoreFocus && prevFocus && prevFocus.isConnected) {
+          try { prevFocus.focus(); } catch (_) {}
+        }
+      };
+      overlay._cleanup = () => {
+        closed = true;
+        document.removeEventListener("keydown", onKeyDown, true);
+      };
+      document.addEventListener("keydown", onKeyDown, true);
+      overlay.addEventListener("click", (ev) => { if (ev.target === overlay) close(true); });
+      document.getElementById("inflightCloseIconBtn").onclick = () => close(true);
+      document.getElementById("inflightCancelBtn").onclick = () => close(true);
+      const waitBtn = document.getElementById("inflightWaitBtn");
+      const immBtn = document.getElementById("inflightImmediateBtn");
+      const cancelBtn = document.getElementById("inflightCancelBtn");
+      if (onWait && waitBtn) {
+        waitBtn.onclick = () => { close(true); onWait(); };
+      }
+      if (onImmediate && immBtn) {
+        immBtn.onclick = () => { close(true); onImmediate(); };
+      }
+      requestAnimationFrame(() => {
+        if (closed) return;
+        const defaultTarget = waitBtn || cancelBtn || immBtn;
+        if (defaultTarget) defaultTarget.focus();
+      });
+    }
+
+    async function performSwitchAccount({ target = null, autoBest = false, reasonLabel = "无缝切号", busyPolicy = null }) {
       if (state.busy || state.isWorkflowRunning) {
         showToast("当前有切号或升级操作正在执行，请稍候…");
         return;
@@ -12647,6 +12771,7 @@
       const termCount = state.instances.filter(i => (i.agent || "agy") === ag).length;
       const agMeta = state.agents && state.agents[ag] && state.agents[ag].meta;
       const isHotSwitch = Boolean((agMeta && agMeta.hot_switch_without_restart) ?? (ag !== "agy"));
+      const effBusyPolicy = busyPolicy || (isHotSwitch ? "immediate" : "reject");
 
       const proc = startLiveProcessBar(
         `[${agLabel}] ${isHotSwitch ? "免退热切" : reasonLabel} → ${targetDisplay}`,
@@ -12658,7 +12783,7 @@
               "4. 同步在线状态与配额"
             ]
           : [
-              `1. 预检 ${agLabel} 野生进程`,
+              `1. 检查 ${agLabel} 终端与正在进行的任务`,
               `2. 暂停 ${termCount} 个 ${agLabel} 会话`,
               "3. 切换账号凭据",
               `4. 原位恢复 ${agLabel} 终端`
@@ -12668,12 +12793,13 @@
       try {
         const payload = autoBest ? { auto_best: true, agent: ag } : { target, agent: ag };
         payload.progress_id = proc.progressId;
+        payload.busy_policy = effBusyPolicy;
         const res = await apiFetch("/api/switch", "POST", payload);
         proc.finish(true);
         showToast(res.message || "切号完成");
         // 切号成功后立刻乐观更新当前账号高亮，不等后台全量同步完成（消除 1 分钟切换延迟感）
         const switchedTarget = String((res && res.target) || target || "").trim();
-        if (switchedTarget && Array.isArray(state.accounts)) {
+        if (!res.queued && switchedTarget && Array.isArray(state.accounts)) {
           state.accounts.forEach(a => {
             if (a) a.active = String(a.user || "") === switchedTarget;
           });
@@ -12683,6 +12809,15 @@
         await fetchStatus(false, true, true);
       } catch (err) {
         proc.finish(false);
+        if (err.status === 409 && err.data && err.data.code === "INFLIGHT_WORK_ACTIVE" && Array.isArray(err.data.busy_terminals)) {
+          openInflightBusyModal({
+            actionLabel: "切号",
+            busyTerminals: err.data.busy_terminals,
+            onWait: () => performSwitchAccount({ target, autoBest, reasonLabel, busyPolicy: "wait" }),
+            onImmediate: () => performSwitchAccount({ target, autoBest, reasonLabel, busyPolicy: "immediate" }),
+          });
+          return;
+        }
         if (err.status === 409 && err.data && Array.isArray(err.data.unmanaged) && err.data.unmanaged.length > 0) {
           state.unmanaged = err.data.unmanaged;
           renderDashboard();
@@ -12700,25 +12835,34 @@
       }
     }
 
-    async function runUpgradeAgyWorkflow() {
+    async function runUpgradeAgyWorkflow(busyPolicy = "reject") {
       if (state.busy || state.isWorkflowRunning) {
         showToast("当前有操作正在执行，请稍候…");
         return;
       }
       const termCount = state.instances.length;
-      const proc = startLiveProcessBar("无损升级官方 agy CLI", [
-        "1. 预检野生进程",
+      const proc = startLiveProcessBar("升级官方 agy CLI", [
+        "1. 检查终端与正在进行的任务",
         `2. 暂停全部 ${termCount} 个终端`,
         "3. 执行官方 agy update",
         "4. 原位恢复全部会话"
       ]);
       try {
-        const res = await apiFetch("/api/upgrade", "POST", { progress_id: proc.progressId });
+        const res = await apiFetch("/api/upgrade", "POST", { progress_id: proc.progressId, busy_policy: busyPolicy });
         proc.finish(true);
-        showToast(res.message || "无损升级完成");
+        showToast(res.message || "升级完成");
         await fetchStatus(false);
       } catch (err) {
         proc.finish(false);
+        if (err.status === 409 && err.data && err.data.code === "INFLIGHT_WORK_ACTIVE" && Array.isArray(err.data.busy_terminals)) {
+          openInflightBusyModal({
+            actionLabel: "升级",
+            busyTerminals: err.data.busy_terminals,
+            onWait: () => runUpgradeAgyWorkflow("wait"),
+            onImmediate: () => runUpgradeAgyWorkflow("immediate"),
+          });
+          return;
+        }
         if (err.status === 409 && err.data && Array.isArray(err.data.unmanaged) && err.data.unmanaged.length > 0) {
           state.unmanaged = err.data.unmanaged;
           renderDashboard();
@@ -12759,14 +12903,23 @@
       }
     }
 
-    async function pauseTerminals(wrapPid = null) {
+    async function pauseTerminals(wrapPid = null, force = false) {
       try {
         showToast(wrapPid ? `正在暂停终端 PID ${wrapPid}…` : "正在暂停全部受管终端…");
-        const body = wrapPid ? { wrap_pid: Number(wrapPid) } : {};
+        const body = wrapPid ? { wrap_pid: Number(wrapPid), force } : { force };
         const res = await apiFetch("/api/pause", "POST", body);
         showToast(res.message || "已暂停");
         await fetchStatus(false, true, true);
       } catch (err) {
+        if (err.status === 409 && err.data && err.data.code === "INFLIGHT_WORK_ACTIVE" && Array.isArray(err.data.busy_terminals)) {
+          openInflightBusyModal({
+            actionLabel: "暂停",
+            busyTerminals: err.data.busy_terminals,
+            onWait: null,
+            onImmediate: () => pauseTerminals(wrapPid, true),
+          });
+          return;
+        }
         showToast(err.message || "暂停失败");
       }
     }

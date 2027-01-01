@@ -4117,6 +4117,10 @@ def attach_activity(
     inst["idle_seconds"] = detail.get("idle_seconds")
     inst["turn_finished"] = detail.get("turn_finished")
     inst["activity_signal"] = detail.get("signal") or ""
+    if isinstance(detail.get("inflight"), dict):
+        inst["inflight_work"] = detail["inflight"]
+    else:
+        inst.pop("inflight_work", None)
     inst.pop("activity_hint", None)
     if reconcile_screen:
         reconcile_activity_with_screen(inst, allow_host_probe=allow_host_probe, idle_prompts=idle_prompts)
