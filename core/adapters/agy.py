@@ -450,6 +450,55 @@ def verify_agy_continue_started(
     return False
 
 
+def read_agy_last_submitted_user_ts(conversation_id: str | None) -> float | None:
+    """只读读取 AGY 当前会话最近一条已提交用户消息的 Unix 秒时间戳（K132 K100-1835 第三轮）。
+    优先读 `conversations/<cid>.db` 的 `step_type = 14 AND status = 3`；无 DB 或无时间戳时读 `transcript*.jsonl` 兜底。"""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return None
+    best_ts: float | None = None
+    db_path = AGY_CLI_HOME / "conversations" / f"{cid}.db"
+    if db_path.is_file():
+        con: sqlite3.Connection | None = None
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.35)
+            row = con.execute(
+                "SELECT metadata, step_payload FROM steps WHERE step_type = 14 AND status = 3 ORDER BY idx DESC LIMIT 1"
+            ).fetchone()
+            if row:
+                ts_db = _extract_protobuf_step_timestamp(
+                    bytes(row[1] or b""),
+                    bytes(row[0] or b""),
+                )
+                if ts_db is not None and ts_db > 0:
+                    best_ts = float(ts_db)
+        except sqlite3.Error:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+    if best_ts is not None:
+        return best_ts
+    logs_dir = AGY_CLI_HOME / "brain" / cid / ".system_generated" / "logs"
+    for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+        p = logs_dir / fname
+        if not p.is_file():
+            continue
+        rows = read_jsonl_tail(p, max_bytes=262144)
+        for row in reversed(rows):
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("type") or "").upper() != "USER_INPUT":
+                continue
+            ts_j = _parse_iso_ts(str(row.get("created_at") or row.get("timestamp") or ""))
+            if ts_j is not None and ts_j > 0:
+                return float(ts_j)
+    return None
+
+
 class AgyAdapter(AgentAdapter):
     def __init__(self) -> None:
         super().__init__(

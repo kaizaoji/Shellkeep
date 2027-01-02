@@ -1662,6 +1662,8 @@
     if (st === 'window_closed' || act === 'window_closed' || (term && term.window_closed)) return '窗口已关闭';
     if (st === 'paused' || st === 'pausing' || act === 'paused' || act === 'pausing') return '已暂停';
     if (act === 'resuming' || st === 'resuming') return '恢复中';
+    if (term && term.has_unsent_draft) return '有未发送内容';
+    if (term && term.suspected_false_user_typing) return '可能误判';
     if (act === 'idle') {
       const sec = Number(term.idle_seconds);
       const mins = Number.isFinite(sec) && sec >= 60 ? Math.floor(sec / 60) : 0;
@@ -1680,7 +1682,7 @@
     const act = String((term && term.activity) || '');
     const st = String((term && term.state) || '');
     if (act === 'stop_failed' || st === 'stop_failed') return 'failed';
-    if (st === 'window_closed' || act === 'window_closed' || (term && term.window_closed) || (term && term.screen_unrefreshed) || st === 'paused' || st === 'pausing' || act === 'paused' || act === 'pausing' || act === 'resuming' || st === 'resuming' || act === 'stalled_background' || act === 'suspected_stalled') return 'paused';
+    if (st === 'window_closed' || act === 'window_closed' || (term && term.window_closed) || (term && term.screen_unrefreshed) || (term && term.suspected_false_user_typing) || (term && term.has_unsent_draft) || st === 'paused' || st === 'pausing' || act === 'paused' || act === 'pausing' || act === 'resuming' || st === 'resuming' || act === 'stalled_background' || act === 'suspected_stalled') return 'paused';
     if (act === 'generating') return 'busy';
     if (act === 'thinking') return 'think';
     if (act === 'running_tool') return 'tool';

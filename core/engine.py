@@ -3418,6 +3418,7 @@ def _detect_terminal_has_user_draft(inst: dict[str, Any], *, screen_text: str | 
         from . import ai_gateway, pty_bus
 
         scr = screen_text
+        no_draft = False
         if scr is None:
             wpid = int(inst.get("wrap_pid") or 0)
             sock_p = str(inst.get("pty_bus_socket") or "")
@@ -3425,15 +3426,16 @@ def _detect_terminal_has_user_draft(inst: dict[str, Any], *, screen_text: str | 
                 insp = pty_bus.call_wrap_pty_bus(sock_p, STATE_ROOT, wpid, "inspect", timeout=0.3)
                 if insp and insp.get("ok"):
                     scr = str(insp.get("screen") or "")
+                    no_draft = ai_gateway.compute_no_draft_possible(inst, insp)
                     if int(insp.get("vt_version") or 1) < 2 and scr:
-                        v_raw = ai_gateway.classify_prompt_screen(scr, ag)
+                        v_raw = ai_gateway.classify_prompt_screen(scr, ag, no_draft_possible=no_draft)
                         if v_raw == "USER_TYPING":
                             s_host = ai_gateway._capture_verified_host_screen_for_pty(inst, scr, allow_apple_script=False)
                             if s_host:
                                 scr = s_host
         if not scr:
             return False
-        return ai_gateway.classify_prompt_screen(scr, ag) == "USER_TYPING"
+        return ai_gateway.classify_prompt_screen(scr, ag, no_draft_possible=no_draft) == "USER_TYPING"
     except Exception:
         return False
 

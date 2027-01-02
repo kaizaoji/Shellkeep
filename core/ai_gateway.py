@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -27,7 +28,7 @@ import tempfile
 import threading
 import time
 import tomllib
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 import unicodedata
 
 from . import ai_bus, config as ui_config, engine, gemini_app_bridge, pty_bus
@@ -327,6 +328,264 @@ _ACTIVE_SPINNER_LINE_RE = re.compile(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑
 _ORPHAN_SPINNER_ABOVE_PROMPT_RE = re.compile(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷](?:\s.*)?$")
 # 前台真正在生成中且静默超过 15 分钟（900s）无任何新记录和输出 -> 标为「疑似停滞」并仅发系统通知，绝不自动按 Esc（K132 K100-1645）
 SPINNER_STALLED_SEC = 900.0
+# USER_TYPING 持续超过 10 分钟（600s）且一直无按键、画面静止、本轮已结束 -> 仅通知不自动发送不按键（K132 K100-1820/1835）
+FALSE_USER_TYPING_SEC = 600.0
+# 输入框里确实有字（真实草稿）的命中规则集合：绝不叫「误判」，标为「有未发送内容」且仅在有消息排队时通知一次（K132 K100-1835 第二轮）
+_REAL_DRAFT_USER_TYPING_RULES = frozenset({
+    "prompt_line_with_text",
+    "in_box_continuation_line",
+    "spinner_prompt_line_with_text",
+    "spinner_in_box_continuation",
+    "pi_non_empty_box",
+    "pi_overflow_top_border",
+    "pi_overflow_bottom_border",
+})
+_USER_TYPING_TRACK_LOCK = threading.Lock()
+_USER_TYPING_SINCE: dict[tuple[int, int], tuple[float, int | None, str]] = {}
+_LAST_SUBMITTED_TS_LOCK = threading.Lock()
+_LAST_SUBMITTED_TS_CACHE: dict[tuple[str, str], tuple[float, float | None]] = {}
+
+
+def _parse_iso_unix_ts(raw: Any) -> float | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = dt.timestamp()
+        return float(ts) if ts > 0 else None
+    except Exception:
+        return None
+
+
+def _read_claude_last_submitted_user_ts(cid: str) -> float | None:
+    try:
+        from .adapters.base import read_jsonl_tail
+
+        adapter = get_adapter("claude")
+        fp = adapter._resolve_session_path(cid) if hasattr(adapter, "_resolve_session_path") else None
+        if fp is None or not fp.is_file():
+            return None
+        events = read_jsonl_tail(fp, max_bytes=262144)
+        for ev in reversed(events):
+            if not isinstance(ev, dict) or str(ev.get("type") or "") != "user":
+                continue
+            if ev.get("isCompactSummary") or ev.get("isMeta"):
+                continue
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+            content = msg.get("content")
+            if isinstance(content, str):
+                s_strip = content.lstrip()
+                if not s_strip or s_strip.startswith((
+                    "This session is being continued from a previous conversation",
+                    "<task-notification>",
+                    "<local-command-stdout>",
+                    "<local-command-caveat>",
+                    "<command-name>/",
+                )):
+                    continue
+            elif isinstance(content, list):
+                has_non_tool_result = any(
+                    not (isinstance(b, dict) and str(b.get("type") or "") == "tool_result")
+                    for b in content
+                )
+                if not has_non_tool_result:
+                    continue
+            else:
+                continue
+            ts = _parse_iso_unix_ts(ev.get("timestamp"))
+            if ts is not None:
+                return ts
+    except Exception:
+        return None
+    return None
+
+
+def _read_codex_last_submitted_user_ts(cid: str) -> float | None:
+    try:
+        from .adapters.base import read_jsonl_tail
+
+        adapter = get_adapter("codex")
+        fp = adapter._resolve_session_path(cid) if hasattr(adapter, "_resolve_session_path") else None
+        if fp is None or not fp.is_file():
+            return None
+        events = read_jsonl_tail(fp, max_bytes=262144)
+        for ev in reversed(events):
+            if not isinstance(ev, dict):
+                continue
+            et = str(ev.get("type") or "")
+            pl = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            pt = str(pl.get("type") or "")
+            if (et == "event_msg" and pt == "user_message") or (
+                et == "response_item" and pt == "message" and str(pl.get("role") or "") == "user"
+            ):
+                ts = _parse_iso_unix_ts(ev.get("timestamp"))
+                if ts is not None:
+                    return ts
+    except Exception:
+        return None
+    return None
+
+
+def _get_last_submitted_user_ts(agent: str, cid: str | None) -> float | None:
+    """带 2 秒只读缓存地读取当前会话最近一条已提交用户消息的 Unix 时间戳（K132 K100-1835 第三轮）。"""
+    ag = normalize_agent_id(agent)
+    c = str(cid or "").strip()
+    if not c:
+        return None
+    ck = (ag, c)
+    now_m = time.monotonic()
+    with _LAST_SUBMITTED_TS_LOCK:
+        hit = _LAST_SUBMITTED_TS_CACHE.get(ck)
+        if hit is not None and (now_m - hit[0]) < 2.0:
+            return hit[1]
+    ts: float | None = None
+    try:
+        if ag == "agy":
+            from .adapters import agy as agy_adapter
+
+            ts = agy_adapter.read_agy_last_submitted_user_ts(c)
+        elif ag == "claude":
+            ts = _read_claude_last_submitted_user_ts(c)
+        elif ag == "codex":
+            ts = _read_codex_last_submitted_user_ts(c)
+    except Exception:
+        ts = None
+    with _LAST_SUBMITTED_TS_LOCK:
+        if len(_LAST_SUBMITTED_TS_CACHE) > 128:
+            _LAST_SUBMITTED_TS_CACHE.clear()
+        _LAST_SUBMITTED_TS_CACHE[ck] = (now_m, ts)
+    return ts
+
+
+def compute_no_draft_possible(
+    inst: dict[str, Any] | None,
+    insp: dict[str, Any] | None,
+    *,
+    live_cid: str | None = None,
+    require_live_cid: bool = False,
+    has_unsubmitted_doorbell: bool = False,
+    now_wall: float | None = None,
+) -> bool:
+    """基于物理按键时间判定当前空输入框是否绝无人工草稿（K132 K100-1835 第三轮 + 18:46 旧外壳兼容）：
+    1. 最近一次人工输入时刻 <= 最近一条已提交用户消息时刻 + 0.5 秒；
+    2. 或本次托管启动后从未有人工输入，且当前会话已有已提交消息；
+    3. 任一数据缺失、非有限数值、时钟异常/跳变、会话编号或子进程 PID 对不上、存在未提交总线注入/门铃、
+       子进程启动晚于最近提交且启动后有人工输入，一律 fail-closed 返回 False。"""
+    def _finite_float(val: Any) -> float | None:
+        if not isinstance(val, (int, float)) or isinstance(val, bool):
+            return None
+        f = float(val)
+        return f if math.isfinite(f) else None
+
+    if not isinstance(inst, dict) or not isinstance(insp, dict) or not insp.get("ok"):
+        return False
+    if insp.get("paused") or insp.get("is_agent_foreground") is not True:
+        return False
+    if insp.get("has_unsubmitted_inject") or has_unsubmitted_doorbell:
+        return False
+    # 核对 wrap_pid / child_pid / started_at_ms 一致性（若两侧均有值）
+    i_wpid = int(inst.get("wrap_pid") or 0)
+    r_wpid = int(insp.get("wrap_pid") or 0)
+    if i_wpid > 1 and r_wpid > 1 and i_wpid != r_wpid:
+        return False
+    i_cpid = int(inst.get("child_pid") or 0)
+    r_cpid = int(insp.get("child_pid") or 0)
+    if i_cpid > 1 and r_cpid > 1 and i_cpid != r_cpid:
+        return False
+    i_sms = int(inst.get("started_at_ms") or 0)
+    r_sms = int(insp.get("started_at_ms") or 0)
+    if i_sms > 0 and r_sms > 0 and i_sms != r_sms:
+        return False
+
+    inst_cid = str(inst.get("last_conversation_id") or "").strip()
+    live_cid_s = str(live_cid or "").strip()
+    if require_live_cid and not live_cid_s:
+        return False
+    if inst_cid and live_cid_s and inst_cid != live_cid_s:
+        return False
+    cid = live_cid_s or inst_cid
+    if not cid:
+        return False
+
+    ag = normalize_agent_id(inst.get("agent") or "agy")
+    last_sub_ts = _finite_float(_get_last_submitted_user_ts(ag, cid))
+    if last_sub_ts is None or last_sub_ts <= 0.0:
+        return False
+
+    now_ts = _finite_float(now_wall) if now_wall is not None else _finite_float(time.time())
+    if now_ts is None or now_ts <= 0.0:
+        return False
+    insp_wall_raw = insp.get("inspect_wall_ts")
+    if insp_wall_raw is not None:
+        insp_wall = _finite_float(insp_wall_raw)
+        if insp_wall is None or insp_wall <= 0.0 or insp_wall > now_ts + 1.0 or (now_ts - insp_wall) > 2.0:
+            return False
+        ref_now = insp_wall
+    else:
+        ref_now = now_ts
+    if last_sub_ts > ref_now + 1.0:
+        return False
+
+    c_start_raw = insp.get("child_started_at_ts")
+    if c_start_raw is not None:
+        c_start_f = _finite_float(c_start_raw)
+        if c_start_f is None or c_start_f <= 0.0:
+            return False
+        child_start_ts = c_start_f
+    elif i_sms > 0:
+        child_start_ts = float(i_sms) / 1000.0
+    elif r_sms > 0:
+        child_start_ts = float(r_sms) / 1000.0
+    else:
+        return False
+    if not math.isfinite(child_start_ts) or child_start_ts <= 0.0 or child_start_ts > ref_now + 1.0:
+        return False
+
+    h_idle_raw = insp.get("human_idle_sec")
+    h_idle_f = _finite_float(h_idle_raw)
+    if h_idle_raw is not None and (h_idle_f is None or h_idle_f < 0.0):
+        return False
+    has_explicit_flag = "has_human_input" in insp and isinstance(insp.get("has_human_input"), bool)
+    if has_explicit_flag:
+        has_human = bool(insp.get("has_human_input"))
+    else:
+        if h_idle_f is None:
+            return False
+        if h_idle_f >= 999000.0:
+            # 兼容未重启旧外壳：仅当进程存活不足 10 天时 999999.0 才唯一表示外壳启动后从未有过人工输入
+            if (ref_now - child_start_ts) >= 900000.0:
+                return False
+            has_human = False
+        else:
+            has_human = True
+
+    if not has_human:
+        return True
+
+    if h_idle_f is None or h_idle_f < 0.0:
+        return False
+    derived_human_ts = ref_now - h_idle_f
+    rec_human_raw = insp.get("last_human_input_ts")
+    if rec_human_raw is not None:
+        rec_human_ts = _finite_float(rec_human_raw)
+        if rec_human_ts is None or rec_human_ts <= 0.0 or abs(derived_human_ts - rec_human_ts) > 1.0:
+            return False
+        human_ts = max(derived_human_ts, rec_human_ts)
+    else:
+        human_ts = derived_human_ts
+
+    if not math.isfinite(human_ts) or human_ts <= 0.0 or human_ts > ref_now + 1.0:
+        return False
+    if child_start_ts > last_sub_ts and human_ts >= child_start_ts - 0.5:
+        return False
+    return bool(human_ts <= last_sub_ts + 0.5)
 
 
 def _is_agy_prompt_top_boundary(stripped: str) -> bool:
@@ -340,30 +599,116 @@ def _is_agy_prompt_top_boundary(stripped: str) -> bool:
     return bool(_ORPHAN_SPINNER_ABOVE_PROMPT_RE.match(_strip_box_glyph_prefix(stripped)))
 
 
+def _locate_framed_input_box(
+    lines: list[str],
+    prompt_idx: int,
+    *,
+    agent: str = "agy",
+    allow_spinner_top: bool = False,
+) -> dict[str, Any]:
+    """四入口共用的唯一边框输入框定位函数（消除第二套判断，K132 K100-1820）：
+    1. 向上跳过空行找上边界（纯 Unicode 非 ctx 横边框 >=8 个 `─━═`；AGY 在 allow_spinner_top=True 时也兼容 K97 顶替上边框的转圈行）；
+    2. 向下找底边框（AGY 优先最靠下的严格 Unicode `ctx 0-100%` 底边框，防草稿内横线提前封口；否则取首条真实 Unicode 底边框）；
+    3. `trusted` 仅当同时具备纯 Unicode 非 ctx 上边框与真实 Unicode 底边框时为 True（杜绝 `-`/`│` 单字符伪边框绕过）。"""
+    res: dict[str, Any] = {
+        "found": False,
+        "trusted": False,
+        "top_idx": -1,
+        "top_kind": "",
+        "top_width": 0,
+        "bot_idx": -1,
+        "bot_width": 0,
+        "has_strict_ctx_bot": False,
+    }
+    if prompt_idx < 0 or prompt_idx >= len(lines):
+        return res
+    top_idx = -1
+    top_kind = ""
+    top_width = 0
+    for k_up in range(prompt_idx - 1, -1, -1):
+        st_u = lines[k_up].strip()
+        if not st_u:
+            continue
+        if _is_agy_redraw_box_border(st_u) and not _STRICT_UNICODE_CTX_BORDER_RE.fullmatch(st_u):
+            top_idx = k_up
+            top_kind = "border"
+            top_width = len(st_u)
+        elif allow_spinner_top and agent == "agy" and _ORPHAN_SPINNER_ABOVE_PROMPT_RE.match(_strip_box_glyph_prefix(st_u)):
+            top_idx = k_up
+            top_kind = "spinner"
+            top_width = 0
+        break
+
+    ctx_bot = -1
+    first_bot = -1
+    non_empty_seen = 0
+    for k_dn in range(prompt_idx + 1, len(lines)):
+        st_d = lines[k_dn].strip()
+        if not st_d:
+            continue
+        if _is_agy_redraw_box_border(st_d):
+            if first_bot < 0:
+                first_bot = k_dn
+            if _STRICT_UNICODE_CTX_BORDER_RE.fullmatch(st_d):
+                ctx_bot = k_dn
+            if agent != "agy":
+                break
+        else:
+            non_empty_seen += 1
+            if agent != "agy" and non_empty_seen >= 8:
+                break
+
+    bot_idx = ctx_bot if (agent == "agy" and ctx_bot >= 0) else first_bot
+    bot_width = len(lines[bot_idx].strip()) if bot_idx >= 0 else 0
+    has_strict_ctx_bot = bool(ctx_bot >= 0 and bot_idx == ctx_bot)
+    border_width_mismatch = bool(top_kind == "border" and bot_idx >= 0 and abs(top_width - bot_width) > 2)
+    trusted = bool(top_kind == "border" and bot_idx >= 0 and not border_width_mismatch)
+    found = bool(trusted or (top_kind == "spinner" and has_strict_ctx_bot))
+    res.update({
+        "found": found,
+        "trusted": trusted,
+        "border_width_mismatch": border_width_mismatch,
+        "top_idx": top_idx,
+        "top_kind": top_kind,
+        "top_width": top_width,
+        "bot_idx": bot_idx,
+        "bot_width": bot_width,
+        "has_strict_ctx_bot": has_strict_ctx_bot,
+    })
+    return res
+
+
 def _has_enclosing_draft_above_agy_prompt(
     lines: list[str],
     prompt_idx: int,
     patterns: list[re.Pattern[str]],
+    *,
+    box_info: dict[str, Any] | None = None,
 ) -> bool:
-    """在完整快照 `lines` 中从 `prompt_idx - 1` 直接向上复查候选空 `>` 提示行：
-    AGY 同一屏幕帧中只存在一个由真实 Unicode `ctx XX%` 底边框封口的活跃输入框；
-    若在到达上一帧真实 Unicode `ctx XX%` 底边框之前，上方已出现未封口的带真实上边界（纯 Unicode 横边框或转圈行）的提示行
-    （无论中间夹杂伪 ASCII `---- ctx`、普通正文、横线还是空行），说明当前 `>` 处于外层草稿框内部，一律返回 True 统一拦截。"""
+    """在完整快照 `lines` 中从 `prompt_idx - 1` 直接向上复查候选空 `>` 提示行（仅在 `no_draft_possible=False` 时启用）：
+    1. 外层草稿的上边线必须与当前底边框同宽（允许差 2）；AGY 60 列回合分隔线在 80/101/140 列窗口下宽度不同，不再误判；
+    2. 绝不因中途遇到粘贴的伪 `ctx XX%` 底边提前终止回溯，绝不因出现 `○ Thought` 等会话标记放行；
+    3. K97 转圈行顶替上边框的场景仍完整拦截。"""
     _ = patterns
     if prompt_idx <= 0 or prompt_idx >= len(lines):
         return False
+    info = box_info if box_info is not None else _locate_framed_input_box(lines, prompt_idx, agent="agy", allow_spinner_top=True)
+    cur_bot_width = int(info.get("bot_width") or 0)
+
     for k_prev in range(prompt_idx - 1, -1, -1):
         st_prev = lines[k_prev].strip()
         if not st_prev:
             continue
-        if _STRICT_UNICODE_CTX_BORDER_RE.fullmatch(st_prev):
-            return False
         if _PROMPT_LINE_RE.match(st_prev) is not None:
             for k_pt in range(k_prev - 1, -1, -1):
                 st_pt = lines[k_pt].strip()
                 if not st_pt:
                     continue
-                if _is_agy_prompt_top_boundary(st_pt):
+                if _is_agy_redraw_box_border(st_pt) and not _STRICT_UNICODE_CTX_BORDER_RE.fullmatch(st_pt):
+                    if cur_bot_width > 0 and abs(len(st_pt) - cur_bot_width) > 2:
+                        break
+                    return True
+                if _ORPHAN_SPINNER_ABOVE_PROMPT_RE.match(_strip_box_glyph_prefix(st_pt)):
                     return True
                 break
     return False
@@ -442,64 +787,78 @@ def _has_strict_interactive_menu_above(lines: list[str], top_idx: int, max_non_e
     return False
 
 
-def _find_trusted_input_box_top(lines: list[str], p_idx: int) -> int:
-    """确认 `p_idx` 位于可信的真实 Unicode TUI 边框输入框内部（防单字符 `-`/`│` 伪边框绕过审批保护）：
-    1. `p_idx` 上方跳过空行后紧邻纯 Unicode 非 ctx 横边框（`─━═` >= 8 个）；
-    2. `p_idx` 下方跳过空行/框内折行后存在真实 Unicode 底边框（`─━═` >= 8 个或严格 Unicode `ctx 0–100%` 底边框）。
-    两者同时满足返回上边框行号，否则返回 -1。"""
-    top_b = -1
-    for k in range(p_idx - 1, -1, -1):
-        st = lines[k].strip()
-        if not st:
-            continue
-        if _is_agy_redraw_box_border(st) and not _STRICT_UNICODE_CTX_BORDER_RE.fullmatch(st):
-            top_b = k
-        break
-    if top_b < 0:
-        return -1
-    non_empty_seen = 0
-    for k_dn in range(p_idx + 1, len(lines)):
-        st_d = lines[k_dn].strip()
-        if not st_d:
-            continue
-        if _is_agy_redraw_box_border(st_d):
-            return top_b
-        non_empty_seen += 1
-        if non_empty_seen >= 8:
-            break
-    return -1
+def _find_trusted_input_box_top(lines: list[str], p_idx: int, *, agent: str = "agy") -> int:
+    """复用唯一边框输入框定位函数 `_locate_framed_input_box`，确认 `p_idx` 位于可信 Unicode 上下边框输入框内。"""
+    info = _locate_framed_input_box(lines, p_idx, agent=agent, allow_spinner_top=False)
+    return int(info["top_idx"]) if info.get("trusted") else -1
 
 
-def _has_enclosing_draft_in_framed_box(lines: list[str], prompt_idx: int) -> bool:
-    """适用于 Claude / Codex 等双横线边框输入框：当 `prompt_idx` 处于完整 Unicode 上下边框之间时，
-    若 `prompt_idx` 上方到最近一条真实 Unicode 上边框之间夹杂任意非空文本（如 `────\\n> hello\\n续行*12\\n>\\n────`，
-    或底边框前含多行空行），说明当前 `>` 是多行草稿续行而非空输入框，返回 True。"""
+def _has_enclosing_draft_in_framed_box(
+    lines: list[str],
+    prompt_idx: int,
+    *,
+    box_info: dict[str, Any] | None = None,
+) -> bool:
+    """适用于 Claude / Codex 等双横线边框输入框（复用统一底边框宽度判据，K132 K100-1820）：
+    1. 先确认下方存在真实 Unicode 底边框（记录底边框宽度 `bot_width`）；
+    2. 向上扫描直到遇到与底边框同宽（允许差 2）的真实 Unicode 上边框：
+       - 若中间夹杂任意非空文本或粘贴的短横线（如 101 列框内粘贴 40 列 `─×40`），继续向上追至同宽上边框并判为 True；
+       - 若紧上方即是同宽上边框（零非空夹杂），立即返回 False（不受上方 60 列历史分隔线影响）。"""
     if prompt_idx <= 0 or prompt_idx >= len(lines):
         return False
-    # 先向下跳过任意数量空行，确认首个非空行为真实 Unicode 底边框（证明处于边框输入框内）
-    has_bot = False
-    for k_dn in range(prompt_idx + 1, len(lines)):
-        st_d = lines[k_dn].strip()
-        if not st_d:
-            continue
-        if _is_agy_redraw_box_border(st_d):
-            has_bot = True
-        break
-    if not has_bot:
+    bot_idx = -1
+    bot_width = 0
+    if box_info is not None and int(box_info.get("bot_idx", -1)) >= 0:
+        # 确认 prompt_idx 与 bot_idx 之间仅允许空行（证明处于底边框直接上方）
+        only_blanks = all(not lines[k].strip() for k in range(prompt_idx + 1, int(box_info["bot_idx"])))
+        if only_blanks:
+            bot_idx = int(box_info["bot_idx"])
+            bot_width = int(box_info.get("bot_width") or 0)
+    if bot_idx < 0:
+        for k_dn in range(prompt_idx + 1, len(lines)):
+            st_d = lines[k_dn].strip()
+            if not st_d:
+                continue
+            if _is_agy_redraw_box_border(st_d):
+                bot_idx = k_dn
+                bot_width = len(st_d)
+            break
+    if bot_idx < 0:
         return False
     saw_non_empty = False
     saw_earlier_prompt = False
+    top_idx = -1
     for k_up in range(prompt_idx - 1, -1, -1):
         st_u = lines[k_up].strip()
         if not st_u:
             continue
-        if _is_agy_redraw_box_border(st_u):
-            return saw_non_empty
+        if _is_agy_redraw_box_border(st_u) and (bot_width <= 0 or abs(len(st_u) - bot_width) <= 2):
+            if saw_non_empty:
+                return True
+            top_idx = k_up
+            break
         saw_non_empty = True
         if _PROMPT_LINE_RE.match(st_u) is not None:
             saw_earlier_prompt = True
-    # 若超长草稿把上边框顶出 24 行快照但上方仍见未闭合的前置提示行，同样拦截
-    return saw_earlier_prompt
+    if top_idx < 0:
+        # 若超长草稿把上边框顶出 24 行快照但上方仍见未闭合的前置提示行，同样拦截
+        return saw_earlier_prompt
+    # Codex v3 P1-4 / K132 K100-1835 第三轮：no_draft_possible=False 时，若紧上方虽有同宽横线，
+    # 但其上方仍存在「同宽边框 + 带字的提示行」，仍按外层草稿拦截
+    for k_prev in range(top_idx - 1, -1, -1):
+        st_prev = lines[k_prev].strip()
+        if not st_prev:
+            continue
+        m_prev = _PROMPT_LINE_RE.match(st_prev)
+        if m_prev is not None and m_prev.group("rest").strip():
+            for k_pt in range(k_prev - 1, -1, -1):
+                st_pt = lines[k_pt].strip()
+                if not st_pt:
+                    continue
+                if _is_agy_redraw_box_border(st_pt) and (bot_width <= 0 or abs(len(st_pt) - bot_width) <= 2):
+                    return True
+                break
+    return False
 
 
 def _is_agy_input_box_empty_for_redraw(
@@ -507,20 +866,13 @@ def _is_agy_input_box_empty_for_redraw(
     idle_prompts: dict[str, tuple[str, ...]] | None = None,
     *,
     allow_cancel_footer: bool = False,
+    no_draft_possible: bool = False,
 ) -> bool:
-    """严格核实 AGY 画面适合无按键自动重画（分区硬否决，K132 K100-1620 & K100-1715）：
-    1. 先在末 18 行定位最靠下的真实 TUI 输入框（纯 Unicode 非 ctx 上边框或 K97 转圈顶栏 + 严格 Unicode `ctx 0–100%` 底边框）；
-       若不存在完整空框、命中草稿或上方存在外层嵌套草稿，直接返回 False（自动拦截取代输入框的真实审批框/菜单）；
-    2. 分区安全硬否决：
-       - 全快照拦截极高特异性 AGY 满意度调查弹窗（full_screen=True）；
-       - 输入框及其下方托盘/底栏区（lines[full_box_top:]）：100% 严格拦截审批标记、全部托盘编号/选择菜单（_AGY_TRAY_MENU_RE）
-         与活跃 `esc to cancel` / `esc to interrupt`（除非 allow_cancel_footer=True）；
-       - 输入框上方邻近 6 行非空区：仅拦截严格交互菜单（带选择光标选项组/带制表符光标项/明确导航提示），
-         彻底豁免历史正文（含紧贴上边框）中的普通 Markdown 编号列表、审批讨论正文与历史日志引用。"""
+    """严格核实 AGY 画面适合无按键自动重画（共用 `_locate_framed_input_box` 与分区硬否决，K132 K100-1620/1715/1820/1835）。"""
     table = dict(DEFAULT_IDLE_PROMPTS)
     table.update(idle_prompts if idle_prompts is not None else _load_idle_prompt_overrides())
     patterns = [re.compile(p) for p in table.get("agy", ())]
-    lines = [ln.rstrip() for ln in strip_ansi(screen).replace("\r", "").split("\n")]
+    lines = [ln.rstrip(" ") for ln in strip_ansi(screen).replace("\r", "").split("\n")]
     while lines and not lines[-1].strip():
         lines.pop()
     if not lines:
@@ -530,7 +882,7 @@ def _is_agy_input_box_empty_for_redraw(
     if _is_agy_feedback_survey_screen(full_text, full_screen=True):
         return False
 
-    # 1) 在末 18 行内定位最靠下的带真实 TUI 上边界的输入提示行（绝不回退到上方历史空框）
+    # 1) 在末 18 行内调用唯一输入框定位函数，找最靠下的带真实 TUI 上边界的输入提示行（绝不回退到上方历史空框）
     window = lines[-18:]
     n_win = len(window)
     win_offset = len(lines) - n_win
@@ -544,64 +896,40 @@ def _is_agy_input_box_empty_for_redraw(
         if not is_empty_prompt and not is_draft_prompt:
             continue
 
-        # 向上寻找紧邻真实上边界（允许框内空行），与 _has_enclosing_draft_above_agy_prompt 共享 _is_agy_prompt_top_boundary：
-        # 1) 纯 Unicode 非 ctx 横边框 -> b_top >= 0；
-        # 2) 真机 K97 场景下转圈行顶替上边框 -> spinner_above = True（此时下方强制要求严格 Unicode `ctx XX%` 底边框）。
-        b_top = -1
-        spinner_above = False
-        for k_up in range(j - 1, -1, -1):
-            st_u = window[k_up].strip()
-            if not st_u:
-                continue
-            if _is_agy_prompt_top_boundary(st_u):
-                if _is_agy_redraw_box_border(st_u) and not _STRICT_UNICODE_CTX_BORDER_RE.fullmatch(st_u):
-                    b_top = k_up
-                else:
-                    spinner_above = True
-            break
-        if b_top < 0 and not spinner_above:
-            continue
-
-        # 寻找真实下边框：若 j 下方存在严格 Unicode `ctx XX%` 真实边框，以最靠下的 ctx 边框为框底（防草稿正文中横线提前封口）；
-        # 无上边框仅有转圈行顶替时，强制要求下方必须存在严格 Unicode `ctx XX%` 底边框，绝不接受普通横线
-        ctx_bot = -1
-        first_bot = -1
-        for k_dn in range(j + 1, n_win):
-            st_d = window[k_dn].strip()
-            if not st_d:
-                continue
-            if _is_agy_redraw_box_border(st_d):
-                if first_bot < 0:
-                    first_bot = k_dn
-                if _STRICT_UNICODE_CTX_BORDER_RE.fullmatch(st_d):
-                    ctx_bot = k_dn
-
-        if b_top < 0 and ctx_bot < 0:
-            continue
-
-        # 一旦命中带真实上边框（或转圈+真实 ctx 底边框）的最靠下提示行，绝不再向上回退寻找历史空框！
-        if is_draft_prompt:
-            return False
-
-        b_bot = ctx_bot if ctx_bot >= 0 else first_bot
-        if b_bot < 0:
-            return False
-
-        # 严格校验框内除空提示行 j 外零其他非空行（拦截一切多行草稿与草稿内横线）
-        box_start = (b_top + 1) if b_top >= 0 else j
-        for k_in in range(box_start, b_bot):
-            if k_in == j:
-                continue
-            if window[k_in].strip():
-                return False
-        # 在完整快照 lines 上复查候选空框上方是否存在被截断或跨多行的真实草稿（不受 18 行窗口或 5 行上限限制）
         full_prompt_idx = win_offset + j
-        if _has_enclosing_draft_above_agy_prompt(lines, full_prompt_idx, patterns):
+        box_info = _locate_framed_input_box(lines, full_prompt_idx, agent="agy", allow_spinner_top=True)
+        # 一旦命中带真实上边框（即使暂无下边框，或 no_draft_possible=False 时顶边与底边宽度不符）
+        # 或转圈+真实 ctx 底边框的最靠下提示行，绝不再向上回退寻找历史空框！
+        if box_info["top_kind"] == "border":
+            if is_draft_prompt or int(box_info["bot_idx"]) < 0:
+                return False
+            if not no_draft_possible and box_info.get("border_width_mismatch"):
+                return False
+        elif not box_info["found"]:
+            continue
+        elif is_draft_prompt:
             return False
 
-        # 2) 分区硬否决：输入框及其下方托盘/底栏区（零历史正文区域）严格拦截审批、菜单与活跃取消提示
-        full_box_top = win_offset + (b_top if b_top >= 0 else j)
-        full_box_bot = win_offset + b_bot
+        full_box_top = int(box_info["top_idx"]) if box_info["top_kind"] == "border" else full_prompt_idx
+        full_box_bot = int(box_info["bot_idx"])
+
+        # 严格校验框内除空提示行 full_prompt_idx 外零其他非空行（拦截一切多行草稿与草稿内横线）
+        box_start = (full_box_top + 1) if box_info["top_kind"] == "border" else full_prompt_idx
+        for k_in in range(box_start, full_box_bot):
+            if k_in == full_prompt_idx:
+                continue
+            if lines[k_in].strip():
+                return False
+        # 仅在 no_draft_possible=False 时检查候选空框上方是否存在同宽未封口外层草稿
+        if not no_draft_possible and _has_enclosing_draft_above_agy_prompt(
+            lines,
+            full_prompt_idx,
+            patterns,
+            box_info=box_info,
+        ):
+            return False
+
+        # 2) 分区硬否决：输入框及其下方托盘/底栏区（零历史正文区域）严格拦截审批、菜单、新草稿与活跃取消提示
         box_and_below = lines[full_box_top:]
         below_lines = lines[full_box_bot + 1 :]
         low_below = "\n".join(box_and_below).lower()
@@ -631,24 +959,38 @@ def detect_screen_spinner_busy(
     screen: str,
     agent: str,
     idle_prompts: dict[str, tuple[str, ...]] | None = None,
+    *,
+    no_draft_possible: bool = False,
 ) -> str:
-    """识别「有转圈行 + esc to cancel/interrupt + 空输入框」的主对话忙碌画面（兼容含后台任务托盘的 K97 结构）：
-    - 命中审批弹窗（位于输入框及其下方，或取代输入框时）-> 返回 'AWAITING_APPROVAL'（不被框上历史正文误导）；
-    - 命中输入框草稿 -> 返回 'USER_TYPING'（照旧拦截）；
-    - 命中满意度调查或交互选择菜单 -> 返回 ''（框上邻近区仅按严格交互菜单拦截，不误杀历史 1./2. 列表）；
-    - 确认为转圈行 + 取消提示 + 空输入框 -> 返回 'BUSY'（应判忙碌走排队而非直接 UNKNOWN_STATE 拒收）。"""
+    """识别「有转圈行 + esc to cancel/interrupt + 空输入框」的主对话忙碌画面（兼容含后台任务托盘的 K97 结构）。"""
+    return detect_screen_spinner_busy_with_reason(
+        screen,
+        agent,
+        idle_prompts,
+        no_draft_possible=no_draft_possible,
+    )[0]
+
+
+def detect_screen_spinner_busy_with_reason(
+    screen: str,
+    agent: str,
+    idle_prompts: dict[str, tuple[str, ...]] | None = None,
+    *,
+    no_draft_possible: bool = False,
+) -> tuple[str, str]:
+    """与 detect_screen_spinner_busy 相同，同时返回命中的规则名（供疑似误判诊断使用）。"""
     ag = normalize_agent_id(agent)
     table = dict(DEFAULT_IDLE_PROMPTS)
     table.update(idle_prompts if idle_prompts is not None else _load_idle_prompt_overrides())
     patterns = [re.compile(p) for p in table.get(ag, ())]
-    lines = [ln.rstrip() for ln in strip_ansi(screen).replace("\r", "").split("\n")]
+    lines = [ln.rstrip(" ") for ln in strip_ansi(screen).replace("\r", "").split("\n")]
     while lines and not lines[-1].strip():
         lines.pop()
     window = lines[-18:]
     if not window:
-        return ""
+        return "", ""
     if ag == "agy" and _is_agy_feedback_survey_screen("\n".join(window)):
-        return ""
+        return "", "agy_feedback_survey"
 
     # 1) 底栏必须存在 esc to cancel / esc to interrupt（统一剥离制表符前缀）
     cancel_idx = -1
@@ -657,7 +999,7 @@ def detect_screen_spinner_busy(
             cancel_idx = i
             break
     if cancel_idx < 1:
-        return ""
+        return "", ""
 
     # 2) 在底栏上方寻找输入提示行（允许跳过底部边框与后台任务托盘块，但遇托盘区审批/菜单立即拦截；
     #    跨过真实 Unicode 底边框进入输入框内部后，绝不把框内 `-`/`│`/`---` 单字符草稿当边框跳过）
@@ -676,12 +1018,12 @@ def detect_screen_spinner_busy(
             continue
         in_j = _strip_box_glyph_prefix(st_j)
         if any(marker in in_j.lower() for marker in _APPROVAL_MARKERS):
-            return "AWAITING_APPROVAL"
+            return "AWAITING_APPROVAL", "spinner_tray_approval"
         if _AGY_TRAY_MENU_RE.search(in_j):
             near_ctx = "\n".join(window[max(0, j - 3) : cancel_idx]).lower()
             if any(marker in near_ctx for marker in _APPROVAL_MARKERS):
-                return "AWAITING_APPROVAL"
-            return ""
+                return "AWAITING_APPROVAL", "spinner_tray_menu_approval"
+            return "", "spinner_tray_menu"
         if any(p.match(st_j) for p in patterns):
             prompt_idx = j
             prompt_state = "EMPTY"
@@ -705,42 +1047,51 @@ def detect_screen_spinner_busy(
                 if _is_agy_redraw_box_border(st_p):
                     break
                 if any(p.match(st_p) for p in patterns) or _PROMPT_LINE_RE.match(st_p):
-                    return "USER_TYPING"
+                    return "USER_TYPING", "spinner_in_box_continuation"
             if raw_j[:1].isspace() and not _ACTIVE_SPINNER_LINE_RE.match(in_j):
                 continue
             break
         break
 
+    win_offset = len(lines) - len(window)
     if prompt_idx < 1:
         # 若窗口底部存在可信 Unicode 边框输入框（例如框下有残影打断了 Step 2 回溯），
         # 只在该可信输入框及下方检查审批标记，绝不越过上边框把历史审批讨论误判为 AWAITING_APPROVAL
         trusted_top = -1
-        win_offset = len(lines) - len(window)
         for k_box in range(cancel_idx - 1, -1, -1):
             st_b = window[k_box].strip()
             if st_b and (any(p.match(st_b) for p in patterns) or _PROMPT_LINE_RE.match(st_b)):
-                tb = _find_trusted_input_box_top(lines, win_offset + k_box)
+                tb = _find_trusted_input_box_top(lines, win_offset + k_box, agent=ag)
                 if tb >= 0:
                     trusted_top = tb
                     break
         approval_scope = lines[trusted_top:] if trusted_top >= 0 else window[-8:]
         if any(marker in "\n".join(approval_scope).lower() for marker in _APPROVAL_MARKERS):
-            return "AWAITING_APPROVAL"
-        return ""
+            return "AWAITING_APPROVAL", "spinner_fallback_approval"
+        return "", ""
     if prompt_state == "USER_TYPING":
         if _CURSORED_NUMBERED_OPT_RE.match(window[prompt_idx].strip()):
             near_ctx = "\n".join(window[max(0, prompt_idx - 3) : cancel_idx]).lower()
             if any(marker in near_ctx for marker in _APPROVAL_MARKERS):
-                return "AWAITING_APPROVAL"
-        return "USER_TYPING"
-    full_prompt_idx = (len(lines) - len(window)) + prompt_idx
-    if ag == "agy":
-        if _has_enclosing_draft_above_agy_prompt(lines, full_prompt_idx, patterns):
-            return "USER_TYPING"
-    elif _has_enclosing_draft_in_framed_box(lines, full_prompt_idx):
-        return "USER_TYPING"
+                return "AWAITING_APPROVAL", "spinner_cursored_approval_opt"
+        return "USER_TYPING", "spinner_prompt_line_with_text"
+    full_prompt_idx = win_offset + prompt_idx
+    box_info = _locate_framed_input_box(lines, full_prompt_idx, agent=ag, allow_spinner_top=(ag == "agy"))
+    if not no_draft_possible:
+        if box_info.get("border_width_mismatch"):
+            return "USER_TYPING", "spinner_mismatched_box_border_width"
+        if ag == "agy":
+            if _has_enclosing_draft_above_agy_prompt(
+                lines,
+                full_prompt_idx,
+                patterns,
+                box_info=box_info,
+            ):
+                return "USER_TYPING", "spinner_enclosing_draft_above_agy"
+        elif _has_enclosing_draft_in_framed_box(lines, full_prompt_idx, box_info=box_info):
+            return "USER_TYPING", "spinner_enclosing_draft_in_framed_box"
     if any(marker in "\n".join(window[prompt_idx:]).lower() for marker in _APPROVAL_MARKERS):
-        return "AWAITING_APPROVAL"
+        return "AWAITING_APPROVAL", "spinner_below_prompt_approval"
 
     # 3) 检查空输入框下方到第一条真实边框之间是否夹杂草稿续行（含框内 `-` / `│` / `---`）
     has_real_bot = any(_is_agy_redraw_box_border(window[k_chk].strip()) for k_chk in range(prompt_idx + 1, cancel_idx))
@@ -752,15 +1103,15 @@ def detect_screen_spinner_busy(
             break
         in_d = _strip_box_glyph_prefix(st_d)
         if _AGY_TRAY_MENU_RE.search(in_d):
-            return ""
+            return "", "spinner_below_prompt_menu"
         if _is_footer_line(st_d, agent=ag, allow_agy_bg_tray=True) or _AGY_TRAY_ITEM_RE.match(in_d) or _AGY_TRAY_MORE_RE.match(in_d):
             break
-        return "USER_TYPING"
+        return "USER_TYPING", "spinner_box_continuation_below_prompt"
 
     # 4) 检查空输入框正上方（最多回溯 6 行非空行，跳过边框）是否存在活跃转圈行；
     #    仅拦截严格交互菜单（传完整 lines 以便追踪超出 6 行的连续选择菜单，且不误杀历史正文普通 1./2. 列表）
-    if _has_strict_interactive_menu_above(lines, (len(lines) - len(window)) + prompt_idx, max_non_empty=6):
-        return ""
+    if _has_strict_interactive_menu_above(lines, full_prompt_idx, max_non_empty=6):
+        return "", "spinner_strict_menu_above"
     non_empty_seen = 0
     saw_spinner = False
     for k_s in range(prompt_idx - 1, -1, -1):
@@ -773,7 +1124,7 @@ def detect_screen_spinner_busy(
         non_empty_seen += 1
         if non_empty_seen >= 6:
             break
-    return "BUSY" if saw_spinner else ""
+    return ("BUSY", "spinner_active_above_empty_prompt") if saw_spinner else ("", "")
 
 
 def _strip_agy_bg_tray_block(
@@ -897,7 +1248,7 @@ def _is_agy_feedback_survey_screen(screen: str, *, full_screen: bool = False) ->
     full_screen=True 时扫描整个快照（供自动重画全窗硬否决使用）。"""
     if not screen:
         return False
-    lines = [ln.rstrip() for ln in strip_ansi(screen).replace("\r", "").split("\n")]
+    lines = [ln.rstrip(" ") for ln in strip_ansi(screen).replace("\r", "").split("\n")]
     while lines and not lines[-1].strip():
         lines.pop()
     tail = lines if full_screen else lines[-PROBE_TAIL_LINES:]
@@ -1023,28 +1374,50 @@ def _load_idle_prompt_overrides() -> dict[str, tuple[str, ...]]:
     return out
 
 
-def classify_prompt_screen(screen: str, agent: str, idle_prompts: dict[str, tuple[str, ...]] | None = None) -> str:
+def classify_prompt_screen(
+    screen: str,
+    agent: str,
+    idle_prompts: dict[str, tuple[str, ...]] | None = None,
+    *,
+    no_draft_possible: bool = False,
+) -> str:
     """根据去 ANSI 后末 12 行判断目标输入框状态：IDLE / USER_TYPING / AWAITING_APPROVAL / UNKNOWN_STATE。
     只有正面匹配到空输入提示行才算 IDLE。"""
+    return classify_prompt_screen_with_reason(
+        screen,
+        agent,
+        idle_prompts,
+        no_draft_possible=no_draft_possible,
+    )[0]
+
+
+def classify_prompt_screen_with_reason(
+    screen: str,
+    agent: str,
+    idle_prompts: dict[str, tuple[str, ...]] | None = None,
+    *,
+    no_draft_possible: bool = False,
+) -> tuple[str, str]:
+    """与 classify_prompt_screen 相同，同时返回命中的规则名（供 10 分钟「疑似误判」诊断与全路径审计）。"""
     ag = normalize_agent_id(agent)
     table = dict(DEFAULT_IDLE_PROMPTS)
     table.update(idle_prompts if idle_prompts is not None else _load_idle_prompt_overrides())
     patterns = [re.compile(p) for p in table.get(ag, ())]
-    lines = [ln.rstrip() for ln in strip_ansi(screen).replace("\r", "").split("\n")]
+    lines = [ln.rstrip(" ") for ln in strip_ansi(screen).replace("\r", "").split("\n")]
     while lines and not lines[-1].strip():
         lines.pop()
     tail = lines[-PROBE_TAIL_LINES:]
     tail_offset = len(lines) - len(tail)
     if not tail:
-        return "UNKNOWN_STATE"
+        return "UNKNOWN_STATE", "empty_screen"
     low_tail = "\n".join(tail[-6:]).lower()
     has_tail_approval = any(marker in low_tail for marker in _APPROVAL_MARKERS)
     if ag == "pi" and has_tail_approval:
-        return "AWAITING_APPROVAL"
+        return "AWAITING_APPROVAL", "pi_tail_approval"
     if ag == "agy":
         tray_verdict, stripped_tail = _strip_agy_bg_tray_block(lines, patterns)
         if tray_verdict is not None:
-            return tray_verdict
+            return tray_verdict, "agy_bg_tray_block"
         if stripped_tail is not None:
             tail = stripped_tail
             tail_offset = max(0, len(lines) - 18)
@@ -1074,7 +1447,7 @@ def classify_prompt_screen(screen: str, agent: str, idle_prompts: dict[str, tupl
                 idx_p -= 1
                 continue
             if _matches_active_busy_footer(s_p) or _PI_BUSY_LINE_RE.search(s_p):
-                return "UNKNOWN_STATE"
+                return "UNKNOWN_STATE", "pi_busy_footer"
             if not saw_pi_stats and (_PI_COST_FOOTER_RE.search(s_p) or _is_footer_line(s_p)):
                 if _PI_COST_FOOTER_RE.search(s_p):
                     saw_pi_stats = True
@@ -1088,7 +1461,7 @@ def classify_prompt_screen(screen: str, agent: str, idle_prompts: dict[str, tupl
         if saw_pi_stats and idx_p >= 0:
             bot_s = tail[idx_p].strip()
             if _PI_OVERFLOW_BORDER_RE.match(bot_s):
-                return "USER_TYPING"
+                return "USER_TYPING", "pi_overflow_bottom_border"
             if idx_p >= 2 and _is_border_line(bot_s) and len(bot_s) >= 10:
                 b_bot = idx_p
                 b_top = -1
@@ -1105,26 +1478,26 @@ def classify_prompt_screen(screen: str, agent: str, idle_prompts: dict[str, tupl
                 if b_top >= 0 and (b_bot - b_top) >= 2:
                     # 检查上边线正上方最多 6 行非空内容：与四入口统一菜单检查窗口（豁免普通 Markdown 1./2. 列表）
                     if _has_strict_interactive_menu_above(lines, tail_offset + b_top, max_non_empty=6):
-                        return "UNKNOWN_STATE"
+                        return "UNKNOWN_STATE", "pi_strict_menu_above"
                     above_checked = 0
                     for k_ab in range(b_top - 1, -1, -1):
                         ab_s = tail[k_ab].strip()
                         if not ab_s:
                             continue
                         if _matches_active_busy_footer(ab_s) or _PI_BUSY_LINE_RE.search(ab_s):
-                            return "UNKNOWN_STATE"
+                            return "UNKNOWN_STATE", "pi_busy_above_box"
                         above_checked += 1
                         if above_checked >= 4:
                             break
                     if overflow_top:
-                        return "USER_TYPING"
+                        return "USER_TYPING", "pi_overflow_top_border"
                     box_inner = [ln.strip() for ln in tail[b_top + 1 : b_bot]]
                     non_empty_inner = [x for x in box_inner if x]
                     if not non_empty_inner:
-                        return "IDLE"
+                        return "IDLE", "pi_empty_box"
                     if len(non_empty_inner) == 1 and any(pat.match(non_empty_inner[0]) for pat in patterns):
-                        return "IDLE"
-                    return "USER_TYPING"
+                        return "IDLE", "pi_empty_placeholder"
+                    return "USER_TYPING", "pi_non_empty_box"
     # 从下往上找输入提示行：只允许跳过空行、纯边框线和已明确识别的底部状态栏 / 快捷键提示；
     # 一旦跨过真实 Unicode 底边框进入框内，绝不把框内 `-`/`│`/`---` 单字符草稿当作边框跳过；
     # 遇到任何其他文字（模型正在思考、草稿续行、普通输出、esc to cancel / esc to interrupt）立即停止，判为无法确认，绝不越过正文去命中上方历史里的 >
@@ -1136,26 +1509,45 @@ def classify_prompt_screen(screen: str, agent: str, idle_prompts: dict[str, tupl
         if not stripped:
             continue
         if _is_agy_redraw_box_border(stripped):
+            if crossed_real_bottom_border:
+                # Codex v4 P1-2：已跨过真实底边框进入框内后，框内粘贴的横线（如 `  ────────────`）绝不当底边框跳过；
+                # 若上方同框内存在提示符行，直接拦截为 in_box_continuation_line
+                for k_p in range(idx_t - 1, max(-1, idx_t - 8), -1):
+                    st_p = tail[k_p].strip()
+                    if not st_p:
+                        continue
+                    if _is_agy_redraw_box_border(st_p):
+                        break
+                    if any(p.match(st_p) for p in patterns) or _PROMPT_LINE_RE.match(st_p):
+                        return "USER_TYPING", "in_box_continuation_line"
             crossed_real_bottom_border = True
             continue
         if not crossed_real_bottom_border and _is_border_line(stripped):
             continue
         inner_chk = _strip_box_glyph_prefix(stripped)
         if _matches_active_busy_footer(stripped):
-            return "AWAITING_APPROVAL" if has_tail_approval else "UNKNOWN_STATE"
+            return ("AWAITING_APPROVAL", "tail_approval_with_busy_footer") if has_tail_approval else ("UNKNOWN_STATE", "active_busy_footer")
         if any(p.match(stripped) for p in patterns):
             full_idx = tail_offset + idx_t
-            top_b = _find_trusted_input_box_top(lines, full_idx)
+            box_info = _locate_framed_input_box(lines, full_idx, agent=ag, allow_spinner_top=(ag == "agy"))
+            if not no_draft_possible and box_info.get("border_width_mismatch"):
+                return "USER_TYPING", "mismatched_box_border_width"
+            top_b = int(box_info["top_idx"]) if (box_info.get("trusted") or (no_draft_possible and box_info.get("top_kind") == "border" and int(box_info.get("bot_idx", -1)) >= 0)) else -1
             if top_b >= 0:
                 if any(marker in "\n".join(lines[top_b:]).lower() for marker in _APPROVAL_MARKERS):
-                    return "AWAITING_APPROVAL"
+                    return "AWAITING_APPROVAL", "approval_in_or_below_box"
                 if _has_strict_interactive_menu_above(lines, top_b, max_non_empty=6):
-                    return "UNKNOWN_STATE"
+                    return "UNKNOWN_STATE", "strict_menu_above_box"
             elif has_tail_approval:
-                return "AWAITING_APPROVAL"
+                return "AWAITING_APPROVAL", "unbordered_tail_approval"
             if ag == "agy":
-                if _has_enclosing_draft_above_agy_prompt(lines, full_idx, patterns):
-                    return "USER_TYPING"
+                if not no_draft_possible and _has_enclosing_draft_above_agy_prompt(
+                    lines,
+                    full_idx,
+                    patterns,
+                    box_info=box_info,
+                ):
+                    return "USER_TYPING", "enclosing_draft_above_agy_prompt"
                 # 若紧贴空输入框正上方仍残留孤立转圈字符（如按 Esc 后残留单行 `⣻`），不直判 IDLE，交给无按键重画清理
                 checked_ab = 0
                 for k_ab in range(idx_t - 1, -1, -1):
@@ -1163,23 +1555,24 @@ def classify_prompt_screen(screen: str, agent: str, idle_prompts: dict[str, tupl
                     if not ab_s or _is_border_line(ab_s):
                         continue
                     if _ORPHAN_SPINNER_ABOVE_PROMPT_RE.match(ab_s):
-                        return "UNKNOWN_STATE"
+                        return "UNKNOWN_STATE", "orphan_spinner_above_prompt"
                     checked_ab += 1
                     if checked_ab >= 2:
                         break
-            elif _has_enclosing_draft_in_framed_box(lines, full_idx):
-                return "USER_TYPING"
-            return "IDLE"
+            elif not no_draft_possible and _has_enclosing_draft_in_framed_box(lines, full_idx, box_info=box_info):
+                return "USER_TYPING", "enclosing_draft_in_framed_box"
+            return "IDLE", "empty_prompt"
         m_prompt = _PROMPT_LINE_RE.match(stripped)
         if m_prompt and m_prompt.group("rest").strip():
-            top_b = _find_trusted_input_box_top(lines, tail_offset + idx_t)
+            top_b = _find_trusted_input_box_top(lines, tail_offset + idx_t, agent=ag)
             if has_tail_approval and (top_b < 0 or _CURSORED_NUMBERED_OPT_RE.match(stripped)):
-                return "AWAITING_APPROVAL"
-            return "USER_TYPING"
-        if ag == "agy" and re.search(r"\?\s*for shortcuts\b", inner_chk, re.IGNORECASE):
-            saw_agy_idle_shortcuts = True
-        if _is_footer_line(stripped, agent=ag, allow_agy_bg_tray=saw_agy_idle_shortcuts):
-            continue
+                return "AWAITING_APPROVAL", "cursored_or_unbordered_approval"
+            return "USER_TYPING", "prompt_line_with_text"
+        if not crossed_real_bottom_border:
+            if ag == "agy" and re.search(r"\?\s*for shortcuts\b", inner_chk, re.IGNORECASE):
+                saw_agy_idle_shortcuts = True
+            if _is_footer_line(stripped, agent=ag, allow_agy_bg_tray=saw_agy_idle_shortcuts):
+                continue
         if crossed_real_bottom_border:
             # 框内遇到非空草稿续行（含单字符 `-` / `│` / `---`）：若上方同框内存在提示符行，明确返回 USER_TYPING
             for k_p in range(idx_t - 1, max(-1, idx_t - 8), -1):
@@ -1189,10 +1582,10 @@ def classify_prompt_screen(screen: str, agent: str, idle_prompts: dict[str, tupl
                 if _is_agy_redraw_box_border(st_p):
                     break
                 if any(p.match(st_p) for p in patterns) or _PROMPT_LINE_RE.match(st_p):
-                    return "USER_TYPING"
-            return "AWAITING_APPROVAL" if has_tail_approval else "UNKNOWN_STATE"
-        return "AWAITING_APPROVAL" if has_tail_approval else "UNKNOWN_STATE"
-    return "AWAITING_APPROVAL" if has_tail_approval else "UNKNOWN_STATE"
+                    return "USER_TYPING", "in_box_continuation_line"
+            return ("AWAITING_APPROVAL", "tail_approval_after_border") if has_tail_approval else ("UNKNOWN_STATE", "unrecognized_in_box_line")
+        return ("AWAITING_APPROVAL", "tail_approval_unrecognized_line") if has_tail_approval else ("UNKNOWN_STATE", "unrecognized_tail_line")
+    return ("AWAITING_APPROVAL", "tail_approval_no_prompt") if has_tail_approval else ("UNKNOWN_STATE", "no_prompt_found")
 
 
 _LEGACY_ADAPTER_INIT_ERR_RE = re.compile(
@@ -1223,6 +1616,8 @@ def extract_prompt_input_text(
     screen: str,
     agent: str,
     idle_prompts: dict[str, tuple[str, ...]] | None = None,
+    *,
+    no_draft_possible: bool = False,
 ) -> tuple[str, list[str]]:
     """严格提取当前 CLI 输入框内的文本行（供后台服务核对是否为自身残留门铃，绝不越过正文或审批/忙碌画面）。
     返回 `(state, lines)`：`state` 为 `'EMPTY'` | `'TEXT'` | `'BLOCKED'`。"""
@@ -1230,7 +1625,7 @@ def extract_prompt_input_text(
     table = dict(DEFAULT_IDLE_PROMPTS)
     table.update(idle_prompts if idle_prompts is not None else _load_idle_prompt_overrides())
     patterns = [re.compile(p) for p in table.get(ag, ())]
-    lines = [ln.rstrip() for ln in strip_ansi(screen).replace("\r", "").split("\n")]
+    lines = [ln.rstrip(" ") for ln in strip_ansi(screen).replace("\r", "").split("\n")]
     while lines and not lines[-1].strip():
         lines.pop()
     tail = lines[-PROBE_TAIL_LINES:]
@@ -1322,7 +1717,7 @@ def extract_prompt_input_text(
         if not s:
             idx -= 1
             continue
-        if _is_agy_redraw_box_border(s):
+        if not crossed_real_bottom_border and _is_agy_redraw_box_border(s):
             crossed_real_bottom_border = True
             idx -= 1
             continue
@@ -1349,13 +1744,30 @@ def extract_prompt_input_text(
         if not st_ln:
             break
         if _is_agy_redraw_box_border(st_ln) if crossed_real_bottom_border else _is_border_line(st_ln):
+            if crossed_real_bottom_border:
+                # 框内粘贴横线（如 `  ────────────`）：若上方同框内仍有提示符行，说明框内非空，拒绝按空框放行
+                has_prompt_above = False
+                for k_ab in range(k - 1, max(-1, k - 8), -1):
+                    st_ab = tail[k_ab].strip()
+                    if not st_ab:
+                        continue
+                    if _is_agy_redraw_box_border(st_ab):
+                        break
+                    if any(p.match(st_ab) for p in patterns) or _PROMPT_LINE_RE.match(st_ab):
+                        has_prompt_above = True
+                        break
+                if has_prompt_above:
+                    return "BLOCKED", []
             break
         inner_chk = _strip_box_glyph_prefix(st_ln)
         if _matches_active_busy_footer(st_ln):
             return "BLOCKED", []
         if any(p.match(st_ln) for p in patterns) and not box_rev:
             full_k = tail_offset + k
-            top_b = _find_trusted_input_box_top(lines, full_k)
+            box_info = _locate_framed_input_box(lines, full_k, agent=ag, allow_spinner_top=(ag == "agy"))
+            if not no_draft_possible and box_info.get("border_width_mismatch"):
+                return "BLOCKED", []
+            top_b = int(box_info["top_idx"]) if (box_info.get("trusted") or (no_draft_possible and box_info.get("top_kind") == "border" and int(box_info.get("bot_idx", -1)) >= 0)) else -1
             if top_b >= 0:
                 if any(marker in "\n".join(lines[top_b:]).lower() for marker in _APPROVAL_MARKERS):
                     return "BLOCKED", []
@@ -1363,11 +1775,17 @@ def extract_prompt_input_text(
                     return "BLOCKED", []
             elif has_tail_approval:
                 return "BLOCKED", []
-            if ag == "agy":
-                if _has_enclosing_draft_above_agy_prompt(lines, full_k, patterns):
+            if not no_draft_possible:
+                if ag == "agy":
+                    if _has_enclosing_draft_above_agy_prompt(
+                        lines,
+                        full_k,
+                        patterns,
+                        box_info=box_info,
+                    ):
+                        return "BLOCKED", []
+                elif _has_enclosing_draft_in_framed_box(lines, full_k, box_info=box_info):
                     return "BLOCKED", []
-            elif _has_enclosing_draft_in_framed_box(lines, full_k):
-                return "BLOCKED", []
             return "EMPTY", []
         m_p = _PROMPT_LINE_RE.match(st_ln)
         if m_p:
@@ -1381,7 +1799,7 @@ def extract_prompt_input_text(
         box_rev.append((st_ln if not inner_chk else inner_chk).replace("\xa0", " ").strip())
     if not prompt_found:
         return "BLOCKED", []
-    top_b = _find_trusted_input_box_top(lines, tail_offset + prompt_k)
+    top_b = _find_trusted_input_box_top(lines, tail_offset + prompt_k, agent=ag)
     if top_b >= 0:
         if any(marker in "\n".join(lines[top_b:]).lower() for marker in _APPROVAL_MARKERS):
             return "BLOCKED", []
@@ -1762,6 +2180,9 @@ class AiGateway:
         self._redraw_state: dict[str, dict[str, Any]] = {}
         # 15 分钟真挂住生成中通知去重键（自然恢复后自动清除，绝不自动按 Esc）
         self._stalled_notified_keys: set[str] = set()
+        # 10 分钟 USER_TYPING 疑似误判通知去重键（自然恢复后自动清除，绝不自动发送、绝不按键）
+        self._false_typing_notified_keys: set[str] = set()
+        self._unsent_draft_notified_keys: set[str] = set()
         self._audit: deque[dict[str, Any]] = deque(maxlen=200)
         self.last_flash: dict[str, Any] | None = None
         self.rev = 0
@@ -2122,7 +2543,13 @@ class AiGateway:
                 return {"outcome": "inspect_failed", "reason": "暂时无法读取目标终端画面。"}
 
             scr_pty = str(insp.get("screen") or "")
-            box_state, box_lines = extract_prompt_input_text(scr_pty, ag, self.idle_prompts)
+            no_draft_recov = compute_no_draft_possible(live_inst, insp)
+            box_state, box_lines = extract_prompt_input_text(
+                scr_pty,
+                ag,
+                self.idle_prompts,
+                no_draft_possible=no_draft_recov,
+            )
             if box_state == "EMPTY":
                 # 输入框已空（用户手动提交或清空）：单次原子结算 SEND_RESULT_UNKNOWN 并清残留，消除崩溃重投窗口
                 if not already_settled:
@@ -2903,6 +3330,97 @@ class AiGateway:
         elif skey:
             with self._lock:
                 self._stalled_notified_keys.discard(skey)
+        if inst.get("suspected_false_user_typing") and skey:
+            should_alert_ft = False
+            with self._lock:
+                if skey not in self._false_typing_notified_keys:
+                    self._false_typing_notified_keys.add(skey)
+                    should_alert_ft = True
+            if should_alert_ft:
+                keep_lbl = str(inst.get("keep_id") or inst.get("short_id") or wpid)
+                rule_lbl = str(inst.get("false_user_typing_rule") or "USER_TYPING")
+                hint_ft = "输入框看起来是空的，但无法确认，消息先排队。请看一眼这个终端"
+                self._log("warn", f"#{keep_lbl} 可能误判", hint_ft)
+                self._record_audit({
+                    "event": "suspected_false_user_typing",
+                    "keep_id": keep_lbl,
+                    "false_user_typing_rule": rule_lbl,
+                    "false_user_typing_sec": inst.get("false_user_typing_sec"),
+                })
+                try:
+                    self.notify_fn(f"ShellKeep：#{keep_lbl} 可能误判", hint_ft)
+                except Exception:
+                    pass
+        elif skey:
+            with self._lock:
+                self._false_typing_notified_keys.discard(skey)
+        if inst.get("has_unsent_draft") and skey:
+            has_q = self._has_queued_message_for(inst)
+            if has_q:
+                should_alert_ud = False
+                with self._lock:
+                    if skey not in self._unsent_draft_notified_keys:
+                        self._unsent_draft_notified_keys.add(skey)
+                        should_alert_ud = True
+                if should_alert_ud:
+                    keep_lbl = str(inst.get("keep_id") or inst.get("short_id") or wpid)
+                    rule_lbl = str(inst.get("false_user_typing_rule") or "USER_TYPING")
+                    hint_ud = "输入框里有未发送的内容，消息先排队"
+                    self._log("warn", f"#{keep_lbl} 有未发送内容", hint_ud)
+                    self._record_audit({
+                        "event": "has_unsent_draft_queued",
+                        "keep_id": keep_lbl,
+                        "false_user_typing_rule": rule_lbl,
+                        "false_user_typing_sec": inst.get("false_user_typing_sec"),
+                    })
+                    try:
+                        self.notify_fn(f"ShellKeep：#{keep_lbl} 有未发送内容", hint_ud)
+                    except Exception:
+                        pass
+        elif skey:
+            with self._lock:
+                self._unsent_draft_notified_keys.discard(skey)
+
+    def _has_unsubmitted_doorbell_for(self, inst: dict[str, Any]) -> bool:
+        """检查目标终端当前是否存在网关记录的未提交残留门铃（新旧 wrap 均生效，阻断 no_draft_possible）。"""
+        ep = str(inst.get("endpoint_id") or "").strip()
+        tkey = self._unsubmitted_target_key(inst)
+        try:
+            u_recs = self.bus.list_unsubmitted_doorbell_records()
+        except Exception:
+            # 查询异常时严格 fail-closed，保守视作可能存在未提交残留门铃以禁用草稿豁免
+            return True
+        for u_rec in u_recs:
+            u_meta = u_rec.get("unsubmitted_doorbell") if isinstance(u_rec.get("unsubmitted_doorbell"), dict) else {}
+            if tkey and str(u_meta.get("target_key") or "") == tkey:
+                return True
+            u_ep = str(u_meta.get("endpoint_id") or (u_rec.get("target") or {}).get("endpoint_id") or "").strip()
+            if ep and u_ep and u_ep == ep:
+                return True
+        return False
+
+    def _has_queued_message_for(self, inst: dict[str, Any]) -> bool:
+        """检查目标终端当前是否存在排队等待中的总线消息（用于「有未发送内容」仅在有消息排队时通知一次）。"""
+        ep = str(inst.get("endpoint_id") or "").strip()
+        keep_id = str(inst.get("keep_id") or "").strip().lstrip("#").upper()
+        wpid = int(inst.get("wrap_pid") or 0)
+        try:
+            q_recs = self.bus.list_queued_records()
+        except Exception:
+            return False
+        for q_rec in q_recs:
+            q_meta = q_rec.get("queue") if isinstance(q_rec.get("queue"), dict) else {}
+            t_meta = q_rec.get("target") if isinstance(q_rec.get("target"), dict) else {}
+            q_ep = str(q_meta.get("target_endpoint_id") or t_meta.get("endpoint_id") or "").strip()
+            if ep and q_ep and q_ep == ep:
+                return True
+            q_kid = str(t_meta.get("keep_id") or "").strip().lstrip("#").upper()
+            if keep_id and q_kid and q_kid == keep_id:
+                return True
+            q_wpid = int(t_meta.get("wrap_pid") or 0)
+            if wpid > 1 and q_wpid > 1 and q_wpid == wpid:
+                return True
+        return False
 
     def public_terminal(self, inst: dict[str, Any], caller: dict[str, Any] | None = None) -> dict[str, Any]:
         """给 AI 看的终端条目：只有定位信息与状态，不含屏幕、聊天、会话 ID。
@@ -2989,6 +3507,16 @@ class AiGateway:
             out["suspected_stalled"] = True
             if isinstance(inst.get("stalled_quiet_sec"), (int, float)):
                 out["stalled_quiet_sec"] = int(inst["stalled_quiet_sec"])
+        if inst.get("suspected_false_user_typing"):
+            out["suspected_false_user_typing"] = True
+            out["false_user_typing_rule"] = str(inst.get("false_user_typing_rule") or "")
+            if isinstance(inst.get("false_user_typing_sec"), (int, float)):
+                out["false_user_typing_sec"] = int(inst["false_user_typing_sec"])
+        if inst.get("has_unsent_draft"):
+            out["has_unsent_draft"] = True
+            out["false_user_typing_rule"] = str(inst.get("false_user_typing_rule") or "")
+            if isinstance(inst.get("false_user_typing_sec"), (int, float)):
+                out["false_user_typing_sec"] = int(inst["false_user_typing_sec"])
         if inst.get("screen_unrefreshed") or self.is_screen_unrefreshed(inst):
             out["screen_unrefreshed"] = True
             out.setdefault("activity_hint", "画面未刷新（两次自动重画后仍未恢复），消息已保留排队等待，请看一眼目标终端。")
@@ -4912,7 +5440,8 @@ class AiGateway:
         """发送前的会话日志游标，供自动摘取回复兜底；远程 HTTPS 与文件夹通道禁止自动摘取，只接受显式 reply_terminal。"""
         if target_pub["owner_bus"] != "shellkeep" or not allow_extract or gemini_app_bridge.is_gemini_node(target_inst):
             return None
-        cid = str(self.cid_reader(target_inst) or target_inst.get("last_conversation_id") or "")
+        live_cid_strict = str(self.cid_reader(target_inst) or "")
+        cid = live_cid_strict or str(target_inst.get("last_conversation_id") or "")
         return ai_bus.snapshot_session_cursor(target_pub["agent"], cid, str(target_inst.get("cwd") or ""))
 
     def _deliver_once(
@@ -5838,7 +6367,8 @@ class AiGateway:
         ag = normalize_agent_id(target_inst.get("agent") or "agy")
         if cpid <= 1 or not self.pid_alive(cpid):
             return _blocked("", "STALE_ENDPOINT", "目标终端内的 AI 子进程未运行或已退出。")
-        cid = str(self.cid_reader(target_inst) or target_inst.get("last_conversation_id") or "")
+        live_cid_strict = str(self.cid_reader(target_inst) or "")
+        cid = live_cid_strict or str(target_inst.get("last_conversation_id") or "")
         act_detail = dict(self.activity_reader(target_inst, cid) or {})
         background_only = is_background_only_activity(ag, act_detail)
         if background_only:
@@ -5881,7 +6411,14 @@ class AiGateway:
                 insp_st = pty_bus.call_wrap_pty_bus(sock_st, engine.STATE_ROOT, wpid, "inspect") if (wpid > 1 and sock_st) else None
                 if insp_st is not None and insp_st.get("ok") and not insp_st.get("paused") and insp_st.get("is_agent_foreground"):
                     scr_st = str(insp_st.get("screen") or "")
-                    sp_st = detect_screen_spinner_busy(scr_st, ag, self.idle_prompts)
+                    no_draft_st = compute_no_draft_possible(
+                        target_inst,
+                        insp_st,
+                        live_cid=live_cid_strict,
+                        require_live_cid=True,
+                        has_unsubmitted_doorbell=self._has_unsubmitted_doorbell_for(target_inst),
+                    )
+                    sp_st = detect_screen_spinner_busy(scr_st, ag, self.idle_prompts, no_draft_possible=no_draft_st)
                     if sp_st == "USER_TYPING":
                         return _blocked("wrap_pty_bus", "USER_TYPING", "目标输入框内有未提交草稿，拒绝覆盖。")
                     if sp_st == "AWAITING_APPROVAL":
@@ -5930,7 +6467,15 @@ class AiGateway:
             if ag == "agy" and _is_agy_feedback_survey_screen(scr_pty):
                 return _blocked("wrap_pty_bus", "UNKNOWN_STATE", "目标终端当前被满意度调查挡住，请按 0 跳过后再试。")
 
-            verdict_p = classify_prompt_screen(scr_pty, ag, self.idle_prompts)
+            has_unsub_db = self._has_unsubmitted_doorbell_for(target_inst)
+            no_draft_p = compute_no_draft_possible(
+                target_inst,
+                insp,
+                live_cid=live_cid_strict,
+                require_live_cid=True,
+                has_unsubmitted_doorbell=has_unsub_db,
+            )
+            verdict_p = classify_prompt_screen(scr_pty, ag, self.idle_prompts, no_draft_possible=no_draft_p)
             s_host = ""
             need_host_crosscheck = verdict_p == "UNKNOWN_STATE" or (vt_ver < 2 and verdict_p == "USER_TYPING")
             if need_host_crosscheck:
@@ -5942,7 +6487,7 @@ class AiGateway:
                 if s_host:
                     if ag == "agy" and _is_agy_feedback_survey_screen(s_host):
                         return _blocked("wrap_pty_bus", "UNKNOWN_STATE", "目标终端当前被满意度调查挡住，请按 0 跳过后再试。")
-                    verdict_host = classify_prompt_screen(s_host, ag, self.idle_prompts)
+                    verdict_host = classify_prompt_screen(s_host, ag, self.idle_prompts, no_draft_possible=no_draft_p)
                     if verdict_host in ("USER_TYPING", "AWAITING_APPROVAL"):
                         verdict_p = verdict_host
                     elif verdict_host == "IDLE" and verdict_p != "IDLE":
@@ -5967,9 +6512,17 @@ class AiGateway:
                         )
                         if s_host_re and ag == "agy" and _is_agy_feedback_survey_screen(s_host_re):
                             return _blocked("wrap_pty_bus", "UNKNOWN_STATE", "目标终端当前被满意度调查挡住，请按 0 跳过后再试。")
-                        v_p2 = classify_prompt_screen(scr_re, ag, self.idle_prompts)
-                        v_h2 = classify_prompt_screen(s_host_re, ag, self.idle_prompts) if s_host_re else "UNKNOWN_STATE"
+                        no_draft_re = compute_no_draft_possible(
+                            target_inst,
+                            insp_re,
+                            live_cid=live_cid_strict,
+                            require_live_cid=True,
+                            has_unsubmitted_doorbell=has_unsub_db,
+                        )
+                        v_p2 = classify_prompt_screen(scr_re, ag, self.idle_prompts, no_draft_possible=no_draft_re)
+                        v_h2 = classify_prompt_screen(s_host_re, ag, self.idle_prompts, no_draft_possible=no_draft_re) if s_host_re else "UNKNOWN_STATE"
                         insp = insp_re
+                        no_draft_p = no_draft_re
                         scr_pty = scr_re
                         if v_p2 == "IDLE" and (not s_host_re or v_h2 == "IDLE"):
                             verdict_p = "IDLE"
@@ -5998,7 +6551,16 @@ class AiGateway:
                         scr2 = str(insp2.get("screen") or "")
                         if strip_ansi(scr2) != strip_ansi(scr_pty):
                             return _blocked("wrap_pty_bus", "TARGET_BUSY", "目标终端画面仍在变化（可能刚开始新回合），本次未送出。")
-                        v2 = classify_prompt_screen(scr2, ag, self.idle_prompts)
+                        no_draft2 = compute_no_draft_possible(
+                            target_inst,
+                            insp2,
+                            live_cid=live_cid_strict,
+                            require_live_cid=True,
+                            has_unsubmitted_doorbell=has_unsub_db,
+                        )
+                        v2 = classify_prompt_screen(scr2, ag, self.idle_prompts, no_draft_possible=no_draft2)
+                        insp = insp2
+                        no_draft_p = no_draft2
                         if v2 != "IDLE":
                             p2_msgs = {
                                 "USER_TYPING": "目标输入框内有未提交草稿，拒绝覆盖。",
@@ -6020,9 +6582,9 @@ class AiGateway:
                 # 2) 画面带转圈与 esc to cancel、输入框为空时：
                 #    - 若 foreground 已结束 >=10s -> 属于 agy 少画最后一帧的旧画面残影，交由无按键自动重画自愈（绝不按 Esc）；
                 #    - 若 foreground 仍在生成或未满 10s -> 判 TARGET_BUSY 走排队（15 分钟无新记录和输出注明疑似停滞并通知，绝不按 Esc）。
-                spinner_v = detect_screen_spinner_busy(scr_pty, ag, self.idle_prompts)
+                spinner_v = detect_screen_spinner_busy(scr_pty, ag, self.idle_prompts, no_draft_possible=no_draft_p)
                 if not spinner_v and s_host:
-                    spinner_v = detect_screen_spinner_busy(s_host, ag, self.idle_prompts)
+                    spinner_v = detect_screen_spinner_busy(s_host, ag, self.idle_prompts, no_draft_possible=no_draft_p)
                 if spinner_v == "USER_TYPING":
                     return _blocked("wrap_pty_bus", "USER_TYPING", "目标输入框内有未提交草稿，拒绝覆盖。")
                 if spinner_v == "AWAITING_APPROVAL":
@@ -6063,6 +6625,7 @@ class AiGateway:
                         sock_p=sock_p,
                         wpid=wpid,
                         cid=cid,
+                        live_cid=live_cid_strict,
                         act_detail=act_detail,
                         insp=insp,
                         scr_pty=scr_pty,
@@ -6083,7 +6646,16 @@ class AiGateway:
                 return _blocked("wrap_pty_bus", verdict_p, p_msgs.get(verdict_p, p_msgs["UNKNOWN_STATE"]))
             if has_active_tool_child:
                 return _blocked("wrap_pty_bus", "TARGET_BUSY", "目标仍有正在运行的子命令进程，本次未送出；可使用 if_busy='queue' 排队自动送达。")
-            return {"ready": True, "mode": "wrap_pty_bus", "channel": "wrap_pty_bus", "sock_p": sock_p, "wpid": wpid}
+            return {
+                "ready": True,
+                "mode": "wrap_pty_bus",
+                "channel": "wrap_pty_bus",
+                "sock_p": sock_p,
+                "wpid": wpid,
+                "eval_cid": live_cid_strict,
+                "eval_child_pid": int(insp.get("child_pid") or cpid or 0),
+                "expected_human_input_mono": insp.get("last_human_input_mono"),
+            }
 
         # 2) 回退多宿主原生终端驱动（iGhostVT / iTerm2 / Terminal.app / tmux / WezTerm，供未重启存量会话使用）
         app_name = str(target_inst.get("app") or "")
@@ -6198,15 +6770,36 @@ class AiGateway:
                 attempt_mono = float(self.mono())
                 ag_local = normalize_agent_id(target_inst.get("agent") or "agy")
                 cid_before = str(self.cid_reader(target_inst) or "")
-                cpid_before = int(target_inst.get("child_pid") or 0)
+                eval_cid = str(ev.get("eval_cid") or "")
+                if eval_cid and cid_before != eval_cid:
+                    return False, "wrap_pty_bus", "STALE_ENDPOINT", "投递写入前检测到目标会话已切换，已取消发送。"
+                live_pre_inst = next(
+                    (
+                        it for it in self._raw_instances()
+                        if int(it.get("wrap_pid") or 0) == wpid
+                        and int(it.get("started_at_ms") or 0) == int(target_inst.get("started_at_ms") or 0)
+                    ),
+                    None,
+                )
+                if live_pre_inst is None:
+                    return False, "wrap_pty_bus", "STALE_ENDPOINT", "投递写入前目标实例已消失或重启，已取消发送。"
+                cpid_before = int(live_pre_inst.get("child_pid") or 0)
+                eval_cpid = int(ev.get("eval_child_pid") or 0)
+                if cpid_before <= 1 or eval_cpid <= 1 or cpid_before != eval_cpid:
+                    return False, "wrap_pty_bus", "STALE_ENDPOINT", "投递写入前检测到目标子进程无效或已更换，已取消发送。"
                 cstart_before = int(self.proc_start_reader(cpid_before) or 0) if cpid_before > 1 else 0
                 epoch_before = str(target_inst.get("conversation_epoch") or self.bus.make_conversation_epoch(target_inst) or "")
+                inj_payload: dict[str, Any] = {"doorbell": doorbell}
+                if ev.get("expected_human_input_mono") is not None:
+                    inj_payload["expected_human_input_mono"] = ev.get("expected_human_input_mono")
+                if eval_cpid > 1:
+                    inj_payload["expected_child_pid"] = eval_cpid
                 inj = pty_bus.call_wrap_pty_bus(
                     str(ev["sock_p"]),
                     engine.STATE_ROOT,
                     int(ev["wpid"]),
                     "inject_doorbell",
-                    {"doorbell": doorbell},
+                    inj_payload,
                     timeout=7.5,
                 )
                 if inj is not None and inj.get("ok"):
@@ -6277,10 +6870,12 @@ class AiGateway:
                         if not isinstance(h_idle, (int, float)) or float(h_idle) < elapsed_r + 0.3:
                             err_c, err_m = "USER_TYPING", "投递期间检测到用户敲键，已停止自动提交回车。"
                             break
+                        no_draft_r = compute_no_draft_possible(live_ref_r, insp_r, live_cid=live_cid_r)
                         b_st, b_lns = extract_prompt_input_text(
                             str(insp_r.get("screen") or ""),
                             ag_local,
                             self.idle_prompts,
+                            no_draft_possible=no_draft_r,
                         )
                         if b_st == "EMPTY":
                             err_c = "SEND_RESULT_UNKNOWN"
@@ -6391,6 +6986,7 @@ class AiGateway:
         insp: dict[str, Any],
         scr_pty: str,
         vt_ver: int,
+        live_cid: str | None = None,
         background_only: bool = False,
         allow_cancel_footer: bool = False,
     ) -> tuple[bool, str, str]:
@@ -6434,7 +7030,16 @@ class AiGateway:
             return False, "UNKNOWN_STATE", default_msg
         if float(quiet_sec) < 10.0:
             return False, "UNKNOWN_STATE", "无法正面确认目标处于空闲输入提示行（画面刚刚有变动不足 10 秒，暂未自动重画，稍后可重试）。"
-        if classify_prompt_screen(scr_pty, "agy", self.idle_prompts) != "UNKNOWN_STATE":
+        has_unsub_rd = self._has_unsubmitted_doorbell_for(target_inst)
+        rd_live_cid = cid if live_cid is None else live_cid
+        no_draft_rd0 = compute_no_draft_possible(
+            target_inst,
+            insp,
+            live_cid=rd_live_cid,
+            require_live_cid=True,
+            has_unsubmitted_doorbell=has_unsub_rd,
+        )
+        if classify_prompt_screen(scr_pty, "agy", self.idle_prompts, no_draft_possible=no_draft_rd0) != "UNKNOWN_STATE":
             return False, "UNKNOWN_STATE", default_msg
 
         # 门禁 6：用户近期无按键（>= 15s）
@@ -6468,7 +7073,12 @@ class AiGateway:
                 and not inflight.get("timers")
                 and not inflight.get("subagents")
                 and inflight.get("has_post_done_activity") is False
-                and _is_agy_input_box_empty_for_redraw(scr_pty, self.idle_prompts, allow_cancel_footer=allow_cancel_footer)
+                and _is_agy_input_box_empty_for_redraw(
+                    scr_pty,
+                    self.idle_prompts,
+                    allow_cancel_footer=allow_cancel_footer,
+                    no_draft_possible=no_draft_rd0,
+                )
             )
             if not bg_safe:
                 return False, "UNKNOWN_STATE", default_msg
@@ -6495,7 +7105,12 @@ class AiGateway:
                 )
             st["last_mono"] = now_m
 
-        rd = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "redraw", timeout=2.5)
+        rd_payload: dict[str, Any] = {}
+        if insp.get("last_human_input_mono") is not None:
+            rd_payload["expected_human_input_mono"] = insp.get("last_human_input_mono")
+        if int(insp.get("child_pid") or target_inst.get("child_pid") or 0) > 1:
+            rd_payload["expected_child_pid"] = int(insp.get("child_pid") or target_inst.get("child_pid") or 0)
+        rd = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "redraw", rd_payload or None, timeout=2.5)
         if not rd or not rd.get("ok"):
             rd_code = str((rd or {}).get("code") or "")
             rd_err = str((rd or {}).get("error") or "")
@@ -6533,7 +7148,14 @@ class AiGateway:
             return False, "UNKNOWN_STATE", default_msg
 
         scr_after = str(insp_after.get("screen") or "")
-        verdict_after = classify_prompt_screen(scr_after, "agy", self.idle_prompts)
+        no_draft_after = compute_no_draft_possible(
+            target_inst,
+            insp_after,
+            live_cid=rd_live_cid,
+            require_live_cid=True,
+            has_unsubmitted_doorbell=has_unsub_rd,
+        )
+        verdict_after = classify_prompt_screen(scr_after, "agy", self.idle_prompts, no_draft_possible=no_draft_after)
         if verdict_after == "IDLE":
             with self._lock:
                 st2 = self._redraw_state.get(redraw_key)
@@ -6987,6 +7609,7 @@ def _probe_screen_verdict_nonintrusive(
     scr_pty_legacy = ""
     verdict_pty = ""
     pty_fg_verified = False
+    no_draft_probe = False
     if wpid > 1 and sock_p:
         insp = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "inspect", timeout=0.25)
         if insp is not None and insp.get("ok"):
@@ -6995,7 +7618,8 @@ def _probe_screen_verdict_nonintrusive(
             pty_fg_verified = True
             scr_pty_legacy = str(insp.get("screen") or "")
             vt_ver = int(insp.get("vt_version") or 1)
-            verdict_pty = classify_prompt_screen(scr_pty_legacy, ag, idle_prompts)
+            no_draft_probe = compute_no_draft_possible(inst, insp)
+            verdict_pty = classify_prompt_screen(scr_pty_legacy, ag, idle_prompts, no_draft_possible=no_draft_probe)
             if verdict_pty == "IDLE" or (vt_ver >= 2 and verdict_pty != "UNKNOWN_STATE"):
                 return verdict_pty
             if not allow_host_probe:
@@ -7039,7 +7663,7 @@ def _probe_screen_verdict_nonintrusive(
                 if pane_s:
                     scr, _ = pty_bus.host_capture_screen("tmux", tty_norm, tmux_pane=pane_s)
             if scr is not None:
-                verdict = classify_prompt_screen(scr, ag, idle_prompts)
+                verdict = classify_prompt_screen(scr, ag, idle_prompts, no_draft_possible=(no_draft_probe if pty_fg_verified else False))
 
     with _SCREEN_RECONCILE_LOCK:
         if len(_SCREEN_RECONCILE_CACHE) > 256:
@@ -7061,24 +7685,47 @@ def reconcile_activity_with_screen(
        屏幕底部正面匹配干净空闲提示行 -> 主动从 `unknown` 归一为 `idle`；
     3) 活跃转圈画面识别与疑似停滞标记（K132 K100-1620）：有转圈行 + `esc to cancel` + 空输入框时明确标为忙碌（绝不标空闲或 unknown）；
        若画面静默超过 10 分钟（SPINNER_STALLED_SEC）且仍显示转圈，标为 `suspected_stalled`（「疑似停滞」）提醒用户查看，绝不自动按键或打断。"""
-    if str(inst.get("state") or "") != "running":
-        return
-    ag = normalize_agent_id(inst.get("agent") or "agy")
     wpid = int(inst.get("wrap_pid") or 0)
     sock_p = str(inst.get("pty_bus_socket") or "")
+    ut_key = (wpid, int(inst.get("started_at_ms") or 0))
     inst.pop("suspected_stalled", None)
     inst.pop("stalled_quiet_sec", None)
+    inst.pop("suspected_false_user_typing", None)
+    inst.pop("has_unsent_draft", None)
+    inst.pop("false_user_typing_rule", None)
+    inst.pop("false_user_typing_sec", None)
 
-    # 先通过 0.3ms 内存 Socket 检测「转圈 + esc to cancel + 空输入框」：不碰宿主、不按键
+    def _clear_ut_timer() -> None:
+        if wpid <= 1:
+            return
+        with _USER_TYPING_TRACK_LOCK:
+            _USER_TYPING_SINCE.pop(ut_key, None)
+            if not inst.get("started_at_ms"):
+                for k_old in [k for k in _USER_TYPING_SINCE if k[0] == wpid]:
+                    _USER_TYPING_SINCE.pop(k_old, None)
+
+    if str(inst.get("state") or "") != "running":
+        _clear_ut_timer()
+        return
+    ag = normalize_agent_id(inst.get("agent") or "agy")
+
+    # 先通过 0.3ms 内存 Socket 检测「转圈 + esc to cancel + 空输入框」及「10 分钟 USER_TYPING 兜底」：不碰宿主、不按键
     # K132 K100-1645：
     # - 若 background_only=True（foreground 已确认结束），旧帧属于少画最后一帧的残影，投递时会自动无按键重画，不标为「生成中挂住」；
     # - 若前台真正在生成中（非 background_only 且 turn_finished is not True）且画面与日志均静默 >=15 分钟（SPINNER_STALLED_SEC），
     #   标为 suspected_stalled（「疑似停滞」）并由网关仅发系统通知，绝不自动按 Esc 打断。
+    if not (wpid > 1 and sock_p):
+        _clear_ut_timer()
     if wpid > 1 and sock_p:
         insp_sp = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "inspect", timeout=0.25)
-        if insp_sp is not None and insp_sp.get("ok") and not insp_sp.get("paused") and insp_sp.get("is_agent_foreground"):
+        if insp_sp is None or not insp_sp.get("ok") or insp_sp.get("paused") or not insp_sp.get("is_agent_foreground"):
+            _clear_ut_timer()
+        else:
             scr_sp = str(insp_sp.get("screen") or "")
-            if detect_screen_spinner_busy(scr_sp, ag, idle_prompts) == "BUSY":
+            no_draft_rec = compute_no_draft_possible(inst, insp_sp)
+            sp_verdict, sp_rule = detect_screen_spinner_busy_with_reason(scr_sp, ag, idle_prompts, no_draft_possible=no_draft_rec)
+            if sp_verdict == "BUSY":
+                _clear_ut_timer()
                 # 前台已明确结束（含无后台任务或仅有后台任务）：旧帧属于少画最后一帧的残影，投递时走无按键自动重画，不误标疑似停滞（Codex v8 P2-2）
                 if inst.get("background_only") is True or inst.get("turn_finished") is True:
                     return
@@ -7104,6 +7751,47 @@ def reconcile_activity_with_screen(
                         inst["activity_signal"] = "screen_spinner_busy"
                     inst["turn_finished"] = False
                 return
+
+            # K132 K100-1820/1835 兜底：USER_TYPING 独立持续计时 >=10 分钟，且一直无按键、画面静止、本轮已结束 ->
+            # 真实草稿规则标「有未发送内容」（绝不叫误判），其余标「可能误判」；界面与通知均不含内部英文规则名；绝不自动发送、绝不按键。
+            cls_verdict, cls_rule = classify_prompt_screen_with_reason(scr_sp, ag, idle_prompts, no_draft_possible=no_draft_rec)
+            ut_hit = cls_verdict == "USER_TYPING" or sp_verdict == "USER_TYPING"
+            ut_rule = cls_rule if cls_verdict == "USER_TYPING" else sp_rule
+            q_ut = insp_sp.get("screen_quiet_sec")
+            h_ut = insp_sp.get("human_idle_sec")
+            seq_ut = insp_sp.get("output_seq")
+            now_ut = time.monotonic()
+            if ut_hit:
+                with _USER_TYPING_TRACK_LOCK:
+                    prev_ut = _USER_TYPING_SINCE.get(ut_key)
+                    # 首次命中、画面发生输出变动（output_seq 变化）或用户刚敲键时，独立重新起算 USER_TYPING 持续时间
+                    human_active_recently = isinstance(h_ut, (int, float)) and float(h_ut) < 1.2
+                    if prev_ut is None or (seq_ut is not None and prev_ut[1] != seq_ut) or human_active_recently:
+                        since_m = now_ut
+                        _USER_TYPING_SINCE[ut_key] = (since_m, seq_ut, ut_rule)
+                    else:
+                        since_m = prev_ut[0]
+                    if len(_USER_TYPING_SINCE) > 256:
+                        _USER_TYPING_SINCE.clear()
+                ut_dur = max(0.0, now_ut - since_m)
+                if (
+                    ut_dur >= FALSE_USER_TYPING_SEC
+                    and inst.get("turn_finished") is True
+                    and isinstance(q_ut, (int, float))
+                    and isinstance(h_ut, (int, float))
+                    and float(q_ut) >= FALSE_USER_TYPING_SEC
+                    and float(h_ut) >= FALSE_USER_TYPING_SEC
+                ):
+                    inst["false_user_typing_rule"] = ut_rule
+                    inst["false_user_typing_sec"] = int(round(ut_dur))
+                    if ut_rule in _REAL_DRAFT_USER_TYPING_RULES:
+                        inst["has_unsent_draft"] = True
+                        inst["activity_hint"] = "输入框里有未发送的内容，消息先排队"
+                    else:
+                        inst["suspected_false_user_typing"] = True
+                        inst["activity_hint"] = "输入框看起来是空的，但无法确认，消息先排队。请看一眼这个终端"
+            else:
+                _clear_ut_timer()
 
     act = str(inst.get("activity") or "unknown")
     if act != "unknown":

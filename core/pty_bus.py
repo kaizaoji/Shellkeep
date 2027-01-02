@@ -1159,7 +1159,10 @@ class WrapPtySession:
         self.screen = VirtualTerminalScreen()
         self._pending_winsize: tuple[int, int] | None = None
         self.last_human_input_mono: float = 0.0
+        self.last_human_input_wall: float = 0.0
         self._opened_mono: float = time.monotonic()
+        self.child_started_at_wall: float = 0.0
+        self._unsubmitted_inject_mono: float = 0.0
         self.last_output_mono: float = 0.0
         self.output_seq: int = 0
         self._redraw_in_progress: bool = False
@@ -1264,6 +1267,8 @@ class WrapPtySession:
     def attach_child(self, child_pid: int) -> None:
         """父进程 Popen 完成后绑定子进程 PID 并关闭父进程持有的 slave_fd。"""
         self.child_pid = int(child_pid)
+        self.child_started_at_wall = time.time()
+        self._unsubmitted_inject_mono = 0.0
         try:
             self.child_pgid = os.getpgid(child_pid)
         except OSError:
@@ -1507,6 +1512,7 @@ class WrapPtySession:
                     else:
                         if not _AUTO_TERM_INPUT_RE.match(in_bytes):
                             self.last_human_input_mono = time.monotonic()
+                            self.last_human_input_wall = time.time()
                         pending_in.extend(in_bytes)
                 elif not ready_r and self._outer_was_tty and not self._outer_tty_closed_fired and (not stdin_open or len(pending_in) >= 65536):
                     self._notify_outer_tty_closed_if_confirmed()
@@ -1601,6 +1607,12 @@ class WrapPtySession:
                     "is_agent_foreground": ok_fg,
                     "fg_reason": fg_reason,
                     "paused": self.paused,
+                    "has_human_input": bool(self.last_human_input_mono > 0.0),
+                    "last_human_input_mono": round(self.last_human_input_mono, 6),
+                    "last_human_input_ts": round(self.last_human_input_wall, 3) if self.last_human_input_wall > 0.0 else None,
+                    "child_started_at_ts": round(self.child_started_at_wall, 3) if self.child_started_at_wall > 0.0 else None,
+                    "inspect_wall_ts": round(time.time(), 3),
+                    "has_unsubmitted_inject": bool(self._unsubmitted_inject_mono > 0.0),
                     "human_idle_sec": round(human_age, 3),
                     "screen_quiet_sec": round(quiet_age, 3),
                     "output_seq": self.output_seq,
@@ -1621,11 +1633,20 @@ class WrapPtySession:
                     if not ok_fg:
                         conn.sendall((json.dumps({"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": fg_reason}) + "\n").encode("utf-8"))
                         return
+                    exp_cpid_rd = req.get("expected_child_pid")
+                    if isinstance(exp_cpid_rd, int) and not isinstance(exp_cpid_rd, bool) and exp_cpid_rd > 1 and self.child_pid != exp_cpid_rd:
+                        conn.sendall((json.dumps({"ok": False, "code": "STALE_ENDPOINT", "error": "重画前检测到目标子进程已更换，已取消。"}) + "\n").encode("utf-8"))
+                        return
                     now_r = time.monotonic()
                     if self._last_redraw_mono > 0 and (now_r - self._last_redraw_mono) < self._redraw_cooldown_sec:
                         conn.sendall((json.dumps({"ok": False, "code": "REDRAW_COOLDOWN", "error": "该终端刚刚触发过自动重画，仍在 60 秒冷却期内。"}) + "\n").encode("utf-8"))
                         return
                     human_before = self.last_human_input_mono
+                    exp_h_rd = req.get("expected_human_input_mono")
+                    if isinstance(exp_h_rd, (int, float)) and not isinstance(exp_h_rd, bool):
+                        if abs(human_before - float(exp_h_rd)) > 1e-4:
+                            conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "error": "重画前检测到用户有新的按键或粘贴输入，已安全避让。"}) + "\n").encode("utf-8"))
+                            return
                     human_age = (now_r - human_before) if human_before > 0 else 999999.0
                     if human_age < self._redraw_min_human_idle_sec:
                         conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "error": "用户近期有按键输入，跳过自动重画。"}) + "\n").encode("utf-8"))
@@ -1728,13 +1749,23 @@ class WrapPtySession:
                     if not ok_fg:
                         conn.sendall((json.dumps({"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": fg_reason}) + "\n").encode("utf-8"))
                         return
+                    exp_cpid_inj = req.get("expected_child_pid")
+                    if isinstance(exp_cpid_inj, int) and not isinstance(exp_cpid_inj, bool) and exp_cpid_inj > 1 and self.child_pid != exp_cpid_inj:
+                        conn.sendall((json.dumps({"ok": False, "code": "STALE_ENDPOINT", "error": "投递前检测到目标子进程已更换，已取消。"}) + "\n").encode("utf-8"))
+                        return
                     human_before = self.last_human_input_mono
+                    exp_h_inj = req.get("expected_human_input_mono")
+                    if isinstance(exp_h_inj, (int, float)) and not isinstance(exp_h_inj, bool):
+                        if abs(human_before - float(exp_h_inj)) > 1e-4:
+                            conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "error": "投递前检测到用户有新的键盘或粘贴输入，已安全避让。"}) + "\n").encode("utf-8"))
+                            return
                     if human_before > 0 and (time.monotonic() - human_before) < 1.2:
                         conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "error": "检测到用户刚刚正在敲击键盘，已安全避让。"}) + "\n").encode("utf-8"))
                         return
                     ok_wr, written_n = _write_all_nonblocking_counted(self.master_fd, doorbell.encode("utf-8"), timeout_sec=1.2)
                     if written_n > 0:
                         text_written = True
+                        self._unsubmitted_inject_mono = time.monotonic()
                     if not ok_wr:
                         conn.sendall((json.dumps({"ok": False, "code": "DELIVERY_FAILED", "text_written": text_written, "error": "写入内层 PTY 失败"}) + "\n").encode("utf-8"))
                         return
@@ -1780,6 +1811,7 @@ class WrapPtySession:
                     if not _write_all_nonblocking(self.master_fd, b"\r", timeout_sec=0.8):
                         conn.sendall((json.dumps({"ok": False, "code": "DELIVERY_FAILED", "text_written": True, "fg_waited": fg_waited, "error": "发送提交回车失败"}) + "\n").encode("utf-8"))
                         return
+                    self._unsubmitted_inject_mono = 0.0
                 conn.sendall((json.dumps({"ok": True, "submitted": True, "fg_waited": fg_waited, "channel": "wrap_pty_bus"}) + "\n").encode("utf-8"))
                 return
 
@@ -1797,6 +1829,10 @@ class WrapPtySession:
                     if not ok_fg:
                         conn.sendall((json.dumps({"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": fg_reason}) + "\n").encode("utf-8"))
                         return
+                    exp_cpid_rd = req.get("expected_child_pid")
+                    if isinstance(exp_cpid_rd, int) and not isinstance(exp_cpid_rd, bool) and exp_cpid_rd > 1 and self.child_pid != exp_cpid_rd:
+                        conn.sendall((json.dumps({"ok": False, "code": "STALE_ENDPOINT", "error": "重画前检测到目标子进程已更换，已取消。"}) + "\n").encode("utf-8"))
+                        return
                     human_age = (time.monotonic() - self.last_human_input_mono) if self.last_human_input_mono > 0 else 999999.0
                     if human_age < min_idle:
                         conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "error": "写入门铃后检测到用户敲过键，拒绝自动补发回车。"}) + "\n").encode("utf-8"))
@@ -1807,6 +1843,7 @@ class WrapPtySession:
                     if not _write_all_nonblocking(self.master_fd, b"\r", timeout_sec=0.8):
                         conn.sendall((json.dumps({"ok": False, "code": "DELIVERY_FAILED", "error": "发送提交回车失败"}) + "\n").encode("utf-8"))
                         return
+                    self._unsubmitted_inject_mono = 0.0
                 conn.sendall((json.dumps({"ok": True, "submitted": True, "enter_only": True, "channel": "wrap_pty_bus"}) + "\n").encode("utf-8"))
                 return
 

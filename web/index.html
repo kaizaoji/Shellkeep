@@ -10884,7 +10884,7 @@
               <button type="button" class="term-cmd-copy-btn" data-copy-cmd="${escapeHtml(copyCmd)}" title="复制完整恢复命令（含 cd 目录）">${icon("copy", "xs")}<span>复制</span></button>
             </div>
             ${closedBannerHtml}
-            ${!isPaused && !isWindowClosed && (inst.activity === "stalled_background" || inst.activity === "suspected_stalled" || inst.screen_unrefreshed) ? `<div style="margin-top:6px;padding:5px 9px;border-radius:8px;font-size:11px;line-height:1.45;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.28);color:var(--amber, #d97706);">${escapeHtml(inst.activity_hint || (inst.screen_unrefreshed ? "两次自动重画后画面仍未刷新，消息已保留排队等待，请看一眼目标终端。" : (inst.activity === "suspected_stalled" ? "前台显示生成中且静默超过 15 分钟（疑似停滞），未自动按 Esc 打断，请到终端看一眼。" : "前台输入框虽空闲，但后台会话锁卡在未闭合步骤；请在该终端按一次回车或执行 --resume 释放锁。")))}</div>` : ""}
+            ${!isPaused && !isWindowClosed && (inst.activity === "stalled_background" || inst.activity === "suspected_stalled" || inst.screen_unrefreshed || inst.suspected_false_user_typing || inst.has_unsent_draft) ? `<div style="margin-top:6px;padding:5px 9px;border-radius:8px;font-size:11px;line-height:1.45;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.28);color:var(--amber, #d97706);">${escapeHtml(inst.activity_hint || (inst.has_unsent_draft ? "输入框里有未发送的内容，消息先排队" : (inst.suspected_false_user_typing ? "输入框看起来是空的，但无法确认，消息先排队。请看一眼这个终端" : (inst.screen_unrefreshed ? "两次自动重画后画面仍未刷新，消息已保留排队等待，请看一眼目标终端。" : (inst.activity === "suspected_stalled" ? "前台显示生成中且静默超过 15 分钟（疑似停滞），未自动按 Esc 打断，请到终端看一眼。" : "前台输入框虽空闲，但后台会话锁卡在未闭合步骤；请在该终端按一次回车或执行 --resume 释放锁。")))))}</div>` : ""}
           </div>
         `;
       }
@@ -15929,6 +15929,8 @@
       if (st === "window_closed" || act === "window_closed" || (term && term.window_closed)) return "窗口已关闭";
       if (st === "paused" || st === "pausing" || act === "paused" || act === "pausing") return "已暂停";
       if (act === "resuming" || st === "resuming") return "恢复中";
+      if (term && term.has_unsent_draft) return "有未发送内容";
+      if (term && term.suspected_false_user_typing) return "可能误判";
       if (act === "idle") {
         const mins = activityIdleBucket(term);
         return mins >= 1 ? `闲置 ${mins} 分钟` : "闲置";
@@ -15956,7 +15958,7 @@
       if (act === "stop_failed" || st === "stop_failed") return "badge-danger";
       if (st === "window_closed" || act === "window_closed" || (term && term.window_closed)) return "badge-amber";
       if (st === "paused" || st === "pausing" || act === "paused" || act === "pausing") return "badge-amber";
-      if (term && term.screen_unrefreshed) return "badge-amber";
+      if (term && (term.screen_unrefreshed || term.suspected_false_user_typing || term.has_unsent_draft)) return "badge-amber";
       if (act === "stalled_background" || act === "suspected_stalled") return "badge-amber";
       if (act === "generating") return "badge-act-busy";
       if (act === "thinking") return "badge-act-think";

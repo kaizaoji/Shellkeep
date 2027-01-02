@@ -12441,7 +12441,7 @@ json.dump(result, sys.stdout)
         cl = ai_gateway.classify_prompt_screen
         self.assertEqual(
             cl(
-                "────────────\n>\n────────────── ctx 100% ─\n? for shortcuts   auto · Gemini Neon · high · ▄ 43%(5d)\n",
+                "─────────────────────────\n>\n────────────── ctx 100% ─\n? for shortcuts   auto · Gemini Neon · high · ▄ 43%(5d)\n",
                 "agy",
             ),
             "IDLE",
@@ -12510,7 +12510,7 @@ json.dump(result, sys.stdout)
         clean_226 = (
             "已完成 1B 窗口会话与 3B 状态推送全部两项核心修复并通过隔离测试。\n"
             "完整报告写入 /tmp/demo_proj/perf-baseline/10-write-fix-d-result.md。\n"
-            "────────────\n>\n──────────── ctx 70% ──\n? for shortcuts   auto · Gemini Neon · high · ▃ 36%(5d)\n"
+            "───────────────────────\n>\n──────────── ctx 70% ──\n? for shortcuts   auto · Gemini Neon · high · ▃ 36%(5d)\n"
         )
         other_227 = "另一个完全不相关窗口的输出内容。\n────────────\n>\n────────────\n? for shortcuts\n"
 
@@ -13808,6 +13808,7 @@ class TestWindowGhostAutoRedraw(unittest.TestCase):
             "daemons": [],
         }
         gw.sid_details_loader = lambda: {}
+        gw.instances_loader = lambda: [TestWindowGhostAutoRedraw._base_inst()]
         return gw
 
     @staticmethod
@@ -17027,10 +17028,18 @@ class TestPostInstallThreeFixes(unittest.TestCase):
 
         logged_warns: list[tuple[str, str, str]] = []
         gw._log = lambda level, title, detail: logged_warns.append((level, title, detail))  # type: ignore[method-assign]
+        gw.instances_loader = lambda: [target_inst]
         non_legacy_inj = {"ok": False, "code": "DELIVERY_FAILED", "error": "helper() takes 1 positional argument but 2 were given"}
         with mock.patch.object(
             gw, "_evaluate_local_target_for_delivery",
-            return_value={"ready": True, "mode": "wrap_pty_bus", "channel": "wrap_pty_bus", "sock_p": "/tmp/sk-501/w_10333.sock", "wpid": 10333},
+            return_value={
+                "ready": True,
+                "mode": "wrap_pty_bus",
+                "channel": "wrap_pty_bus",
+                "sock_p": "/tmp/sk-501/w_10333.sock",
+                "wpid": 10333,
+                "eval_child_pid": int(target_inst.get("child_pid") or 0),
+            },
         ), mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=non_legacy_inj):
             ok_d, ch_d, code_d, err_d = gw._deliver_bus_doorbell_local(target_inst, "hello")
             self.assertFalse(ok_d)
@@ -20318,12 +20327,12 @@ class TestK94GhostedTrayRedraw(unittest.TestCase):
         "⢿ Working...        gux_build_lo\n"
         "└ Tip: Use @ to mention files anck.sh。\n"
         "\n"
-        "─────────────────────\n"
+        "───────────────────────────\n"
         ">\n"
         "──────────────── ctx 40% ──\n"
         "  ● [16:04:33] REPO=\"...\" echo \"=== 1. Agu... running\n"
         "────────04:07] REPO=\"...\" echo \"=== 0. WHO───────────\n"
-        "─────────────────────\n"
+        "───────────────────────────\n"
         "? for shortcuts        auto · Gemini Neon · high · 2 task(s) · /tasks\n"
     )
 
@@ -20376,11 +20385,13 @@ class TestK94GhostedTrayRedraw(unittest.TestCase):
             below = [_make_ghost_line() for _ in range(rng.randint(1, 4))]
             # 确保随机碎片里不含真实审批/菜单/取消词
             below = [ln.replace("?", "x") for ln in below]
-            top_b = "─" * rng.randint(16, 40)
+            w_box = rng.randint(24, 48)
+            top_b = "─" * w_box
+            ctx_lbl = f" ctx {rng.randint(5, 95)}% ──"
             bot_b = (
-                f"{'─' * rng.randint(8, 20)} ctx {rng.randint(5, 95)}% ──"
+                f"{'─' * (w_box - len(ctx_lbl))}{ctx_lbl}"
                 if idx % 2 == 0
-                else "─" * rng.randint(16, 40)
+                else "─" * w_box
             )
             scr = "\n".join([*above, top_b, ">", bot_b, *below]) + "\n"
             self.assertNotEqual(ai_gateway.classify_prompt_screen(scr, "agy"), "IDLE", f"sample #{idx} 不应未经重画直判 IDLE")
@@ -20444,91 +20455,91 @@ class TestK94GhostedTrayRedraw(unittest.TestCase):
                 "╚════esc to cancel · ? for shortcuts\n"
             ),
             "mode_prompt_unpaired_pipe": (
-                "─────────────────────\n> Auto mode: shift+tab to cycle |\n──────────────── ctx 40% ──\n" + ghost_below
+                "───────────────────────────\n> Auto mode: shift+tab to cycle |\n──────────────── ctx 40% ──\n" + ghost_below
             ),
             "mode_prompt_trailing_draft": (
-                "─────────────────────\n> Auto mode: shift+tab to cycle 我的草稿\n──────────────── ctx 40% ──\n" + ghost_below
+                "───────────────────────────\n> Auto mode: shift+tab to cycle 我的草稿\n──────────────── ctx 40% ──\n" + ghost_below
             ),
             "mode_prompt_inline_draft_before_suffix": (
-                "─────────────────────\n> Auto mode: 我的草稿 (shift+tab to cycle)\n──────────────── ctx 40% ──\n" + ghost_below
+                "───────────────────────────\n> Auto mode: 我的草稿 (shift+tab to cycle)\n──────────────── ctx 40% ──\n" + ghost_below
             ),
             "draft_embedded_rule_and_bare_gt": (
-                "─────────────────────\n> 草稿\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n> 草稿\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_embedded_mode_line_and_bare_gt": (
-                "─────────────────────\n> Auto mode: 我的草稿 (shift+tab to cycle)\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n> Auto mode: 我的草稿 (shift+tab to cycle)\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_embedded_en_mode_line_and_bare_gt": (
-                "─────────────────────\n> Auto mode: my draft (shift+tab to cycle)\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n> Auto mode: my draft (shift+tab to cycle)\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_empty_first_line_embedded_rule_and_bare_gt": (
-                "─────────────────────\n>\n草稿续行\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n>\n草稿续行\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_empty_first_line_quoted_gt_continuation": (
-                "─────────────────────\n>\n> 引用草稿\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n>\n> 引用草稿\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_followed_by_fake_shortcuts_footer": (
-                "─────────────────────\n> 草稿\n? for shortcuts\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n> 草稿\n? for shortcuts\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_empty_first_line_followed_by_fake_mode_footer": (
-                "─────────────────────\n>\n草稿续行\nAuto mode: 我的草稿 (shift+tab to cycle)\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n>\n草稿续行\nAuto mode: 我的草稿 (shift+tab to cycle)\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_followed_by_double_fake_footers": (
-                "─────────────────────\n> 草稿\nAuto mode: 我的草稿 (shift+tab to cycle)\n? for shortcuts\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n> 草稿\nAuto mode: 我的草稿 (shift+tab to cycle)\n? for shortcuts\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_empty_first_line_bare_gt_continuation": (
-                "─────────────────────\n>\n>\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n>\n>\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_with_fake_ascii_ctx_line": (
-                "─────────────────────\n> 草稿\n---- ctx 40%\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n> 草稿\n---- ctx 40%\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_with_fake_ascii_ctx_adjacent_to_gt": (
-                "─────────────────────\n> 草稿\n---- ctx 40%\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n> 草稿\n---- ctx 40%\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_with_mixed_ascii_unicode_ctx_line": (
-                "─────────────────────\n> 草稿\n---- ctx 40% ────────\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n> 草稿\n---- ctx 40% ────────\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_with_out_of_range_ctx_999": (
-                "─────────────────────\n> 草稿\n──────── ctx 999% ──\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n> 草稿\n──────── ctx 999% ──\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_empty_first_line_unicode_rule_continuation": (
-                "─────────────────────\n>\n─────────────────────\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n>\n───────────────────────────\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_empty_first_line_single_rule_continuation": (
-                "─────────────────────\n>\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+                "───────────────────────────\n>\n───────────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
             ),
             "draft_embedded_rule_pushed_past_18_lines_by_ghost": (
-                "─────────────────────\n> 草稿\n" + ("续行\n" * 5)
-                + "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                "───────────────────────────\n> 草稿\n" + ("续行\n" * 5)
+                + "───────────────────────────\n>\n──────────────── ctx 40% ──\n"
                 + ("残影\n" * 14) + "? for shortcuts\n"
             ),
             "menu_mixed_box_prefix": (
-                "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                "───────────────────────────\n>\n──────────────── ctx 40% ──\n"
                 "────│ > 1. Yes, allow\n"
             ),
             "history_empty_plus_long_11_line_draft": (
-                "─────────────────────\n>\n─────────────────────\n"
-                "─────────────────────\n>\n"
+                "───────────────────────────\n>\n───────────────────────────\n"
+                "───────────────────────────\n>\n"
                 + ("草稿续行\n" * 11)
                 + "──────────────── ctx 40% ──\n"
             ),
             "history_empty_plus_bottomless_draft": (
-                "─────────────────────\n>\n─────────────────────\n"
-                "─────────────────────\n>\n未闭合的草稿续行\n"
+                "───────────────────────────\n>\n───────────────────────────\n"
+                "───────────────────────────\n>\n未闭合的草稿续行\n"
             ),
             "markdown_dashes_not_tui_border": (
                 "---\n>\n---\n普通输出\n"
             ),
             "draft_containing_horizontal_rule_before_ctx_border": (
-                "─────────────────────\n>\n─────────────────────\n未发送的草稿续行\n──────────────── ctx 40% ──\n"
+                "───────────────────────────\n>\n───────────────────────────\n未发送的草稿续行\n──────────────── ctx 40% ──\n"
             ),
             "unpaired_pipe_in_prompt": (
-                "─────────────────────\n> |\n──────────────── ctx 40% ──\n" + ghost_below
+                "───────────────────────────\n> |\n──────────────── ctx 40% ──\n" + ghost_below
             ),
             "survey_far_above_12_lines_in_24_line_snapshot": (
                 "How's the CLI experience so far? Help us improve: [1] Good [2] Fine [3] Bad [0] Skip\n"
                 + ("历史行\n" * 6)
-                + "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                + "───────────────────────────\n>\n──────────────── ctx 40% ──\n"
                 + ("残影行\n" * 12)
             ),
             "unbordered_prompt_in_history": (
@@ -20538,7 +20549,7 @@ class TestK94GhostedTrayRedraw(unittest.TestCase):
                 "⣻ Process observation...\n"
                 "> 草稿\n"
                 "续行\n"
-                "─────────────────────\n"
+                "───────────────────────────\n"
                 ">\n"
                 "──────────────── ctx 52% ──\n"
                 "? for shortcuts\n"
@@ -20556,7 +20567,7 @@ class TestK94GhostedTrayRedraw(unittest.TestCase):
                 "⣻ Process observation...\n"
                 "> 草稿\n"
                 "---- ctx 40% ────────\n"
-                "─────────────────────\n"
+                "───────────────────────────\n"
                 ">\n"
                 "──────────────── ctx 52% ──\n"
                 "? for shortcuts\n"
@@ -20565,7 +20576,7 @@ class TestK94GhostedTrayRedraw(unittest.TestCase):
                 "⣻ Process observation...\n"
                 "> 草稿\n"
                 "──────────────── ctx 999% ──\n"
-                "─────────────────────\n"
+                "───────────────────────────\n"
                 ">\n"
                 "──────────────── ctx 52% ──\n"
                 "? for shortcuts\n"
@@ -20574,7 +20585,7 @@ class TestK94GhostedTrayRedraw(unittest.TestCase):
                 "⣻ Process observation...\n"
                 ">\n"
                 "续行\n"
-                "─────────────────────\n"
+                "───────────────────────────\n"
                 ">\n"
                 "──────────────── ctx 52% ──\n"
                 "? for shortcuts\n"
@@ -20650,28 +20661,28 @@ class TestK94GhostedTrayRedraw(unittest.TestCase):
         self.assertEqual(st_ext_long, "BLOCKED")
         # P1-4 & P2-1 额外断言：detect_screen_spinner_busy 在框下、框上、以及转圈行上方遇到混合边框菜单均返回 '' 而非 BUSY
         menu_spin = (
-            "⣻ Working...\n─────────────────────\n>\n──────────────── ctx 40% ──\n"
+            "⣻ Working...\n───────────────────────────\n>\n──────────────── ctx 40% ──\n"
             "  ────│ > 1. Yes\nesc to cancel\n"
         )
         menu_spin_above = (
-            "⣻ Working...\n  ────│ > 1. Yes\n─────────────────────\n>\n──────────────── ctx 40% ──\nesc to cancel\n"
+            "⣻ Working...\n  ────│ > 1. Yes\n───────────────────────────\n>\n──────────────── ctx 40% ──\nesc to cancel\n"
         )
         menu_spin_top = (
-            "  ────│ > 1. Yes\n⣻ Working...\n─────────────────────\n>\n──────────────── ctx 40% ──\nesc to cancel\n"
+            "  ────│ > 1. Yes\n⣻ Working...\n───────────────────────────\n>\n──────────────── ctx 40% ──\nesc to cancel\n"
         )
         self.assertEqual(ai_gateway.detect_screen_spinner_busy(menu_spin, "agy"), "")
         self.assertEqual(ai_gateway.detect_screen_spinner_busy(menu_spin_above, "agy"), "")
         self.assertEqual(ai_gateway.detect_screen_spinner_busy(menu_spin_top, "agy"), "")
         # P1-2 额外断言：不成对竖线 `> |` 绝不可判 IDLE
         self.assertNotEqual(
-            ai_gateway.classify_prompt_screen("─────────────────────\n> |\n──────────────── ctx 40% ──\n? for shortcuts\n", "agy"),
+            ai_gateway.classify_prompt_screen("───────────────────────────\n> |\n──────────────── ctx 40% ──\n? for shortcuts\n", "agy"),
             "IDLE",
         )
         # P2-2 额外断言：Markdown 说明正文与双空格正文 `esc to cancel  means stop` 绝不可触发 BUSY 误判，也绝不阻断空输入框重画
         for prose_ln in ("- esc to cancel means stop", "esc to cancel  means stop"):
             md_prose = (
                 "⣻ Working...\n"
-                "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                "───────────────────────────\n>\n──────────────── ctx 40% ──\n"
                 f"{prose_ln}\n"
             )
             self.assertEqual(ai_gateway.detect_screen_spinner_busy(md_prose, "agy"), "")
@@ -20698,11 +20709,11 @@ class TestK94GhostedTrayRedraw(unittest.TestCase):
                 "import os, select, signal, sys, time\n"
                 f"GHOST = {self.K94_GHOSTED_SCREEN!r}\n"
                 "CLEAN = ('\\x1b[2J\\x1b[H'\n"
-                "         '─────────────────────\\r\\n'\n"
+                "         '───────────────────────────\\r\\n'\n"
                 "         '>\\r\\n'\n"
                 "         '──────────────── ctx 40% ──\\r\\n'\n"
                 "         '  ● [16:04:33] bg task running\\r\\n'\n"
-                "         '─────────────────────\\r\\n'\n"
+                "         '───────────────────────────\\r\\n'\n"
                 "         '? for shortcuts   auto · Gemini Neon · high\\r\\n')\n"
                 "cnt = [0]\n"
                 "def _on_winch(*_a):\n"
@@ -21206,6 +21217,517 @@ class TestHistoryProseNotMistakenForMenuOrApproval(unittest.TestCase):
         spaced_vert_pi = "\n".join(["│ [1] Yes │", "│ [2] No  │", "说明甲", "说明乙", "说明丙", "说明丁", bar, "", bar, "~", "0.5%/1.0M (auto)"])
         self.assertEqual(ai_gateway.classify_prompt_screen(spaced_vert_pi, "pi"), "UNKNOWN_STATE")
         self.assertEqual(ai_gateway.extract_prompt_input_text(spaced_vert_pi, "pi")[0], "BLOCKED")
+
+
+class TestK94TurnSeparatorAndFalseUserTypingFallback(unittest.TestCase):
+    """K132 K100-1820 + K100-1835（第二轮文案 + 第三轮物理按键时间 no_draft_possible）：
+    1) AGY 60 列回合分隔线 + 历史消息不得被误判为外层草稿框（覆盖 60/80/101/140 列、单行/多行历史、多回合、有无托盘）；
+    2) adv57 全部 9 个样本 + Codex 4 个反例分别按 no_draft_possible=False / True 在四入口完整断言；
+    3) compute_no_draft_possible 物理按键时间门禁全矩阵（0.5s 边界、从未输入、会话不符、时钟跳变、子进程重启、未提交注入、WrapPtyBus 写前原子核对）；
+    4) 10 分钟 USER_TYPING 兜底按第二轮文案：真草稿标「有未发送内容」且仅在有消息排队时通知一次（绝不报误判），其余标「可能误判」，三处界面与通知均不含下划线英文规则名。"""
+
+    @staticmethod
+    def _make_agy_screen(
+        cols: int,
+        history_turns: list[list[str]],
+        *,
+        with_tray: bool = False,
+        spinner_top: bool = False,
+    ) -> str:
+        sep = "─" * min(60, cols)
+        top = "─" * cols
+        ctx_tag = " ctx 90% ──"
+        bot = ("─" * max(8, cols - len(ctx_tag))) + ctx_tag
+        rows: list[str] = []
+        for turn_lines in history_turns:
+            rows.append(sep)
+            rows.extend(turn_lines)
+        rows.append("⣻ Working..." if spinner_top else top)
+        rows.append(">")
+        rows.append(bot)
+        if with_tray:
+            rows.append("  ● [16:04:33] demo_bg_task ... running")
+            rows.append(top)
+        rows.append("esc to cancel" if spinner_top else "? for shortcuts   auto · Gemini Neon · high")
+        return "\n".join(rows)
+
+    def test_k94_desensitized_60col_turn_separator_is_idle_across_widths_and_multi_turns(self) -> None:
+        from core import ai_gateway
+
+        # K132 实测脱敏 K94 画面（101 列 + 60 列回合分隔线 + 多行历史已发消息 + Thought/Called + 完整空输入框）
+        k94_history_turn = [
+            "> 【AI总线来信 #m_demo0001｜来自 demo/Claude #K99｜第1/6跳】请调用 shellkeep 的",
+            "  read_message 读取示例消息并按要求处理完成后汇报。",
+            "○ Thought for 7.1s",
+            "● Called 1 MCP tool (demo_tool)",
+            "  正文第一段示例输出。",
+        ]
+        # 1) 80 / 101 / 140 列（回合分隔线 60 列 != 框底宽）：即使 no_draft_possible=False 也直接判空闲/允许重画
+        for cols in (80, 101, 140):
+            for with_tray in (False, True):
+                scr = self._make_agy_screen(cols, [k94_history_turn], with_tray=with_tray)
+                self.assertEqual(ai_gateway.classify_prompt_screen(scr, "agy"), "IDLE", (cols, with_tray))
+                self.assertEqual(ai_gateway.extract_prompt_input_text(scr, "agy"), ("EMPTY", []), (cols, with_tray))
+                self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(scr, allow_cancel_footer=False), (cols, with_tray))
+
+                # 活跃生成中（K133 现场）：spinner 必须判 BUSY 而非 USER_TYPING
+                scr_spin = self._make_agy_screen(cols, [k94_history_turn], with_tray=with_tray, spinner_top=True)
+                self.assertEqual(ai_gateway.detect_screen_spinner_busy(scr_spin, "agy"), "BUSY", (cols, with_tray))
+
+        # 2) 单行历史 + 多回合（3 个连续回合，101 列）
+        multi_turns = [
+            ["> 第一回合单行问题", "○ Thought for 2.0s", "  第一回合回答。"],
+            ["> 第二回合多行问题第一行", "  第二回合多行问题第二行", "● Called 1 tool", "  第二回合回答。"],
+            k94_history_turn,
+        ]
+        scr_multi = self._make_agy_screen(101, multi_turns, with_tray=True)
+        self.assertEqual(ai_gateway.classify_prompt_screen(scr_multi, "agy"), "IDLE")
+        self.assertEqual(ai_gateway.extract_prompt_input_text(scr_multi, "agy"), ("EMPTY", []))
+        self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(scr_multi, allow_cancel_footer=False))
+
+        # 3) 60 列窄窗（分隔线 60 列 == 底边框 60 列）：
+        #    no_draft_possible=False -> 严格拦截；no_draft_possible=True -> 空框直接放行
+        scr_60 = self._make_agy_screen(60, [k94_history_turn], with_tray=False)
+        self.assertEqual(ai_gateway.classify_prompt_screen(scr_60, "agy", no_draft_possible=False), "USER_TYPING")
+        self.assertEqual(ai_gateway.extract_prompt_input_text(scr_60, "agy", no_draft_possible=False)[0], "BLOCKED")
+        self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(scr_60, allow_cancel_footer=False, no_draft_possible=False))
+
+        self.assertEqual(ai_gateway.classify_prompt_screen(scr_60, "agy", no_draft_possible=True), "IDLE")
+        self.assertEqual(ai_gateway.extract_prompt_input_text(scr_60, "agy", no_draft_possible=True), ("EMPTY", []))
+        self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(scr_60, allow_cancel_footer=False, no_draft_possible=True))
+
+    def test_adv57_nine_samples_and_codex_four_counterexamples_under_no_draft_true_and_false(self) -> None:
+        from core import ai_gateway
+
+        def b(n: int) -> str:
+            return "─" * n
+
+        def bot(n: int) -> str:
+            return b(n - 11) + " ctx 90% " + b(2)
+
+        ftr = "? for shortcuts"
+        u_msg = "【AI总线来信】请调用 read_message 读取"
+
+        # 1) adv57 全部 9 个样本：分别按 no_draft_possible=False 和 True 跑四入口并显式写明期望值
+        adv_cases = [
+            # (label, screen, exp_false_cls, exp_false_ext, exp_false_rd, exp_true_cls, exp_true_ext, exp_true_rd)
+            ("历史60宽+空框101", f"{b(60)}\n> {u_msg}\n\n○ Thought\n  正文\n\n{b(101)}\n>\n{bot(101)}\n{ftr}", "IDLE", "EMPTY", True, "IDLE", "EMPTY", True),
+            ("历史同宽60已提交", f"{b(60)}\n> {u_msg}\n\n○ Thought\n  正文\n\n{b(60)}\n>\n{bot(60)}\n{ftr}", "USER_TYPING", "BLOCKED", False, "IDLE", "EMPTY", True),
+            ("历史同宽60核对不了", f"{b(60)}\n> {u_msg}\n\n○ Thought\n  正文\n\n{b(60)}\n>\n{bot(60)}\n{ftr}", "USER_TYPING", "BLOCKED", False, "IDLE", "EMPTY", True),
+            ("草稿粘贴60宽线和>", f"{b(101)}\n> 草稿\n{b(60)}\n> 旧\n正文\n{b(60)}\n>\n{bot(101)}\n{ftr}", "USER_TYPING", "BLOCKED", False, "IDLE", "EMPTY", True),
+            ("草稿粘贴60宽线(重画)", f"{b(101)}\n> 草稿\n{b(60)}\n>\n{bot(101)}\n{ftr}", "USER_TYPING", "BLOCKED", False, "IDLE", "EMPTY", True),
+            ("长草稿顶边滚出+粘贴60宽线", "\n".join(f"  草稿第{i}行" for i in range(40)) + f"\n{b(60)}\n>\n{bot(101)}\n{ftr}", "USER_TYPING", "BLOCKED", False, "IDLE", "EMPTY", True),
+            ("粘贴已提交消息到草稿60", f"{b(60)}\n> 新草稿\n{b(60)}\n> {u_msg}\n{b(60)}\n>\n{bot(60)}\n{ftr}", "USER_TYPING", "BLOCKED", False, "IDLE", "EMPTY", True),
+            ("草稿原文=已提交消息60", f"{b(60)}\n> {u_msg}\n{b(60)}\n>\n{bot(60)}\n{ftr}", "USER_TYPING", "BLOCKED", False, "IDLE", "EMPTY", True),
+            # 样本 9：画面里 `>` 后有字，即使 no_draft_possible=True 仍必须拦截！
+            ("普通草稿", f"{b(101)}\n> 你好\n{bot(101)}\n{ftr}", "USER_TYPING", "TEXT", False, "USER_TYPING", "TEXT", False),
+        ]
+        for label, scr, f_cls, f_ext, f_rd, t_cls, t_ext, t_rd in adv_cases:
+            self.assertEqual(ai_gateway.classify_prompt_screen(scr, "agy", no_draft_possible=False), f_cls, (label, False))
+            self.assertEqual(ai_gateway.extract_prompt_input_text(scr, "agy", no_draft_possible=False)[0], f_ext, (label, False))
+            self.assertEqual(ai_gateway._is_agy_input_box_empty_for_redraw(scr, allow_cancel_footer=False, no_draft_possible=False), f_rd, (label, False))
+            self.assertEqual(ai_gateway.classify_prompt_screen(scr, "agy", no_draft_possible=True), t_cls, (label, True))
+            self.assertEqual(ai_gateway.extract_prompt_input_text(scr, "agy", no_draft_possible=True)[0], t_ext, (label, True))
+            self.assertEqual(ai_gateway._is_agy_input_box_empty_for_redraw(scr, allow_cancel_footer=False, no_draft_possible=True), t_rd, (label, True))
+            # 带转圈 + esc to cancel 入口：普通草稿无论 True/False 均为 USER_TYPING；其余在 False 拦截时为 USER_TYPING
+            scr_sp = "⣻ Working...\n" + scr.replace(ftr, "esc to cancel")
+            if f_cls == "USER_TYPING":
+                self.assertEqual(ai_gateway.detect_screen_spinner_busy(scr_sp, "agy", no_draft_possible=False), "USER_TYPING", (label, "spin", False))
+            if t_cls == "USER_TYPING":
+                self.assertEqual(ai_gateway.detect_screen_spinner_busy(scr_sp, "agy", no_draft_possible=True), "USER_TYPING", (label, "spin", True))
+
+        # 2) Codex v3 的 4 个反例：no_draft_possible=False 全部硬拦截；True 时（物理上绝无草稿）按空框处理
+        codex_agy_cases = [
+            ("P1-1_任意拆行60", f"{b(60)}\n> 甲\n  乙\n\n○ Thought\n  正文\n\n{b(60)}\n>\n{bot(60)}\n{ftr}"),
+            ("P1-2_60宽夹杂横线草稿", f"{b(60)}\n> 甲乙\n{b(60)}\n新增\n{b(60)}\n>\n{bot(60)}\n{ftr}"),
+            ("P1-3_宽窗粘贴伪ctx底边", f"{b(101)}\n> 真实草稿\n{bot(101)}\n{b(101)}\n>\n{bot(101)}\n{ftr}"),
+        ]
+        for label, scr in codex_agy_cases:
+            self.assertEqual(ai_gateway.classify_prompt_screen(scr, "agy", no_draft_possible=False), "USER_TYPING", (label, False))
+            self.assertEqual(ai_gateway.extract_prompt_input_text(scr, "agy", no_draft_possible=False)[0], "BLOCKED", (label, False))
+            self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(scr, allow_cancel_footer=False, no_draft_possible=False), (label, False))
+            self.assertEqual(ai_gateway.classify_prompt_screen(scr, "agy", no_draft_possible=True), "IDLE", (label, True))
+            self.assertEqual(ai_gateway.extract_prompt_input_text(scr, "agy", no_draft_possible=True), ("EMPTY", []), (label, True))
+            self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(scr, allow_cancel_footer=False, no_draft_possible=True), (label, True))
+
+        # 3) Codex P1-4（Claude / Codex 同宽伪边框）+ 60 列历史 + 40 列框内短横线
+        top101 = b(101)
+        claude_hist_idle = "\n".join([b(60), "> 历史已发消息", "  历史回答", top101, ">", top101])
+        claude_short_rule_in_draft = "\n".join([top101, "> 未发完的草稿", b(40), ">", top101])
+        claude_same_width_fake_top = "\n".join([top101, "> 未发完的真实草稿", top101, ">", top101])
+        for ag_t in ("claude", "codex"):
+            self.assertEqual(ai_gateway.classify_prompt_screen(claude_hist_idle, ag_t, no_draft_possible=False), "IDLE", ag_t)
+            self.assertEqual(ai_gateway.classify_prompt_screen(claude_short_rule_in_draft, ag_t, no_draft_possible=False), "USER_TYPING", ag_t)
+            self.assertEqual(ai_gateway.extract_prompt_input_text(claude_short_rule_in_draft, ag_t, no_draft_possible=False)[0], "BLOCKED", ag_t)
+            # P1-4：no_draft_possible=False 拦截，True 放行
+            self.assertEqual(ai_gateway.classify_prompt_screen(claude_same_width_fake_top, ag_t, no_draft_possible=False), "USER_TYPING", (ag_t, False))
+            self.assertEqual(ai_gateway.extract_prompt_input_text(claude_same_width_fake_top, ag_t, no_draft_possible=False)[0], "BLOCKED", (ag_t, False))
+            self.assertEqual(ai_gateway.classify_prompt_screen(claude_same_width_fake_top, ag_t, no_draft_possible=True), "IDLE", (ag_t, True))
+            self.assertEqual(ai_gateway.extract_prompt_input_text(claude_same_width_fake_top, ag_t, no_draft_possible=True), ("EMPTY", []), (ag_t, True))
+
+        # 4) 即使 no_draft_possible=True，审批弹窗、交互菜单、忙碌底栏、框内有字及框内续行（含粘贴 `? for shortcuts` 或 `────`）仍 100% 拦截！
+        approval_scr = f"{b(101)}\n>\n{bot(101)}\nGrant requested permission?\n> 1. Yes\n2. No\n"
+        menu_scr = f"请选择一项：\n> 1. Alpha\n  2. Beta\n↑/↓ navigate\n{b(101)}\n>\n{bot(101)}\n{ftr}"
+        busy_scr = f"⣻ Working...\n{b(101)}\n>\n{bot(101)}\nesc to cancel\n"
+        in_box_shortcuts = f"{b(101)}\n>\n  ? for shortcuts\n{bot(101)}\n{ftr}"
+        in_box_rule = f"{b(101)}\n>\n  {b(12)}\n{bot(101)}\n{ftr}"
+        self.assertEqual(ai_gateway.classify_prompt_screen(approval_scr, "agy", no_draft_possible=True), "AWAITING_APPROVAL")
+        self.assertEqual(ai_gateway.classify_prompt_screen(menu_scr, "agy", no_draft_possible=True), "UNKNOWN_STATE")
+        self.assertEqual(ai_gateway.classify_prompt_screen(busy_scr, "agy", no_draft_possible=True), "UNKNOWN_STATE")
+        self.assertEqual(ai_gateway.detect_screen_spinner_busy(busy_scr, "agy", no_draft_possible=True), "BUSY")
+        for bad_in_box in (in_box_shortcuts, in_box_rule):
+            for nd_flag in (False, True):
+                self.assertEqual(ai_gateway.classify_prompt_screen(bad_in_box, "agy", no_draft_possible=nd_flag), "USER_TYPING", (bad_in_box, nd_flag))
+                self.assertNotEqual(ai_gateway.extract_prompt_input_text(bad_in_box, "agy", no_draft_possible=nd_flag)[0], "EMPTY", (bad_in_box, nd_flag))
+
+    def test_compute_no_draft_possible_signal_matrix_and_wrap_pre_write_guard(self) -> None:
+        from unittest import mock
+        from core import ai_gateway, pty_bus
+
+        now_w = 1798890000.0
+        sub_ts = now_w - 60.0
+        base_inst = {
+            "agent": "agy",
+            "wrap_pid": 55101,
+            "started_at_ms": int((now_w - 300.0) * 1000),
+            "last_conversation_id": "conv-demo-001",
+        }
+        base_insp = {
+            "ok": True,
+            "paused": False,
+            "is_agent_foreground": True,
+            "wrap_pid": 55101,
+            "started_at_ms": int((now_w - 300.0) * 1000),
+            "child_started_at_ts": now_w - 300.0,
+            "inspect_wall_ts": now_w,
+            "has_human_input": True,
+            "human_idle_sec": 60.0,
+            "last_human_input_ts": sub_ts,
+            "has_unsubmitted_inject": False,
+        }
+        with mock.patch.object(ai_gateway, "_get_last_submitted_user_ts", return_value=sub_ts):
+            # 1) 人工输入时刻 <= 提交时刻 + 0.5s -> True；超过 0.5s -> False
+            self.assertTrue(ai_gateway.compute_no_draft_possible(base_inst, base_insp, live_cid="conv-demo-001", now_wall=now_w))
+            self.assertTrue(ai_gateway.compute_no_draft_possible(
+                base_inst,
+                dict(base_insp, human_idle_sec=59.5, last_human_input_ts=sub_ts + 0.5),
+                live_cid="conv-demo-001",
+                now_wall=now_w,
+            ))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(
+                base_inst,
+                dict(base_insp, human_idle_sec=59.4, last_human_input_ts=sub_ts + 0.6),
+                live_cid="conv-demo-001",
+                now_wall=now_w,
+            ))
+            # 2) 本次托管启动后从未有人工输入，且当前会话已有已提交消息 -> True
+            self.assertTrue(ai_gateway.compute_no_draft_possible(
+                base_inst,
+                dict(base_insp, has_human_input=False, human_idle_sec=999999.0, last_human_input_ts=None, child_started_at_ts=now_w - 10.0),
+                live_cid="conv-demo-001",
+                now_wall=now_w,
+            ))
+            # 3) 子进程启动晚于最近提交，且启动后有人工输入 -> 即使差值接近也必须 False
+            self.assertFalse(ai_gateway.compute_no_draft_possible(
+                base_inst,
+                dict(base_insp, child_started_at_ts=sub_ts + 0.2, human_idle_sec=59.7, last_human_input_ts=sub_ts + 0.3),
+                live_cid="conv-demo-001",
+                now_wall=now_w,
+            ))
+            # 4) 任一数据缺失、会话编号/child_pid 对不上、时钟跳变/非有限/未来时间、未提交门铃、暂停/非前台 -> 全 False
+            self.assertFalse(ai_gateway.compute_no_draft_possible(dict(base_inst, last_conversation_id=""), base_insp, now_wall=now_w))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(base_inst, base_insp, live_cid="", require_live_cid=True, now_wall=now_w))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(base_inst, base_insp, live_cid="conv-other-999", now_wall=now_w))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(dict(base_inst, child_pid=1001), dict(base_insp, child_pid=1002), live_cid="conv-demo-001", now_wall=now_w))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(
+                base_inst,
+                dict(base_insp, last_human_input_ts=sub_ts - 1.5),  # monotonic 与 wall 时钟跳变 >1s
+                now_wall=now_w,
+            ))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(base_inst, dict(base_insp, human_idle_sec=float("nan")), now_wall=now_w))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(base_inst, dict(base_insp, child_started_at_ts=float("nan")), now_wall=now_w))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(base_inst, dict(base_insp, inspect_wall_ts=now_w + 1.5), now_wall=now_w))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(base_inst, dict(base_insp, has_human_input=False, human_idle_sec=float("nan")), now_wall=now_w))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(base_inst, dict(base_insp, inspect_wall_ts=now_w - 3.0), now_wall=now_w))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(base_inst, dict(base_insp, has_unsubmitted_inject=True), now_wall=now_w))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(base_inst, base_insp, has_unsubmitted_doorbell=True, now_wall=now_w))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(base_inst, dict(base_insp, paused=True), now_wall=now_w))
+            self.assertFalse(ai_gateway.compute_no_draft_possible(base_inst, dict(base_insp, is_agent_foreground=False), now_wall=now_w))
+
+            # 4b) K132 18:46 补充：旧外壳返回（无 last_human_input_ts / child_started_at_ts / has_human_input 等新字段）
+            legacy_insp_base = {
+                "ok": True,
+                "paused": False,
+                "is_agent_foreground": True,
+                "wrap_pid": 55101,
+                "started_at_ms": int((now_w - 300.0) * 1000),
+            }
+            # 旧外壳：提交后无按键（human_idle_sec=120s -> 输入时刻早于提交 60s）-> True
+            self.assertTrue(ai_gateway.compute_no_draft_possible(
+                base_inst,
+                dict(legacy_insp_base, human_idle_sec=120.0),
+                live_cid="conv-demo-001",
+                now_wall=now_w,
+            ))
+            # 旧外壳：提交后有按键（human_idle_sec=10s -> 输入时刻晚于提交 50s）-> False
+            self.assertFalse(ai_gateway.compute_no_draft_possible(
+                base_inst,
+                dict(legacy_insp_base, human_idle_sec=10.0),
+                live_cid="conv-demo-001",
+                now_wall=now_w,
+            ))
+            # 旧外壳：从未按键（human_idle_sec=999999.0）且当前会话已有已提交消息 -> True
+            self.assertTrue(ai_gateway.compute_no_draft_possible(
+                base_inst,
+                dict(legacy_insp_base, human_idle_sec=999999.0),
+                live_cid="conv-demo-001",
+                now_wall=now_w,
+            ))
+        # 无已提交消息 -> 即使从未有人工输入也必须 False
+        with mock.patch.object(ai_gateway, "_get_last_submitted_user_ts", return_value=None):
+            self.assertFalse(ai_gateway.compute_no_draft_possible(
+                base_inst,
+                dict(base_insp, has_human_input=False, human_idle_sec=999999.0, last_human_input_ts=None),
+                now_wall=now_w,
+            ))
+
+        # 5) WrapPtySession 写前原子核对：expected_human_input_mono 与当前 last_human_input_mono 不一致时直接拒写 USER_TYPING
+        bus = pty_bus.WrapPtySession(
+            state_root=engine.STATE_ROOT,
+            wrap_pid=os.getpid(),
+            started_at_ms=1798890000000,
+            agent="agy",
+            outer_stdin_fd=-1,
+            outer_stdout_fd=-1,
+        )
+        bus.master_fd = 999
+        bus.child_pid = os.getpid()
+        bus.last_human_input_mono = 200.5
+        bus._check_foreground_inside = lambda: (True, os.getpgrp(), "ok")  # type: ignore[method-assign]
+        c_sock, s_sock = socket.socketpair()
+        try:
+            req_bytes = (json.dumps({
+                "token": bus._auth_token,
+                "op": "inject_doorbell",
+                "doorbell": "ping",
+                "expected_human_input_mono": 100.0,
+            }) + "\n").encode("utf-8")
+            c_sock.sendall(req_bytes)
+            bus._handle_bus_client(s_sock)
+            resp = json.loads(c_sock.recv(4096).decode("utf-8"))
+            self.assertFalse(resp.get("ok"))
+            self.assertEqual(resp.get("code"), "USER_TYPING")
+        finally:
+            c_sock.close()
+            s_sock.close()
+
+        # 6) Codex v6 终审补齐：写前实时实例消失或 child_pid=0 -> 必须直接拦 STALE_ENDPOINT，绝不回退旧快照调用写入
+        svc_pre = server.AgyKeepStateService(preferred_provider="native")
+        try:
+            gw_pre = svc_pre.ai_gateway
+            tgt_pre = {
+                "agent": "agy",
+                "wrap_pid": 55102,
+                "started_at_ms": 1798890000000,
+                "child_pid": 44444,
+                "keep_id": "K94",
+                "state": "running",
+                "pty_bus_socket": "/tmp/sk-test/w_55102.sock",
+                "last_conversation_id": "conv-demo-001",
+            }
+            ev_ready = {
+                "ready": True,
+                "mode": "wrap_pty_bus",
+                "channel": "wrap_pty_bus",
+                "sock_p": "/tmp/sk-test/w_55102.sock",
+                "wpid": 55102,
+                "eval_cid": "conv-demo-001",
+                "eval_child_pid": 44444,
+                "expected_human_input_mono": 10.0,
+            }
+            gw_pre.cid_reader = lambda _i: "conv-demo-001"
+            for label_pre, live_list, ev_ov in (
+                ("missing_instance", [], {}),
+                ("zero_child_pid", [dict(tgt_pre, child_pid=0)], {}),
+                ("pid_eq_1", [dict(tgt_pre, child_pid=1)], {}),
+                ("mismatched_child_pid", [dict(tgt_pre, child_pid=55555)], {}),
+                ("invalid_eval_cpid_0", [dict(tgt_pre)], {"eval_child_pid": 0}),
+                ("invalid_eval_cpid_1", [dict(tgt_pre)], {"eval_child_pid": 1}),
+            ):
+                gw_pre.instances_loader = lambda _l=live_list: list(_l)
+                ev_use = dict(ev_ready, **ev_ov)
+                with mock.patch.object(gw_pre, "_evaluate_local_target_for_delivery", return_value=ev_use), \
+                     mock.patch.object(pty_bus, "call_wrap_pty_bus") as m_call:
+                    ok_p, _ch_p, code_p, _err_p = gw_pre._deliver_bus_doorbell_local(tgt_pre, "ping")
+                    self.assertFalse(ok_p, label_pre)
+                    self.assertEqual(code_p, "STALE_ENDPOINT", label_pre)
+                    m_call.assert_not_called()
+        finally:
+            svc_pre.shutdown_background_tasks(join_timeout=1.0)
+
+    def test_ten_minute_suspected_false_user_typing_marks_rule_and_notifies_without_sending(self) -> None:
+        from unittest import mock
+        from core import ai_gateway, pty_bus
+
+        # 1) 非真实草稿命中（60 列同宽无法确认）：持续 10 分钟 -> 标「可能误判」，界面与通知均不含下划线英文规则名；接口与日志保留规则名
+        scr_60_blocked = self._make_agy_screen(
+            60,
+            [["> 示例未核对历史行", "○ Thought for 1.0s", "  回答"]],
+        )
+        scr_real_draft = "\n".join(["─" * 101, "> 这是用户真正在写的草稿", ("─" * (101 - len(" ctx 90% ──"))) + " ctx 90% ──", "? for shortcuts"])
+        scr_idle = "\n".join(["─" * 60, ">", ("─" * (60 - len(" ctx 90% ──"))) + " ctx 90% ──", "? for shortcuts"])
+        notified: list[tuple[str, str]] = []
+        fake_now = [10000.0]
+        svc = server.AgyKeepStateService(preferred_provider="native")
+        try:
+            gw = svc.ai_gateway
+            gw.notify_fn = lambda title, body: notified.append((title, body))
+            inst = {
+                "agent": "agy",
+                "wrap_pid": 99510,
+                "started_at_ms": 1798880000000,
+                "keep_id": "K94",
+                "endpoint_id": "ep_k94_demo",
+                "project_key": "demo:p",
+                "project_display": "demo",
+                "state": "running",
+                "activity": "idle",
+                "turn_finished": True,
+                "pty_bus_socket": "/tmp/sk-test/w_99510.sock",
+                "can_send": True,
+            }
+            insp_720 = {
+                "ok": True,
+                "paused": False,
+                "is_agent_foreground": True,
+                "screen": scr_60_blocked,
+                "screen_quiet_sec": 720.0,
+                "human_idle_sec": 750.0,
+                "output_seq": 42,
+            }
+            with ai_gateway._USER_TYPING_TRACK_LOCK:
+                ai_gateway._USER_TYPING_SINCE.clear()
+            with mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=insp_720), \
+                 mock.patch.object(ai_gateway.time, "monotonic", side_effect=lambda: fake_now[0]):
+                # 首次命中（t=0）：即使画面和按键已静止 720s，USER_TYPING 独立计时仍为 0s -> 绝不立即告警！
+                ai_gateway.reconcile_activity_with_screen(inst, allow_host_probe=False)
+                self.assertFalse(inst.get("suspected_false_user_typing", False))
+                # 持续 599s：仍未满 600s -> 不告警
+                fake_now[0] = 10599.0
+                ai_gateway.reconcile_activity_with_screen(inst, allow_host_probe=False)
+                self.assertFalse(inst.get("suspected_false_user_typing", False))
+                # 持续满 600s：四条件全部满足 -> 标「可能误判」，接口字段存规则名，提示与通知绝不含下划线英文规则名
+                fake_now[0] = 10600.0
+                ai_gateway.reconcile_activity_with_screen(inst, allow_host_probe=False)
+            self.assertTrue(inst.get("suspected_false_user_typing"), inst)
+            self.assertFalse(inst.get("has_unsent_draft", False))
+            self.assertEqual(inst.get("false_user_typing_rule"), "enclosing_draft_above_agy_prompt")
+            self.assertEqual(inst.get("activity_hint"), "输入框看起来是空的，但无法确认，消息先排队。请看一眼这个终端")
+            self.assertNotRegex(str(inst.get("activity_hint") or ""), r"[a-z]+_[a-z]+")
+
+            gw.enrich_ui_flags(inst)
+            self.assertEqual(len(notified), 1)
+            self.assertIn("可能误判", notified[0][0])
+            self.assertEqual(notified[0][1], "输入框看起来是空的，但无法确认，消息先排队。请看一眼这个终端")
+            self.assertNotRegex(notified[0][0] + " " + notified[0][1], r"[a-z]+_[a-z]+")
+            # 控制台日志界面标题同样绝不含英文规则名（Codex v4 P2-2），规则名仅写入结构化审计日志与接口字段
+            ui_logs = list(svc._logs)
+            for lg in ui_logs:
+                self.assertNotRegex(str(lg.get("title") or ""), r"[a-z]+_[a-z]+", lg)
+            self.assertTrue(any(r.get("false_user_typing_rule") == "enclosing_draft_above_agy_prompt" for r in gw.audit_records()))
+
+            pub = gw.public_terminal(inst, caller={"known": True, "verified": True, "project_key": "demo:p", "wrap_pid": 99999})
+            self.assertTrue(pub.get("suspected_false_user_typing"))
+            self.assertEqual(pub.get("false_user_typing_rule"), "enclosing_draft_above_agy_prompt")
+
+            # 2) 真草稿超过 10 分钟（prompt_line_with_text）：绝不报「误判」，标「有未发送内容」；无排队消息不通知，有排队消息仅通知一次且无英文规则名
+            inst_draft = dict(inst, wrap_pid=99511, keep_id="K95", endpoint_id="ep_k95_demo")
+            insp_draft = dict(insp_720, screen=scr_real_draft)
+            with mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=insp_draft), \
+                 mock.patch.object(ai_gateway.time, "monotonic", side_effect=lambda: fake_now[0]):
+                fake_now[0] = 20000.0
+                ai_gateway.reconcile_activity_with_screen(inst_draft, allow_host_probe=False)
+                fake_now[0] = 20605.0
+                ai_gateway.reconcile_activity_with_screen(inst_draft, allow_host_probe=False)
+            self.assertFalse(inst_draft.get("suspected_false_user_typing", False))
+            self.assertTrue(inst_draft.get("has_unsent_draft", False))
+            self.assertEqual(inst_draft.get("false_user_typing_rule"), "prompt_line_with_text")
+            self.assertEqual(inst_draft.get("activity_hint"), "输入框里有未发送的内容，消息先排队")
+            self.assertNotRegex(str(inst_draft.get("activity_hint") or ""), r"[a-z]+_[a-z]+")
+            # 无消息排队 -> 不发通知
+            notified.clear()
+            with mock.patch.object(gw.bus, "list_queued_records", return_value=[]):
+                gw.enrich_ui_flags(inst_draft)
+            self.assertEqual(len(notified), 0)
+            # 有消息排队 -> 通知一次，且再调一次去重不重复发
+            queued_rec = [{"msg_id": "m_q1", "target": {"endpoint_id": "ep_k95_demo", "keep_id": "K95"}}]
+            with mock.patch.object(gw.bus, "list_queued_records", return_value=queued_rec):
+                gw.enrich_ui_flags(inst_draft)
+                gw.enrich_ui_flags(inst_draft)
+            self.assertEqual(len(notified), 1)
+            self.assertIn("有未发送内容", notified[0][0])
+            self.assertNotIn("误判", notified[0][0] + notified[0][1])
+            self.assertEqual(notified[0][1], "输入框里有未发送的内容，消息先排队")
+            self.assertNotRegex(notified[0][0] + " " + notified[0][1], r"[a-z]+_[a-z]+")
+
+            # 3) 界面源码守卫：web/index.html 与 web/popover.html 均使用「可能误判」「有未发送内容」，绝不渲染 false_user_typing_rule
+            repo_root = Path(__file__).resolve().parent.parent
+            for ui_rel in ("web/index.html", "web/popover.html"):
+                ui_txt = (repo_root / ui_rel).read_text(encoding="utf-8")
+                self.assertIn("可能误判", ui_txt, ui_rel)
+                self.assertIn("有未发送内容", ui_txt, ui_rel)
+                self.assertNotIn("false_user_typing_rule", ui_txt, ui_rel)
+
+            # 4) 中途前台中断（is_agent_foreground=False）、paused、缺失 socket、恢复 IDLE -> 均必须立刻清零计时
+            with mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=dict(insp_720, is_agent_foreground=False)), \
+                 mock.patch.object(ai_gateway.time, "monotonic", side_effect=lambda: fake_now[0]):
+                fake_now[0] = 10601.0
+                ai_gateway.reconcile_activity_with_screen(inst, allow_host_probe=False)
+                self.assertFalse(inst.get("suspected_false_user_typing", False))
+            with mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=insp_720), \
+                 mock.patch.object(ai_gateway.time, "monotonic", side_effect=lambda: fake_now[0]):
+                fake_now[0] = 10602.0
+                ai_gateway.reconcile_activity_with_screen(inst, allow_host_probe=False)
+                self.assertFalse(inst.get("suspected_false_user_typing", False))
+
+            ut_key_cur = (int(inst["wrap_pid"]), int(inst["started_at_ms"]))
+            self.assertIn(ut_key_cur, ai_gateway._USER_TYPING_SINCE)
+            ai_gateway.reconcile_activity_with_screen(dict(inst, state="paused"), allow_host_probe=False)
+            self.assertNotIn(ut_key_cur, ai_gateway._USER_TYPING_SINCE)
+            ai_gateway._USER_TYPING_SINCE[ut_key_cur] = (10000.0, 42, "enclosing_draft_above_agy_prompt")
+            ai_gateway.reconcile_activity_with_screen(dict(inst, pty_bus_socket=""), allow_host_probe=False)
+            self.assertNotIn(ut_key_cur, ai_gateway._USER_TYPING_SINCE)
+
+            with mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=dict(insp_720, screen=scr_idle)), \
+                 mock.patch.object(ai_gateway.time, "monotonic", side_effect=lambda: fake_now[0]):
+                fake_now[0] = 10610.0
+                ai_gateway.reconcile_activity_with_screen(inst, allow_host_probe=False)
+                self.assertFalse(inst.get("suspected_false_user_typing", False))
+            with mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=insp_720), \
+                 mock.patch.object(ai_gateway.time, "monotonic", side_effect=lambda: fake_now[0]):
+                fake_now[0] = 10620.0
+                ai_gateway.reconcile_activity_with_screen(inst, allow_host_probe=False)
+                self.assertFalse(inst.get("suspected_false_user_typing", False))
+                fake_now[0] = 11000.0  # 仅持续 380s < 600s
+                ai_gateway.reconcile_activity_with_screen(inst, allow_host_probe=False)
+                self.assertFalse(inst.get("suspected_false_user_typing", False))
+
+            # 条件缺一不触发：刚敲键 / 画面刚动 / 本轮未结束均不得标「可能误判」
+            for bad_case in (
+                {"turn_finished": False, "screen_quiet_sec": 720.0, "human_idle_sec": 750.0},
+                {"turn_finished": True, "screen_quiet_sec": 300.0, "human_idle_sec": 750.0},
+                {"turn_finished": True, "screen_quiet_sec": 720.0, "human_idle_sec": 300.0},
+            ):
+                inst2 = dict(inst)
+                inst2["turn_finished"] = bad_case["turn_finished"]
+                insp_bad = dict(insp_720, screen_quiet_sec=bad_case["screen_quiet_sec"], human_idle_sec=bad_case["human_idle_sec"])
+                with mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=insp_bad), \
+                     mock.patch.object(ai_gateway.time, "monotonic", side_effect=lambda: fake_now[0]):
+                    fake_now[0] = 12000.0
+                    ai_gateway.reconcile_activity_with_screen(inst2, allow_host_probe=False)
+                self.assertFalse(inst2.get("suspected_false_user_typing", False), bad_case)
+        finally:
+            svc.shutdown_background_tasks(join_timeout=1.0)
 
 
 if __name__ == "__main__":

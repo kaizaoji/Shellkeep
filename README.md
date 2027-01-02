@@ -177,7 +177,7 @@ shellkeep ui                     # Opens http://127.0.0.1:19527 in your browser
 ```bash
 bash macos-menubar/build_app.sh            # Build local .app (incl. gemini-ax-driver & shellkeep-mcp)
 bash macos-menubar/build_app.sh --install  # Install to /Applications/ShellKeep.app & ~/.local/bin
-bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.5.6-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # Build dist/ShellKeep-v0.5.7-macOS.dmg
 ```
 
 ---
