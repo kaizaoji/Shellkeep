@@ -15,7 +15,7 @@ class CopilotAdapter(AgentAdapter):
     """GitHub Copilot（支持 Magpie copilot 账号池与独立槽位）。"""
 
     def __init__(self) -> None:
-        super().__init__(
+        kwargs: dict[str, Any] = dict(
             agent_id="copilot",
             display_name="GitHub Copilot",
             short_label="Copilot",
@@ -25,8 +25,10 @@ class CopilotAdapter(AgentAdapter):
             keychain_service="agy-keep.live.copilot",
             keychain_account="default",
             supports_resume=False,
-            hot_switch_without_restart=True,
         )
+        if "hot_switch_without_restart" in getattr(AgentAdapter, "__dataclass_fields__", ()):
+            kwargs["hot_switch_without_restart"] = True
+        super().__init__(**kwargs)
 
     def resolve_binary(self) -> str:
         return shutil.which("copilot") or shutil.which("gh") or "gh"
@@ -77,7 +79,7 @@ class KimiAdapter(AgentAdapter):
     """Kimi / Moonshot（支持 Keychain API Key 多账号槽位一键切换）。"""
 
     def __init__(self) -> None:
-        super().__init__(
+        kwargs: dict[str, Any] = dict(
             agent_id="kimi",
             display_name="Kimi",
             short_label="Kimi",
@@ -87,8 +89,10 @@ class KimiAdapter(AgentAdapter):
             keychain_service="agy-keep.live.kimi",
             keychain_account="default",
             supports_resume=False,
-            hot_switch_without_restart=True,
         )
+        if "hot_switch_without_restart" in getattr(AgentAdapter, "__dataclass_fields__", ()):
+            kwargs["hot_switch_without_restart"] = True
+        super().__init__(**kwargs)
 
     def resolve_binary(self) -> str:
         return shutil.which("kimi") or "kimi"
@@ -125,7 +129,7 @@ class DeepSeekAdapter(AgentAdapter):
     """DeepSeek（支持 Keychain API Key 多账号槽位一键切换）。"""
 
     def __init__(self) -> None:
-        super().__init__(
+        kwargs: dict[str, Any] = dict(
             agent_id="deepseek",
             display_name="DeepSeek",
             short_label="DeepSeek",
@@ -135,8 +139,10 @@ class DeepSeekAdapter(AgentAdapter):
             keychain_service="agy-keep.live.deepseek",
             keychain_account="default",
             supports_resume=False,
-            hot_switch_without_restart=True,
         )
+        if "hot_switch_without_restart" in getattr(AgentAdapter, "__dataclass_fields__", ()):
+            kwargs["hot_switch_without_restart"] = True
+        super().__init__(**kwargs)
 
     def resolve_binary(self) -> str:
         return shutil.which("deepseek") or "deepseek"
@@ -188,7 +194,7 @@ class PiAdapter(AgentAdapter):
     _session_path_cache: dict[str, Path] = {}
 
     def __init__(self) -> None:
-        super().__init__(
+        kwargs: dict[str, Any] = dict(
             agent_id="pi",
             display_name="Pi",
             short_label="Pi",
@@ -198,8 +204,10 @@ class PiAdapter(AgentAdapter):
             keychain_service="agy-keep.live.pi",
             keychain_account="default",
             supports_resume=True,
-            hot_switch_without_restart=True,
         )
+        if "hot_switch_without_restart" in getattr(AgentAdapter, "__dataclass_fields__", ()):
+            kwargs["hot_switch_without_restart"] = True
+        super().__init__(**kwargs)
 
     @staticmethod
     def _encode_cwd_slug(cwd: str) -> str:

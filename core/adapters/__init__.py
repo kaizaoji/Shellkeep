@@ -111,10 +111,13 @@ def make_empty_inflight_work() -> dict[str, Any]:
         "generating": False,
         "has_side_effect": False,
         "tasks": [],
+        "pending_steps": [],
         "timers": [],
         "subagents": [],
         "tool_children": [],
         "daemons": [],
+        "max_done_planner_idx": 0,
+        "has_post_done_activity": False,
         "reasons": [],
         "summary_text": "",
     }
@@ -334,6 +337,7 @@ class AgentAdapter:
         child_pid: int | None = None,
         state: str = "running",
         proc_graph: dict[int, tuple[int, str, int]] | None = None,
+        bypass_cache: bool = False,
     ) -> dict[str, Any]:
         """多信号状态机：受管状态 → 在途后台任务/子代理/工具子进程 → 会话日志尾部语义 → 文件修改时间兜底。"""
         st = str(state or "running")
@@ -359,6 +363,7 @@ class AgentAdapter:
                     child_pid=child_pid,
                     state=st,
                     proc_graph=proc_graph,
+                    bypass_cache=bypass_cache,
                 )
             except Exception:
                 inflight = None
@@ -368,7 +373,7 @@ class AgentAdapter:
                 if base_act in ("running_tool", "thinking"):
                     out_act = base_act
                     sig = str(detail.get("signal") or "agy_inflight_work")
-                elif inflight.get("tasks") or inflight.get("subagents"):
+                elif inflight.get("tasks") or inflight.get("subagents") or inflight.get("pending_steps"):
                     out_act = "running_tool"
                     sig = "agy_inflight_work"
                 elif inflight.get("tool_children"):
@@ -379,6 +384,8 @@ class AgentAdapter:
                     sig = "agy_inflight_generating"
                 res = make_activity(out_act, idle_seconds=idle_hint, turn_finished=False, signal=sig)
                 res["inflight"] = inflight
+                # 保留前台回合自身的结论：切号看整体忙碌，投递消息只看前台是否已结束
+                res["foreground"] = dict(detail) if isinstance(detail, dict) else {}
                 return res
         # 非 agy 平台：若会话日志已正面确认本轮结束（turn_finished=True）且静默 >=15 秒，残留子进程多为常驻服务
         turn_clearly_done = bool(

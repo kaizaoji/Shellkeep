@@ -48,12 +48,20 @@ GEMINI_APP_ENDPOINT_ID = "shellkeep:gemini_app:main"
 GEMINI_APP_REPLY_MAX_BYTES = 65536
 FULL_REPLY_MAX_BYTES = 8 * 1024 * 1024
 READ_PAGE_DEFAULT_CHARS = 32768
-MAILBOX_FILE_MAX_BYTES = 32 * 1024 * 1024
+MAILBOX_FILE_MAX_BYTES = 64 * 1024 * 1024
+MAILBOX_PERSIST_BUDGET_BYTES = 48 * 1024 * 1024
 DEFAULT_MAX_HOPS = 6
 MAX_HOPS_HARD_CAP = 10
 MAX_THREAD_TOTAL_MSGS = 10
 MAILBOX_TTL_SEC = 86400.0
-MAILBOX_MAX_MESSAGES = 200
+# 按时间保留 24 小时，适当提高条数上限避免活跃多终端不到 1 小时就把未读/残留通知挤出信箱
+MAILBOX_MAX_MESSAGES = 2000
+MAX_QUEUED_PER_TARGET = 10
+MAX_QUEUED_GLOBAL = 30
+# agy 单轮任务常超过 10 分钟，默认排队 30 分钟，上限 2 小时
+QUEUE_TTL_DEFAULT_SEC = 1800.0
+QUEUE_TTL_MIN_SEC = 60.0
+QUEUE_TTL_MAX_SEC = 7200.0
 IDEMPOTENCY_TTL_SEC = 300.0
 ATTEMPT_RATE_PER_MIN = 15
 DELIVERY_RATE_PER_MIN = 6
@@ -63,7 +71,7 @@ SETTLED_STATUSES = ("replied", "failed", "interrupted", "stopped")
 # 这些失败都发生在门铃提交之前，消息确定没有送达，因此同一幂等键允许重新发起
 RETRYABLE_UNDELIVERED_CODES = frozenset({
     "TARGET_BUSY", "TARGET_BUSY_TIMEOUT", "BUSY", "USER_TYPING", "UNKNOWN_STATE", "AWAITING_APPROVAL",
-    "BUS_HALTED", "SEND_DISABLED", "QUEUE_CANCELLED", "DAEMON_RESTARTED",
+    "BUS_HALTED", "SEND_DISABLED", "QUEUE_CANCELLED", "QUEUE_EXPIRED", "QUEUE_FULL", "DAEMON_RESTARTED",
 })
 
 
@@ -729,6 +737,8 @@ class AiBusEngine:
         self._last_inbound_causal: dict[str, dict[str, Any]] = {}
         # waiter_endpoint_id -> target_endpoint_id（当前正在同步 wait_for_reply 的有向等待边，实时拦截死锁环）
         self._waiting_edges: dict[str, set[str]] = {}
+        # 正在由后台排班器提交门铃的 msg_id（防并发双发）
+        self._dispatching_ids: set[str] = set()
 
         # 双桶限流：尝试桶（15/min，防探测轰炸，失败不退）+ 投递桶（6/min）+ 会话对 BUSY 退避（3s）
         self._attempt_bucket: dict[str, deque[float]] = {}
@@ -883,16 +893,38 @@ class AiBusEngine:
                 if age_w <= IDEMPOTENCY_TTL_SEC and str(idem_row["msg_id"]) in self._messages:
                     self._idempotency[str(idem_row["key"])] = (mono_now - age_w, str(idem_row["msg_id"]), now_wall - age_w)
         self._trim_locked(now_wall)
-        # 上个进程没走完的消息不会再有人推进：待确认的按超时结算，排队 / 投递中的按「未送出 / 结果未知」结算
+        # 上个进程没走完的消息按类型恢复：
+        # - 持久排队（queued 且含完整 queue 元数据）：未过期原样保留，由新进程后台排班器接手送达；已过期结算 QUEUE_EXPIRED
+        # - 投递中（delivering）：无法确认是否已写出，严守不重复送原则结算 SEND_RESULT_UNKNOWN
         recovered = self._settle_orphan_holds_locked()
         for rec in self._messages.values():
-            if rec.get("status") in ("registered", "queued"):
+            st_rec = rec.get("status")
+            has_unsub = isinstance(rec.get("unsubmitted_doorbell"), dict) and not rec["unsubmitted_doorbell"].get("cleared")
+            if st_rec == "queued":
+                q_meta = rec.get("queue")
+                if isinstance(q_meta, dict) and q_meta.get("doorbell") and q_meta.get("target_endpoint_id"):
+                    exp_at = float(q_meta.get("expires_at") or 0.0)
+                    if exp_at > 0.0 and now_wall >= exp_at:
+                        self._fail_record_locked(rec, "QUEUE_EXPIRED", "后台服务重启时排队消息已超时，未送出。")
+                        recovered += 1
+                    continue
+                if has_unsub:
+                    # 已落盘残留门铃记录：重启后保留给恢复器接管，不直接判废
+                    continue
                 self._fail_record_locked(rec, "DAEMON_RESTARTED", "后台服务重启时消息还在排队，未送出，请重新发送。")
                 recovered += 1
-            elif rec.get("status") == "delivering":
+            elif st_rec == "registered":
+                if has_unsub:
+                    continue
+                self._fail_record_locked(rec, "DAEMON_RESTARTED", "后台服务重启时消息尚未送出，请重新发送。")
+                recovered += 1
+            elif st_rec == "delivering":
+                if has_unsub:
+                    # 已落盘残留门铃记录：重启后保留给恢复器接管，不直接判废
+                    continue
                 self._fail_record_locked(rec, "SEND_RESULT_UNKNOWN", "后台服务重启时消息正在投递，无法确认是否送达，请先查看目标终端。")
                 recovered += 1
-            elif rec.get("status") in ("delivered", "processing") and self._targets_gemini_app(rec):
+            elif st_rec in ("delivered", "processing") and self._targets_gemini_app(rec):
                 # 盯着 Gemini.app 界面取回复的线程随旧进程结束，不结算的话提问方会一直等下去
                 self._fail_record_locked(
                     rec, "REPLY_TRACKING_LOST", "后台服务重启时 Gemini.app 还在回答，已停止跟踪；回答可能已在 Gemini.app 的对话里，请打开查看。"
@@ -956,6 +988,110 @@ class AiBusEngine:
             except OSError:
                 pass
 
+    def set_unsubmitted_doorbell(self, msg_id: str, meta: dict[str, Any]) -> bool:
+        """将未提交残留门铃状态直接落盘到信箱对应消息记录（不另建文件，后台重启后可自动接管恢复）。"""
+        mid = str(msg_id or "")
+        with self._cond:
+            self._ensure_loaded_locked()
+            rec = self._messages.get(mid)
+            if rec is None:
+                return False
+            rec["unsubmitted_doorbell"] = dict(meta)
+            self._persist_locked()
+            self._cond.notify_all()
+        return True
+
+    def update_unsubmitted_doorbell(self, msg_id: str, *, strict_persist: bool = False, **updates: Any) -> bool:
+        mid = str(msg_id or "")
+        with self._cond:
+            self._ensure_loaded_locked()
+            rec = self._messages.get(mid)
+            if rec is None or not isinstance(rec.get("unsubmitted_doorbell"), dict):
+                return False
+            prev_snapshot = dict(rec["unsubmitted_doorbell"])
+            rec["unsubmitted_doorbell"].update(updates)
+            persisted = self._persist_locked(strict=strict_persist)
+            if strict_persist and not persisted:
+                rec["unsubmitted_doorbell"] = prev_snapshot
+                return False
+            self._cond.notify_all()
+        return True
+
+    def mark_unsubmitted_stuck(
+        self,
+        msg_id: str,
+        *,
+        reason: str,
+        detail: str,
+        channel: str = "",
+    ) -> tuple[bool, bool]:
+        """单次原子落盘：标记 stuck_notified=True 并将未结算记录同步结算为 UNSUBMITTED_DOORBELL_STUCK（消除崩溃窗口，Codex v3 P2-1）。
+        返回 `(should_notify, settled_changed)`。"""
+        mid = str(msg_id or "")
+        with self._cond:
+            self._ensure_loaded_locked()
+            rec = self._messages.get(mid)
+            if rec is None or not isinstance(rec.get("unsubmitted_doorbell"), dict):
+                return False, False
+            u_meta = rec["unsubmitted_doorbell"]
+            was_notified = bool(u_meta.get("stuck_notified"))
+            was_settled = is_settled_record(rec)
+            if was_notified and was_settled:
+                return False, False
+            prev_rec = dict(rec)
+            prev_u = dict(u_meta)
+            before = (rec.get("status"), rec.get("error_code"), rec.get("reply_text"))
+            u_meta["stuck_notified"] = True
+            u_meta["stuck_reason"] = str(reason or "")
+            settled_changed = False
+            if not was_settled:
+                rec["status"] = "failed"
+                if channel and not rec.get("delivery_channel"):
+                    rec["delivery_channel"] = channel
+                rec["error_code"] = "UNSUBMITTED_DOORBELL_STUCK"
+                rec["error_detail"] = detail
+                settled_changed = True
+            persisted = self._persist_locked(strict=True, protect_msg_id=mid)
+            if not persisted:
+                # 严格写盘失败：原地恢复 u_meta 与 rec 并确保消息索引仍在，绝不入队外部结算回调（Codex v6 P2-1）
+                u_meta.clear()
+                u_meta.update(prev_u)
+                rec.clear()
+                rec.update(prev_rec)
+                rec["unsubmitted_doorbell"] = u_meta
+                self._messages[mid] = rec
+                return False, False
+            if (rec.get("status"), rec.get("error_code"), rec.get("reply_text")) != before:
+                self._queue_settlement_locked(rec)
+            self._cond.notify_all()
+        self.gateway._bump()
+        self.flush_settlements()
+        return (not was_notified), settled_changed
+
+    def clear_unsubmitted_doorbell(self, msg_id: str) -> bool:
+        mid = str(msg_id or "")
+        with self._cond:
+            self._ensure_loaded_locked()
+            rec = self._messages.get(mid)
+            if rec is None or "unsubmitted_doorbell" not in rec:
+                return False
+            rec.pop("unsubmitted_doorbell", None)
+            self._persist_locked()
+            self._cond.notify_all()
+        return True
+
+    def list_unsubmitted_doorbell_records(self) -> list[dict[str, Any]]:
+        """返回全部尚未清理的残留门铃消息记录副本（按写入时间先后）。"""
+        with self._lock:
+            self._ensure_loaded_locked()
+            rows = [
+                dict(rec)
+                for rec in self._messages.values()
+                if isinstance(rec.get("unsubmitted_doorbell"), dict) and not rec["unsubmitted_doorbell"].get("cleared")
+            ]
+        rows.sort(key=lambda r: float((r.get("unsubmitted_doorbell") or {}).get("written_wall") or r.get("created_at") or 0.0))
+        return rows
+
     def _sweep_full_reply_files_locked(self) -> None:
         """清掉没有对应消息记录的原文文件（上个进程过期或异常退出留下的），防止无限堆积。"""
         try:
@@ -965,11 +1101,51 @@ class AiBusEngine:
         except OSError:
             pass
 
-    def _trim_locked(self, now_wall: float) -> None:
-        for mid in [k for k, v in self._messages.items() if now_wall - float(v.get("created_at") or 0.0) > MAILBOX_TTL_SEC]:
+    @staticmethod
+    def _is_trim_protected(rec: dict[str, Any]) -> bool:
+        if isinstance(rec.get("unsubmitted_doorbell"), dict) and not rec["unsubmitted_doorbell"].get("cleared"):
+            return True
+        if str(rec.get("error_code") or "") == "UNSUBMITTED_DOORBELL_STUCK":
+            return True
+        if str(rec.get("status") or "") == "queued":
+            return True
+        return False
+
+    def _pick_trim_victim_locked(self, *, protect_msg_id: str = "", force_protected: bool = False) -> str | None:
+        victim = next(
+            (
+                k for k, v in self._messages.items()
+                if k != protect_msg_id and is_settled_record(v) and not self._is_trim_protected(v)
+            ),
+            None,
+        )
+        if victim is None:
+            victim = next(
+                (k for k, v in self._messages.items() if k != protect_msg_id and not self._is_trim_protected(v)),
+                None,
+            )
+        if victim is None and force_protected:
+            # 极端兜底：仅在文件逼近 64 MiB 硬上限时，优先淘汰最老的已结算卡住记录，绝不让 bus_mailbox.json 超限损坏
+            victim = next(
+                (k for k, v in self._messages.items() if k != protect_msg_id and is_settled_record(v)),
+                None,
+            )
+        if victim is None and force_protected:
+            victim = next((k for k in self._messages if k != protect_msg_id), None)
+        return victim
+
+    def _trim_locked(self, now_wall: float, *, protect_msg_id: str = "") -> None:
+        for mid in [
+            k for k, v in self._messages.items()
+            if k != protect_msg_id and now_wall - float(v.get("created_at") or 0.0) > MAILBOX_TTL_SEC
+        ]:
             self._drop_message_locked(mid)
         while len(self._messages) > MAILBOX_MAX_MESSAGES:
-            self._drop_message_locked(next(iter(self._messages)))
+            victim = self._pick_trim_victim_locked(protect_msg_id=protect_msg_id, force_protected=False)
+            if victim is None:
+                # 仅剩受保护的排队/残留告警记录，绝不因条数上限强行淘汰
+                break
+            self._drop_message_locked(victim)
         for tid in [k for k, v in self._threads.items() if now_wall - float(v.get("updated_at") or 0.0) > MAILBOX_TTL_SEC]:
             self._threads.pop(tid, None)
         while len(self._threads) > 120:
@@ -978,33 +1154,56 @@ class AiBusEngine:
         for ik in [k for k, v in self._idempotency.items() if mono_now - v[0] > IDEMPOTENCY_TTL_SEC]:
             self._idempotency.pop(ik, None)
 
-    def _persist_locked(self) -> None:
+    def _persist_locked(self, *, strict: bool = False, protect_msg_id: str = "") -> bool:
         if getattr(self.gateway, "offline", False):
-            return
+            return True
         now_wall = self.gateway.clock()
-        self._trim_locked(now_wall)
+        self._trim_locked(now_wall, protect_msg_id=protect_msg_id)
         mono_now = self.gateway.mono()
-        idem_dump = [
-            {
-                "key": ik,
-                "msg_id": val[1],
-                "at_wall": round(val[2] if len(val) > 2 else (now_wall - max(0.0, mono_now - val[0])), 3),
+
+        def _serialize_doc() -> str:
+            idem_dump = [
+                {
+                    "key": ik,
+                    "msg_id": val[1],
+                    "at_wall": round(val[2] if len(val) > 2 else (now_wall - max(0.0, mono_now - val[0])), 3),
+                }
+                for ik, val in list(self._idempotency.items())[-256:]
+                if val[1] in self._messages
+            ]
+            doc = {
+                "schema": BUS_SCHEMA,
+                "updated_at": round(now_wall, 3),
+                "threads": list(self._threads.values()),
+                "messages": list(self._messages.values()),
+                "idempotency": idem_dump,
             }
-            for ik, val in list(self._idempotency.items())[-256:]
-            if val[1] in self._messages
-        ]
-        doc = {
-            "schema": BUS_SCHEMA,
-            "updated_at": round(now_wall, 3),
-            "threads": list(self._threads.values()),
-            "messages": list(self._messages.values()),
-            "idempotency": idem_dump,
-        }
+            return json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+        raw_text = _serialize_doc()
+        # 1) 常规 48 MiB 字节预算：只淘汰非受保护消息（绝不动排队与活跃残留）
+        while len(raw_text.encode("utf-8")) > MAILBOX_PERSIST_BUDGET_BYTES:
+            victim = self._pick_trim_victim_locked(protect_msg_id=protect_msg_id, force_protected=False)
+            if victim is None:
+                break
+            self._drop_message_locked(victim)
+            raw_text = _serialize_doc()
+        # 2) 极端 63 MiB 防损坏硬红线：若全受保护记录本身即将突破 64 MiB 读取上限，按最老已结算优先裁剪，确保重启必可读
+        hard_ceiling = max(MAILBOX_PERSIST_BUDGET_BYTES, MAILBOX_FILE_MAX_BYTES - 1024 * 1024)
+        while len(raw_text.encode("utf-8")) > hard_ceiling:
+            victim = self._pick_trim_victim_locked(protect_msg_id=protect_msg_id, force_protected=True)
+            if victim is None:
+                break
+            self._drop_message_locked(victim)
+            raw_text = _serialize_doc()
         try:
             engine.ensure_state_dirs()
-            engine.write_private_json(self._mailbox_file(), doc)
+            engine.write_private_text(self._mailbox_file(), raw_text)
+            return True
         except OSError:
-            pass
+            if strict:
+                return False
+            return False
 
     # ---------- 急停开关 ----------
     def halt_status(self) -> dict[str, Any]:
@@ -1551,7 +1750,7 @@ class AiBusEngine:
                 scoped_k = self._scoped_idem_key(idempotency_key, str(sender.get("endpoint_id") or ""))
                 if scoped_k:
                     self._idempotency[scoped_k] = (self.gateway.mono(), msg_id, now_wall)
-            self._persist_locked()
+            self._persist_locked(protect_msg_id=msg_id)
         return {k: v for k, v in rec.items() if k != "reply_token"}
 
     def set_message_conversation(self, msg_id: str, conv_id: str) -> None:
@@ -1564,6 +1763,126 @@ class AiBusEngine:
             rec["conv_id"] = str(conv_id)
             self._persist_locked()
             self._cond.notify_all()
+
+    # ---------- 持久自动排队原语（复用 bus_mailbox.json，零副本、不重复送） ----------
+    def enqueue_message(
+        self,
+        msg_id: str,
+        *,
+        queue_meta: dict[str, Any],
+        channel: str = "",
+        max_per_target: int = MAX_QUEUED_PER_TARGET,
+        max_global: int = MAX_QUEUED_GLOBAL,
+    ) -> tuple[bool, int | str, str]:
+        """将未送达消息原子写入持久队列（仅落盘 1 次）；超限时直接结算为 QUEUE_FULL。"""
+        with self._cond:
+            self._ensure_loaded_locked()
+            rec = self._messages.get(msg_id)
+            if rec is None:
+                return False, "MESSAGE_NOT_FOUND", "排队消息已失效。"
+            # 并发防重（Codex v4 P1-1）：必须先于 is_settled_record 检查，确保 replied / 已读 / 已送达一律返回 ALREADY_DELIVERED
+            if rec.get("read_at") or str(rec.get("status") or "") in ("delivered", "processing", "replied"):
+                return False, "ALREADY_DELIVERED", "消息已被送达或读取，无需重新排队。"
+            if is_settled_record(rec):
+                return False, "MESSAGE_NOT_FOUND", "排队消息已失效。"
+            target_ep = str(queue_meta.get("target_endpoint_id") or (rec.get("target") or {}).get("endpoint_id") or "")
+            global_q = 0
+            target_q = 0
+            for mid, other in self._messages.items():
+                if mid == msg_id or str(other.get("status") or "") != "queued":
+                    continue
+                global_q += 1
+                o_ep = str((other.get("queue") or {}).get("target_endpoint_id") or (other.get("target") or {}).get("endpoint_id") or "")
+                if target_ep and o_ep == target_ep:
+                    target_q += 1
+            if target_q >= max_per_target:
+                detail = f"目标终端排队消息已达上限（{max_per_target} 条），请等待现有队列消化后再发。"
+                self._fail_record_locked(rec, "QUEUE_FULL", detail)
+                self._persist_locked()
+                self._cond.notify_all()
+                return False, "QUEUE_FULL", detail
+            if global_q >= max_global:
+                detail = f"全局排队消息已达上限（{max_global} 条），请稍后再试。"
+                self._fail_record_locked(rec, "QUEUE_FULL", detail)
+                self._persist_locked()
+                self._cond.notify_all()
+                return False, "QUEUE_FULL", detail
+            rec["status"] = "queued"
+            rec["queue"] = dict(queue_meta)
+            rec["error_code"] = ""
+            rec["error_detail"] = ""
+            if channel:
+                rec["delivery_channel"] = channel
+            self._persist_locked()
+            self._cond.notify_all()
+            pos = target_q + 1
+        self.gateway._bump()
+        return True, pos, ""
+
+    def list_queued_records(self) -> list[dict[str, Any]]:
+        """按入队先后顺序返回全部待投递的持久排队记录副本（不写盘）。"""
+        with self._lock:
+            self._ensure_loaded_locked()
+            out: list[dict[str, Any]] = []
+            for rec in self._messages.values():
+                if str(rec.get("status") or "") != "queued":
+                    continue
+                q_meta = rec.get("queue")
+                if isinstance(q_meta, dict) and q_meta.get("doorbell") and q_meta.get("target_endpoint_id"):
+                    out.append(dict(rec))
+            return out
+
+    def queue_position_for(self, msg_id: str) -> int:
+        with self._lock:
+            self._ensure_loaded_locked()
+            rec = self._messages.get(msg_id)
+            if rec is None or str(rec.get("status") or "") != "queued":
+                return 0
+            target_ep = str((rec.get("queue") or {}).get("target_endpoint_id") or (rec.get("target") or {}).get("endpoint_id") or "")
+            pos = 0
+            for mid, other in self._messages.items():
+                if str(other.get("status") or "") != "queued":
+                    continue
+                o_ep = str((other.get("queue") or {}).get("target_endpoint_id") or (other.get("target") or {}).get("endpoint_id") or "")
+                if target_ep and o_ep != target_ep:
+                    continue
+                pos += 1
+                if mid == msg_id:
+                    return pos
+            return 0
+
+    def claim_queued_for_delivery(self, msg_id: str) -> dict[str, Any] | None:
+        """阶段 B 原子提交：queued -> delivering 并落盘 1 次；若写门铃途中崩掉，重启后必判 SEND_RESULT_UNKNOWN 绝不重发。"""
+        with self._cond:
+            self._ensure_loaded_locked()
+            rec = self._messages.get(msg_id)
+            if rec is None or str(rec.get("status") or "") != "queued" or msg_id in self._dispatching_ids:
+                return None
+            th = self._threads.get(str(rec.get("thread_id") or ""))
+            if th and th.get("halted"):
+                return None
+            rec["status"] = "delivering"
+            self._dispatching_ids.add(msg_id)
+            self._persist_locked()
+            self._cond.notify_all()
+            return dict(rec)
+
+    def release_dispatching(self, msg_id: str) -> None:
+        with self._cond:
+            self._dispatching_ids.discard(msg_id)
+            self._cond.notify_all()
+
+    def requeue_after_prewrite_block(self, msg_id: str) -> bool:
+        """写门铃前最后 1ms 遇到可自愈阻塞（确认 0 字节写入）时退回 queued 继续等待。"""
+        with self._cond:
+            self._ensure_loaded_locked()
+            rec = self._messages.get(msg_id)
+            if rec is None or str(rec.get("status") or "") != "delivering" or not isinstance(rec.get("queue"), dict):
+                return False
+            rec["status"] = "queued"
+            self._persist_locked()
+            self._cond.notify_all()
+            return True
 
     def open_inbound_envelope(self, endpoint_id: str) -> dict[str, Any] | None:
         """取某节点最近一条尚未回复的来信因果链，供它在处理期间反向发起提问时继承跳数。"""
@@ -1593,6 +1912,7 @@ class AiBusEngine:
         direct_reply_text: str = "",
         direct_reply_source: str = "",
         cursor: dict[str, Any] | None = None,
+        clear_unsubmitted: bool = False,
     ) -> dict[str, Any] | None:
         now_wall = self.gateway.clock()
         with self._cond:
@@ -1607,7 +1927,9 @@ class AiBusEngine:
             # 不能改动状态与已有结论。迟到的真实答复只走 record_reply 这一个入口升级
             was_settled = prev_status in SETTLED_STATUSES
             if not was_settled:
-                rec["status"] = status
+                # 严禁将已读进入 processing 的消息降级回 delivered（Codex v4 P1-1）
+                if not (prev_status == "processing" and status == "delivered"):
+                    rec["status"] = status
                 if cursor is not None:
                     rec["cursor"] = cursor
             if was_held and status == "delivering":
@@ -1662,6 +1984,8 @@ class AiBusEngine:
                         stack.pop(msg_id, None)
                         if not stack:
                             self._active_inbound_stack.pop(tgt_ep, None)
+            if clear_unsubmitted and "unsubmitted_doorbell" in rec:
+                rec.pop("unsubmitted_doorbell", None)
             if (rec.get("status"), rec.get("error_code"), rec.get("reply_text")) != before:
                 self._queue_settlement_locked(rec)
             self._persist_locked()
@@ -1745,30 +2069,64 @@ class AiBusEngine:
             self._ensure_loaded_locked()
             rec = self._messages.get(mid)
             if rec is None:
-                return {"ok": False, "code": "MESSAGE_NOT_FOUND", "error": f"信箱中不存在消息 {mid}（可能已过期或编号有误）。"}
+                return {"ok": False, "code": "MESSAGE_NOT_FOUND", "error": f"信箱中不存在消息 {mid}（可能已超过 24 小时保留期或编号有误）。"}
             is_target = self._caller_is_recipient(caller, rec, reply_token)
             is_sender = self._caller_matches_party(caller, rec.get("sender") or {})
             if not (is_target or is_sender):
                 return self._recipient_error(rec, "你不是这条消息的接收方或发送方，无权读取。")
             if is_target and not rec.get("read_at"):
-                rec["read_at"] = round(self.gateway.clock(), 3)
-                if rec.get("status") == "delivered":
+                now_r = round(self.gateway.clock(), 3)
+                rec["read_at"] = now_r
+                # 接收方已读信：若消息仍在 delivered/queued/delivering/registered，原子转为 processing 并撤掉排队与残留记录，
+                # 彻底杜绝普通队列在读信后再次认领重写正文（Codex P1-2）
+                if rec.get("status") in ("delivered", "queued", "delivering", "registered"):
                     rec["status"] = "processing"
+                    if not rec.get("delivered_at"):
+                        rec["delivered_at"] = now_r
+                    rec["error_code"] = rec["error_detail"] = ""
+                    rec.pop("queue", None)
+                if "unsubmitted_doorbell" in rec:
+                    rec.pop("unsubmitted_doorbell", None)
                 self._persist_locked()
                 self.gateway._bump()
             data = dict(rec)
         page = self._page_reply(data, offset, limit)
         conv = {"conv_id": data["conv_id"]} if data.get("conv_id") and is_sender else {}
+        q_extra: dict[str, Any] = {}
+        if data.get("status") == "queued" and isinstance(data.get("queue"), dict):
+            q_extra["queue_position"] = self.queue_position_for(mid)
+            q_extra["expires_at"] = float(data["queue"].get("expires_at") or 0.0)
+        err_code_cur = str(data.get("error_code") or "")
+        is_expired = err_code_cur in ("QUEUE_EXPIRED", "CONFIRM_TIMEOUT", "UNSUBMITTED_DOORBELL_STUCK") or (
+            self.gateway.clock() - float(data.get("created_at") or 0.0) > MAILBOX_TTL_SEC
+        )
+        exp_notice = ""
+        if err_code_cur == "UNSUBMITTED_DOORBELL_STUCK":
+            exp_notice = "该通知已过期（此前因输入框残留未及时提交超时），以下保留原始正文供核对，执行前请先确认是否仍需处理。"
+        elif is_expired:
+            exp_notice = "该通知在等待提交期间已过期，以下保留原始正文供核对，执行前请先确认是否仍需处理。"
+        reply_instr = (
+            f'处理完毕后请调用 reply_terminal(msg_id="{mid}", text="你的答复") 回传结果（无MCP可运行 shellkeep msg reply {mid} "你的答复"）。'
+            if data["expect_reply"]
+            else "本条为单向通知，无需回复。"
+        )
+        if exp_notice:
+            reply_instr = f"注意：{exp_notice} {reply_instr}"
         return {
             "ok": True,
+            "expired": is_expired,
+            **({"expired_notice": exp_notice} if exp_notice else {}),
             **page,
             **conv,
+            **q_extra,
             "msg_id": data["msg_id"],
             "thread_id": data["thread_id"],
             "hop": data["hop"],
             "max_hops": data["max_hops"],
             "expect_reply": data["expect_reply"],
             "status": data["status"],
+            "error_code": err_code_cur,
+            "error_detail": data.get("error_detail") or "",
             "sender": {
                 "endpoint_id": data["sender"].get("endpoint_id"),
                 "project": data["sender"].get("project"),
@@ -1784,11 +2142,7 @@ class AiBusEngine:
             },
             "text": data["body"],
             "reply_source": data.get("reply_source") or "",
-            "reply_instruction": (
-                f'处理完毕后请调用 reply_terminal(msg_id="{mid}", text="你的答复") 回传结果（无MCP可运行 shellkeep msg reply {mid} "你的答复"）。'
-                if data["expect_reply"]
-                else "本条为单向通知，无需回复。"
-            ),
+            "reply_instruction": reply_instr,
         }
 
     def record_reply(
@@ -2086,6 +2440,19 @@ class AiBusEngine:
                             "short_id": latest["target"].get("short_id"),
                         },
                     }
+                if st_cur == "delivered" and not latest.get("expect_reply"):
+                    return {
+                        **conv,
+                        "ok": True,
+                        "status": "delivered",
+                        "delivered": True,
+                        "replied": False,
+                        "msg_id": mid,
+                        "thread_id": latest["thread_id"],
+                        "hop": latest["hop"],
+                        "delivered_at": latest.get("delivered_at") or 0.0,
+                        "message": "消息已送达目标终端。",
+                    }
                 if st_cur in ("failed", "interrupted", "stopped"):
                     return {
                         **conv,
@@ -2098,6 +2465,28 @@ class AiBusEngine:
                     }
                 rem = deadline - time.monotonic()
                 if rem <= 0:
+                    if st_cur == "queued":
+                        q_meta = latest.get("queue") if isinstance(latest.get("queue"), dict) else {}
+                        exp_at = float(q_meta.get("expires_at") or 0.0)
+                        q_pos = self.queue_position_for(mid)
+                        rt = self.gateway.queue_runtime_info(mid) if hasattr(self.gateway, "queue_runtime_info") else {}
+                        return {
+                            **conv,
+                            "ok": True,
+                            "queued": True,
+                            "delivered": False,
+                            "status": "queued",
+                            "replied": False,
+                            "msg_id": mid,
+                            "thread_id": latest["thread_id"],
+                            "hop": latest["hop"],
+                            "queue_position": q_pos,
+                            "expires_at": exp_at,
+                            "remaining_sec": max(0, int(round(exp_at - self.gateway.clock()))) if exp_at > 0 else 0,
+                            **({"last_block_code": rt["last_block_code"]} if rt.get("last_block_code") else {}),
+                            "message": "消息仍在排队等待目标空闲，会自动送达，不要重发。",
+                            "hint": f'消息仍在排队（队位 #{q_pos}），会自动送达，不要重发；可稍后调用 wait_for_reply(msg_id="{mid}", wait_sec=15) 查询状态。',
+                        }
                     return {
                         **conv,
                         "ok": True,
@@ -2148,10 +2537,13 @@ class AiBusEngine:
 
         active_processing = 0
         waiting_reply = 0
+        queued_count = 0
         for m_all in all_msgs:
             st_all = str(m_all.get("status") or "")
             if st_all == "processing":
                 active_processing += 1
+            if st_all == "queued":
+                queued_count += 1
             if st_all in ("delivered", "processing") and m_all.get("expect_reply"):
                 waiting_reply += 1
 
@@ -2193,11 +2585,16 @@ class AiBusEngine:
                 },
                 "reply_source": m.get("reply_source") or "",
             }
-            # 待确认消息附带确认单编号与倒计时，供「最近动态」行内直接允许 / 拒绝
+            # 待确认消息附带确认单编号与倒计时，供「最近动态」行内直接允许 / 拒绝；排队消息附带过期倒计时
             pend = pending_by_msg.get(str(m.get("msg_id") or "")) or {} if st == "held_confirm" else {}
             entry["confirm_id"] = str(pend.get("confirm_id") or "")
-            entry["expires_at"] = float(pend.get("expires_at") or 0.0)
-            entry["remaining_sec"] = int(pend.get("remaining_sec") or 0)
+            if st == "queued" and isinstance(m.get("queue"), dict):
+                q_exp = float(m["queue"].get("expires_at") or 0.0)
+                entry["expires_at"] = q_exp
+                entry["remaining_sec"] = max(0, int(round(q_exp - self.gateway.clock()))) if q_exp > 0 else 0
+            else:
+                entry["expires_at"] = float(pend.get("expires_at") or 0.0)
+                entry["remaining_sec"] = int(pend.get("remaining_sec") or 0)
             if include_bodies:
                 entry["summary"] = m.get("summary") or ""
                 entry["body"] = m.get("body") or ""
@@ -2213,6 +2610,11 @@ class AiBusEngine:
                 entry["reply_text"] = ""
             items.append(entry)
 
+        unsubmitted = (
+            self.gateway.unsubmitted_doorbells_public()
+            if hasattr(self.gateway, "unsubmitted_doorbells_public")
+            else []
+        )
         return {
             "schema": BUS_SCHEMA,
             "halted": bool(halt.get("halted")),
@@ -2220,5 +2622,7 @@ class AiBusEngine:
             "halt_updated_at": halt.get("updated_at") or 0.0,
             "active_processing": active_processing,
             "waiting_reply": waiting_reply,
+            "queued_count": queued_count,
+            "unsubmitted_doorbells": unsubmitted,
             "messages": items,
         }

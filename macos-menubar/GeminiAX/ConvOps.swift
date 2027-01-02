@@ -18,6 +18,9 @@ enum Status {
         } else {
             trusted = AXIsProcessTrusted()
         }
+        if trusted {
+            AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 3)
+        }
         let window = trusted ? app?.window() : nil
         let comp = window?.composer()
         let rows = window?.sidebarRows() ?? []
@@ -32,7 +35,7 @@ enum Status {
             "window_count": trusted ? (app?.windows().count ?? 0) : 0,
             "window_ready": window != nil,
             "composer_ready": comp != nil,
-            "user_active": isUserActivelyUsingGemini(),
+            "user_active": trusted ? isUserActivelyUsingGemini() : false,
             "has_unsent_draft": !(window?.draft() ?? "").isEmpty,
             "selected_conv_id": rows.first(where: \.isSelected)?.id ?? "",
             "sidebar_conv_ids": rows.map(\.id),

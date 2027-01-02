@@ -22,7 +22,7 @@ def _encode_claude_project_dir(cwd: str) -> str:
 
 class ClaudeAdapter(AgentAdapter):
     def __init__(self) -> None:
-        super().__init__(
+        kwargs: dict[str, Any] = dict(
             agent_id="claude",
             display_name="Claude Code",
             short_label="Claude",
@@ -31,8 +31,10 @@ class ClaudeAdapter(AgentAdapter):
             bin_name="claude",
             keychain_service="Claude Code-credentials",
             keychain_account="",
-            hot_switch_without_restart=True,
         )
+        if "hot_switch_without_restart" in getattr(AgentAdapter, "__dataclass_fields__", ()):
+            kwargs["hot_switch_without_restart"] = True
+        super().__init__(**kwargs)
 
     def resolve_binary(self) -> str:
         env_bin = os.environ.get("CLAUDE_BIN")

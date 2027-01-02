@@ -80,18 +80,19 @@ def _parse_iso_ts(raw: str) -> float | None:
         return None
 
 
-def _query_agy_summaries_snapshot(*, bypass_cache: bool = False) -> dict[str, dict[str, Any]]:
-    """单次只读批量加载 conversation_summaries.db（按文件 mtime+size 缓存，不逐终端重复打开）。"""
+def _query_agy_summaries_snapshot_checked(*, bypass_cache: bool = False) -> tuple[bool, dict[str, dict[str, Any]]]:
+    """单次只读批量加载 conversation_summaries.db（按文件 mtime+size 缓存，不逐终端重复打开）。
+    返回 `(ok, data)`：文件不存在时 `(True, {})`；文件存在但读锁超时/损坏时 `(False, {})` 供上层 fail-closed。"""
     global _AGY_SUMMARY_CACHE_KEY, _AGY_SUMMARY_CACHE_VAL
     cs_db = AGY_CLI_HOME / "conversation_summaries.db"
     if not cs_db.is_file():
-        return {}
+        return True, {}
     wal = AGY_CLI_HOME / "conversation_summaries.db-wal"
     sig = (str(cs_db), *_stat_sig(cs_db), *_stat_sig(wal))
     if not bypass_cache:
         with _AGY_SUMMARY_CACHE_LOCK:
             if sig == _AGY_SUMMARY_CACHE_KEY and _AGY_SUMMARY_CACHE_VAL:
-                return _AGY_SUMMARY_CACHE_VAL
+                return True, _AGY_SUMMARY_CACHE_VAL
     out: dict[str, dict[str, Any]] = {}
     children_by_parent: dict[str, list[dict[str, Any]]] = {}
     try:
@@ -112,7 +113,7 @@ def _query_agy_summaries_snapshot(*, bypass_cache: bool = False) -> dict[str, di
         finally:
             con.close()
     except sqlite3.Error:
-        return {}
+        return False, {}
     for row in rows:
         cid = str(row[0] or "").strip()
         if not cid:
@@ -154,15 +155,42 @@ def _query_agy_summaries_snapshot(*, bypass_cache: bool = False) -> dict[str, di
     with _AGY_SUMMARY_CACHE_LOCK:
         _AGY_SUMMARY_CACHE_KEY = sig
         _AGY_SUMMARY_CACHE_VAL = out
+    return True, out
+
+
+def _query_agy_summaries_snapshot(*, bypass_cache: bool = False) -> dict[str, dict[str, Any]]:
+    """兼容旧签名，返回摘要字典。"""
+    _, out = _query_agy_summaries_snapshot_checked(bypass_cache=bypass_cache)
     return out
 
 
+# CortexStepStatus 明确终态集合（3=DONE, 4=INVALID, 5=CLEARED, 6=CANCELED, 7=ERROR, 12=INTERRUPTED）；
+# 凡不在终态集合内的状态（1=PENDING, 2=RUNNING, 8=GENERATING, 9=WAITING, 10=HALTED, 11=QUEUED 及未来未知态）一律按未结束处理
+_AGY_TERMINAL_STEP_STATUSES = (3, 4, 5, 6, 7, 12)
+
+
+def _empty_db_steps_info() -> dict[str, Any]:
+    return {
+        "tasks": [],
+        "pending_steps": [],
+        "timers": [],
+        "subagents": [],
+        "daemons": [],
+        "generating": False,
+        "uncertain": False,
+        "reasons": [],
+        "has_side_effect": False,
+        "max_done_planner_idx": 0,
+        "has_post_done_activity": False,
+    }
+
+
 def _read_agy_db_running_steps(conversation_id: str, *, bypass_cache: bool = False) -> tuple[bool, dict[str, Any]]:
-    """只读查询单个会话 SQLite 的未结束步骤（status IN (1, 2)），按 db+wal mtime/size 缓存。
+    """只读查询单个会话 SQLite 的全部非终态步骤（status NOT IN 终态集），按 db+wal mtime/size 缓存。
     返回 `(ok, parsed)`；ok=False 表示文件存在但读取/锁超时失败（调用方应按 fail-closed 判忙）。"""
     db_path = AGY_CLI_HOME / "conversations" / f"{conversation_id}.db"
     if not db_path.is_file():
-        return True, {"tasks": [], "timers": [], "subagents": [], "daemons": [], "generating": False, "has_side_effect": False}
+        return True, _empty_db_steps_info()
     wal_path = AGY_CLI_HOME / "conversations" / f"{conversation_id}.db-wal"
     sig = (*_stat_sig(db_path), *_stat_sig(wal_path))
     cache_key = str(db_path)
@@ -171,43 +199,85 @@ def _read_agy_db_running_steps(conversation_id: str, *, bypass_cache: bool = Fal
             hit = _AGY_DB_INFLIGHT_CACHE.get(cache_key)
             if hit is not None and hit[0] == sig:
                 return True, hit[1]
+    max_done_planner_idx = 0
+    has_post_done_activity = False
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.35)
         try:
             rows = con.execute(
-                "SELECT idx, step_type, status, step_payload FROM steps WHERE status IN (1, 2) ORDER BY idx ASC LIMIT 64"
+                "SELECT idx, step_type, status, step_payload FROM steps "
+                "WHERE status NOT IN (3, 4, 5, 6, 7, 12) ORDER BY idx ASC LIMIT 64"
             ).fetchall()
+            if rows:
+                done_row = con.execute(
+                    "SELECT COALESCE(MAX(idx), 0) FROM steps WHERE step_type = 15 AND status = 3"
+                ).fetchone()
+                max_done_planner_idx = int((done_row[0] if done_row else 0) or 0)
+                if max_done_planner_idx > 0:
+                    post_row = con.execute(
+                        "SELECT COUNT(*) FROM steps WHERE idx > ? AND "
+                        "(status NOT IN (3, 4, 5, 6, 7, 12) OR step_type IN (14, 15, 101))",
+                        (max_done_planner_idx,),
+                    ).fetchone()
+                    has_post_done_activity = bool(post_row and int(post_row[0] or 0) > 0)
         finally:
             con.close()
     except sqlite3.Error:
-        return False, {"tasks": [], "timers": [], "subagents": [], "daemons": [], "generating": False, "has_side_effect": False}
+        return False, _empty_db_steps_info()
 
     tasks: list[dict[str, Any]] = []
+    pending_steps: list[dict[str, Any]] = []
     timers: list[dict[str, Any]] = []
     subagents: list[dict[str, Any]] = []
     daemons: list[dict[str, Any]] = []
     generating = False
+    uncertain = False
+    reasons: list[str] = []
     has_side_effect = False
 
     for idx, stype, status, payload in rows:
+        idx_i = int(idx or 0)
+        stype_i = int(stype or 0)
+        st_i = int(status or 0)
         raw_txt = (payload or b"").decode("utf-8", errors="ignore")
         args_obj = _extract_first_json_dict(raw_txt)
         is_daemon = bool(args_obj.get("IsDaemon") is True)
-        # 先取 JSON 参数之前的工具名段（避免 CommandLine / Prompt 内容里的子串误伤分类）
+        # 1) 明确的非运行中非终态：8=GENERATING、9=WAITING（审批/等待）、1/11=PENDING/QUEUED、其他未知未结束状态一律 fail-closed
+        if st_i == 8 or stype_i == 15:
+            generating = True
+            continue
+        if st_i == 9:
+            uncertain = True
+            if "waiting_approval" not in reasons:
+                reasons.append("waiting_approval")
+            continue
+        if st_i in (1, 11):
+            pending_steps.append({"id": f"task-{idx_i}", "kind": "pending", "step_idx": idx_i, "step_status": st_i})
+            continue
+        if st_i != 2:
+            uncertain = True
+            tag = f"unknown_step_status:{st_i}"
+            if tag not in reasons:
+                reasons.append(tag)
+            continue
+
+        # 2) status == 2 (RUNNING)：先取 JSON 参数之前的工具名段（避免 CommandLine / Prompt 内容里的子串误伤分类）
         brace_pos = raw_txt.find("{")
         header_txt = raw_txt[:brace_pos] if brace_pos >= 0 else raw_txt[:160]
         # 绝不从 CommandLine / Prompt 抽取摘要（防密钥泄露）；只用 toolSummary / 时长 / 角色名
-        # 1) 优先按结构化字段判定命令行任务（防止 CommandLine 含 swarm/invoke_subagent 丢掉副作用或 IsDaemon 标记）
+        # 2a) 优先按结构化字段判定命令行任务（防止 CommandLine 含 swarm/invoke_subagent 丢掉副作用或 IsDaemon 标记）
         if "CommandLine" in args_obj or ("run_command" in header_txt and "toolSummary" in args_obj):
             summary_clean = sanitize_inflight_summary(args_obj.get("toolSummary") or "", 60) or "后台命令任务"
             # 副作用标记只在内存里做布尔扫描，绝不输出 CommandLine 原文
             se_flag = detect_side_effect_hint(args_obj.get("toolSummary"), args_obj.get("CommandLine"))
             item = {
-                "id": f"task-{idx}",
+                "id": f"task-{idx_i}",
                 "kind": "background_task",
                 "summary": summary_clean,
                 "is_daemon": is_daemon,
                 "has_side_effect": se_flag,
+                "step_idx": idx_i,
+                "step_status": st_i,
             }
             if is_daemon:
                 daemons.append(item)
@@ -216,18 +286,18 @@ def _read_agy_db_running_steps(conversation_id: str, *, bypass_cache: bool = Fal
                 if se_flag:
                     has_side_effect = True
             continue
-        # 2) 结构化字段判定定时器（schedule）
+        # 2b) 结构化字段判定定时器（schedule）
         if ("DurationSeconds" in args_obj or "CronExpression" in args_obj) or ("schedule" in header_txt and "Prompt" in args_obj):
             dur = args_obj.get("DurationSeconds")
             cron = sanitize_inflight_summary(args_obj.get("CronExpression") or "", 24)
             label = f"定时 {dur}s" if dur else (f"周期 {cron}" if cron else "定时提醒")
-            item = {"id": f"task-{idx}", "kind": "timer", "summary": label, "is_daemon": is_daemon}
+            item = {"id": f"task-{idx_i}", "kind": "timer", "summary": label, "is_daemon": is_daemon, "step_idx": idx_i, "step_status": st_i}
             if is_daemon:
                 daemons.append(item)
             else:
                 timers.append(item)
             continue
-        # 3) 结构化字段或工具头判定子代理（invoke_subagent / swarm）
+        # 2c) 结构化字段或工具头判定子代理（invoke_subagent / swarm）
         is_subagent_step = (
             ("TypeName" in args_obj and "Prompt" in args_obj)
             or (str(args_obj.get("action") or "") in ("add", "model", "status", "kill") and ("brief" in args_obj or "swarm" in header_txt))
@@ -236,17 +306,19 @@ def _read_agy_db_running_steps(conversation_id: str, *, bypass_cache: bool = Fal
         )
         if is_subagent_step:
             role_s = sanitize_inflight_summary(args_obj.get("Role") or args_obj.get("TypeName") or "子代理任务", 40)
-            subagents.append({"id": f"task-{idx}", "kind": "subagent", "summary": role_s or "子代理任务"})
+            subagents.append({"id": f"task-{idx_i}", "kind": "subagent", "summary": role_s or "子代理任务", "step_idx": idx_i, "step_status": st_i})
             continue
         if "run_command" in header_txt or "toolSummary" in args_obj:
             summary_clean = sanitize_inflight_summary(args_obj.get("toolSummary") or "", 60) or "后台命令任务"
             se_flag = detect_side_effect_hint(args_obj.get("toolSummary"), args_obj.get("CommandLine"))
             item = {
-                "id": f"task-{idx}",
+                "id": f"task-{idx_i}",
                 "kind": "background_task",
                 "summary": summary_clean,
                 "is_daemon": is_daemon,
                 "has_side_effect": se_flag,
+                "step_idx": idx_i,
+                "step_status": st_i,
             }
             if is_daemon:
                 daemons.append(item)
@@ -255,27 +327,37 @@ def _read_agy_db_running_steps(conversation_id: str, *, bypass_cache: bool = Fal
                 if se_flag:
                     has_side_effect = True
             continue
-        if int(stype or 0) == 15:
-            generating = True
-            continue
-        # 其他未完成工具步骤（如 call_mcp_tool / edit_file / write_file）保守按后台任务处理，且不泄露参数正文
+        # 其他未完成工具步骤（如 call_mcp_tool / edit_file / write_file）记为 kind="tool"（切号算忙、投递也不放行）
         tool_tag = "工具调用"
         for cand_tool in ("call_mcp_tool", "edit_file", "write_file", "run_workflow", "manage_task"):
             if cand_tool in header_txt or cand_tool in raw_txt[:200]:
                 tool_tag = cand_tool
                 break
         se_other = tool_tag in ("write_file", "edit_file", "call_mcp_tool") and detect_side_effect_hint(raw_txt[:400])
-        tasks.append({"id": f"task-{idx}", "kind": "tool", "summary": tool_tag, "is_daemon": False, "has_side_effect": se_other})
+        tasks.append({
+            "id": f"task-{idx_i}",
+            "kind": "tool",
+            "summary": tool_tag,
+            "is_daemon": False,
+            "has_side_effect": se_other,
+            "step_idx": idx_i,
+            "step_status": st_i,
+        })
         if se_other:
             has_side_effect = True
 
     parsed = {
         "tasks": tasks,
+        "pending_steps": pending_steps,
         "timers": timers,
         "subagents": subagents,
         "daemons": daemons,
         "generating": generating,
+        "uncertain": uncertain,
+        "reasons": reasons,
         "has_side_effect": has_side_effect,
+        "max_done_planner_idx": max_done_planner_idx,
+        "has_post_done_activity": has_post_done_activity,
     }
     with _AGY_DB_INFLIGHT_CACHE_LOCK:
         if len(_AGY_DB_INFLIGHT_CACHE) > 256:
@@ -632,15 +714,14 @@ class AgyAdapter(AgentAdapter):
         ev_type = str(last.get("type") or "")
         status = str(last.get("status") or "").upper()
         has_tools = bool(last.get("tool_calls"))
-        finished = (
-            (ev_type == "PLANNER_RESPONSE" and status == "DONE" and not has_tools)
-            or (status == "CANCELED")
-        )
-        if finished:
+        planner_done = ev_type == "PLANNER_RESPONSE" and status == "DONE" and not has_tools
+        canceled = status == "CANCELED"
+        if planner_done or canceled:
             if wal_recent:
                 # 本轮已收尾但数据库仍在写：多半是新一轮刚开始，保守判为生成中
                 return make_activity("generating", idle_seconds=idle, turn_finished=False, signal="agy_wal_after_done")
-            return make_activity("idle", idle_seconds=idle, turn_finished=True, signal="agy_planner_done")
+            sig_fin = "agy_planner_done" if planner_done else "agy_turn_canceled"
+            return make_activity("idle", idle_seconds=idle, turn_finished=True, signal=sig_fin)
         if idle is not None and idle > min(STALLED_ACTIVITY_SEC, STALE_NONTERMINAL_SEC) and not wal_recent:
             sig_stale = (
                 "agy_unclosed_tool_calls"
@@ -685,19 +766,31 @@ class AgyAdapter(AgentAdapter):
                 info["reasons"].append("db_unreadable")
             else:
                 info["tasks"].extend(dict(x) for x in db_info["tasks"])
+                info["pending_steps"].extend(dict(x) for x in db_info.get("pending_steps") or [])
                 info["timers"].extend(dict(x) for x in db_info["timers"])
                 info["subagents"].extend(dict(x) for x in db_info["subagents"])
                 info["daemons"].extend(dict(x) for x in db_info["daemons"])
+                info["max_done_planner_idx"] = int(db_info.get("max_done_planner_idx") or 0)
+                info["has_post_done_activity"] = bool(db_info.get("has_post_done_activity"))
                 if db_info["generating"]:
                     info["generating"] = True
+                if db_info.get("uncertain"):
+                    info["uncertain"] = True
+                for r_db in (db_info.get("reasons") or []):
+                    if r_db not in info["reasons"]:
+                        info["reasons"].append(r_db)
                 if db_info["has_side_effect"]:
                     info["has_side_effect"] = True
 
-        # 2) 官方摘要库 conversation_summaries.db（状态 + 活跃子代理）
+        # 2) 官方摘要库 conversation_summaries.db（状态 + 活跃子代理；库存在但读锁失败时必须 fail-closed）
         if cid:
             s_row = summary_row
             if s_row is None:
-                s_row = _query_agy_summaries_snapshot(bypass_cache=bypass_cache).get(cid)
+                sum_ok, sum_map = _query_agy_summaries_snapshot_checked(bypass_cache=bypass_cache)
+                if not sum_ok:
+                    info["uncertain"] = True
+                    info["reasons"].append("summary_db_unreadable")
+                s_row = sum_map.get(cid)
             if isinstance(s_row, dict):
                 s_status = str(s_row.get("status") or "")
                 s_mtime = s_row.get("last_modified_ts")
@@ -771,6 +864,8 @@ class AgyAdapter(AgentAdapter):
             info["reasons"].append("generating")
         if info["tasks"]:
             info["reasons"].append("background_task")
+        if info["pending_steps"]:
+            info["reasons"].append("pending_step")
         if info["subagents"]:
             info["reasons"].append("subagent")
         if info["tool_children"]:
@@ -781,9 +876,251 @@ class AgyAdapter(AgentAdapter):
             info["reasons"].append("uncertain")
         # 关键约束：定时器单独存在时不阻塞切号（避免循环巡检永远卡死），但 needs_resume=True 恢复后必重建
         info["blocking_busy"] = bool(
-            info["generating"] or info["tasks"] or info["subagents"] or info["tool_children"] or info["uncertain"]
+            info["generating"]
+            or info["tasks"]
+            or info["pending_steps"]
+            or info["subagents"]
+            or info["tool_children"]
+            or info["uncertain"]
         )
         info["needs_resume"] = bool(info["blocking_busy"] or info["timers"])
         info["busy"] = info["needs_resume"]
         info["summary_text"] = format_inflight_summary_text(info)
         return info
+
+
+# ---------- 第十七节：本轮因额度耗尽中断只读检测（严格步骤自身时间戳，不放行 status=5/6） ----------
+_QUOTA_INTERRUPTED_MAX_AGE_SEC = 1800.0
+_QUOTA_EXHAUSTED_MARKERS = (
+    b"individual quota reached",
+    b"quota_exhausted",
+    b"quota exhausted",
+    b"model quota",
+)
+_NON_RESUMABLE_SYSTEM_NOTICE_MARKERS = (
+    b"stopped due to server restart",
+    b"context compacted",
+    b"[shellkeep ",
+)
+
+
+def _pb_read_varint(buf: bytes, idx: int) -> tuple[int, int] | None:
+    shift = 0
+    val = 0
+    n = len(buf)
+    while idx < n and shift <= 63:
+        b = buf[idx]
+        idx += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, idx
+        shift += 7
+    return None
+
+
+def _pb_first_field_bytes(buf: bytes, target_field: int) -> bytes | None:
+    idx = 0
+    n = len(buf)
+    while idx < n:
+        r = _pb_read_varint(buf, idx)
+        if r is None:
+            return None
+        tag, idx = r
+        if tag == 0:
+            return None
+        fn = tag >> 3
+        wt = tag & 7
+        if wt == 0:
+            rv = _pb_read_varint(buf, idx)
+            if rv is None:
+                return None
+            idx = rv[1]
+        elif wt == 1:
+            idx += 8
+        elif wt == 2:
+            rl = _pb_read_varint(buf, idx)
+            if rl is None:
+                return None
+            ln, idx = rl
+            if ln < 0 or idx + ln > n:
+                return None
+            chunk = buf[idx : idx + ln]
+            if fn == target_field:
+                return chunk
+            idx += ln
+        elif wt == 5:
+            idx += 4
+        else:
+            return None
+    return None
+
+
+def _pb_first_field_varint(buf: bytes, target_field: int) -> int | None:
+    idx = 0
+    n = len(buf)
+    while idx < n:
+        r = _pb_read_varint(buf, idx)
+        if r is None:
+            return None
+        tag, idx = r
+        if tag == 0:
+            return None
+        fn = tag >> 3
+        wt = tag & 7
+        if wt == 0:
+            rv = _pb_read_varint(buf, idx)
+            if rv is None:
+                return None
+            if fn == target_field:
+                return rv[0]
+            idx = rv[1]
+        elif wt == 1:
+            idx += 8
+        elif wt == 2:
+            rl = _pb_read_varint(buf, idx)
+            if rl is None:
+                return None
+            ln, idx = rl
+            if ln < 0 or idx + ln > n:
+                return None
+            idx += ln
+        elif wt == 5:
+            idx += 4
+        else:
+            return None
+    return None
+
+
+def _extract_protobuf_step_timestamp(step_payload: bytes | None, metadata: bytes | None = None) -> float | None:
+    """只从步骤自身 Protobuf 字段解析 created_at 秒级时间戳（绝不使用数据库文件 mtime）。
+    支持 step_payload 中的 .5.1.1（metadata.created_at.seconds）与 steps.metadata 列中的 .1.1。"""
+    candidates: list[bytes] = []
+    if step_payload:
+        meta_chunk = _pb_first_field_bytes(step_payload, 5)
+        if meta_chunk:
+            candidates.append(meta_chunk)
+    if metadata:
+        candidates.append(metadata)
+    for meta_blob in candidates:
+        ts_chunk = _pb_first_field_bytes(meta_blob, 1)
+        if not ts_chunk:
+            continue
+        sec = _pb_first_field_varint(ts_chunk, 1)
+        if sec is not None and 1700000000 <= sec <= 2200000000:
+            return float(sec)
+    return None
+
+
+def _is_quota_exhausted_payload(blob: bytes | None) -> bool:
+    if not blob:
+        return False
+    low = blob.lower()
+    if any(m in low for m in _QUOTA_EXHAUSTED_MARKERS):
+        return True
+    return b"resource_exhausted" in low and (b"429" in low or b"quota" in low)
+
+
+def _is_non_resumable_system_notice(blob: bytes | None) -> bool:
+    if not blob:
+        return True
+    low = blob.lower()
+    return any(m in low for m in _NON_RESUMABLE_SYSTEM_NOTICE_MARKERS)
+
+
+def inspect_agy_quota_interrupted(
+    cid: str | None,
+    *,
+    now_ts: float | None = None,
+    max_age_sec: float = _QUOTA_INTERRUPTED_MAX_AGE_SEC,
+) -> dict[str, Any] | None:
+    """只读检测 agy 会话是否「本轮因额度耗尽中断、之后无新输入也无模型回复」：
+    - 仅认活跃额度报错步（step_type=17, status=3 DONE），严禁放行 status=5 (CLEARED) 或 status=6 (CANCELED)；
+    - 严格校验步骤自身内嵌时间戳（不看 DB mtime），取不到或超时（默认 30 分钟）直接返回 None；
+    - 按报错前一步分类为 quota_after_tool (132) / quota_after_user_input (14) / quota_after_notice (101)。"""
+    if not cid:
+        return None
+    db_path = AGY_CLI_HOME / "conversations" / f"{cid}.db"
+    if not db_path.is_file():
+        return None
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.35)
+        rows = con.execute(
+            "SELECT idx, step_type, status, metadata, step_payload FROM steps ORDER BY idx DESC LIMIT 16"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    if not rows:
+        return None
+
+    # rows 按 idx 降序（最新在前）：先扫描尾部找最近一条活跃额度报错步，同时保证其后无新输入/模型回复/工具/取消
+    err_pos = -1
+    for i, (_idx, stype, status, _meta, payload) in enumerate(rows):
+        st_i = int(stype or 0)
+        stat_i = int(status or 0)
+        if stat_i == 6:
+            return None
+        if st_i == 17 and stat_i == 3 and _is_quota_exhausted_payload(payload if isinstance(payload, (bytes, bytearray)) else None):
+            err_pos = i
+            break
+        if st_i in (14, 15, 132):
+            # 额度报错后已有用户新输入（用户已接管）、模型回复或工具执行 -> 不续跑
+            return None
+        if st_i == 17 and stat_i == 5:
+            # 压缩归档历史步 -> 不放行
+            return None
+    if err_pos < 0:
+        return None
+
+    err_idx, _err_type, _err_stat, err_meta, err_payload = rows[err_pos]
+    err_payload_b = bytes(err_payload) if isinstance(err_payload, (bytes, bytearray)) else b""
+    err_meta_b = bytes(err_meta) if isinstance(err_meta, (bytes, bytearray)) else b""
+    err_ts = _extract_protobuf_step_timestamp(err_payload_b, err_meta_b)
+    if err_ts is None:
+        return None
+    ref_now = float(now_ts) if now_ts is not None else time.time()
+    age = ref_now - err_ts
+    if age > float(max_age_sec) or age < -300.0:
+        return None
+
+    # 找额度报错之前最近一条非 17 步骤，判定中断前情形并排除正常收尾、用户取消、压缩归档
+    prev_row = None
+    for row in rows[err_pos + 1 :]:
+        if int(row[1] or 0) == 17:
+            continue
+        prev_row = row
+        break
+    if prev_row is None:
+        return None
+    prev_idx, prev_type, prev_status, _prev_meta, prev_payload = prev_row
+    pt = int(prev_type or 0)
+    ps = int(prev_status or 0)
+    if ps != 3:
+        # 5(CLEARED) / 6(CANCELED) 等一律不放行
+        return None
+    if pt == 132:
+        kind = "quota_after_tool"
+    elif pt == 14:
+        kind = "quota_after_user_input"
+    elif pt == 101:
+        pb = bytes(prev_payload) if isinstance(prev_payload, (bytes, bytearray)) else b""
+        if _is_non_resumable_system_notice(pb):
+            return None
+        kind = "quota_after_notice"
+    else:
+        # 包含 pt == 15（正常收尾）及其他未知类型：保守不触发
+        return None
+
+    return {
+        "resume_kind": kind,
+        "quota_error_idx": int(err_idx),
+        "quota_error_ts": float(err_ts),
+        "prev_step_idx": int(prev_idx),
+        "prev_step_type": pt,
+    }

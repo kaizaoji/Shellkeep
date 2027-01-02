@@ -1140,7 +1140,8 @@
     const recTotCnt = Number(memSum.recoverable_count || 0);
     const tabTermEl = document.getElementById('tabTermLabel');
     if (tabTermEl) {
-      const suffix = (!d.instances.length && recTotCnt > 0) ? `0 · ${recTotCnt}可恢` : `${d.instances.length}`;
+      const openPopInsts = (d.instances || []).filter(i => !i.window_closed && i.state !== 'window_closed');
+      const suffix = (!openPopInsts.length && recTotCnt > 0) ? `0 · ${recTotCnt}可恢` : `${openPopInsts.length}`;
       tabTermEl.innerHTML = `终端 ${esc(suffix)}${recUnexpCnt > 0 ? '<span class="pop-tab-dot" title="有近期意外断开的可恢复会话"></span>' : ''}`;
     }
     const mpNow = (d && d.manual_refresh_progress) || { active: false, done: 0, total: 0, items: [] };
@@ -1503,29 +1504,33 @@
             : '';
           if (isCol) return hdrHtml;
           const cardsHtml = grp.items.map(({ inst, idx }) => {
+            const isClosed = Boolean(inst.window_closed || inst.state === 'window_closed');
             const paused = inst.state === 'paused';
             const keepChip = formatKeepId(inst) ? `<span class="keep-id" title="ShellKeep 终端编号">${esc(formatKeepId(inst))}</span>` : '';
             const wtChip = (isPopTermShown() && inst.is_worktree && inst.worktree_branch) ? `<span class="wt-branch" title="git worktree 分支">⎇ ${esc(inst.worktree_branch)}</span>` : '';
             const actLbl = activityBadgeLabel(inst);
             const actHint = (!paused && inst.activity_hint) ? ` title="${esc(inst.activity_hint)}"` : '';
-            const actChip = actLbl ? `${activityWave(!paused && ["generating", "thinking", "running_tool"].includes(inst.activity), inst.activity === "thinking")}<span class="act-badge ${esc(activityBadgeClass(inst))}"${actHint}>${esc(actLbl)}</span>` : '';
+            const actChip = actLbl ? `${activityWave(!paused && !isClosed && ["generating", "thinking", "running_tool"].includes(inst.activity), inst.activity === "thinking")}<span class="act-badge ${esc(activityBadgeClass(inst))}"${actHint}>${esc(actLbl)}</span>` : '';
             const flashCls = (popFlashPid && popFlashPid === String(inst.wrap_pid)) ? ' ai-flash' : '';
             const ag = inst.agent || 'agy';
             const agLbl = inst.agent_label || POP_AG_LABELS[ag] || ag.toUpperCase();
             const pidStr = String(inst.wrap_pid || '');
-            const locBtn = canFocusLocal
+            const locBtn = (canFocusLocal && !isClosed)
               ? `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-focus-inst="${esc(pidStr)}" title="切换到该终端窗口">定位</button>`
               : '';
             const copyLocBtn = `<button type="button" class="pill-btn neutral" style="padding:1.5px 7px;font-size:10px;" data-copy-inst-loc="${esc(pidStr)}" title="复制终端位置与编号（发给 AI 精准识别窗口）">复制位置</button>`;
             const projSpan = (showGroupHdr && grp.isReal) ? '' : `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(maskPopProj(inst.project))}</span>`;
             const copyCmd = inst.full_resume_command || inst.resume_command || '';
             const shownCmd = maskPopCmd(inst.resume_command);
+            const envText = isClosed
+              ? `原窗口已关闭 · ${esc(String(inst.tty || '').replace(/^\/dev\//, ''))}`
+              : `${esc(formatPopTermNative(inst))} · ${esc(String(inst.tty || '').replace(/^\/dev\//, ''))}`;
             return `<div class="term-card${flashCls}">
               <div class="term-top">
-                <div class="term-name" style="min-width:0;"><span class="dot ${paused ? 'paused' : ''}"></span><span class="cli-tag ${esc(ag)}">${esc(agLbl)}</span>${keepChip}${projSpan}${wtChip}${actChip}</div>
+                <div class="term-name" style="min-width:0;"><span class="dot ${(paused || isClosed) ? 'paused' : ''}"></span><span class="cli-tag ${esc(ag)}">${esc(agLbl)}</span>${keepChip}${projSpan}${wtChip}${actChip}</div>
                 <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">${locBtn}${copyLocBtn}</div>
               </div>
-              <div class="term-env" title="${esc(inst.tty || '')}">${esc(formatPopTermNative(inst))} · ${esc(String(inst.tty || '').replace(/^\/dev\//, ''))}${inst.note ? `<small>${esc(inst.note)}</small>` : ''}</div>
+              <div class="term-env" title="${esc(inst.tty || '')}">${envText}${inst.note ? `<small>${esc(inst.note)}</small>` : ''}</div>
               <div class="cmd-line-row"><code class="cmd-line-text">${esc(shownCmd)}</code><button type="button" class="cmd-copy-btn" data-copy="${esc(copyCmd)}" title="复制完整恢复命令（含 cd 目录）">复制</button></div>
             </div>`;
           }).join('');
@@ -1654,6 +1659,7 @@
     const act = String((term && term.activity) || '');
     const st = String((term && term.state) || '');
     if (act === 'stop_failed' || st === 'stop_failed') return '暂停失败';
+    if (st === 'window_closed' || act === 'window_closed' || (term && term.window_closed)) return '窗口已关闭';
     if (st === 'paused' || st === 'pausing' || act === 'paused' || act === 'pausing') return '已暂停';
     if (act === 'resuming' || st === 'resuming') return '恢复中';
     if (act === 'idle') {
@@ -1664,7 +1670,9 @@
     if (act === 'generating') return '生成中';
     if (act === 'thinking') return '思考中';
     if (act === 'running_tool') return '执行工具';
+    if (term && term.screen_unrefreshed) return '画面未刷新';
     if (act === 'stalled_background') return '后台挂起';
+    if (act === 'suspected_stalled') return '疑似停滞';
     if (act === 'unknown') return '状态未知';
     return '';
   }
@@ -1672,7 +1680,7 @@
     const act = String((term && term.activity) || '');
     const st = String((term && term.state) || '');
     if (act === 'stop_failed' || st === 'stop_failed') return 'failed';
-    if (st === 'paused' || st === 'pausing' || act === 'paused' || act === 'pausing' || act === 'resuming' || st === 'resuming' || act === 'stalled_background') return 'paused';
+    if (st === 'window_closed' || act === 'window_closed' || (term && term.window_closed) || (term && term.screen_unrefreshed) || st === 'paused' || st === 'pausing' || act === 'paused' || act === 'pausing' || act === 'resuming' || st === 'resuming' || act === 'stalled_background' || act === 'suspected_stalled') return 'paused';
     if (act === 'generating') return 'busy';
     if (act === 'thinking') return 'think';
     if (act === 'running_tool') return 'tool';
@@ -1943,14 +1951,16 @@
     if (!w) return;
     const project = w.project || (w.cwd ? w.cwd.split('/').filter(Boolean).pop() : '') || '';
     try {
-      const r = await api('/api/terminal/focus', 'POST', {
+      const focusPayload = {
         app: w.app || 'Terminal',
         tty: w.tty || '',
         cwd: w.cwd || '',
         project,
         terminal_id: w.terminal_id || w.native_terminal_id || '',
         outer_app: w.outer_app || ''
-      });
+      };
+      if (w.wrap_pid) focusPayload.wrap_pid = Number(w.wrap_pid);
+      const r = await api('/api/terminal/focus', 'POST', focusPayload);
       if (!r.focused && w.cwd) {
         copyStr(`cd ${w.cwd}`);
         showToast(`${r.message || '没能切到窗口'}，已复制 cd 路径`);

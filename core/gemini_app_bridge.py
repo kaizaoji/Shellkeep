@@ -43,6 +43,12 @@ CONV_ACTIONS = ("new", "followup", "steer")
 _CONV_ID_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._:-]{0,199}")
 
 STATUS_TTL_SEC = 1.5
+# 缺少辅助功能权限时的状态探测退避阶梯（秒）：逐步拉长避免每 2 秒反复触发 tccd 拒权日志；
+# 用户点击「授权辅助功能」后进入短期观察窗口（AX_GRANT_WATCH_TTL_SEC），授权后 3 秒内自动转绿；
+# force=True 或派发成功立即穿透并清零退避。
+AX_UNTRUSTED_BACKOFF_STEPS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0, 120.0)
+AX_GRANT_WATCH_TTL_SEC = 3.0
+AX_GRANT_WATCH_SEC = 60.0
 STATUS_TIMEOUT_SEC = 3.0
 # 驱动自带上限：等锁 15 秒 + 操作 90 秒（删除时每条再加 15 秒）。这里必须更长，
 # 否则会在它按下发送的途中把它杀掉，本来成功的发送也变成「结果未知」
@@ -80,7 +86,7 @@ PROMPT_PREFIX_CHARS = 400
 _ERROR_TEXT = {
     "USER_TYPING": "你正在使用 Gemini.app 或输入框里有未发送的内容，暂不打扰。",
     "TARGET_BUSY": "Gemini.app 正在处理其他任务，请稍后再试。",
-    "AX_PERMISSION_REQUIRED": "ShellKeep 还没有「辅助功能」权限，无法操作 Gemini.app，请在系统设置中允许。",
+    "AX_PERMISSION_REQUIRED": "ShellKeep 还没有「辅助功能」权限，无法操作 Gemini.app，请前往「系统设置 → 隐私与安全性 → 辅助功能」开启 ShellKeep。",
     "DRIVER_NOT_INSTALLED": "Gemini.app 连接组件尚未安装，请在「AI 接入中心」点击安装。",
     "GEMINI_NOT_INSTALLED": "这台电脑没有安装 Gemini.app。",
     "SEND_RESULT_UNKNOWN": "无法确认消息是否已发到 Gemini.app，为避免重复发送没有重试，请先打开 Gemini.app 查看。",
@@ -223,6 +229,8 @@ class GeminiAppBridge:
         # 最近一次真正从驱动读到状态的时刻；沿用旧值时不更新它
         self._status_read_at = float("-inf")
         self._status_refreshing = False
+        self._ax_untrusted_streak = 0
+        self._ax_grant_watch_until = 0.0
         self._active_tasks: dict[str, _Task] = {}
         self._stop = threading.Event()
 
@@ -261,11 +269,29 @@ class GeminiAppBridge:
         return result
 
     # ---------- 状态 ----------
+    def begin_ax_grant_watch(self, duration_sec: float = AX_GRANT_WATCH_SEC) -> None:
+        """用户点击「授权辅助功能」后开启短期高频观察窗，授权生效后几秒内自动恢复并清零退避。"""
+        now = time.monotonic()
+        with self._status_lock:
+            self._ax_grant_watch_until = max(self._ax_grant_watch_until, now + max(5.0, float(duration_sec)))
+            if self._ax_untrusted_streak > 1:
+                self._ax_untrusted_streak = 1
+
+    def _effective_status_ttl_locked(self, now: float, cached_info: dict[str, Any]) -> float:
+        if cached_info.get("installed") and cached_info.get("driver_installed") and not cached_info.get("ax_trusted"):
+            if now < self._ax_grant_watch_until:
+                return AX_GRANT_WATCH_TTL_SEC
+            idx = min(max(0, self._ax_untrusted_streak - 1), len(AX_UNTRUSTED_BACKOFF_STEPS) - 1)
+            return AX_UNTRUSTED_BACKOFF_STEPS[idx]
+        return STATUS_TTL_SEC
+
     def status(self, force: bool = False, *, allow_stale: bool = False) -> dict[str, Any]:
-        """Gemini.app 当前状态，带短缓存。`allow_stale` 供高频界面轮询：有旧值就先返回，后台刷新。"""
+        """Gemini.app 当前状态，带短缓存；缺少辅助功能权限时按阶梯逐步拉长探测间隔，`force=True` 始终立即探测。"""
         with self._status_lock:
             cached = self._status_cache
-            fresh = cached is not None and time.monotonic() - cached[0] < STATUS_TTL_SEC
+            now = time.monotonic()
+            ttl = self._effective_status_ttl_locked(now, cached[1]) if cached is not None else STATUS_TTL_SEC
+            fresh = cached is not None and (now - cached[0]) < ttl
             if cached is not None and not force and (fresh or allow_stale):
                 if not fresh and not self._status_refreshing:
                     self._status_refreshing = True
@@ -315,9 +341,20 @@ class GeminiAppBridge:
         if "installed" not in raw:
             info["app_path"], info["version"] = _find_app()
             info["installed"] = bool(info["app_path"])
+        regained_ax = False
         with self._status_lock:
+            prev_info = self._status_cache[1] if self._status_cache is not None else None
+            if info["installed"] and info["driver_installed"] and not info["ax_trusted"]:
+                self._ax_untrusted_streak = min(self._ax_untrusted_streak + 1, len(AX_UNTRUSTED_BACKOFF_STEPS))
+            else:
+                if prev_info is not None and not prev_info.get("ax_trusted") and info["ax_trusted"]:
+                    regained_ax = True
+                self._ax_untrusted_streak = 0
+                self._ax_grant_watch_until = 0.0
             self._status_cache = (time.monotonic(), info)
             self._status_read_at = now if "installed" in raw else float("-inf")
+        if regained_ax and self.gateway is not None:
+            self.gateway._bump()
         return info
 
     def active_count(self) -> int:
@@ -349,7 +386,7 @@ class GeminiAppBridge:
 
     def terminal_node(self, access: dict[str, Any], halted: bool) -> dict[str, Any] | None:
         """供网关终端列表使用的虚拟终端条目；没装 Gemini.app 时返回 None。"""
-        status = self.status()
+        status = self.status(allow_stale=True)
         if not status["installed"]:
             return None
         can_send, activity, hint = self.availability(status, access, halted)
@@ -712,6 +749,12 @@ class GeminiAppBridge:
                 return self._refuse("BUS_HALTED", "发送前一刻 AI 通信已被用户暂停，消息未送出。")
             res = self._run_driver("dispatch", payload, DISPATCH_TIMEOUT_SEC)
             if res.get("ok"):
+                # 派发已成功说明辅助功能权限已恢复，立刻清零无权限退避并刷新陈旧缓存
+                with self._status_lock:
+                    self._ax_untrusted_streak = 0
+                    self._ax_grant_watch_until = 0.0
+                    if self._status_cache is not None and not self._status_cache[1].get("ax_trusted"):
+                        self._status_cache = None
                 # 必须在放开界面锁之前作废旧任务，否则它可能抢先读到新提问的答案
                 superseded = self._mark_dispatched(task)
         for old in superseded:
@@ -720,6 +763,18 @@ class GeminiAppBridge:
                 self._settle_task(old)
         if not res.get("ok"):
             code = str(res.get("code") or "DELIVERY_FAILED")
+            # 只要驱动不是因为无辅助功能权限/未安装/通信异常失败（例如返回 TARGET_BUSY / USER_TYPING），
+            # 说明辅助功能已获授权，立即清零无权限退避并使陈旧的未授权缓存失效
+            if code not in ("AX_PERMISSION_REQUIRED", "DRIVER_NOT_INSTALLED", "GEMINI_NOT_INSTALLED", "DRIVER_TIMEOUT", "DRIVER_BAD_OUTPUT"):
+                cleared = False
+                with self._status_lock:
+                    self._ax_untrusted_streak = 0
+                    self._ax_grant_watch_until = 0.0
+                    if self._status_cache is not None and not self._status_cache[1].get("ax_trusted"):
+                        self._status_cache = None
+                        cleared = True
+                if cleared and self.gateway is not None:
+                    self.gateway._bump()
             if res.get("_transport_failed"):
                 # 可能已经按下发送但没来得及回报，绝不当作「没发出去」而重试
                 return self._refuse("SEND_RESULT_UNKNOWN", _ERROR_TEXT["SEND_RESULT_UNKNOWN"])

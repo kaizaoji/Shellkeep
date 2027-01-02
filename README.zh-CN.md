@@ -177,7 +177,7 @@ shellkeep ui                     # 自动在浏览器打开 http://127.0.0.1:195
 ```bash
 bash macos-menubar/build_app.sh            # 编译本地 .app（含 gemini-ax-driver 与 shellkeep-mcp）
 bash macos-menubar/build_app.sh --install  # 安装至 /Applications/ShellKeep.app 与 ~/.local/bin
-bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.5.5-macOS.dmg
+bash macos-menubar/build_app.sh --dmg      # 生成 dist/ShellKeep-v0.5.6-macOS.dmg
 ```
 
 ---

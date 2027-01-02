@@ -64,9 +64,9 @@ cat > "${PLIST_PATH}" <<'EOF'
   <key>CFBundleIdentifier</key>
   <string>dev.shellkeep.menubar</string>
   <key>CFBundleVersion</key>
-  <string>0.5.5</string>
+  <string>0.5.6</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.5.5</string>
+  <string>0.5.6</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleExecutable</key>
@@ -137,6 +137,61 @@ install_binary() {
   fi
 }
 
+# 使用 ditto 先暂存到同目录再原子替换，失败时如实汇报恢复结果且绝不删未恢复旧版；绝不触碰 ~/.local/state/ 下的任何用户备份
+install_app_bundle() {
+  local target_dir="$1"
+  local target_app="${target_dir}/ShellKeep.app"
+  local staged_app="${target_dir}/.ShellKeep.app.staging.$$"
+  local backup_app="${target_dir}/.ShellKeep.app.old.$$"
+  mkdir -p "${target_dir}"
+
+  # 检查上次安装是否曾在两次 mv 之间中断并留下 .ShellKeep.app.old.*，发现后明确提示且不静默忽略或删除
+  local old_leftovers=()
+  local item
+  for item in "${target_dir}"/.ShellKeep.app.old.*; do
+    [[ -e "${item}" ]] && old_leftovers+=("${item}")
+  done
+  if (( ${#old_leftovers[@]} > 0 )); then
+    if [[ ! -e "${target_app}" ]]; then
+      echo "错误：检测到上次安装中断遗留的旧版目录（${old_leftovers[*]}），且当前 ${target_app} 不存在；未自动删除，请先核对或将其移回 ${target_app} 后再安装。" >&2
+      return 1
+    fi
+    echo "提示：检测到上次安装遗留的暂存旧版目录（${old_leftovers[*]}），本次未自动删除，请确认新版正常后按需手动清理。" >&2
+  fi
+
+  rm -rf "${staged_app}" "${backup_app}"
+  if ! ditto "${APP_BUNDLE}" "${staged_app}"; then
+    rm -rf "${staged_app}"
+    echo "安装应用包失败：ditto 复制到 ${staged_app} 失败" >&2
+    return 1
+  fi
+  local had_old=0
+  if [[ -e "${target_app}" ]]; then
+    if ! mv "${target_app}" "${backup_app}"; then
+      rm -rf "${staged_app}"
+      echo "安装应用包失败：无法暂存旧版 ${target_app}" >&2
+      return 1
+    fi
+    had_old=1
+  fi
+  if mv "${staged_app}" "${target_app}"; then
+    rm -rf "${backup_app}"
+    echo "已安装至：${target_app}（ditto 原子替换，保持 Bundle ID 与签名身份连续）"
+  else
+    rm -rf "${staged_app}"
+    if [[ "${had_old}" == "1" && -e "${backup_app}" ]]; then
+      if mv "${backup_app}" "${target_app}"; then
+        echo "安装应用包失败：替换 ${target_app} 失败，已自动恢复旧版" >&2
+      else
+        echo "安装应用包失败：替换 ${target_app} 失败，且旧版未能自动恢复；旧版仍完整暂存在 ${backup_app}（未删除），请手动移回 ${target_app}" >&2
+      fi
+    else
+      echo "安装应用包失败：替换 ${target_app} 失败" >&2
+    fi
+    return 1
+  fi
+}
+
 for arg in "$@"; do
   if [[ "${arg}" == "--install" ]]; then
     BIN_DIR="${SHELLKEEP_BIN_DIR:-${AGY_KEEP_BIN_DIR:-${AGY_SWITCH_BIN_DIR:-${HOME}/.local/bin}}}"
@@ -144,17 +199,14 @@ for arg in "$@"; do
     install_binary "${MACOS_DIR}/shellkeep-mcp" "${BIN_DIR}/shellkeep-mcp"
     install_binary "${MACOS_DIR}/gemini-ax-driver" "${BIN_DIR}/shellkeep-gemini-ax"
     if [[ -w "/Applications" ]]; then
-      rm -rf "/Applications/ShellKeep.app" "${HOME}/Applications/ShellKeep.app" "${HOME}/Applications/AgyKeep.app"
-      cp -R "${APP_BUNDLE}" "/Applications/ShellKeep.app"
-      echo "已安装至：/Applications/ShellKeep.app（已自动清理旧重复副本）"
-    else
-      mkdir -p "${HOME}/Applications"
       rm -rf "${HOME}/Applications/ShellKeep.app" "${HOME}/Applications/AgyKeep.app"
-      cp -R "${APP_BUNDLE}" "${HOME}/Applications/ShellKeep.app"
-      echo "已安装至：${HOME}/Applications/ShellKeep.app"
+      install_app_bundle "/Applications"
+    else
+      rm -rf "${HOME}/Applications/AgyKeep.app"
+      install_app_bundle "${HOME}/Applications"
     fi
   elif [[ "${arg}" == "--dmg" ]]; then
-    VERSION="0.5.5"
+    VERSION="0.5.6"
     DIST_DIR="${PROJECT_ROOT}/dist"
     DMG_PATH="${DIST_DIR}/ShellKeep-v${VERSION}-macOS.dmg"
     mkdir -p "${DIST_DIR}"

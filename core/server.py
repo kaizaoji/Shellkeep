@@ -1299,9 +1299,13 @@ class AgyKeepStateService:
             except Exception:
                 pass
 
-            # 上个进程遗留的待确认消息已无人能批准，启动时先结算，再让桥接对账回写
+            # 上个进程遗留的待确认消息已无人能批准，启动时先结算，再启动持久排队排班器接手未过期的 queued 消息
             try:
                 self.ai_gateway.sweep_confirms()
+            except Exception:
+                pass
+            try:
+                self.ai_gateway.start_queue_dispatcher()
             except Exception:
                 pass
             # 仅当用户显式开启本地 .bridge/ 文件夹桥接且配置了目录时，服务启动时才自动挂载监听（与 Agux 通过 .consumer.lock 零冲突协同）
@@ -1339,8 +1343,23 @@ class AgyKeepStateService:
                 if self._bg_stop_event.wait(5.0 if has_waiting else 25.0):
                     break
 
+        def _title_heal_daemon() -> None:
+            # 独立轻量 10s 固定周期标题自愈线程（与慢速额度刷新彻底解耦）：
+            # 配合 engine.TTY_TITLE_REFRESH_SEC=30s，即便单次命中 SCREEN_ACTIVE 也能在 40~50s（稳定 <=60s）内自动恢复
+            next_tick = time.monotonic() + 5.0
+            while not self._stopping and not self._bg_stop_event.is_set():
+                wait_s = max(0.2, next_tick - time.monotonic())
+                if self._bg_stop_event.wait(wait_s):
+                    break
+                next_tick = time.monotonic() + 10.0
+                try:
+                    self._sync_running_tty_titles()
+                except Exception:
+                    pass
+
         self._spawn_bg_thread(_warmup, name="sk-warmup")
         self._spawn_bg_thread(_auto_quota_daemon, name="sk-auto-quota-daemon")
+        self._spawn_bg_thread(_title_heal_daemon, name="sk-title-heal")
         self._trigger_accounts_refresh_async()
         self._trigger_procs_refresh_async()
 
@@ -1372,6 +1391,202 @@ class AgyKeepStateService:
             ep_map[norm] = new_ep
             ts_map[norm] = time.monotonic()
             return new_ep
+
+    def _get_title_heal_pool(self):
+        lk = getattr(self, "_title_heal_lock", None)
+        if lk is None:
+            lk = threading.Lock()
+            self._title_heal_lock = lk
+        with lk:
+            if getattr(self, "_stopping", False):
+                return None, lk
+            pool = getattr(self, "_title_heal_pool", None)
+            if pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix="sk-title-w")
+                self._title_heal_pool = pool
+            if not hasattr(self, "_title_heal_inflight"):
+                self._title_heal_inflight = {}
+            if not hasattr(self, "_title_heal_cond"):
+                self._title_heal_cond = threading.Condition(lk)
+            if not hasattr(self, "_title_heal_active_writes"):
+                self._title_heal_active_writes = 0
+            return pool, lk
+
+    def _sync_running_tty_titles(
+        self,
+        instances: list[dict[str, Any]] | None = None,
+        cfg: dict[str, Any] | None = None,
+        *,
+        budget_sec: float = 5.0,
+    ) -> int:
+        """低频巡检并自愈所有运行中受管终端的外层标签标题（含仅剩后台任务、画面静默的终端）。
+        从函数入口即启动硬预算（覆盖前置实例扫描与并发同步全链路），统一使用服务级常驻有界线程池
+        （全局最多 12 个工作线程）+ 跨轮在途去重表，保证停机/切号后绝不越权写入且任意规模准时退出。
+        """
+        deadline = (time.monotonic() + max(0.05, float(budget_sec))) if budget_sec > 0 else 0.0
+        if self._switch_window or getattr(self, "_stopping", False):
+            return 0
+        pool, lk = self._get_title_heal_pool()
+        if pool is None:
+            return 0
+        need_attach_activity = instances is None
+        if instances is None:
+            try:
+                with lk:
+                    scan_fut = getattr(self, "_title_heal_scan_fut", None)
+                    if scan_fut is None or scan_fut.done():
+                        scan_fut = pool.submit(engine.load_live_instances, cleanup_stale=False, refresh_cid=False, agent=None)
+                        self._title_heal_scan_fut = scan_fut
+                if deadline > 0.0:
+                    rem_scan = deadline - time.monotonic()
+                    if rem_scan <= 0.0:
+                        return 0
+                    instances = scan_fut.result(timeout=rem_scan)
+                else:
+                    instances = scan_fut.result()
+                with lk:
+                    if getattr(self, "_title_heal_scan_fut", None) is scan_fut:
+                        self._title_heal_scan_fut = None
+            except Exception:
+                return 0
+        if self._switch_window or getattr(self, "_stopping", False):
+            return 0
+        if deadline > 0.0 and time.monotonic() >= deadline:
+            return 0
+        running = [item for item in (instances or []) if item.get("state") == "running"]
+        if not running:
+            return 0
+        if cfg is None:
+            try:
+                with lk:
+                    cfg_fut = getattr(self, "_title_heal_cfg_fut", None)
+                    if cfg_fut is None or cfg_fut.done():
+                        cfg_fut = pool.submit(ui_config.load_ui_config, readonly=True)
+                        self._title_heal_cfg_fut = cfg_fut
+                if deadline > 0.0:
+                    rem_cfg = deadline - time.monotonic()
+                    if rem_cfg <= 0.0:
+                        return 0
+                    cfg = cfg_fut.result(timeout=rem_cfg)
+                else:
+                    cfg = cfg_fut.result()
+                with lk:
+                    if getattr(self, "_title_heal_cfg_fut", None) is cfg_fut:
+                        self._title_heal_cfg_fut = None
+            except Exception:
+                return 0
+        if self._switch_window or getattr(self, "_stopping", False):
+            return 0
+        if deadline > 0.0 and time.monotonic() >= deadline:
+            return 0
+        live_graph = engine._LAST_PROC_GRAPH or None
+        n_run = len(running)
+        start_idx = int(getattr(self, "_title_heal_cursor", 0)) % n_run
+        ordered = [running[(start_idx + step) % n_run] for step in range(n_run)]
+        max_global_inflight = 12
+
+        def _sync_one(item: dict[str, Any]) -> bool:
+            if self._switch_window or getattr(self, "_stopping", False):
+                return False
+            if deadline > 0.0 and time.monotonic() >= deadline:
+                return False
+            # 仅无内层 PTY 总线的终端需要 activity 静默辅助；有内层总线者直接走 WrapPtyBus set_title，不消耗额外扫描时间
+            has_bus = bool(str(item.get("pty_bus_socket") or "").strip() or str(item.get("inner_tty") or "").strip())
+            if need_attach_activity and not has_bus and not item.get("activity"):
+                try:
+                    ai_gateway.attach_activity(item, proc_graph=live_graph)
+                except Exception:
+                    pass
+            ov_item = ui_config.get_override_for_session(cfg, item.get("last_conversation_id"), item.get("cwd"))
+            note_s = str((ov_item or {}).get("note") or "")
+
+            def _can_write_now() -> bool:
+                if self._switch_window or getattr(self, "_stopping", False):
+                    return False
+                if deadline > 0.0 and time.monotonic() >= deadline:
+                    return False
+                return True
+
+            # 在 lk 锁下获取并发写租约（多终端可并行，停机栅栏等待租约归零），同时把 _can_write_now 传入写前门禁
+            with lk:
+                if not _can_write_now():
+                    return False
+                self._title_heal_active_writes = int(getattr(self, "_title_heal_active_writes", 0)) + 1
+            try:
+                if not _can_write_now():
+                    return False
+                return bool(engine.sync_outer_tty_title_if_needed(item, note=note_s, write_guard=_can_write_now))
+            finally:
+                with lk:
+                    self._title_heal_active_writes = max(0, int(getattr(self, "_title_heal_active_writes", 1)) - 1)
+                    cond_th = getattr(self, "_title_heal_cond", None)
+                    if cond_th is not None:
+                        cond_th.notify_all()
+
+        from concurrent.futures import FIRST_COMPLETED, wait as futures_wait
+
+        synced = 0
+        processed = 0
+        idx_iter = iter(ordered)
+        round_futs: dict[Any, tuple[int, str]] = {}
+
+        def _prune_global_inflight() -> None:
+            inflight_map: dict[tuple[int, str], Any] = self._title_heal_inflight
+            for k, fut in list(inflight_map.items()):
+                if fut.done():
+                    inflight_map.pop(k, None)
+
+        while True:
+            with lk:
+                _prune_global_inflight()
+                inflight_map = self._title_heal_inflight
+                while (
+                    len(inflight_map) < max_global_inflight
+                    and not self._switch_window
+                    and not getattr(self, "_stopping", False)
+                ):
+                    if deadline > 0.0 and time.monotonic() >= deadline:
+                        break
+                    nxt = next(idx_iter, None)
+                    if nxt is None:
+                        break
+                    processed += 1
+                    item_key = (int(nxt.get("wrap_pid") or 0), str(nxt.get("tty") or ""))
+                    if item_key in inflight_map:
+                        # 上一轮仍在执行中的慢终端不重复派发，防止跨轮任务累积
+                        continue
+                    try:
+                        fut = pool.submit(_sync_one, nxt)
+                    except RuntimeError:
+                        break
+                    inflight_map[item_key] = fut
+                    round_futs[fut] = item_key
+            if not round_futs:
+                break
+            if deadline > 0.0:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                done_set, _pending = futures_wait(set(round_futs.keys()), timeout=rem, return_when=FIRST_COMPLETED)
+            else:
+                done_set, _pending = futures_wait(set(round_futs.keys()), return_when=FIRST_COMPLETED)
+            if not done_set:
+                break
+            for f in done_set:
+                k_done = round_futs.pop(f, None)
+                if k_done is not None:
+                    with lk:
+                        if self._title_heal_inflight.get(k_done) is f:
+                            self._title_heal_inflight.pop(k_done, None)
+                try:
+                    if f.result():
+                        synced += 1
+                except Exception:
+                    pass
+        self._title_heal_cursor = (start_idx + processed) % n_run
+        return synced
 
     def _spawn_bg_thread(self, target: Any, *, name: str = "sk-bg") -> threading.Thread | None:
         if getattr(self, "_stopping", False):
@@ -1412,6 +1627,28 @@ class AgyKeepStateService:
         if hasattr(self, "_bg_stop_event"):
             self._bg_stop_event.set()
         try:
+            th_lk = getattr(self, "_title_heal_lock", None)
+            if th_lk is not None:
+                with th_lk:
+                    self._stopping = True
+                    th_pool = getattr(self, "_title_heal_pool", None)
+                    self._title_heal_pool = None
+                    self._title_heal_scan_fut = None
+                    self._title_heal_cfg_fut = None
+                    th_cond = getattr(self, "_title_heal_cond", None)
+                    if th_cond is not None and int(getattr(self, "_title_heal_active_writes", 0)) > 0:
+                        th_cond.wait_for(
+                            lambda: int(getattr(self, "_title_heal_active_writes", 0)) == 0,
+                            timeout=min(0.8, max(0.1, float(join_timeout))),
+                        )
+            else:
+                th_pool = getattr(self, "_title_heal_pool", None)
+                self._title_heal_pool = None
+            if th_pool is not None:
+                th_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        try:
             if getattr(self, "gemini_tunnel", None) is not None:
                 self.gemini_tunnel.shutdown()
         except Exception:
@@ -1419,6 +1656,11 @@ class AgyKeepStateService:
         try:
             if getattr(self, "folder_bridge", None) is not None:
                 self.folder_bridge.stop()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "ai_gateway", None) is not None:
+                self.ai_gateway.stop_queue_dispatcher(join_timeout=1.5)
         except Exception:
             pass
         try:
@@ -3179,9 +3421,10 @@ class AgyKeepStateService:
         for item in enriched_instances:
             if not self._switch_window:
                 ai_gateway.attach_activity(item, proc_graph=live_graph)
+                self.ai_gateway.enrich_ui_flags(item)
             item["project"] = item.get("project_display") or item.get("project") or "workspace"
             ov_item = ui_config.get_override_for_session(cfg, item.get("last_conversation_id"), item.get("cwd"))
-            if item.get("state") == "running" and ai_gateway.is_instance_activity_sendable(item):
+            if item.get("state") == "running" and not self._switch_window:
                 engine.sync_outer_tty_title_if_needed(item, note=str((ov_item or {}).get("note") or ""))
             has_drv = pty_bus.has_live_send_driver(item, engine.STATE_ROOT) or (item.get("capabilities") or {}).get("send") == "guarded"
             pk_l = str(item.get("project_key") or "").lower()
@@ -3707,7 +3950,11 @@ class AgyKeepStateService:
         if unmanaged_all is None:
             unmanaged_all = []
 
-        managed_total = len(instances)
+        managed_total = sum(
+            1
+            for i in instances
+            if not bool(i.get("window_closed")) and str(i.get("state") or "") != "window_closed"
+        )
         total_unmanaged = len(unmanaged_all)
         cur_unmanaged = sum(1 for u in unmanaged_all if normalize_agent_id(u.get("agent") or "agy") == req_agent)
         other_unmanaged = max(0, total_unmanaged - cur_unmanaged)
@@ -4102,6 +4349,8 @@ class AgyKeepStateService:
                 wpid_i = int(wrap_pid)
                 live_all = engine.load_live_instances(cleanup_stale=True, agent=None)
                 target_inst = next((i for i in live_all if int(i.get("wrap_pid") or 0) == wpid_i), None)
+                if target_inst is not None and engine.is_window_closed_instance(target_inst):
+                    return 409, {"ok": False, "code": "WINDOW_CLOSED", "error": f"终端 PID={wrap_pid} 的原窗口已关闭，无法执行暂停操作。"}
                 if target_inst and normalize_agent_id(target_inst.get("agent") or "agy") == "agy":
                     scan_one = self._scan_agent_inflight_work("agy", instances=[target_inst], bypass_cache=True)
                     blockers_one = [x for x in scan_one if x["blocking_busy"]]
@@ -4126,6 +4375,8 @@ class AgyKeepStateService:
                 ms = int((time.time() - t0) * 1000)
                 if not inst:
                     return 404, {"ok": False, "error": f"未找到受管终端 PID={wrap_pid}"}
+                if engine.is_window_closed_instance(inst):
+                    return 409, {"ok": False, "code": "WINDOW_CLOSED", "error": f"终端 PID={wrap_pid} 的原窗口已关闭，无法执行暂停操作。"}
                 if inst.get("state") != "paused":
                     return 504, {"ok": False, "error": f"暂停终端 PID={wrap_pid} 超时（当前状态：{inst.get('state')}）"}
                 self._add_log("terminal", "info", "暂停单个终端", f"已暂停 wrap_pid={wrap_pid}", duration_ms=ms, sessions=self._build_log_sessions([inst]))
@@ -4152,7 +4403,10 @@ class AgyKeepStateService:
             except engine.SnapshotWriteError as exc_sn:
                 self._add_log("terminal", "error", "暂停终端中止（中断快照写入失败）", str(exc_sn))
                 return 500, {"ok": False, "error": str(exc_sn)}
-            not_paused = [i for i in instances if i.get("state") not in ("paused",)]
+            not_paused = [
+                i for i in instances
+                if not engine.is_window_closed_instance(i) and i.get("state") not in ("paused",)
+            ]
             ms = int((time.time() - t0) * 1000)
             scope_lbl = get_adapter(agent).short_label if agent else "全部"
             if not_paused:
@@ -4172,7 +4426,12 @@ class AgyKeepStateService:
         t0 = time.time()
         try:
             if wrap_pid:
-                ok = engine.wake_single_instance(int(wrap_pid))
+                wpid_i = int(wrap_pid)
+                live_r = engine.load_live_instances(cleanup_stale=False, refresh_cid=False, agent=None)
+                hit_r = next((i for i in live_r if int(i.get("wrap_pid") or 0) == wpid_i), None)
+                if hit_r is not None and engine.is_window_closed_instance(hit_r):
+                    return 409, {"ok": False, "code": "WINDOW_CLOSED", "error": f"终端 PID={wrap_pid} 的原窗口已关闭，无法唤醒恢复。"}
+                ok = engine.wake_single_instance(wpid_i)
                 ms = int((time.time() - t0) * 1000)
                 if not ok:
                     return 404, {"ok": False, "error": f"未找到受管终端 PID={wrap_pid}"}
@@ -4212,11 +4471,16 @@ class AgyKeepStateService:
             if wrap_pids is not None:
                 if not clean_pids:
                     return 400, {"ok": False, "error": "所选终端 PID 无效，未执行重启。"}
+                live_rs = engine.load_live_instances(cleanup_stale=False, refresh_cid=False, agent=None)
+                by_wp_rs = {int(i.get("wrap_pid") or 0): i for i in live_rs}
+                operable_pids = [p for p in clean_pids if not engine.is_window_closed_instance(by_wp_rs.get(p))]
+                if not operable_pids:
+                    return 409, {"ok": False, "code": "WINDOW_CLOSED", "error": "所选终端的原窗口已关闭，无法无损重启。"}
                 restarted = 0
                 restarted_insts: list[dict[str, Any]] = []
-                for pid in clean_pids:
+                for pid in operable_pids:
                     inst = engine.pause_single_instance(pid)
-                    if inst:
+                    if inst and not engine.is_window_closed_instance(inst) and inst.get("state") == "paused":
                         restarted_insts.append(inst)
                         if engine.wake_single_instance(pid):
                             restarted += 1
@@ -4235,23 +4499,50 @@ class AgyKeepStateService:
                     "message": f"已无损重启 {restarted} 个受管终端（上下文已原位保留）。",
                 }
 
-            _, paused_list = engine.pause_all_instances(agent=agent)
-            woke_list = engine.wake_all_instances(reason="ui_restart", agent=agent)
+            try:
+                _, paused_list = engine.pause_all_instances(agent=agent)
+            except engine.SnapshotWriteError:
+                raise
+            except Exception as exc_pa:
+                # 若已在 pause_all_instances 中进入 draining，异常退出前强制回滚唤醒，防止终端永久挂起
+                check_agents = (normalize_agent_id(agent),) if agent else AGENT_ORDER
+                if any(str(engine.read_switch_state(a).get("state") or "") == "draining" for a in check_agents):
+                    try:
+                        engine.wake_all_instances(reason="ui_restart_rollback", agent=agent)
+                    except Exception as exc_rb:
+                        self._add_log("terminal", "error", "全部重启异常回滚失败", f"暂停异常：{exc_pa}；回滚异常：{exc_rb}")
+                raise
+            paused_only_pids = {
+                int(i.get("wrap_pid") or 0)
+                for i in paused_list
+                if not engine.is_window_closed_instance(i) and i.get("state") == "paused" and int(i.get("wrap_pid") or 0) > 1
+            }
+            # 无论是否全部暂停成功，始终执行 wake_all_instances 将 draining 复位为 idle（防迟到暂停终端永久挂起）
+            woke_all = engine.wake_all_instances(
+                reason="ui_restart" if paused_only_pids else "ui_restart_rollback",
+                agent=agent,
+            )
+            woke_list = [i for i in woke_all if int(i.get("wrap_pid") or 0) in paused_only_pids]
             ms = int((time.time() - t0) * 1000)
             scope_lbl = get_adapter(agent).short_label if agent else "全部"
-            cnt = len(woke_list) or len(paused_list)
+            cnt = len(woke_list)
+            ok_all = cnt > 0 or not paused_list
             self._add_log(
                 "terminal",
-                "ok",
+                "ok" if ok_all else "warn",
                 f"重启{scope_lbl}受管终端",
-                f"已先暂停再原位恢复 {cnt} 个终端（载入最新凭据与认证状态）。",
+                f"已先暂停再原位恢复 {cnt} 个终端（载入最新凭据与认证状态）。" if ok_all else f"有 {len(paused_list)} 个终端未完成暂停或唤醒，实际重启 0 个。",
                 duration_ms=ms,
-                sessions=self._build_log_sessions(paused_list or woke_list),
+                sessions=self._build_log_sessions(woke_list or paused_list),
             )
-            return 200, {
-                "ok": True,
+            return (200 if ok_all else 504), {
+                "ok": ok_all,
                 "restarted_count": cnt,
-                "message": f"已无损重启 {cnt} 个{scope_lbl}受管终端（上下文已原位保留）。",
+                "message": (
+                    f"已无损重启 {cnt} 个{scope_lbl}受管终端（上下文已原位保留）。"
+                    if ok_all
+                    else f"未能完成{scope_lbl}受管终端无损重启（成功唤醒 0/{len(paused_list)}）。"
+                ),
             }
         finally:
             self._invalidate_procs_cache()
@@ -4287,7 +4578,7 @@ class AgyKeepStateService:
         paused_instances: list[dict[str, Any]],
         interrupted_by_wrap: dict[int, dict[str, Any]],
         resumed_at: float,
-        timeout_sec: float = 25.0,
+        timeout_sec: float = 30.0,
         poll_interval_sec: float = 1.0,
         is_rollback: bool = False,
     ) -> dict[str, Any]:
@@ -4304,18 +4595,39 @@ class AgyKeepStateService:
             for i in (paused_instances or [])
             if int(i.get("wrap_pid") or 0) > 1
         }
-        need_resume_wraps: set[int] = {
-            wp
+        effective_interrupted: dict[int, dict[str, Any]] = {
+            int(wp): dict(snap)
             for wp, snap in (interrupted_by_wrap or {}).items()
             if isinstance(snap, dict)
-            and bool((snap.get("inflight") or {}).get("needs_resume"))
+        }
+        expected_paused_gen = int(expected_gen) - 1
+        # 补读磁盘快照：捕获子进程退出后 wrap_post_exit 新发现的额度中断快照，确保没接上时绝不漏提醒
+        for wpid, old_inst in expected_map.items():
+            if wpid in effective_interrupted:
+                continue
+            disk_snap = engine.read_interrupted_work(wpid)
+            if not isinstance(disk_snap, dict):
+                continue
+            old_cid_chk = str(old_inst.get("last_conversation_id") or "").strip()
+            snap_cid = str(disk_snap.get("conversation_id") or "").strip()
+            if old_cid_chk and snap_cid != old_cid_chk:
+                continue
+            raw_pgen = disk_snap.get("paused_gen")
+            if raw_pgen is None or int(raw_pgen) != expected_paused_gen:
+                continue
+            if bool((disk_snap.get("inflight") or {}).get("needs_resume")):
+                effective_interrupted[wpid] = dict(disk_snap)
+
+        need_resume_wraps: set[int] = {
+            wp
+            for wp, snap in effective_interrupted.items()
+            if bool((snap.get("inflight") or {}).get("needs_resume"))
             and not bool(snap.get("had_user_draft"))
         }
         draft_skipped_wraps: set[int] = {
             wp
-            for wp, snap in (interrupted_by_wrap or {}).items()
-            if isinstance(snap, dict)
-            and bool((snap.get("inflight") or {}).get("needs_resume"))
+            for wp, snap in effective_interrupted.items()
+            if bool((snap.get("inflight") or {}).get("needs_resume"))
             and bool(snap.get("had_user_draft"))
         }
         verified_running: set[int] = set()
@@ -4344,11 +4656,11 @@ class AgyKeepStateService:
                 if wpid not in need_resume_wraps or wpid in verified_continued or wpid not in verified_running:
                     continue
 
-                snap_disk = engine.read_interrupted_work(wpid) or interrupted_by_wrap.get(wpid) or {}
+                snap_disk = engine.read_interrupted_work(wpid) or effective_interrupted.get(wpid) or {}
                 cid = str(snap_disk.get("conversation_id") or old_cid or "").strip()
                 disp_gen = int(snap_disk.get("dispatched_gen") or 0)
-                pre_max_idx = int(snap_disk.get("pre_pause_max_step_idx") or (interrupted_by_wrap.get(wpid) or {}).get("pre_pause_max_step_idx") or 0)
-                nonce_m = str(snap_disk.get("continue_nonce") or (interrupted_by_wrap.get(wpid) or {}).get("continue_nonce") or "").strip()
+                pre_max_idx = int(snap_disk.get("pre_pause_max_step_idx") or (effective_interrupted.get(wpid) or {}).get("pre_pause_max_step_idx") or 0)
+                nonce_m = str(snap_disk.get("continue_nonce") or (effective_interrupted.get(wpid) or {}).get("continue_nonce") or "").strip()
                 batch_markers = tuple(m for m in (f"批次 #{int(expected_gen)}", nonce_m) if m)
                 # 严格核实开工：必须出现 > pre_pause_max_step_idx 且带本批次标记的新 USER_INPUT(14)，且其后已出现模型/工具步(15/132)；
                 # .db-wal 启动写入、SYSTEM_MESSAGE(101)、conversation_summaries 时间变化一律不算开工。
@@ -4377,6 +4689,17 @@ class AgyKeepStateService:
                 ):
                     fallback_sent_wraps.add(wpid)
                     try:
+                        # 额度中断续跑：发出前先占账本，账本已有记录（含上次结果不明）绝不重发
+                        if not engine.claim_quota_resume_slot(snap_disk, expected_gen):
+                            if isinstance(snap_disk, dict):
+                                snap_disk["skip_reason"] = "quota_already_dispatched"
+                                snap_disk["dispatched_gen"] = int(expected_gen)
+                                snap_disk["dispatched_via"] = "skipped_quota_dedup"
+                                try:
+                                    engine.write_interrupted_work(wpid, snap_disk)
+                                except OSError:
+                                    pass
+                            continue
                         prompt_fb = engine.build_interrupted_continue_prompt(
                             snap_disk,
                             expected_gen,
@@ -4413,6 +4736,12 @@ class AgyKeepStateService:
             for wpid in sorted(need_resume_wraps)
             if wpid not in verified_continued
         ]
+        quota_not_resumed = [
+            (f"#{expected_map[wpid].get('keep_id')}" if expected_map.get(wpid, {}).get("keep_id") else f"PID {wpid}")
+            for wpid in sorted(need_resume_wraps)
+            if int((effective_interrupted.get(wpid) or {}).get("quota_error_idx") or 0) > 0
+            and (wpid not in verified_running or wpid not in verified_continued)
+        ]
         report = {
             "agent": norm_ag,
             "target": target,
@@ -4426,6 +4755,7 @@ class AgyKeepStateService:
             "draft_skipped": len(draft_skipped_wraps),
             "failed_recover": failed_recover,
             "failed_continue": failed_continue,
+            "quota_not_resumed": quota_not_resumed,
             "ok": not failed_recover and not failed_continue,
         }
         self._last_switch_recovery = report
@@ -4436,7 +4766,9 @@ class AgyKeepStateService:
             if failed_recover:
                 parts_err.append(f"恢复失败 {len(failed_recover)} 个（{'、'.join(failed_recover[:6])}）")
             if failed_continue:
-                parts_err.append(f"续跑未确认开工 {len(failed_continue)} 个（{'、'.join(failed_continue[:6])}）")
+                parts_err.append(f"没有自动接上、需要手动继续 {len(failed_continue)} 个（{'、'.join(failed_continue[:6])}）")
+            if quota_not_resumed:
+                parts_err.append(f"其中额度中断终端未再重发，请手动继续：{'、'.join(quota_not_resumed[:6])}")
             detail_err = "；".join(parts_err)
             self._add_log(
                 "switch",
@@ -7579,6 +7911,10 @@ class AgyKeepStateService:
                     bridge_ax._run_driver("status", {"prompt_ax": True}, 5.0)
                 except Exception:
                     pass
+                try:
+                    bridge_ax.begin_ax_grant_watch()
+                except Exception:
+                    pass
             opened = self._open_with_system(["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"])
             return _reply(200, {"ok": True}) if opened else _reply(400, {"ok": False, "code": "OPEN_FAILED", "error": "没能打开系统设置，请手动前往「隐私与安全性 → 辅助功能」。"})
         bridge = self.ai_gateway.get_gemini_app_bridge()
@@ -7666,6 +8002,54 @@ class AgyKeepStateService:
         tty = str(body.get("tty") or "").strip()
         project = str(body.get("project") or "").strip()
         safe_tty = normalize_tty_path(tty)
+        try:
+            req_wpid = int(body.get("wrap_pid") or 0)
+        except (TypeError, ValueError):
+            req_wpid = 0
+        # 窗口已关闭的残留进程严禁继续按旧 tty 定位，防止误跳转到后来复用同一 tty 编号的无辜新窗口
+        cached_insts = self._cached_instances
+        if cached_insts is None:
+            try:
+                cached_insts = engine.load_live_instances(cleanup_stale=False, refresh_cid=False, agent=None)
+            except Exception:
+                cached_insts = []
+        if req_wpid > 1:
+            hit_w = next((i for i in (cached_insts or []) if int(i.get("wrap_pid") or 0) == req_wpid), None)
+            if hit_w is None:
+                try:
+                    fresh_insts = engine.load_live_instances(cleanup_stale=False, refresh_cid=False, agent=None)
+                    hit_w = next((i for i in fresh_insts if int(i.get("wrap_pid") or 0) == req_wpid), None)
+                except Exception:
+                    hit_w = None
+            if hit_w is None:
+                return 409, {
+                    "ok": False,
+                    "code": "WINDOW_CLOSED",
+                    "error": "该受管终端已不存在或原窗口已关闭，已拒绝按旧 TTY 定位以防误跳其他窗口。",
+                }
+            is_hit_closed = engine.is_window_closed_instance(hit_w)
+            reg_t = normalize_tty_path(hit_w.get("tty"))
+            if not reg_t or not safe_tty or safe_tty != reg_t:
+                is_hit_closed = True
+            if not is_hit_closed:
+                k_t = engine._read_kernel_pid_tty(req_wpid)
+                norm_kt = normalize_tty_path(k_t) if k_t else ""
+                if not k_t or k_t == "??" or not norm_kt or norm_kt != reg_t:
+                    is_hit_closed = True
+            if is_hit_closed:
+                return 409, {
+                    "ok": False,
+                    "code": "WINDOW_CLOSED",
+                    "error": "该终端的原窗口已关闭或无法核实 TTY 归属，无法定位（原终端号可能已被其他新窗口复用）。",
+                }
+        elif safe_tty:
+            matched_tty = [i for i in (cached_insts or []) if normalize_tty_path(i.get("tty")) == safe_tty]
+            if matched_tty and all(engine.is_window_closed_instance(i) for i in matched_tty):
+                return 409, {
+                    "ok": False,
+                    "code": "WINDOW_CLOSED",
+                    "error": "该终端的原窗口已关闭，无法定位（原终端号可能已被其他新窗口复用）。",
+                }
         focused = False
         detail = ""
         matched_sid = ""

@@ -19,8 +19,11 @@ enum GeminiAXDriver {
                 try DriverLock.acquire()
             }
             startWatchdog(command: command, input: input)
-            // 对本进程所有无障碍调用生效：Gemini 卡死时单次调用最多等 3 秒
-            AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 3)
+            // 仅在需要操作无障碍树时设置全局 AX 超时；status 在未获权限时直接由 Status.run 先查 AXIsProcessTrusted，
+            // 避免单次无权限探测额外多触发一次 tccd 校验请求
+            if command != "status" {
+                AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 3)
+            }
 
             let probe = SideEffectProbe()
             Output.finish(probe.annotate(perform(command, input)))

@@ -1014,7 +1014,7 @@ fi
 # <<< shellkeep auto-wrap <<<'''
 
 
-_WRAP_ENTRY_NAMES = ("agy-wrap", "codex-wrap", "claude-wrap", "copilot-wrap", "kimi-wrap", "deepseek-wrap", "pi-wrap")
+_WRAP_ENTRY_NAMES = engine.WRAP_ENTRY_NAMES
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1022,22 +1022,14 @@ def main(argv: list[str] | None = None) -> int:
     prog = Path(raw_argv[0]).name
     args = list(raw_argv[1:])
 
-    if prog in _WRAP_ENTRY_NAMES:
+    if prog in _WRAP_ENTRY_NAMES and args and args[0] == "--wrap-help":
         ag = prog.split("-", 1)[0]
-        if args and args[0] == "--wrap-help":
-            print(f"用法：{prog} [原 {ag} 的所有参数]\n说明：前台托管 {ag}，配合 shellkeep 实现按 CLI 分池无损暂停与原位恢复。")
-            return 0
-        return engine.run_wrap_loop(args, agent=ag)
+        print(f"用法：{prog} [原 {ag} 的所有参数]\n说明：前台托管 {ag}，配合 shellkeep 实现按 CLI 分池无损暂停与原位恢复。")
+        return 0
 
-    if prog in ("shellkeep", "agy-keep", "agy-switch"):
-        if args and args[0] in _WRAP_ENTRY_NAMES:
-            return engine.run_wrap_loop(args[1:], agent=args[0].split("-", 1)[0])
-        return run_keep(args)
-
-    if args and args[0] in ("wrap", "run"):
-        return engine.run_wrap_loop(args[1:])
-    if args and args[0] in _WRAP_ENTRY_NAMES:
-        return engine.run_wrap_loop(args[1:], agent=args[0].split("-", 1)[0])
+    wrap_agent, wrap_args = engine.resolve_wrap_entry_agent(prog, args)
+    if wrap_agent is not None:
+        return engine.run_wrap_loop(wrap_args, agent=wrap_agent)
     return run_keep(args)
 
 

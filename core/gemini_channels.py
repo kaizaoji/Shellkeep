@@ -2417,8 +2417,8 @@ class FolderBridgeWatcher:
                         "msg_id": info.get("msg_id") or "",
                         "status": "queued",
                         "code": str(info.get("code") or "TARGET_BUSY"),
-                        "message": f"目标终端暂时不能接收，已自动排队，最多等待 {int(queue_wait)} 秒，恢复空闲后立即投递。",
-                        "ai_instruction": "请求正在排队等待目标空闲，切勿重复创建新请求或连续循环重读。",
+                        "message": "目标终端暂时不能接收，消息已排队，会自动送达，不要重发。",
+                        "ai_instruction": "消息已排队，会自动送达，不要重发；切勿重复创建新请求或连续循环重读。",
                         "updated_at": round(time.time(), 3),
                     })
 
@@ -2478,7 +2478,20 @@ class FolderBridgeWatcher:
                 msg_id = str(ask_res.get("msg_id") or "")
                 tgt_o = ask_res.get("target") or {}
                 target_lbl = f"{tgt_o.get('project') or ''}/{tgt_o.get('agent') or ''} #{tgt_o.get('short_id') or tgt_o.get('keep_id') or ''}".strip()
-                if ask_res.get("replied") or not req["expect_reply"]:
+                if ask_res.get("queued"):
+                    self._register_msg(root, msg_id, req_id=req_id, target_label=target_lbl, reply_ext=reply_ext, compat=is_compat_req, gen=gen)
+                    _write_interim({
+                        **ask_res,
+                        "req_id": req_id,
+                        "status": "queued",
+                        "ai_instruction": "消息已排队，会自动送达，不要重发；禁止连续循环重读本文件。",
+                        "updated_at": round(time.time(), 3),
+                    })
+                    if not req["expect_reply"]:
+                        # 单向通知已入持久队列，送达或超时失败由终态回调自动回写 outbox
+                        _done()
+                        return
+                elif ask_res.get("replied") or not req["expect_reply"]:
                     reply_txt = str(ask_res.get("reply_text") or "")
                     out_doc = {**ask_res, "req_id": req_id, "status": "replied" if ask_res.get("replied") else "delivered", "updated_at": round(time.time(), 3)}
                     with self._settle_lock:
@@ -2492,22 +2505,23 @@ class FolderBridgeWatcher:
                         self._register_msg(root, msg_id, req_id=req_id, target_label=target_lbl, reply_ext=reply_ext, compat=is_compat_req, gen=gen)
                     _done()
                     return
-                self._register_msg(root, msg_id, req_id=req_id, target_label=target_lbl, reply_ext=reply_ext, compat=is_compat_req, gen=gen)
-                _write_interim({
-                    **ask_res,
-                    "req_id": req_id,
-                    "status": "waiting_reply",
-                    "elapsed_sec": 0,
-                    "ai_instruction": f"已送达目标终端 {target_lbl}（msg_id={msg_id}）。禁止连续循环重读本文件！请先告知用户请求已发出，待用户说「查看回复」后再读取 LATEST_REPLY.md 或 outbox/{req_id}.json。",
-                    "updated_at": round(time.time(), 3),
-                })
+                else:
+                    self._register_msg(root, msg_id, req_id=req_id, target_label=target_lbl, reply_ext=reply_ext, compat=is_compat_req, gen=gen)
+                    _write_interim({
+                        **ask_res,
+                        "req_id": req_id,
+                        "status": "waiting_reply",
+                        "elapsed_sec": 0,
+                        "ai_instruction": f"已送达目标终端 {target_lbl}（msg_id={msg_id}）。禁止连续循环重读本文件！请先告知用户请求已发出，待用户说「查看回复」后再读取 LATEST_REPLY.md 或 outbox/{req_id}.json。",
+                        "updated_at": round(time.time(), 3),
+                    })
 
             # 首轮等待：只负责推进状态与刷新中间态，按 1 秒切片响应停机信号；最终结果一律由终态回调落盘。
             # 等待时长从投递（或挂起）之后起算，不被前面的排队时间吃掉
             t_start = time.monotonic()
             deadline_m = t_start + wait_budget
             last_hb = t_start
-            doc_status = "held_confirm" if ask_code == "CONFIRM_REQUIRED" else "waiting_reply"
+            doc_status = "held_confirm" if ask_code == "CONFIRM_REQUIRED" else ("queued" if ask_res.get("queued") else "waiting_reply")
             while not ev.is_set() and time.monotonic() < deadline_m:
                 rem_w = max(0.2, deadline_m - time.monotonic())
                 w_res = self.gateway.wait_for_reply(msg_id, wait_sec=min(1.0, rem_w), caller=caller)

@@ -193,13 +193,28 @@ def read_pid_bsdinfo(pid: int) -> tuple[int, str, int, int, int] | None:
     )
 
 
+def read_pid_uid_tty_start(pid: int) -> tuple[int, str, int] | None:
+    """零 fork 读取单个存活 PID 的 `(uid, tty_short, start_tvsec)`；僵尸或不存在时返回 None。"""
+    if not DARWIN_FAST_PROC_AVAILABLE or _LIBC is None or pid <= 0:
+        return None
+    info = _ProcBsdInfo()
+    ret = _LIBC.proc_pidinfo(int(pid), _PROC_PIDTBSDINFO, 0, ctypes.byref(info), 136)
+    if ret != 136 or int(info.pbi_status) == _SZOMB:
+        return None
+    return (
+        int(info.pbi_uid),
+        _resolve_tty_name(int(info.e_tdev)),
+        int(info.pbi_start_tvsec),
+    )
+
+
 def _resolve_tty_name(e_tdev: int) -> str:
     if e_tdev in (0, _NODEV):
         return "??"
     cached = _TTY_DEV_CACHE.get(e_tdev)
     if cached is not None:
         return cached
-    tty_str = "??"
+    tty_str = ""
     if _LIBC is not None:
         try:
             dev_signed = ctypes.c_int32(e_tdev).value
@@ -209,8 +224,9 @@ def _resolve_tty_name(e_tdev: int) -> str:
                 if decoded and decoded != "??":
                     tty_str = decoded
         except Exception:
-            tty_str = "??"
-    if len(_TTY_DEV_CACHE) < 256:
+            tty_str = ""
+    # 仅缓存成功解析出的真实设备名；devname() 失败时返回空串 ""（不确定）且不缓存，绝不冒充 "??"（无控制终端）
+    if tty_str and len(_TTY_DEV_CACHE) < 256:
         _TTY_DEV_CACHE[e_tdev] = tty_str
     return tty_str
 

@@ -107,7 +107,7 @@ def build_server_instructions(mode: str = "all_agent_bus", *, bus_halted: bool =
         "- NOT_FOUND / TARGET_MOVED / STALE_TARGET / AMBIGUOUS：重新调用 list_terminals(scope='all')，结合 candidates 核对后改用准确的 #K 编号，最多自纠一次；仍不确定就问用户，不要随意挑一个。\n"
         "- NOT_AGENT_FOREGROUND：目标前台是普通命令行或其他程序，消息未送达；改选正在运行 AI 的终端，或请用户先在该终端启动 AI。\n"
         "- TARGET_STALLED（目标终端后台任务挂起或长时间无输出）或 UNKNOWN_STATE：绝不轮询重试，直接告知用户需在目标终端按一次回车或执行 --resume 重启会话释放锁。\n"
-        "- TARGET_BUSY：目标正在正常执行短期任务，消息未送达；可改用 if_busy='queue' 再发一次，仍忙则稍后再试。\n"
+        "- TARGET_BUSY（仅 if_busy='reject' 时出现）：目标正在执行任务，本次消息未送出；如需等空闲后自动送达，请改用 if_busy='queue' 写入持久队列（返回 queued=true 后会自动送达，切勿重复发送，用 wait_for_reply 查询结果）。\n"
         "- BUS_HALTED / CYCLE_DETECTED / HOP_LIMIT_EXCEEDED / USER_TYPING / SEND_RESULT_UNKNOWN：绝不自动重试，向用户说明原因。\n"
         "5. 发送内容不能以 / 或 ! 开头；不要转发密钥或敏感凭据。\n"
         "6. 本机 Gemini.app 已作为双向节点 #G1 接入（安装后出现在 list_terminals(scope='all') 中）：需要会商、求拍板或借用算力时，"
@@ -244,7 +244,7 @@ def build_tools_schema(mode: str = "all_agent_bus") -> list[dict[str, Any]]:
                         "type": "string",
                         "enum": ["reject", "queue"],
                         "default": "reject",
-                        "description": "目标忙碌时的处理：reject 立即返回 TARGET_BUSY；queue 排队约 15~20 秒，等目标忙完或度过刚回完消息的短暂过渡态后投递。排队后仍返回 TARGET_BUSY 表示未送达，请稍后再试",
+                        "description": "目标忙碌时的处理：reject 立即返回 TARGET_BUSY；queue 写入持久队列并返回 queued=true（已排队，会自动送达，不要重发），等目标空闲后自动送达一次，可用 wait_for_reply(msg_id) 查询结果",
                     },
                     "dry_run": {"type": "boolean", "default": False, "description": "只做安全预检不实际投递"},
                     "idempotency_key": {"type": "string", "description": "可选幂等键（300 秒内防重发）"},

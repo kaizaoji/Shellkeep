@@ -18,7 +18,7 @@ CODEX_HOME = HOME / ".codex"
 
 class CodexAdapter(AgentAdapter):
     def __init__(self) -> None:
-        super().__init__(
+        kwargs: dict[str, Any] = dict(
             agent_id="codex",
             display_name="Codex CLI",
             short_label="Codex",
@@ -27,8 +27,10 @@ class CodexAdapter(AgentAdapter):
             bin_name="codex",
             keychain_service="agy-keep.codex.active",
             keychain_account="codex",
-            hot_switch_without_restart=True,
         )
+        if "hot_switch_without_restart" in getattr(AgentAdapter, "__dataclass_fields__", ()):
+            kwargs["hot_switch_without_restart"] = True
+        super().__init__(**kwargs)
 
     def resolve_binary(self) -> str:
         env_bin = os.environ.get("CODEX_BIN")

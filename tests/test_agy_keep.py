@@ -3,10 +3,15 @@
 
 from __future__ import annotations
 
+import builtins
 import contextlib
+import fcntl
+import io
 import json
 import os
 from pathlib import Path
+import pty
+import re
 import signal
 import socket
 import subprocess
@@ -61,11 +66,621 @@ for _leaked in (
     os.environ.pop(_leaked, None)
 atexit.register(shutil.rmtree, _TEST_STATE_DIR, True)
 
-from core import config as ui_config, engine, server
+from core import config as ui_config, engine, pty_bus, server
 from core.providers.base import AccountProvider
 from core.providers.magpie import parse_magpie_accounts_json
 from core.providers.native import parse_agy_usage_output
 from core.server import create_http_server, detect_lan_ips, is_blocked_for_client, normalize_tty_path
+
+# 全局真实环境防污染总闸（测试总闸）：
+# 1) 写打开 /dev/tty*（含 /dev/ttys*）一律立即报错，除非是本测试自己用 openpty() 分配并通过 _allow_test_pty_write 显式放行的隔离从端；
+# 2) 写/删/改真实宿主机状态目录、安装目录、~/.local/bin 与其他终端私有 PTY socket 一律立即报错；
+# 3) 未指向临时目录测试桩的真实外部宿主命令（osascript / ighostvt-cli / tmux / wezterm / shellkeep-gemini-ax / magpie / cloudflared / agy / claude / codex）一律报错；
+# 4) 向非本测试派生的真实进程发送非零信号（os.kill / os.killpg）一律立即报错；
+# 5) 绑定或连接真实默认管理端口 19527、或连接非本测试派生的 /tmp/sk-<uid>/w_<pid>.sock 一律立即报错；
+# 6) 未显式 mock 时禁止调用 pty_bus.host_capture_screen 与 engine.resolve_ighostvt_sid_details。
+_TEST_GUARD_LOCK = threading.Lock()
+_TEST_PROCESS_BOOT_TS = time.time() - 1.0
+_OWNED_TEST_PTY_SLAVES: set[str] = set()
+_OWNED_TEST_PTY_SLAVE_FDS: dict[int, str] = {}
+_ALLOWED_TEST_TTY_WRITES: set[str] = set()
+_TEST_SPAWNED_PIDS: dict[int, int] = {}  # pid -> kernel start_tvsec (防 PID 复用误放行)
+_TEST_SPAWNED_PGIDS: set[int] = set()
+_ORIG_OS_OPEN = os.open
+_ORIG_OS_CLOSE = os.close
+_ORIG_BUILTINS_OPEN = builtins.open
+_ORIG_IO_OPEN = io.open
+_ORIG_OS_UNLINK = os.unlink
+_ORIG_OS_REMOVE = os.remove
+_ORIG_OS_RENAME = os.rename
+_ORIG_OS_REPLACE = os.replace
+_ORIG_OS_MKDIR = os.mkdir
+_ORIG_OS_MAKEDIRS = os.makedirs
+_ORIG_OS_KILL = os.kill
+_ORIG_OS_KILLPG = os.killpg
+_ORIG_PTY_OPENPTY = pty.openpty
+_ORIG_OS_OPENPTY = os.openpty
+_ORIG_SUBPROCESS_POPEN = subprocess.Popen
+_ORIG_SOCKET_CLASS = socket.socket
+
+_REAL_HOME = os.path.realpath(os.path.expanduser("~"))
+_TEMP_PREFIXES = tuple(
+    dict.fromkeys(
+        p.rstrip("/") + "/"
+        for p in (
+            tempfile.gettempdir(),
+            os.path.realpath(tempfile.gettempdir()),
+            "/tmp",
+            "/private/tmp",
+            "/var/folders",
+            "/private/var/folders",
+        )
+        if p
+    )
+)
+_REAL_PROTECTED_DIR_PREFIXES = tuple(
+    os.path.normpath(p)
+    for p in (
+        os.path.join(_REAL_HOME, ".local", "state", "shellkeep"),
+        os.path.join(_REAL_HOME, ".local", "state", "agy-switch"),
+        os.path.join(_REAL_HOME, ".local", "share", "shellkeep"),
+        os.path.join(_REAL_HOME, "Applications", "ShellKeep.app"),
+        os.path.join(_REAL_HOME, "Applications", "AgyKeep.app"),
+        "/Applications/ShellKeep.app",
+        "/Applications/AgyKeep.app",
+    )
+)
+_REAL_PROTECTED_BIN_PREFIXES = tuple(
+    os.path.normpath(os.path.join(_REAL_HOME, ".local", "bin", name))
+    for name in (
+        "shellkeep",
+        "shellkeep-mcp",
+        "shellkeep-gemini-ax",
+        "agy-wrap",
+        "codex-wrap",
+        "claude-wrap",
+        "copilot-wrap",
+        "kimi-wrap",
+        "deepseek-wrap",
+        "pi-wrap",
+        "agy-keep",
+        "agy-switch",
+    )
+)
+_TTY_DEV_PATH_RE = re.compile(r"^/(?:private/)?dev/tty(?:[A-Za-z0-9]{1,16})?$")
+_PTY_SOCK_PATH_RE = re.compile(r"^/(?:private/)?tmp/sk-\d+/w_(\d+)\.sock$")
+_FORBIDDEN_REAL_BINS = frozenset({
+    "osascript",
+    "ighostvt-cli",
+    "tmux",
+    "wezterm",
+    "shellkeep-gemini-ax",
+    "gemini-ax-driver",
+    "magpie",
+    "cloudflared",
+    "agy",
+    "claude",
+    "codex",
+    "pi",
+    "copilot",
+    "kimi",
+    "deepseek",
+})
+
+
+def _norm_guard_path(raw: Any) -> str:
+    if isinstance(raw, (int, float)):
+        return ""
+    try:
+        p = os.fspath(raw)
+    except TypeError:
+        return ""
+    if isinstance(p, bytes):
+        p = p.decode("utf-8", errors="replace")
+    s = str(p or "").strip()
+    if not s:
+        return ""
+    if s.startswith("~"):
+        s = os.path.expanduser(s)
+    return os.path.normpath(os.path.abspath(s))
+
+
+def _proc_start_tvsec(pid: int) -> int:
+    if pid <= 1:
+        return 0
+    try:
+        from core import _darwin_proc
+
+        if _darwin_proc.DARWIN_FAST_PROC_AVAILABLE:
+            info = _darwin_proc.read_pid_bsdinfo(pid)
+            if info is not None:
+                return int(info[4])
+    except Exception:
+        pass
+    return 0
+
+
+def _record_test_owned_pid(pid: int) -> None:
+    if pid <= 1:
+        return
+    st = _proc_start_tvsec(pid)
+    with _TEST_GUARD_LOCK:
+        _TEST_SPAWNED_PIDS[int(pid)] = st
+
+
+def _is_recorded_test_pid_valid(target_pid: int) -> bool:
+    with _TEST_GUARD_LOCK:
+        rec = _TEST_SPAWNED_PIDS.get(target_pid)
+    if rec is None:
+        return False
+    # 缺失可靠内核启动时间指纹（rec <= 0）绝不凭历史记录放行，回收后交由实时父子血统核验
+    if rec <= 0:
+        with _TEST_GUARD_LOCK:
+            if _TEST_SPAWNED_PIDS.get(target_pid) == rec:
+                _TEST_SPAWNED_PIDS.pop(target_pid, None)
+        return False
+    cur_st = _proc_start_tvsec(target_pid)
+    if cur_st <= 0 or cur_st != rec:
+        with _TEST_GUARD_LOCK:
+            if _TEST_SPAWNED_PIDS.get(target_pid) == rec:
+                _TEST_SPAWNED_PIDS.pop(target_pid, None)
+        return False
+    return True
+
+
+def _is_descendant_of_test_pid(target_pid: int) -> bool:
+    if target_pid <= 1:
+        return False
+    my_pid = os.getpid()
+    if target_pid == my_pid:
+        return True
+    if _is_recorded_test_pid_valid(target_pid):
+        return True
+    try:
+        from core import _darwin_proc
+
+        if _darwin_proc.DARWIN_FAST_PROC_AVAILABLE:
+            cur = target_pid
+            seen: set[int] = set()
+            for _ in range(12):
+                if cur <= 1 or cur in seen:
+                    break
+                seen.add(cur)
+                if cur == my_pid or _is_recorded_test_pid_valid(cur):
+                    return True
+                info = _darwin_proc.read_pid_bsdinfo(cur)
+                if info is None:
+                    break
+                cur = int(info[0])
+    except Exception:
+        pass
+    # 兜底：若目标刚退出成为本测试进程的待收割僵尸子进程（macOS 下 proc_pidinfo 可能不返回启动时间），用 ps 核验其 ppid
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "ppid=,stat=", "-p", str(int(target_pid))],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            parts = (proc.stdout or "").strip().split()
+            if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) == my_pid:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_owned_test_pgid(pgid: int) -> bool:
+    """统一核验目标进程组归属于本测试：所有进程组（含测试进程自身作为组长）均须核验组内全部存活成员归属本测试进程树。"""
+    if pgid <= 1:
+        return False
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,pgid=,stat="],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        members: list[int] = []
+        for ln in (proc.stdout or "").splitlines():
+            parts = ln.split()
+            if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit() and int(parts[1]) == pgid:
+                # 僵尸进程不会响应信号，仅核验真实存活成员归属
+                if parts[2].startswith("Z"):
+                    continue
+                members.append(int(parts[0]))
+        if members:
+            return all(_is_descendant_of_test_pid(m) for m in members)
+        # 组内已无任何存活成员（空组或仅剩待收割僵尸）：若该 PGID 确曾由本测试创建为独立进程组，放行以让内核返回正常 ESRCH
+        with _TEST_GUARD_LOCK:
+            if pgid in _TEST_SPAWNED_PGIDS:
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _is_under_prefix(path_norm: str, prefix: str) -> bool:
+    return path_norm == prefix or path_norm.startswith(prefix + os.sep)
+
+
+def _guard_check_single_path(p: str, *, op: str) -> None:
+    if not p:
+        return
+    if _TTY_DEV_PATH_RE.match(p):
+        with _TEST_GUARD_LOCK:
+            if p in _ALLOWED_TEST_TTY_WRITES and p in _OWNED_TEST_PTY_SLAVES:
+                return
+        raise AssertionError(f"TEST_GUARD_TTY_WRITE: 测试禁止通过 {op} 写入真实终端设备 {p}")
+    for pref in _REAL_PROTECTED_DIR_PREFIXES:
+        if _is_under_prefix(p, pref):
+            raise AssertionError(f"TEST_GUARD_REAL_PATH_WRITE: 测试禁止通过 {op} 修改真实环境目录 {p}")
+    for bpref in _REAL_PROTECTED_BIN_PREFIXES:
+        if p == bpref:
+            raise AssertionError(f"TEST_GUARD_REAL_PATH_WRITE: 测试禁止通过 {op} 修改真实命令链接 {p}")
+    m_sock = _PTY_SOCK_PATH_RE.match(p)
+    if m_sock:
+        sock_pid = int(m_sock.group(1))
+        if not _is_descendant_of_test_pid(sock_pid):
+            raise AssertionError(f"TEST_GUARD_REAL_PTY_SOCK: 测试禁止通过 {op} 触碰外部终端 PTY Socket {p}")
+
+
+def _resolve_dir_fd_path(dir_fd: int) -> str | None:
+    """在 macOS 上通过 F_GETPATH 解析 dir_fd 对应的真实目录路径；失败返回 None（fail-closed）。"""
+    f_getpath = getattr(fcntl, "F_GETPATH", None)
+    if f_getpath is None:
+        return None
+    try:
+        buf = fcntl.fcntl(int(dir_fd), f_getpath, b"\x00" * 1024)
+        return buf.split(b"\x00", 1)[0].decode("utf-8", errors="replace") or None
+    except OSError:
+        return None
+
+
+def _guard_check_write_path(raw: Any, *, op: str = "write", dir_fd: Any = None) -> None:
+    if dir_fd is not None:
+        base_dir = _resolve_dir_fd_path(int(dir_fd))
+        if not base_dir:
+            raise AssertionError(f"TEST_GUARD_REAL_PATH_WRITE: 测试禁止通过无法解析的 {op}(dir_fd={dir_fd}) 绕过路径隔离")
+        try:
+            raw_s = os.fspath(raw)
+        except TypeError:
+            raw_s = ""
+        if isinstance(raw_s, bytes):
+            raw_s = raw_s.decode("utf-8", errors="replace")
+        raw = os.path.join(base_dir, str(raw_s))
+    p = _norm_guard_path(raw)
+    if not p:
+        return
+    _guard_check_single_path(p, op=op)
+    try:
+        rp = os.path.normpath(os.path.realpath(p))
+    except OSError:
+        rp = p
+    if rp != p:
+        _guard_check_single_path(rp, op=op)
+
+
+def _guarded_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+    write_mask = (
+        os.O_WRONLY
+        | os.O_RDWR
+        | os.O_APPEND
+        | os.O_CREAT
+        | os.O_TRUNC
+    )
+    if int(flags) & write_mask:
+        _guard_check_write_path(path, op="os.open", dir_fd=kwargs.get("dir_fd"))
+    return _ORIG_OS_OPEN(path, flags, *args, **kwargs)
+
+
+def _guarded_os_close(fd: int) -> None:
+    with _TEST_GUARD_LOCK:
+        slave_path = _OWNED_TEST_PTY_SLAVE_FDS.pop(int(fd), None)
+        if slave_path and slave_path not in _OWNED_TEST_PTY_SLAVE_FDS.values():
+            _OWNED_TEST_PTY_SLAVES.discard(slave_path)
+            _ALLOWED_TEST_TTY_WRITES.discard(slave_path)
+    return _ORIG_OS_CLOSE(fd)
+
+
+def _mode_is_write(mode: Any) -> bool:
+    m = str(mode or "r")
+    return any(ch in m for ch in ("w", "a", "x", "+"))
+
+
+def _guarded_builtins_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any):
+    if _mode_is_write(mode):
+        _guard_check_write_path(file, op="open")
+    return _ORIG_BUILTINS_OPEN(file, mode, *args, **kwargs)
+
+
+def _guarded_io_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any):
+    if _mode_is_write(mode):
+        _guard_check_write_path(file, op="io.open")
+    return _ORIG_IO_OPEN(file, mode, *args, **kwargs)
+
+
+def _guarded_os_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+    _guard_check_write_path(path, op="os.unlink", dir_fd=kwargs.get("dir_fd"))
+    return _ORIG_OS_UNLINK(path, *args, **kwargs)
+
+
+def _guarded_os_remove(path: Any, *args: Any, **kwargs: Any) -> None:
+    _guard_check_write_path(path, op="os.remove", dir_fd=kwargs.get("dir_fd"))
+    return _ORIG_OS_REMOVE(path, *args, **kwargs)
+
+
+def _guarded_os_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+    _guard_check_write_path(src, op="os.rename", dir_fd=kwargs.get("src_dir_fd"))
+    _guard_check_write_path(dst, op="os.rename", dir_fd=kwargs.get("dst_dir_fd"))
+    return _ORIG_OS_RENAME(src, dst, *args, **kwargs)
+
+
+def _guarded_os_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+    _guard_check_write_path(src, op="os.replace", dir_fd=kwargs.get("src_dir_fd"))
+    _guard_check_write_path(dst, op="os.replace", dir_fd=kwargs.get("dst_dir_fd"))
+    return _ORIG_OS_REPLACE(src, dst, *args, **kwargs)
+
+
+def _guarded_os_mkdir(path: Any, *args: Any, **kwargs: Any) -> None:
+    _guard_check_write_path(path, op="os.mkdir", dir_fd=kwargs.get("dir_fd"))
+    return _ORIG_OS_MKDIR(path, *args, **kwargs)
+
+
+def _guarded_os_makedirs(name: Any, *args: Any, **kwargs: Any) -> None:
+    _guard_check_write_path(name, op="os.makedirs")
+    return _ORIG_OS_MAKEDIRS(name, *args, **kwargs)
+
+
+def _guarded_pty_openpty() -> tuple[int, int]:
+    m_fd, s_fd = _ORIG_PTY_OPENPTY()
+    try:
+        sname = os.path.normpath(os.ttyname(s_fd))
+        with _TEST_GUARD_LOCK:
+            _OWNED_TEST_PTY_SLAVES.add(sname)
+            _OWNED_TEST_PTY_SLAVE_FDS[int(s_fd)] = sname
+    except OSError:
+        pass
+    return m_fd, s_fd
+
+
+def _guarded_os_openpty() -> tuple[int, int]:
+    m_fd, s_fd = _ORIG_OS_OPENPTY()
+    try:
+        sname = os.path.normpath(os.ttyname(s_fd))
+        with _TEST_GUARD_LOCK:
+            _OWNED_TEST_PTY_SLAVES.add(sname)
+            _OWNED_TEST_PTY_SLAVE_FDS[int(s_fd)] = sname
+    except OSError:
+        pass
+    return m_fd, s_fd
+
+
+@contextlib.contextmanager
+def _allow_test_pty_write(tty_path: str):
+    """仅允许测试向自己经 openpty() 创建且尚未关闭的隔离 PTY 从端写入，严禁放行宿主机真实 TTY。"""
+    norm = _norm_guard_path(tty_path)
+    with _TEST_GUARD_LOCK:
+        if norm not in _OWNED_TEST_PTY_SLAVES:
+            raise AssertionError(f"TEST_GUARD_TTY_WRITE: 禁止放行非本测试 openpty() 分配的终端 {norm}")
+        _ALLOWED_TEST_TTY_WRITES.add(norm)
+    try:
+        yield norm
+    finally:
+        with _TEST_GUARD_LOCK:
+            _ALLOWED_TEST_TTY_WRITES.discard(norm)
+
+
+def _guard_check_subprocess_cmd(args: Any, *, shell: bool = False) -> None:
+    if shell and isinstance(args, str):
+        toks = args.strip().split()
+    elif isinstance(args, (list, tuple)):
+        toks = [str(x) for x in args if x is not None]
+    elif isinstance(args, (str, os.PathLike)):
+        toks = [os.fspath(args)]
+    else:
+        return
+    if not toks:
+        return
+    cmd0 = str(toks[0]).strip()
+    if not cmd0:
+        return
+    base = os.path.basename(cmd0).lower()
+    if base in _FORBIDDEN_REAL_BINS:
+        # 仅允许本轮测试在临时目录下新建的假测试桩（核验 realpath 位于临时目录、属当前用户且晚于测试进程启动创建）
+        if os.path.isabs(cmd0):
+            try:
+                norm_cmd = os.path.normpath(os.path.realpath(cmd0))
+                st = os.stat(norm_cmd)
+                if (
+                    any(norm_cmd.startswith(tp) for tp in _TEMP_PREFIXES)
+                    and st.st_uid == os.getuid()
+                    and st.st_mtime >= _TEST_PROCESS_BOOT_TS
+                ):
+                    return
+            except OSError:
+                pass
+        raise AssertionError(f"TEST_GUARD_REAL_SUBPROCESS: 测试禁止调用真实外部命令 {toks[:4]!r}")
+
+
+class _GuardedPopen(_ORIG_SUBPROCESS_POPEN):
+    def __init__(self, args: Any, *pargs: Any, **kwargs: Any) -> None:
+        _guard_check_subprocess_cmd(args, shell=bool(kwargs.get("shell")))
+        super().__init__(args, *pargs, **kwargs)
+        if getattr(self, "pid", None):
+            pid_i = int(self.pid)
+            _record_test_owned_pid(pid_i)
+            # 仅当子进程真实创建了独立进程组（start_new_session / process_group / os.setsid）时才登记为 PGID
+            created_pgrp = bool(kwargs.get("start_new_session") or kwargs.get("process_group") == 0)
+            if not created_pgrp:
+                try:
+                    created_pgrp = os.getpgid(pid_i) == pid_i
+                except OSError:
+                    created_pgrp = False
+            if created_pgrp:
+                with _TEST_GUARD_LOCK:
+                    _TEST_SPAWNED_PGIDS.add(pid_i)
+
+
+def _snapshot_test_descendants(root_pid: int) -> None:
+    """在终止已验证的本测试子进程前，记录其当前存活子孙 PID 与启动时间（防 setsid 孙进程被托孤给 PID 1 后无法收割）。"""
+    if root_pid <= 1:
+        return
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,ppid="],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return
+        children_by_ppid: dict[int, list[int]] = {}
+        for ln in (proc.stdout or "").splitlines():
+            parts = ln.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                p_i, pp_i = int(parts[0]), int(parts[1])
+                children_by_ppid.setdefault(pp_i, []).append(p_i)
+        found: set[int] = set()
+        queue = [root_pid]
+        while queue:
+            cur = queue.pop()
+            for ch in children_by_ppid.get(cur, ()):
+                if ch not in found and ch > 1:
+                    found.add(ch)
+                    queue.append(ch)
+        for ch_pid in found:
+            _record_test_owned_pid(ch_pid)
+    except Exception:
+        pass
+
+
+def _guarded_os_kill(pid: int, sig: int) -> None:
+    if int(sig) != 0:
+        if int(pid) < 0:
+            pg = abs(int(pid))
+            if not _is_owned_test_pgid(pg):
+                raise AssertionError(f"TEST_GUARD_REAL_SIGNAL: 测试禁止向非本测试派生的进程组发送信号 pid={pid} sig={sig}")
+            _snapshot_test_descendants(pg)
+        else:
+            target = int(pid)
+            if not _is_descendant_of_test_pid(target):
+                raise AssertionError(f"TEST_GUARD_REAL_SIGNAL: 测试禁止向非本测试派生的进程发送信号 pid={pid} sig={sig}")
+            _snapshot_test_descendants(target)
+    return _ORIG_OS_KILL(pid, sig)
+
+
+def _guarded_os_killpg(pgid: int, sig: int) -> None:
+    if int(sig) != 0:
+        target = abs(int(pgid))
+        if not _is_owned_test_pgid(target):
+            raise AssertionError(f"TEST_GUARD_REAL_SIGNAL: 测试禁止向非本测试派生的进程组发送信号 pgid={pgid} sig={sig}")
+        _snapshot_test_descendants(target)
+    return _ORIG_OS_KILLPG(pgid, sig)
+
+
+def _guard_check_socket_addr(address: Any, *, op: str) -> None:
+    if isinstance(address, tuple) and len(address) >= 2:
+        try:
+            port = int(address[1])
+        except (TypeError, ValueError):
+            port = 0
+        if port == 19527:
+            raise AssertionError(f"TEST_GUARD_REAL_PORT: 测试禁止通过 socket.{op} 触碰真实默认端口 19527 ({address!r})")
+    elif isinstance(address, (str, bytes)):
+        s_addr = address.decode("utf-8", errors="replace") if isinstance(address, bytes) else address
+        m_sock = _PTY_SOCK_PATH_RE.match(os.path.normpath(s_addr)) if s_addr else None
+        if m_sock:
+            sock_pid = int(m_sock.group(1))
+            if not _is_descendant_of_test_pid(sock_pid):
+                raise AssertionError(f"TEST_GUARD_REAL_PTY_SOCK: 测试禁止通过 socket.{op} 连接外部终端 PTY 总线 {s_addr}")
+
+
+class _SocketGuardMixin:
+    def bind(self, address: Any) -> None:
+        _guard_check_socket_addr(address, op="bind")
+        return super().bind(address)  # type: ignore[misc]
+
+    def connect(self, address: Any) -> None:
+        _guard_check_socket_addr(address, op="connect")
+        return super().connect(address)  # type: ignore[misc]
+
+    def connect_ex(self, address: Any) -> int:
+        _guard_check_socket_addr(address, op="connect_ex")
+        return super().connect_ex(address)  # type: ignore[misc]
+
+
+class _GuardedSocket(_SocketGuardMixin, _ORIG_SOCKET_CLASS):
+    pass
+
+
+# 全局宿主画面防泄露守卫：任何未显式 mock 的单测绝不允许读取本机真实宿主终端画面或 iGhostVT 会话表
+_ORIG_HOST_CAPTURE_SCREEN = pty_bus.host_capture_screen
+_ORIG_RESOLVE_IGHOSTVT_SID_DETAILS = engine.resolve_ighostvt_sid_details
+
+
+def _forbid_real_host_capture(*_args, **_kwargs):
+    raise AssertionError("测试禁止读取真实宿主终端画面（pty_bus.host_capture_screen 未显式 mock）")
+
+
+def _forbid_real_ighostvt_scan(*_args, **_kwargs):
+    raise AssertionError("测试禁止扫描真实宿主 iGhostVT 会话（engine.resolve_ighostvt_sid_details 未显式 mock）")
+
+
+def _install_test_guardrails() -> None:
+    os.open = _guarded_os_open  # type: ignore[assignment]
+    os.close = _guarded_os_close  # type: ignore[assignment]
+    builtins.open = _guarded_builtins_open  # type: ignore[assignment]
+    io.open = _guarded_io_open  # type: ignore[assignment]
+    os.unlink = _guarded_os_unlink  # type: ignore[assignment]
+    os.remove = _guarded_os_remove  # type: ignore[assignment]
+    os.rename = _guarded_os_rename  # type: ignore[assignment]
+    os.replace = _guarded_os_replace  # type: ignore[assignment]
+    os.mkdir = _guarded_os_mkdir  # type: ignore[assignment]
+    os.makedirs = _guarded_os_makedirs  # type: ignore[assignment]
+    os.kill = _guarded_os_kill  # type: ignore[assignment]
+    os.killpg = _guarded_os_killpg  # type: ignore[assignment]
+    pty.openpty = _guarded_pty_openpty  # type: ignore[assignment]
+    os.openpty = _guarded_os_openpty  # type: ignore[assignment]
+    subprocess.Popen = _GuardedPopen  # type: ignore[misc,assignment]
+    socket.socket = _GuardedSocket  # type: ignore[misc,assignment]
+    pty_bus.host_capture_screen = _forbid_real_host_capture  # type: ignore[assignment]
+    engine.resolve_ighostvt_sid_details = _forbid_real_ighostvt_scan  # type: ignore[assignment]
+
+
+def _uninstall_test_guardrails() -> None:
+    os.open = _ORIG_OS_OPEN  # type: ignore[assignment]
+    os.close = _ORIG_OS_CLOSE  # type: ignore[assignment]
+    builtins.open = _ORIG_BUILTINS_OPEN  # type: ignore[assignment]
+    io.open = _ORIG_IO_OPEN  # type: ignore[assignment]
+    os.unlink = _ORIG_OS_UNLINK  # type: ignore[assignment]
+    os.remove = _ORIG_OS_REMOVE  # type: ignore[assignment]
+    os.rename = _ORIG_OS_RENAME  # type: ignore[assignment]
+    os.replace = _ORIG_OS_REPLACE  # type: ignore[assignment]
+    os.mkdir = _ORIG_OS_MKDIR  # type: ignore[assignment]
+    os.makedirs = _ORIG_OS_MAKEDIRS  # type: ignore[assignment]
+    os.kill = _ORIG_OS_KILL  # type: ignore[assignment]
+    os.killpg = _ORIG_OS_KILLPG  # type: ignore[assignment]
+    pty.openpty = _ORIG_PTY_OPENPTY  # type: ignore[assignment]
+    os.openpty = _ORIG_OS_OPENPTY  # type: ignore[assignment]
+    subprocess.Popen = _ORIG_SUBPROCESS_POPEN  # type: ignore[misc,assignment]
+    socket.socket = _ORIG_SOCKET_CLASS  # type: ignore[misc,assignment]
+    pty_bus.host_capture_screen = _ORIG_HOST_CAPTURE_SCREEN  # type: ignore[assignment]
+    engine.resolve_ighostvt_sid_details = _ORIG_RESOLVE_IGHOSTVT_SID_DETAILS  # type: ignore[assignment]
+
+
+def setUpModule() -> None:
+    _install_test_guardrails()
+
+
+def tearDownModule() -> None:
+    _uninstall_test_guardrails()
 
 
 def _can_loop_back_via(ip: str) -> bool:
@@ -89,6 +704,54 @@ def _can_loop_back_via(ip: str) -> bool:
 # 端到端测试里等待 wrap 启动 / 暂停 / 恢复的上限。正常一两秒就到；整套测试并发跑、
 # 机器忙时新进程启动会变慢，5 秒上限曾偶发误报，这里只放宽等待上限，不放宽检查内容。
 E2E_WAIT_SEC = 15.0
+
+
+def _wait_file_nonempty(path: Path, timeout: float = 15.0) -> str:
+    """轮询等待测试桩写出非空文件（最长 15 秒），避免高负载下固定短超时把未写完文件的测试桩提前杀死。"""
+    deadline = time.time() + max(0.2, float(timeout))
+    while time.time() < deadline:
+        try:
+            if path.exists():
+                txt = path.read_text(encoding="utf-8").strip()
+                if txt:
+                    return txt
+        except OSError:
+            pass
+        time.sleep(0.03)
+    raise AssertionError(f"等待测试桩文件生成超时（{timeout}s）：{path}")
+
+
+@contextlib.contextmanager
+def _wait_popen_ready_file(mod: Any, ready_file: Path, *, match_cmd: str = "", timeout: float = 15.0):
+    """在测试作用域内等待被测代码启动的测试桩子进程把 ready_file 写完后再开始超时计时（最长 15 秒）。
+    指定 match_cmd 时仅对目标测试桩生效，且自动跳过 `--version` 等短探测子进程。"""
+    orig_popen = mod.subprocess.Popen
+    waited = {"done": False}
+
+    def _matches(args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+        cmd = args[0] if args else kwargs.get("args")
+        if isinstance(cmd, (list, tuple)):
+            parts = [str(x) for x in cmd]
+        else:
+            parts = [str(cmd or "")]
+        if "--version" in parts:
+            return False
+        if not match_cmd:
+            return True
+        return any(match_cmd in p for p in parts)
+
+    def _wrapped_popen(*args, **kwargs):
+        proc = orig_popen(*args, **kwargs)
+        if not waited["done"] and _matches(args, kwargs):
+            waited["done"] = True
+            _wait_file_nonempty(ready_file, timeout=timeout)
+        return proc
+
+    mod.subprocess.Popen = _wrapped_popen
+    try:
+        yield
+    finally:
+        mod.subprocess.Popen = orig_popen
 
 class DummyProvider(AccountProvider):
     name = "dummy"
@@ -479,6 +1142,9 @@ class TestEndToEndWrapLifecycle(unittest.TestCase):
             fake_agy.write_text(
                 f"""#!/usr/bin/env python3
 import json, signal, sys, time
+if "--help" in sys.argv[1:]:
+    print("Usage of agy:\\n  --settings  Settings for this session only")
+    sys.exit(0)
 running = True
 def stop(_s, _f):
     global running
@@ -501,7 +1167,7 @@ handle.close()
 
             cli = str(PROJECT_ROOT / "agy_keep.py")
             wrap_proc = subprocess.Popen(
-                [sys.executable, cli, "wrap", "--dangerously-skip-permissions"],
+                [sys.executable, "-B", cli, "wrap", "--dangerously-skip-permissions"],
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -547,8 +1213,8 @@ handle.close()
                 else:
                     self.fail("agy-wrap 未在唤醒后原位恢复")
 
-                self.assertEqual(lines[0], ["--dangerously-skip-permissions"])
-                self.assertEqual(lines[1], ["--conversation", fake_uuid, "--mode", "auto"])
+                self.assertEqual(lines[0], ["--dangerously-skip-permissions", "--settings", '{"showFeedbackSurvey":false}'])
+                self.assertEqual(lines[1], ["--conversation", fake_uuid, "--mode", "auto", "--settings", '{"showFeedbackSurvey":false}'])
             finally:
                 wrap_proc.terminate()
                 try:
@@ -1593,6 +2259,9 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
                 "#!/usr/bin/env python3\n"
                 "import json, signal, sys, time\n"
                 "from pathlib import Path\n"
+                "if '--help' in sys.argv[1:]:\n"
+                "    print('Usage of agy:\\n  --settings  Settings for this session only')\n"
+                "    sys.exit(0)\n"
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
                 f"with Path({str(runs_log)!r}).open('a', encoding='utf-8') as f:\n"
                 "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
@@ -1618,7 +2287,7 @@ class TestSwitchFlowEndToEnd(unittest.TestCase):
             )
             try:
                 # 1) 等待受管实例上线且子进程完成 SIG_IGN 注册与首轮写入
-                deadline = time.time() + 10.0
+                deadline = time.time() + E2E_WAIT_SEC
                 while time.time() < deadline:
                     insts = engine.load_live_instances(cleanup_stale=True, agent="agy")
                     if (
@@ -2483,9 +3152,10 @@ printf "%s\\n%s\\n" "$(pwd)" "$GC_PID" > {shlex.quote(str(pid_record))}
                     encoding="utf-8",
                 )
                 os.chmod(spawner, 0o755)
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    magpie_mod._run_cmd_in_pgrp([str(spawner)], timeout=1.5)
-                rec_lines = pid_record.read_text(encoding="utf-8").splitlines()
+                with _wait_popen_ready_file(magpie_mod, pid_record, match_cmd=str(spawner), timeout=15.0):
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        magpie_mod._run_cmd_in_pgrp([str(spawner)], timeout=0.6)
+                rec_lines = _wait_file_nonempty(pid_record, timeout=15.0).splitlines()
                 self.assertNotIn("/Desktop", rec_lines[0])
                 gc_pid = int(rec_lines[1])
                 # 孙进程必须已被 os.killpg 彻底清理
@@ -2783,17 +3453,19 @@ echo "Welcome to Antigravity (Google AI Ultra)"
                     engine.resolve_agy_binary = lambda: str(fake_agy_hang)  # type: ignore[assignment]
                     native_mod.NativeProvider.invalidate_recent_usage_cache()
                     np = native_mod.NativeProvider()
-                    windows, err_msg = np._query_current_usage(allow_recent=False, timeout_sec=1.5)
+                    with _wait_popen_ready_file(native_mod, usage_gc_file, match_cmd=str(fake_agy_hang), timeout=15.0):
+                        windows, err_msg = np._query_current_usage(allow_recent=False, timeout_sec=0.8)
                     self.assertEqual(windows, [])
                     self.assertIn("超时", err_msg)
                     time.sleep(0.15)
-                    usage_gc_pid = int(usage_gc_file.read_text(encoding="utf-8").strip())
+                    usage_gc_pid = int(_wait_file_nonempty(usage_gc_file, timeout=15.0))
                     self.assertFalse(engine.is_pid_alive(usage_gc_pid), "native _query_current_usage 超时必须整组清理孙进程")
 
-                    tier = native_mod.detect_current_account_tier(timeout_sec=2.0)
+                    with _wait_popen_ready_file(native_mod, tier_gc_file, match_cmd=str(fake_agy_hang), timeout=15.0):
+                        tier = native_mod.detect_current_account_tier(timeout_sec=5.0)
                     self.assertEqual(tier, "Google AI Ultra")
                     time.sleep(0.15)
-                    tier_gc_pid = int(tier_gc_file.read_text(encoding="utf-8").strip())
+                    tier_gc_pid = int(_wait_file_nonempty(tier_gc_file, timeout=15.0))
                     self.assertFalse(engine.is_pid_alive(tier_gc_pid), "detect_current_account_tier 返回后必须整组清理 PTY 子/孙进程")
                 finally:
                     agy_adapter.resolve_binary = orig_agy_res  # type: ignore[method-assign]
@@ -3234,6 +3906,8 @@ time.sleep(60)
 
                 Path.resolve = _guarded_resolve  # type: ignore[method-assign]
                 Path.is_dir = _guarded_is_dir  # type: ignore[method-assign]
+                orig_exec_launch = svc._exec_terminal_app_launch
+                svc._exec_terminal_app_launch = lambda *_a, **_kw: True  # type: ignore[method-assign]
                 try:
                     get_adapter("claude").fallback_cid_from_disk(cwd=desktop_proj)
                     get_adapter("codex").fallback_cid_from_disk(cwd=desktop_proj)
@@ -3241,6 +3915,7 @@ time.sleep(60)
                     self.assertEqual(code_lt, 200)
                     self.assertIn(shlex.quote(desktop_proj), res_lt.get("command", ""))
                 finally:
+                    svc._exec_terminal_app_launch = orig_exec_launch  # type: ignore[method-assign]
                     Path.resolve = orig_resolve  # type: ignore[method-assign]
                     Path.is_dir = orig_is_dir  # type: ignore[method-assign]
 
@@ -3291,12 +3966,13 @@ echo $! > {shlex.quote(str(upg_gc_file))}
                 try:
                     engine.list_live_processes = lambda agent="agy": []  # type: ignore[assignment]
                     engine.resolve_agy_binary = lambda: str(fake_agy_upg)  # type: ignore[assignment]
-                    magpie_mod._run_cmd_in_pgrp = lambda cmd, **kw: orig_pgrp_fn(cmd, timeout=1.2)  # type: ignore[assignment]
-                    code_upg_to, res_upg_to = svc.upgrade_agy()
+                    magpie_mod._run_cmd_in_pgrp = lambda cmd, **kw: orig_pgrp_fn(cmd, timeout=0.6)  # type: ignore[assignment]
+                    with _wait_popen_ready_file(magpie_mod, upg_gc_file, match_cmd=str(fake_agy_upg), timeout=15.0):
+                        code_upg_to, res_upg_to = svc.upgrade_agy()
                     self.assertEqual(code_upg_to, 504)
                     self.assertIn("超时", res_upg_to.get("error", ""))
                     time.sleep(0.2)
-                    upg_gc_pid = int(upg_gc_file.read_text(encoding="utf-8").strip())
+                    upg_gc_pid = int(_wait_file_nonempty(upg_gc_file, timeout=15.0))
                     self.assertFalse(engine.is_pid_alive(upg_gc_pid), "agy update 超时后升级子/孙进程必须被整组清理")
                 finally:
                     engine.list_live_processes = orig_llp_upg  # type: ignore[assignment]
@@ -3411,6 +4087,7 @@ echo $! > {shlex.quote(str(upg_gc_file))}
                 dummy = DummyProvider()
                 svc = server.AgyKeepStateService(preferred_provider="magpie")
                 svc._resolve_provider = lambda _cfg: dummy  # type: ignore[method-assign]
+                svc.ai_gateway.get_gemini_app_bridge = lambda: None  # type: ignore[method-assign]
                 svc._refresh_accounts_sync(only_agent="agy")
                 orig_llp = engine.list_live_processes
                 engine.list_live_processes = lambda agent=None: []  # type: ignore[assignment]
@@ -5512,7 +6189,8 @@ echo $! > {shlex.quote(str(upg_gc_file))}
                         return subprocess.CompletedProcess(cmd, 0, stdout=ps_exact, stderr="")
                     return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
 
-                with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value=cli_path), \
+                with mock.patch.object(engine, "resolve_ighostvt_sid_details", _ORIG_RESOLVE_IGHOSTVT_SID_DETAILS), \
+                     mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value=cli_path), \
                      mock.patch.object(engine.subprocess, "run", side_effect=_fake_subproc_exact):
                     sid_map, rows = engine.resolve_ighostvt_sid_map(ttl_sec=0.0)
                     self.assertEqual(sid_map, {
@@ -5549,7 +6227,8 @@ echo $! > {shlex.quote(str(upg_gc_file))}
                         return subprocess.CompletedProcess(cmd, 0, stdout=lsof_out, stderr="")
                     return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
 
-                with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value=cli_path), \
+                with mock.patch.object(engine, "resolve_ighostvt_sid_details", _ORIG_RESOLVE_IGHOSTVT_SID_DETAILS), \
+                     mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value=cli_path), \
                      mock.patch.object(engine.subprocess, "run", side_effect=_fake_subproc_mismatch):
                     sid_map2, _ = engine.resolve_ighostvt_sid_map(ttl_sec=0.0)
                     self.assertEqual(sid_map2.get("/dev/ttys023"), "80")
@@ -6773,7 +7452,8 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, stdout=lsof_out, stderr="")
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
 
-        with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value=cli_path), \
+        with mock.patch.object(engine, "resolve_ighostvt_sid_details", _ORIG_RESOLVE_IGHOSTVT_SID_DETAILS), \
+             mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value=cli_path), \
              mock.patch.object(engine.subprocess, "run", side_effect=run):
             det = engine.resolve_ighostvt_sid_details(ttl_sec=0.0)["details"]
             smap, _ = engine.resolve_ighostvt_sid_map(ttl_sec=0.0)
@@ -6804,7 +7484,8 @@ class TestPhase12TerminalsAndAiGateway(unittest.TestCase):
         io = "747 1 ?? 05:00:00 /Applications/iGhostVT.app/Contents/MacOS/ighostvtd-io\n"
 
         def scan(list_out, ps_out, lsof_out):
-            with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value=cli_path), \
+            with mock.patch.object(engine, "resolve_ighostvt_sid_details", _ORIG_RESOLVE_IGHOSTVT_SID_DETAILS), \
+                 mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value=cli_path), \
                  mock.patch.object(engine.subprocess, "run", side_effect=fake_runner(list_out, ps_out, lsof_out)):
                 return engine.resolve_ighostvt_sid_details(ttl_sec=0.0), engine.resolve_ighostvt_sid_map(ttl_sec=0.0)
 
@@ -8706,7 +9387,11 @@ class TestShellKeepUnification(unittest.TestCase):
         runs_log = self.tmp / "runs.log"
         fake_agy = self.tmp / "fake_agy"
         fake_agy.write_text(
-            f"#!{sys.executable}\nimport os, time\nopen({str(runs_log)!r}, 'a').write(os.getcwd() + '\\n')\nwhile True:\n    time.sleep(0.2)\n",
+            f"#!{sys.executable}\nimport os, sys, time\n"
+            "if '--help' in sys.argv[1:]:\n"
+            "    print('Usage of agy:\\n  --settings  Settings for this session only')\n"
+            "    sys.exit(0)\n"
+            f"open({str(runs_log)!r}, 'a').write(os.getcwd() + '\\n')\nwhile True:\n    time.sleep(0.2)\n",
             encoding="utf-8",
         )
         fake_agy.chmod(0o755)
@@ -8721,7 +9406,7 @@ class TestShellKeepUnification(unittest.TestCase):
 
         with open(stderr_file, "wb") as err:
             proc = subprocess.Popen(
-                [sys.executable, str(bin_dir / "agy-wrap"), "--conversation", cid],
+                [sys.executable, "-B", str(bin_dir / "agy-wrap"), "--conversation", cid],
                 cwd=old_project, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
             )
 
@@ -9379,8 +10064,9 @@ class TestAiBusV1AndFederation(unittest.TestCase):
         # 真实分配外层伪终端 + WrapPtySession + 真实子进程两阶段门铃读写闭环
         outer_m, outer_s = os.openpty()
         self.addCleanup(lambda: [os.close(fd) for fd in (outer_m, outer_s) if fd >= 0])
+        test_wpid = os.getpid()
         sess = pty_bus.WrapPtySession(
-            wrap_pid=991001,
+            wrap_pid=test_wpid,
             started_at_ms=1700000000000,
             agent="agy",
             state_root=engine.STATE_ROOT,
@@ -9413,12 +10099,12 @@ class TestAiBusV1AndFederation(unittest.TestCase):
             time.sleep(0.05)
 
         with mock.patch.object(pty_bus, "verify_tty_agent_foreground", return_value=(True, "ok")):
-            insp = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, 991001, "inspect")
+            insp = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, test_wpid, "inspect")
             self.assertIsNotNone(insp)
             assert insp is not None
             self.assertTrue(insp["ok"] and insp["is_agent_foreground"])
 
-            inj = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, 991001, "inject_doorbell", {"doorbell": db})
+            inj = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, test_wpid, "inject_doorbell", {"doorbell": db})
             self.assertIsNotNone(inj)
             assert inj is not None
             self.assertTrue(inj["ok"] and inj["submitted"])
@@ -9429,7 +10115,7 @@ class TestAiBusV1AndFederation(unittest.TestCase):
         # 前台变成裸 zsh 时硬拦截返回 NOT_AGENT_FOREGROUND
         sess.child_pid = os.getpid()
         with mock.patch.object(pty_bus, "verify_tty_agent_foreground", return_value=(False, "目标终端当前前台是普通命令行（zsh）")):
-            blocked = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, 991001, "inject_doorbell", {"doorbell": db})
+            blocked = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, test_wpid, "inject_doorbell", {"doorbell": db})
             assert blocked is not None
             self.assertFalse(blocked["ok"])
             self.assertEqual(blocked["code"], "NOT_AGENT_FOREGROUND")
@@ -9866,7 +10552,8 @@ class TestAiBusV1AndFederation(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout=ps_out, stderr="")
 
         engine._IGHOSTVT_CACHE_AT = 0.0
-        with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value="/Applications/iGhostVT.app/Contents/MacOS/ighostvt-cli"), \
+        with mock.patch.object(engine, "resolve_ighostvt_sid_details", _ORIG_RESOLVE_IGHOSTVT_SID_DETAILS), \
+             mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value="/Applications/iGhostVT.app/Contents/MacOS/ighostvt-cli"), \
              mock.patch.object(engine.subprocess, "run", side_effect=fake_run):
             details = engine.resolve_ighostvt_sid_details(ttl_sec=0.0)["details"]
         self.assertFalse(details["/dev/ttys010"]["exact"], "同目录多会话即使总数量相等也绝不能伪标 exact=True")
@@ -12456,6 +13143,9 @@ class TestSwitchInflightProtectionAndRecovery(unittest.TestCase):
                 argv_out = Path(td) / "captured_argv.json"
                 fake_agy.write_text(
                     "#!/usr/bin/env python3\nimport json, sys\n"
+                    "if '--help' in sys.argv[1:]:\n"
+                    "    print('Usage of agy:\\n  --settings')\n"
+                    "    sys.exit(0)\n"
                     f"open({str(argv_out)!r}, 'w').write(json.dumps(sys.argv[1:], ensure_ascii=False))\n",
                     encoding="utf-8",
                 )
@@ -12648,6 +13338,9 @@ class TestSwitchInflightProtectionAndRecovery(unittest.TestCase):
                 argv_out = Path(td) / "rb_argv.json"
                 fake_agy.write_text(
                     "#!/usr/bin/env python3\nimport json, sys\n"
+                    "if '--help' in sys.argv[1:]:\n"
+                    "    print('Usage of agy:\\n  --settings')\n"
+                    "    sys.exit(0)\n"
                     f"open({str(argv_out)!r}, 'w').write(json.dumps(sys.argv[1:], ensure_ascii=False))\n",
                     encoding="utf-8",
                 )
@@ -13086,6 +13779,7433 @@ class TestSwitchInflightProtectionAndRecovery(unittest.TestCase):
                     self.assertTrue(bg_finished.is_set(), "shutdown_background_tasks 必须等待被追踪后台线程收尾")
                 finally:
                     svc.shutdown_background_tasks()
+
+
+class TestWindowGhostAutoRedraw(unittest.TestCase):
+    """窗口残影自动重画（v2 方案 + K132 复审 3 点修订）TDD 回归套件。"""
+
+    def _make_gateway(self, *, clock_box: list[float] | None = None):
+        from core import ai_gateway
+
+        gw = ai_gateway.AiGateway()
+        t_box = clock_box if clock_box is not None else [1000.0]
+        gw.mono = lambda: t_box[0]
+        gw.sleep = lambda _sec: None
+        gw.pid_alive = lambda _pid: True
+        gw.tool_children_fn = lambda _pid: []
+        gw.cid_reader = lambda _inst: "conv-redraw-01"
+        gw.activity_reader = lambda _inst, _cid: {
+            "activity": "idle",
+            "turn_finished": True,
+            "idle_seconds": 25.0,
+        }
+        gw.inflight_reader = lambda _inst, _cid: {
+            "blocking_busy": False,
+            "uncertain": False,
+            "tasks": [],
+            "subagents": [],
+            "timers": [],
+            "daemons": [],
+        }
+        gw.sid_details_loader = lambda: {}
+        return gw
+
+    @staticmethod
+    def _base_inst(**overrides: Any) -> dict[str, Any]:
+        inst = {
+            "state": "running",
+            "wrap_pid": 41001,
+            "child_pid": 41002,
+            "started_at_ms": 1798700000000,
+            "agent": "agy",
+            "pty_bus_socket": "/tmp/fake_redraw.sock",
+            "tty": "/dev/ttys099",
+            "app": "iGhostVT",
+        }
+        inst.update(overrides)
+        return inst
+
+    @staticmethod
+    def _ghost_screen() -> str:
+        return "一些上轮回复文字\n⣯ c to cancel\n────────────────────────\n"
+
+    @staticmethod
+    def _idle_screen() -> str:
+        return "上轮回复已结束。\n────────────────────────\n> \n────────────────────────\n? for shortcuts\n"
+
+    @staticmethod
+    def _draft_screen() -> str:
+        return "上轮回复已结束。\n────────────────────────\n> 正在写一半的草稿\n────────────────────────\n? for shortcuts\n"
+
+    @staticmethod
+    def _approval_screen() -> str:
+        return "tool:run_command\nGrant requested permission?\n> 1. Yes, grant permission\n2. No, deny permission\n"
+
+    @staticmethod
+    def _base_insp(**overrides: Any) -> dict[str, Any]:
+        d = {
+            "ok": True,
+            "vt_version": 2,
+            "supports_redraw": True,
+            "paused": False,
+            "is_agent_foreground": True,
+            "human_idle_sec": 30.0,
+            "screen_quiet_sec": 20.0,
+            "output_seq": 10,
+            "screen": TestWindowGhostAutoRedraw._ghost_screen(),
+        }
+        d.update(overrides)
+        return d
+
+    def test_six_gates_each_missing_blocks_redraw(self) -> None:
+        """6 项 AND 硬门禁缺一不触发 redraw，并验证老 wrap 与不足 10 秒提示文案。"""
+        import stat
+        from unittest import mock
+        from core import pty_bus
+
+        def _run_case(
+            *,
+            inst_ov: dict[str, Any] | None = None,
+            insp_ov: dict[str, Any] | None = None,
+            act: dict[str, Any] | None = None,
+            inflight: dict[str, Any] | None = None,
+            halted: bool = False,
+            host_screen: str | None = None,
+        ) -> tuple[list[str], bool, str, str]:
+            gw = self._make_gateway()
+            if act is not None:
+                gw.activity_reader = lambda _i, _c: dict(act)
+            if inflight is not None:
+                gw.inflight_reader = lambda _i, _c: dict(inflight)
+            ops: list[str] = []
+            insp = self._base_insp(**(insp_ov or {}))
+
+            def _fake_bus(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+                ops.append(op)
+                if op == "inspect":
+                    return dict(insp)
+                if op == "redraw":
+                    return {"ok": True, "redrawn": True, "output_seq_before": 10, "output_seq_after": 12}
+                if op == "inject_doorbell":
+                    return {"ok": True, "submitted": True}
+                return {"ok": False, "code": "UNKNOWN_OP"}
+
+            with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_fake_bus), \
+                 mock.patch.object(gw.bus, "is_halted", return_value=halted), \
+                 mock.patch("core.ai_gateway._capture_verified_host_screen_for_pty", return_value=host_screen or ""):
+                ok, _ch, code, err = gw._deliver_bus_doorbell_local(
+                    self._base_inst(**(inst_ov or {})),
+                    "【AI总线来信 #m_g01】测试",
+                )
+            return ops, ok, code, err
+
+        # 门禁 1a：非 agy 工具不触发重画
+        ops, ok, code, _ = _run_case(inst_ov={"agent": "claude"})
+        self.assertFalse(ok)
+        self.assertEqual(code, "UNKNOWN_STATE")
+        self.assertNotIn("redraw", ops)
+
+        # 门禁 1b：老 wrap（supports_redraw 缺失/False 或 vt_version<2）绝不触发重画；
+        # 仅确认本轮已结束且空闲时提示可能存在残影与需关闭重开，其余（如菜单/弹窗或 turn_finished!=True）保持中性文案
+        ops, ok, code, err = _run_case(insp_ov={"supports_redraw": False})
+        self.assertFalse(ok)
+        self.assertEqual(code, "UNKNOWN_STATE")
+        self.assertNotIn("redraw", ops)
+        self.assertIn("旧版托管进程", err)
+        self.assertIn("关闭并重新打开", err)
+
+        ops, ok, code, err_not_done = _run_case(
+            insp_ov={"supports_redraw": False},
+            act={"activity": "idle", "turn_finished": None, "idle_seconds": 25.0},
+        )
+        self.assertFalse(ok)
+        self.assertEqual(code, "UNKNOWN_STATE")
+        self.assertNotIn("redraw", ops)
+        self.assertNotIn("残影", err_not_done)
+        self.assertIn("无法正面确认", err_not_done)
+
+        ops, ok, code, err = _run_case(insp_ov={"vt_version": 1, "supports_redraw": True})
+        self.assertFalse(ok)
+        self.assertEqual(code, "UNKNOWN_STATE")
+        self.assertNotIn("redraw", ops)
+
+        # 门禁 1c：总线急停不触发重画
+        ops, ok, code, _ = _run_case(halted=True)
+        self.assertFalse(ok)
+        self.assertNotIn("redraw", ops)
+
+        # 门禁 2a：turn_finished=False 不触发
+        ops, ok, code, _ = _run_case(act={"activity": "idle", "turn_finished": False, "idle_seconds": 25.0})
+        self.assertFalse(ok)
+        self.assertNotIn("redraw", ops)
+
+        # 门禁 2b：刚结束不足 10 秒跳过重画并明确告知稍后可重试
+        ops, ok, code, err = _run_case(act={"activity": "idle", "turn_finished": True, "idle_seconds": 4.2})
+        self.assertFalse(ok)
+        self.assertEqual(code, "UNKNOWN_STATE")
+        self.assertNotIn("redraw", ops)
+        self.assertIn("稍后可重试", err)
+
+        # 门禁 3a/3b：存在后台阻塞任务或 uncertain 不触发
+        ops, ok, code, _ = _run_case(inflight={"blocking_busy": True, "uncertain": False})
+        self.assertFalse(ok)
+        self.assertEqual(code, "UNKNOWN_STATE")
+        self.assertNotIn("redraw", ops)
+
+        ops, ok, code, _ = _run_case(inflight={"blocking_busy": False, "uncertain": True})
+        self.assertFalse(ok)
+        self.assertEqual(code, "UNKNOWN_STATE")
+        self.assertNotIn("redraw", ops)
+
+        # 门禁 4a：画面静止不足 10 秒跳过重画并提示稍后可重试
+        ops, ok, code, err = _run_case(insp_ov={"screen_quiet_sec": 3.5})
+        self.assertFalse(ok)
+        self.assertEqual(code, "UNKNOWN_STATE")
+        self.assertNotIn("redraw", ops)
+        self.assertIn("稍后可重试", err)
+
+        # 门禁 4b：USER_TYPING / AWAITING_APPROVAL 绝不触发重画
+        ops, ok, code, _ = _run_case(insp_ov={"screen": self._draft_screen()})
+        self.assertFalse(ok)
+        self.assertEqual(code, "USER_TYPING")
+        self.assertNotIn("redraw", ops)
+
+        ops, ok, code, _ = _run_case(insp_ov={"screen": self._approval_screen()})
+        self.assertFalse(ok)
+        self.assertEqual(code, "AWAITING_APPROVAL")
+        self.assertNotIn("redraw", ops)
+
+        # 门禁 4c：宿主屏幕已识别出草稿时直接按 USER_TYPING 拦截，不重画
+        ops, ok, code, _ = _run_case(host_screen=self._draft_screen())
+        self.assertFalse(ok)
+        self.assertEqual(code, "USER_TYPING")
+        self.assertNotIn("redraw", ops)
+
+        # 门禁 5：非前台不触发重画
+        ops, ok, code, _ = _run_case(insp_ov={"is_agent_foreground": False})
+        self.assertFalse(ok)
+        self.assertEqual(code, "NOT_AGENT_FOREGROUND")
+        self.assertNotIn("redraw", ops)
+
+        # 门禁 6：用户 15 秒内有按键不触发重画
+        ops, ok, code, _ = _run_case(insp_ov={"human_idle_sec": 12.0})
+        self.assertFalse(ok)
+        self.assertEqual(code, "UNKNOWN_STATE")
+        self.assertNotIn("redraw", ops)
+
+    def test_redraw_self_heal_expose_draft_approval_and_unresponsive(self) -> None:
+        """满足 6 项门禁触发 1 次重画：自愈 IDLE 放行；露出草稿/审批拦截；无响应继续拦截。"""
+        import stat
+        from unittest import mock
+        from core import pty_bus
+
+        for after_screen, exp_ok, exp_code in [
+            (self._idle_screen(), True, ""),
+            (self._draft_screen(), False, "USER_TYPING"),
+            (self._approval_screen(), False, "AWAITING_APPROVAL"),
+            (self._ghost_screen(), False, "UNKNOWN_STATE"),
+        ]:
+            gw = self._make_gateway()
+            ops: list[str] = []
+            redrawn = {"flag": False}
+
+            def _fake_bus(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+                ops.append(op)
+                if op == "inspect":
+                    if not redrawn["flag"]:
+                        return self._base_insp()
+                    return self._base_insp(
+                        screen=after_screen,
+                        output_seq=12 if after_screen != self._ghost_screen() else 10,
+                        screen_quiet_sec=0.25,
+                    )
+                if op == "redraw":
+                    redrawn["flag"] = True
+                    return {"ok": True, "redrawn": True, "output_seq_before": 10, "output_seq_after": 12}
+                if op == "inject_doorbell":
+                    return {"ok": True, "submitted": True}
+                return {"ok": False, "code": "UNKNOWN_OP"}
+
+            with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_fake_bus), \
+                 mock.patch("core.ai_gateway._capture_verified_host_screen_for_pty", return_value=""):
+                ok, _ch, code, _err = gw._deliver_bus_doorbell_local(self._base_inst(), "【AI总线来信 #m_g02】测试")
+            self.assertEqual(ops.count("redraw"), 1, f"case={exp_code} ops={ops}")
+            self.assertEqual(ok, exp_ok, f"case={exp_code} ops={ops}")
+            self.assertEqual(code, exp_code, f"case={exp_code} ops={ops}")
+            if exp_ok:
+                self.assertIn("inject_doorbell", ops)
+            else:
+                self.assertNotIn("inject_doorbell", ops)
+
+    def test_redraw_cooldown_60s_and_circuit_breaker_2_failures_in_10m(self) -> None:
+        """60 秒冷却 + 10 分钟 2 次连续失败熔断锁定 + 自然恢复 IDLE 后解锁。"""
+        import stat
+        from unittest import mock
+        from core import pty_bus
+
+        t_box = [1000.0]
+        gw = self._make_gateway(clock_box=t_box)
+        inst = self._base_inst()
+
+        def _call(screen_before: str, screen_after: str) -> tuple[list[str], bool, str, str]:
+            ops: list[str] = []
+            did = {"r": False}
+
+            def _fake_bus(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+                ops.append(op)
+                if op == "inspect":
+                    if not did["r"]:
+                        return self._base_insp(screen=screen_before, output_seq=10, screen_quiet_sec=20.0)
+                    return self._base_insp(screen=screen_after, output_seq=11, screen_quiet_sec=0.25)
+                if op == "redraw":
+                    did["r"] = True
+                    return {"ok": True, "redrawn": True, "output_seq_before": 10, "output_seq_after": 11}
+                if op == "inject_doorbell":
+                    return {"ok": True, "submitted": True}
+                return {"ok": False, "code": "UNKNOWN_OP"}
+
+            with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_fake_bus), \
+                 mock.patch("core.ai_gateway._capture_verified_host_screen_for_pty", return_value=""):
+                ok, _ch, code, err = gw._deliver_bus_doorbell_local(inst, "【AI总线来信 #m_cb】测试")
+            return ops, ok, code, err
+
+        # 第 1 次失败（t=1000）：触发 1 次 redraw
+        ops1, ok1, code1, _ = _call(self._ghost_screen(), self._ghost_screen())
+        self.assertFalse(ok1)
+        self.assertEqual(code1, "UNKNOWN_STATE")
+        self.assertEqual(ops1.count("redraw"), 1)
+
+        # 冷却期内（t=1030，距上次 30s < 60s）：禁止触发 redraw
+        t_box[0] = 1030.0
+        ops2, ok2, code2, _ = _call(self._ghost_screen(), self._ghost_screen())
+        self.assertFalse(ok2)
+        self.assertEqual(code2, "UNKNOWN_STATE")
+        self.assertEqual(ops2.count("redraw"), 0)
+
+        # 过冷却期（t=1070，距上次 70s >= 60s）：第 2 次失败并触发熔断锁定
+        t_box[0] = 1070.0
+        ops3, ok3, code3, _ = _call(self._ghost_screen(), self._ghost_screen())
+        self.assertFalse(ok3)
+        self.assertEqual(code3, "UNKNOWN_STATE")
+        self.assertEqual(ops3.count("redraw"), 1)
+
+        # 熔断锁定后（t=1200，虽超过 60s 仍在 10 分钟内）：不再触发 redraw，提示人工检查
+        t_box[0] = 1200.0
+        ops4, ok4, code4, err4 = _call(self._ghost_screen(), self._ghost_screen())
+        self.assertFalse(ok4)
+        self.assertEqual(code4, "UNKNOWN_STATE")
+        self.assertEqual(ops4.count("redraw"), 0)
+        self.assertIn("人工检查", err4)
+
+        # 自然恢复 IDLE（t=1250）：投递成功并清除熔断锁
+        t_box[0] = 1250.0
+        ops5, ok5, code5, _ = _call(self._idle_screen(), self._idle_screen())
+        self.assertTrue(ok5)
+        self.assertEqual(code5, "")
+        self.assertEqual(ops5.count("redraw"), 0)
+
+        # 解锁且过冷却后（t=1320）：再次遇残影可恢复自动重画并自愈
+        t_box[0] = 1320.0
+        ops6, ok6, code6, _ = _call(self._ghost_screen(), self._idle_screen())
+        self.assertTrue(ok6)
+        self.assertEqual(code6, "")
+        self.assertEqual(ops6.count("redraw"), 1)
+
+    def test_pty_session_redraw_zero_keys_no_screen_resize_sigwinch_races_and_restore(self) -> None:
+        """真实隔离假外层 PTY + WrapPtySession 实测：
+        1) 抖动期间不调用 self.screen.resize，零按键字节写入子进程，默认 hold=200ms；
+        2) 抖动期间与“已读外层尺寸、尚未清标志”瞬间各来一次外层改尺寸（SIGWINCH），最终外层/内层/self.screen 三方尺寸完全一致；
+        3) 异常抛出时 finally 必还原尺寸并清标志；
+        4) WrapPtySession 侧 60s 冷却与人类敲键中止生效。
+        """
+        import fcntl
+        import pty
+        import select
+        import select
+        import struct
+        import subprocess
+        import termios
+        from unittest import mock
+        from core import ai_gateway, pty_bus
+
+        with tempfile.TemporaryDirectory() as td:
+            state_root = Path(td)
+            outer_m, outer_s = pty.openpty()
+            drain_stop = threading.Event()
+
+            def _drain_outer() -> None:
+                while not drain_stop.is_set():
+                    try:
+                        r, _, _ = select.select([outer_m], [], [], 0.05)
+                        if r:
+                            os.read(outer_m, 16384)
+                    except OSError:
+                        break
+
+            t_drain = threading.Thread(target=_drain_outer, daemon=True)
+            t_drain.start()
+
+            # 假外层设为 61x145
+            fcntl.ioctl(outer_s, termios.TIOCSWINSZ, struct.pack("HHHH", 61, 145, 0, 0))
+            stdin_log = state_root / "child_stdin.bin"
+            child_script = (
+                "import fcntl, os, select, signal, struct, sys, termios\n"
+                f"log_p = {str(stdin_log)!r}\n"
+                "last_sz = [struct.unpack('HHHH', fcntl.ioctl(0, termios.TIOCGWINSZ, b'\\x00'*8))[:2]]\n"
+                "sys.stdout.write('\\x1b[2J\\x1b[H上轮输出\\r\\n⣯ c to cancel\\r\\n')\n"
+                "sys.stdout.flush()\n"
+                "def _on_winch(_s, _f):\n"
+                "    sz = struct.unpack('HHHH', fcntl.ioctl(0, termios.TIOCGWINSZ, b'\\x00'*8))[:2]\n"
+                "    if sz != last_sz[0]:\n"
+                "        last_sz[0] = sz\n"
+                "        sys.stdout.write('\\x1b[2J\\x1b[H重画完成\\r\\n────────────────────\\r\\n> \\r\\n────────────────────\\r\\n? for shortcuts\\r\\n')\n"
+                "        sys.stdout.flush()\n"
+                "signal.signal(signal.SIGWINCH, _on_winch)\n"
+                "while True:\n"
+                "    try:\n"
+                "        r, _, _ = select.select([0], [], [], 0.2)\n"
+                "    except InterruptedError:\n"
+                "        continue\n"
+                "    if r:\n"
+                "        data = os.read(0, 4096)\n"
+                "        if not data: break\n"
+                "        with open(log_p, 'ab') as fh: fh.write(data)\n"
+            )
+
+            test_wpid = os.getpid()
+            sess = pty_bus.WrapPtySession(
+                wrap_pid=test_wpid,
+                started_at_ms=1798700001000,
+                agent="agy",
+                state_root=state_root,
+                outer_stdin_fd=outer_s,
+                outer_stdout_fd=outer_s,
+            )
+            proc = None
+            try:
+                slave_fd, _inner_tty, sock_p = sess.open_for_child(None)
+
+                def _preexec() -> None:
+                    os.setsid()
+                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+                proc = subprocess.Popen(
+                    [sys.executable, "-u", "-c", child_script],
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    preexec_fn=_preexec,
+                    close_fds=True,
+                )
+                sess.attach_child(proc.pid)
+
+                # 等待假 TUI 输出初始残影
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if "c to cancel" in sess.screen.snapshot(24):
+                        break
+                    time.sleep(0.03)
+                self.assertIn("c to cancel", sess.screen.snapshot(24))
+                self.assertEqual(ai_gateway.classify_prompt_screen(sess.screen.snapshot(24), "agy"), "UNKNOWN_STATE")
+
+                # 模拟画面已静止 15s（跳过真实等 10s）
+                sess.last_output_mono = time.monotonic() - 15.0
+                sess.last_human_input_mono = 0.0
+
+                resize_calls: list[tuple[int, int]] = []
+                orig_resize = sess.screen.resize
+
+                def _spy_resize(r: int, c: int) -> None:
+                    resize_calls.append((r, c))
+                    orig_resize(r, c)
+
+                sess.screen.resize = _spy_resize  # type: ignore[method-assign]
+
+                with mock.patch.object(pty_bus, "verify_tty_agent_foreground", return_value=(True, "ok")):
+                    insp0 = pty_bus.call_wrap_pty_bus(sock_p, state_root, test_wpid, "inspect")
+                    self.assertTrue(insp0 and insp0.get("ok"))
+                    self.assertTrue(insp0.get("supports_redraw"))
+                    self.assertGreaterEqual(float(insp0.get("screen_quiet_sec") or 0.0), 10.0)
+
+                    # 1) 正常重画：默认 200ms、不改 self.screen 为 144、零按键、画面自愈为 IDLE
+                    t0 = time.monotonic()
+                    rd1 = pty_bus.call_wrap_pty_bus(sock_p, state_root, test_wpid, "redraw")
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    self.assertTrue(rd1 and rd1.get("ok"), rd1)
+                    self.assertEqual(rd1.get("hold_ms"), 200)
+                    self.assertGreaterEqual(elapsed_ms, 180.0)
+                    self.assertNotIn((61, 144), resize_calls, "抖动期间绝不得调用 self.screen.resize(61, 144)")
+
+                    # 等待子进程重画写入 screen
+                    deadline2 = time.monotonic() + 1.5
+                    while time.monotonic() < deadline2:
+                        if ai_gateway.classify_prompt_screen(sess.screen.snapshot(24), "agy") == "IDLE":
+                            break
+                        time.sleep(0.03)
+                    self.assertEqual(ai_gateway.classify_prompt_screen(sess.screen.snapshot(24), "agy"), "IDLE")
+                    self.assertFalse(stdin_log.exists() and stdin_log.stat().st_size > 0, "重画绝不能写入任何按键字节")
+                    self.assertEqual(struct.unpack("HHHH", fcntl.ioctl(sess.master_fd, termios.TIOCGWINSZ, b"\x00" * 8))[:2], (61, 145))
+                    self.assertEqual((sess.screen.rows, sess.screen.cols), (61, 145))
+
+                    # 2) WrapPtySession 侧 60s 冷却验证
+                    sess.last_output_mono = time.monotonic() - 15.0
+                    rd_cd = pty_bus.call_wrap_pty_bus(sock_p, state_root, test_wpid, "redraw")
+                    self.assertIsNotNone(rd_cd)
+                    self.assertFalse(rd_cd.get("ok"))
+                    self.assertEqual(rd_cd.get("code"), "REDRAW_COOLDOWN")
+
+                    # 3) 双竞态实测：抖动期间改外层为 (55, 130) + 还原已读外层但未清标志瞬间改外层为 (50, 120)
+                    sess._last_redraw_mono = 0.0
+                    sess.last_output_mono = time.monotonic() - 15.0
+                    race_events: list[str] = []
+
+                    def _during_hold() -> None:
+                        fcntl.ioctl(outer_s, termios.TIOCSWINSZ, struct.pack("HHHH", 55, 130, 0, 0))
+                        sess.sync_winsize()  # 此时 _redraw_in_progress=True，应被跳过
+                        race_events.append("during_hold")
+
+                    def _before_clear() -> None:
+                        fcntl.ioctl(outer_s, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 120, 0, 0))
+                        sess.sync_winsize()  # 恰好落在“已读外层、尚未清标志”窗口内，被跳过，必须由清标志后的补调捕获
+                        race_events.append("before_clear")
+
+                    sess._on_redraw_during_hold = _during_hold
+                    sess._on_redraw_before_clear_flag = _before_clear
+                    try:
+                        rd_race = pty_bus.call_wrap_pty_bus(sock_p, state_root, test_wpid, "redraw")
+                        self.assertTrue(rd_race and rd_race.get("ok"), rd_race)
+                    finally:
+                        sess._on_redraw_during_hold = None
+                        sess._on_redraw_before_clear_flag = None
+
+                    self.assertEqual(race_events, ["during_hold", "before_clear"])
+                    # 等待 I/O 线程消费 _pending_winsize
+                    deadline3 = time.monotonic() + 1.5
+                    while time.monotonic() < deadline3:
+                        if (sess.screen.rows, sess.screen.cols) == (50, 120):
+                            break
+                        time.sleep(0.02)
+                    outer_sz = struct.unpack("HHHH", fcntl.ioctl(outer_s, termios.TIOCGWINSZ, b"\x00" * 8))[:2]
+                    inner_sz = struct.unpack("HHHH", fcntl.ioctl(sess.master_fd, termios.TIOCGWINSZ, b"\x00" * 8))[:2]
+                    self.assertEqual(outer_sz, (50, 120))
+                    self.assertEqual(inner_sz, (50, 120))
+                    self.assertEqual((sess.screen.rows, sess.screen.cols), (50, 120))
+                    self.assertNotIn((61, 144), resize_calls)
+
+                    # 4) 抖动中途抛异常：finally 必须还原尺寸并清标志
+                    sess._last_redraw_mono = 0.0
+                    sess.last_output_mono = time.monotonic() - 15.0
+
+                    def _boom() -> None:
+                        raise RuntimeError("injected_redraw_fault")
+
+                    sess._on_redraw_during_hold = _boom
+                    try:
+                        rd_err = pty_bus.call_wrap_pty_bus(sock_p, state_root, test_wpid, "redraw")
+                        self.assertIsNotNone(rd_err)
+                        self.assertFalse(rd_err.get("ok"))
+                    finally:
+                        sess._on_redraw_during_hold = None
+                    self.assertFalse(sess._redraw_in_progress)
+                    self.assertEqual(
+                        struct.unpack("HHHH", fcntl.ioctl(sess.master_fd, termios.TIOCGWINSZ, b"\x00" * 8))[:2],
+                        (50, 120),
+                    )
+
+                    # 5) 抖动期间人类敲键立即中止并还原尺寸
+                    time.sleep(0.05)
+                    sess._last_redraw_mono = 0.0
+                    sess.last_output_mono = time.monotonic() - 15.0
+
+                    def _human_key() -> None:
+                        sess.last_human_input_mono = time.monotonic()
+
+                    sess._on_redraw_during_hold = _human_key
+                    try:
+                        rd_hk = pty_bus.call_wrap_pty_bus(sock_p, state_root, test_wpid, "redraw")
+                        self.assertIsNotNone(rd_hk)
+                        self.assertFalse(rd_hk.get("ok"))
+                        self.assertEqual(rd_hk.get("code"), "USER_TYPING")
+                    finally:
+                        sess._on_redraw_during_hold = None
+                    self.assertFalse(sess._redraw_in_progress)
+                    self.assertEqual(
+                        struct.unpack("HHHH", fcntl.ioctl(sess.master_fd, termios.TIOCGWINSZ, b"\x00" * 8))[:2],
+                        (50, 120),
+                    )
+            finally:
+                sess.stop_and_restore()
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                drain_stop.set()
+                t_drain.join(timeout=1.0)
+                for fd_c in (outer_m, outer_s):
+                    try:
+                        os.close(fd_c)
+                    except OSError:
+                        pass
+
+    def test_shellkeep_mcp_command_fallback_uses_dash_B(self) -> None:
+        """兜底直接运行 agy_keep.py mcp 时必须带 -B，避免在已签名 .app 内写入 __pycache__。"""
+        from unittest import mock
+        from core import ai_gateway
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(engine, "BIN_DIR", Path(td)), \
+                 mock.patch.object(ai_gateway.shutil, "which", return_value=None):
+                cmd = ai_gateway.shellkeep_mcp_command()
+        self.assertIn("-B", cmd)
+        self.assertEqual(cmd[-1], "mcp")
+
+    def test_agy_feedback_survey_detection_and_wrap_disable_settings(self) -> None:
+        """满意度调查弹窗：
+        1) WrapPtyBus（新版/老版）与宿主回退路径均识别并提示「被满意度调查挡住，请按 0」，绝不触发 redraw，也不误报残影；
+        2) inject_agy_disable_feedback_survey_settings 正确注入/合并会话级 --settings，跳过子命令与非交互参数。
+        """
+        import stat
+        from unittest import mock
+        from core import pty_bus
+
+        survey_single = (
+            "本轮回答已完成。\n"
+            "How's the CLI experience so far? Help us improve: [1] Good [2] Fine [3] Bad [0] Skip\n"
+        )
+        survey_wrapped = (
+            "本轮回答已完成。\n"
+            "How's the CLI experience so far?\n"
+            "Help us improve:\n"
+            "[1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+        )
+
+        # 1a) 新版与老版 WrapPtyBus 遇到满意度调查均不触发 redraw，且明确提示「被满意度调查挡住，请按 0」
+        for supports_rd, screen_txt in [(True, survey_single), (False, survey_wrapped)]:
+            gw = self._make_gateway()
+            ops: list[str] = []
+
+            def _fake_bus(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+                ops.append(op)
+                if op == "inspect":
+                    return self._base_insp(supports_redraw=supports_rd, screen=screen_txt)
+                return {"ok": True}
+
+            with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_fake_bus), \
+                 mock.patch("core.ai_gateway._capture_verified_host_screen_for_pty", return_value=""):
+                ok, ch, code, err = gw._deliver_bus_doorbell_local(self._base_inst(), "【AI总线来信 #m_sv】测试")
+            self.assertFalse(ok)
+            self.assertEqual(ch, "wrap_pty_bus")
+            self.assertEqual(code, "UNKNOWN_STATE")
+            self.assertNotIn("redraw", ops)
+            self.assertIn("被满意度调查挡住，请按 0", err)
+            self.assertNotIn("残影", err)
+
+        # 1b) 原生宿主回退路径同样提示「被满意度调查挡住，请按 0」
+        gw_host = self._make_gateway()
+        gw_host.sid_details_loader = lambda: {"/dev/ttys099": {"sid": "77", "state": "attached", "exact": True}}
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=None), \
+             mock.patch.object(pty_bus, "verify_tty_agent_foreground", return_value=(True, "ok")), \
+             mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value="/usr/local/bin/ighostvt"), \
+             mock.patch.object(pty_bus, "host_capture_screen", return_value=(survey_single, "")):
+            ok_h, _ch_h, code_h, err_h = gw_host._deliver_bus_doorbell_local(self._base_inst(), "【AI总线来信 #m_sv2】测试")
+        self.assertFalse(ok_h)
+        self.assertEqual(code_h, "UNKNOWN_STATE")
+        self.assertIn("被满意度调查挡住，请按 0", err_h)
+
+        # 2) agy-wrap 会话级 --settings '{"showFeedbackSurvey":false}' 注入与合并规则
+        fn = engine.inject_agy_disable_feedback_survey_settings
+        self.assertEqual(fn([]), ["--settings", '{"showFeedbackSurvey":false}'])
+        self.assertEqual(
+            fn(["--conversation", "abc", "--mode", "auto"]),
+            ["--conversation", "abc", "--mode", "auto", "--settings", '{"showFeedbackSurvey":false}'],
+        )
+        # 保留并合并用户已传的内联 --settings（绝不重复传两个 --settings 导致覆盖）
+        merged_split = fn(["--settings", '{"model":"neon"}', "--mode", "auto"])
+        self.assertEqual(merged_split.count("--settings"), 1)
+        self.assertEqual(json.loads(merged_split[1]), {"model": "neon", "showFeedbackSurvey": False})
+
+        merged_eq = fn(['--settings={"model":"neon"}'])
+        self.assertEqual(len(merged_eq), 1)
+        self.assertEqual(json.loads(merged_eq[0].split("=", 1)[1]), {"model": "neon", "showFeedbackSurvey": False})
+
+        # 用户传入设置文件路径时：严禁读取展开到命令行（防 ps 暴露密钥），一律原样保留、不注入
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "user_settings.json"
+            sf.write_text('{"trustedWorkspaces":["/tmp/demo"],"apiKey":"sk-secret-never-in-argv"}', encoding="utf-8")
+            kept_split = fn(["--settings", str(sf)])
+            self.assertEqual(kept_split, ["--settings", str(sf)])
+            self.assertNotIn("sk-secret-never-in-argv", " ".join(kept_split))
+            kept_eq = fn([f"--settings={sf}"])
+            self.assertEqual(kept_eq, [f"--settings={sf}"])
+            self.assertNotIn("sk-secret-never-in-argv", " ".join(kept_eq))
+
+        # 3) cli_bin 能力探测：不支持、超时、报错一律不注入；支持时按路径+mtime 缓存只探测一次
+        with tempfile.TemporaryDirectory() as td:
+            old_state = engine.STATE_ROOT
+            engine.STATE_ROOT = Path(td) / "state"
+            engine.STATE_ROOT.mkdir(parents=True, exist_ok=True)
+            engine._AGY_SETTINGS_CAP_CACHE.clear()
+            try:
+                fake_bin = Path(td) / "agy_bin"
+                fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+                os.chmod(fake_bin, 0o755)
+
+                # 3a) 旧版 agy 不支持 --settings -> argv 原样不变
+                with mock.patch.object(
+                    engine.subprocess,
+                    "run",
+                    return_value=mock.Mock(returncode=0, stdout="Usage of agy:\n  --model  model name\n", stderr=""),
+                ) as m_unsup:
+                    self.assertEqual(fn(["--mode", "auto"], cli_bin=str(fake_bin)), ["--mode", "auto"])
+                    self.assertEqual(m_unsup.call_count, 1)
+
+                # 3b) 探测超时 -> argv 原样不变，不抛异常
+                engine._AGY_SETTINGS_CAP_CACHE.clear()
+                (engine.STATE_ROOT / "cli_caps.json").unlink(missing_ok=True)
+                with mock.patch.object(
+                    engine.subprocess,
+                    "run",
+                    side_effect=engine.subprocess.TimeoutExpired(cmd=[str(fake_bin), "--help"], timeout=1.5),
+                ):
+                    self.assertEqual(fn(["--mode", "auto"], cli_bin=str(fake_bin)), ["--mode", "auto"])
+
+                # 3c) 探测报错（OSError / 非 0 退出码）-> argv 原样不变，不抛异常
+                engine._AGY_SETTINGS_CAP_CACHE.clear()
+                (engine.STATE_ROOT / "cli_caps.json").unlink(missing_ok=True)
+                with mock.patch.object(engine.subprocess, "run", side_effect=OSError("exec format error")):
+                    self.assertEqual(fn(["--mode", "auto"], cli_bin=str(fake_bin)), ["--mode", "auto"])
+
+                engine._AGY_SETTINGS_CAP_CACHE.clear()
+                (engine.STATE_ROOT / "cli_caps.json").unlink(missing_ok=True)
+                with mock.patch.object(
+                    engine.subprocess,
+                    "run",
+                    return_value=mock.Mock(returncode=2, stdout="", stderr="flags provided but not defined"),
+                ):
+                    self.assertEqual(fn(["--mode", "auto"], cli_bin=str(fake_bin)), ["--mode", "auto"])
+
+                # 3c2) 帮助文字含无法解码的字节（真实子进程）-> 不抛异常，仍能正确识别
+                engine._AGY_SETTINGS_CAP_CACHE.clear()
+                (engine.STATE_ROOT / "cli_caps.json").unlink(missing_ok=True)
+                bad_bin = Path(td) / "agy_bad_bytes"
+                bad_bin.write_text("#!/bin/sh\nprintf '\\377\\376 Usage\\n  --settings  x\\n'\n", encoding="utf-8")
+                os.chmod(bad_bin, 0o755)
+                self.assertTrue(engine.probe_agy_supports_settings(str(bad_bin), timeout=20))
+
+                # 3d) 支持 --settings -> 注入且按路径+mtime 缓存只探测一次；更新 mtime 后自动重探
+                engine._AGY_SETTINGS_CAP_CACHE.clear()
+                (engine.STATE_ROOT / "cli_caps.json").unlink(missing_ok=True)
+                with mock.patch.object(
+                    engine.subprocess,
+                    "run",
+                    return_value=mock.Mock(returncode=0, stdout="Usage of agy:\n  --settings  Session settings\n", stderr=""),
+                ) as m_sup:
+                    r1 = fn(["--mode", "auto"], cli_bin=str(fake_bin))
+                    r2 = fn(["--mode", "auto"], cli_bin=str(fake_bin))
+                    self.assertEqual(r1, ["--mode", "auto", "--settings", '{"showFeedbackSurvey":false}'])
+                    self.assertEqual(r2, r1)
+                    self.assertEqual(m_sup.call_count, 1, "支持时同一二进制（路径+mtime未变）只能探测一次")
+
+                    # 清空内存缓存但保留磁盘缓存 -> 跨进程同样免重复探测
+                    engine._AGY_SETTINGS_CAP_CACHE.clear()
+                    r3 = fn(["--mode", "auto"], cli_bin=str(fake_bin))
+                    self.assertEqual(r3, r1)
+                    self.assertEqual(m_sup.call_count, 1, "命中磁盘缓存也不应重复探测")
+
+                    # 二进制更新（mtime 变化）-> 缓存失效，重新探测一次
+                    st_old = os.stat(fake_bin)
+                    os.utime(fake_bin, ns=(st_old.st_atime_ns, st_old.st_mtime_ns + 2_000_000_000))
+                    r4 = fn(["--mode", "auto"], cli_bin=str(fake_bin))
+                    self.assertEqual(r4, r1)
+                    self.assertEqual(m_sup.call_count, 2, "二进制 mtime 变化后必须重新探测")
+            finally:
+                engine._AGY_SETTINGS_CAP_CACHE.clear()
+                engine.STATE_ROOT = old_state
+
+        # 尊重用户显式设置 showFeedbackSurvey=true
+        explicit = ["--settings", '{"showFeedbackSurvey":true}']
+        self.assertEqual(fn(explicit), explicit)
+
+        # 无法解析的 --settings 原样保留
+        bad = ["--settings", "{not-json"]
+        self.assertEqual(fn(bad), bad)
+
+        # -- 之前插入
+        self.assertEqual(fn(["--", "hello"]), ["--settings", '{"showFeedbackSurvey":false}', "--", "hello"])
+
+        # 子命令、帮助/版本、print 模式绝不注入
+        for skip_argv in (
+            ["usage"],
+            ["update"],
+            ["login"],
+            ["mcp", "list"],
+            ["--help"],
+            ["-h"],
+            ["--version"],
+            ["-p", "hi"],
+            ["--print", "hi"],
+        ):
+            self.assertEqual(fn(skip_argv), skip_argv, f"不应注入: {skip_argv}")
+
+    def test_virtual_terminal_decawm_autowrap_and_vt_version(self) -> None:
+        """VirtualTerminalScreen 支持 CSI ?7l / ?7h（以真实 tmux 表现为准）：
+        1) VT_VERSION 升为 3（老终端仍报告 2，不误判已支持 ?7l/h，且 >=2 自动重画门禁不受影响）；
+        2) ASCII 在 ?7l 下超列覆写末列不换行；?7h 恢复正常换行；
+        3) 宽字符（中文、emoji）在末列关闭换行时不换行且不破坏已有宽字符；窄字符覆写末列宽字符时清掉其左半格；
+        4) 备用屏切换（?1049h/l）保留 ?7 状态；全量复位（ESC c）恢复为开启；
+        5) 保存/恢复光标（ESC 7/8、CSI ?1048h/l、CSI s/u）不影响 ?7 状态；
+        6) pending_wrap 状态下切 ?7l 再切回 ?7h 仍保留待换行。
+        """
+        from core.pty_bus import VirtualTerminalScreen
+
+        self.assertEqual(VirtualTerminalScreen.VT_VERSION, 3)
+
+        def _rows(vt: VirtualTerminalScreen, n: int = 3) -> list[str]:
+            return ["".join(r).rstrip() for r in vt._grid[:n]]
+
+        # 1) ASCII 关闭自动换行：cols=20 写 22 个字符，末列覆写为最后字符，不折到第 2 行
+        vt1 = VirtualTerminalScreen(rows=5, cols=20)
+        vt1.feed(b"\x1b[?7l" + b"ABCDEFGHIJKLMNOPQRSTUV" + b"\x1b[?7h\r\n> ")
+        self.assertEqual(_rows(vt1, 3), ["ABCDEFGHIJKLMNOPQRSV", ">", ""])
+
+        # 2) 中文 / emoji 在末列（col=19）且关闭换行：不换行、不覆盖前 19 列；后跟窄字符写到末列
+        vt2 = VirtualTerminalScreen(rows=5, cols=20)
+        vt2.feed(b"\x1b[?7l" + b"1234567890123456789" + "中".encode("utf-8"))
+        self.assertEqual(_rows(vt2, 2), ["1234567890123456789", ""])
+        self.assertEqual((vt2._row, vt2._col), (0, 19))
+        vt2.feed(b"X")
+        self.assertEqual(_rows(vt2, 2), ["1234567890123456789X", ""])
+
+        # 中文占满 18..19 后再来中文：保留原中文不换行
+        vt3 = VirtualTerminalScreen(rows=5, cols=20)
+        vt3.feed(b"\x1b[?7l" + b"123456789012345678" + "中文".encode("utf-8"))
+        self.assertEqual(_rows(vt3, 2), ["123456789012345678中", ""])
+        self.assertEqual((vt3._row, vt3._col), (0, 19))
+        # 紧接着用窄字符 Z 覆写 col=19：清掉 col=18 的中文半格并写 Z（与 tmux 一致）
+        vt3.feed(b"Z")
+        self.assertEqual(_rows(vt3, 2), ["123456789012345678 Z", ""])
+
+        # Emoji 同样遵守上述规则
+        vt4 = VirtualTerminalScreen(rows=5, cols=20)
+        vt4.feed(b"\x1b[?7l" + b"1234567890123456789" + "✅".encode("utf-8"))
+        self.assertEqual(_rows(vt4, 2), ["1234567890123456789", ""])
+        vt4b = VirtualTerminalScreen(rows=5, cols=20)
+        vt4b.feed(b"\x1b[?7l" + b"123456789012345678" + "✅🔥".encode("utf-8"))
+        self.assertEqual(_rows(vt4b, 2), ["123456789012345678✅", ""])
+
+        # 3) 备用屏切换（?1049h/l）保留 ?7 状态（进前关、或在内关，退出后均仍为关）
+        vt5 = VirtualTerminalScreen(rows=5, cols=20)
+        vt5.feed(b"\x1b[?7l\x1b[?1049h" + b"ABCDEFGHIJKLMNOPQRSTUV" + b"\x1b[?1049l" + b"12345678901234567890AB")
+        self.assertEqual(_rows(vt5, 2), ["1234567890123456789B", ""])
+
+        vt6 = VirtualTerminalScreen(rows=5, cols=20)
+        vt6.feed(b"\x1b[?1049h\x1b[?7l" + b"ABCDEFGHIJKLMNOPQRSTUV" + b"\x1b[?1049l" + b"12345678901234567890AB")
+        self.assertEqual(_rows(vt6, 2), ["1234567890123456789B", ""])
+
+        # 4) 全量复位（ESC c）后恢复自动换行开启
+        vt7 = VirtualTerminalScreen(rows=5, cols=20)
+        vt7.feed(b"\x1b[?7l\x1bc" + b"ABCDEFGHIJKLMNOPQRSTUV")
+        self.assertEqual(_rows(vt7, 2), ["ABCDEFGHIJKLMNOPQRST", "UV"])
+
+        # 5) 保存/恢复光标（ESC 7/8、CSI ?1048h/l、CSI s/u）不影响 ?7 状态
+        for seq, exp in [
+            (b"\x1b[?7h\x1b7\x1b[?7l\x1b8" + b"ABCDEFGHIJKLMNOPQRSTUV", ["ABCDEFGHIJKLMNOPQRSV", ""]),
+            (b"\x1b[?7l\x1b7\x1b[?7h\x1b8" + b"ABCDEFGHIJKLMNOPQRSTUV", ["ABCDEFGHIJKLMNOPQRST", "UV"]),
+            (b"\x1b[?7l\x1b[?1048h\x1b[?7h\x1b[?1048l" + b"ABCDEFGHIJKLMNOPQRSTUV", ["ABCDEFGHIJKLMNOPQRST", "UV"]),
+            (b"\x1b[?7l\x1b[s\x1b[?7h\x1b[u" + b"ABCDEFGHIJKLMNOPQRSTUV", ["ABCDEFGHIJKLMNOPQRST", "UV"]),
+        ]:
+            vts = VirtualTerminalScreen(rows=5, cols=20)
+            vts.feed(seq)
+            self.assertEqual(_rows(vts, 2), exp)
+
+        # 6) pending_wrap 状态下切 ?7l 再切回 ?7h 仍保留待换行（与 tmux 一致）
+        vt8 = VirtualTerminalScreen(rows=5, cols=20)
+        vt8.feed(b"ABCDEFGHIJKLMNOPQRST\x1b[?7l\x1b[?7hK")
+        self.assertEqual(_rows(vt8, 2), ["ABCDEFGHIJKLMNOPQRST", "K"])
+
+
+class TestDeliveryWithBackgroundTasks(unittest.TestCase):
+    """后台任务不等于不能收消息：切号怕中断后台任务，投递不会中断它，两套忙碌标准必须分开。"""
+
+    _gw = TestWindowGhostAutoRedraw._make_gateway
+
+    @staticmethod
+    def _detail(**ov: Any) -> dict[str, Any]:
+        inflight = {
+            "blocking_busy": True, "uncertain": False, "generating": False, "subagents": [], "timers": [], "daemons": [],
+            "pending_steps": [], "max_done_planner_idx": 10, "has_post_done_activity": False,
+            "tasks": [{"id": "task-1", "kind": "background_task", "summary": "长任务", "step_idx": 5, "step_status": 2}],
+            "tool_children": [],
+        }
+        inflight.update(ov.pop("inflight", {}))
+        fg = {"activity": "idle", "turn_finished": True, "idle_seconds": 474.0, "signal": "agy_planner_done"}
+        fg.update(ov.pop("foreground", {}))
+        d = {"activity": "running_tool", "turn_finished": False, "idle_seconds": 474.0,
+             "signal": "agy_inflight_work", "inflight": inflight, "foreground": fg}
+        d.update(ov)
+        return d
+
+    def _deliver(self, detail: dict[str, Any], *, screen: str | None = None, agent: str = "agy") -> tuple[bool, str, list[str]]:
+        import stat
+        from unittest import mock
+        from core import pty_bus
+
+        gw = self._gw()
+        gw.activity_reader = lambda _i, _c: dict(detail)
+        gw.tool_children_fn = lambda _pid: True
+        gw.inflight_reader = lambda _i, _c: dict(detail.get("inflight") or {})
+        insp = TestWindowGhostAutoRedraw._base_insp(screen=screen or TestWindowGhostAutoRedraw._idle_screen())
+        ops: list[str] = []
+
+        def _bus(_s, _r, _w, op, extra=None, timeout=2.5):
+            ops.append(op)
+            return dict(insp) if op == "inspect" else {"ok": True, "submitted": True}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_bus), \
+             mock.patch.object(gw.bus, "is_halted", return_value=False), \
+             mock.patch("core.ai_gateway._capture_verified_host_screen_for_pty", return_value=""):
+            ok, _ch, code, _err = gw._deliver_bus_doorbell_local(
+                TestWindowGhostAutoRedraw._base_inst(agent=agent), "【AI总线来信 #m_bg1】测试")
+        return ok, code, ops
+
+    def test_idle_prompt_with_background_task_receives_message(self) -> None:
+        ok, code, ops = self._deliver(self._detail())
+        self.assertTrue(ok, f"回合已结束、只挂后台任务时必须能收消息，实际 {code}")
+        self.assertEqual(ops.count("inject_doorbell"), 1)
+
+    def test_real_busy_states_still_block(self) -> None:
+        cases = {
+            "正在生成": {"inflight": {"generating": True}},
+            "状态不确定或等审批": {"inflight": {"uncertain": True}},
+            "子代理在跑": {"inflight": {"subagents": [{"id": "s1"}]}},
+            "没有已确认的后台任务": {"inflight": {"tasks": []}},
+            "回合未结束": {"foreground": {"turn_finished": False, "activity": "running_tool", "signal": "agy_tool_running"}},
+            "回合信号不明": {"foreground": {"signal": "mtime"}},
+            "刚结束不足 3 秒": {"foreground": {"idle_seconds": 1.0}},
+            "缺少前台状态": {"foreground": {"activity": None, "turn_finished": None}},
+        }
+        for name, ov in cases.items():
+            with self.subTest(name):
+                ok, code, ops = self._deliver(self._detail(**ov))
+                self.assertFalse(ok)
+                self.assertNotIn("inject_doorbell", ops)
+        ok, _code, ops = self._deliver(self._detail(), agent="claude")
+        self.assertFalse(ok, "其他工具没有同等证据，不放行")
+        self.assertNotIn("inject_doorbell", ops)
+
+    def test_screen_gates_still_apply(self) -> None:
+        for scr, want in ((TestWindowGhostAutoRedraw._draft_screen(), "USER_TYPING"),
+                          (TestWindowGhostAutoRedraw._approval_screen(), "AWAITING_APPROVAL")):
+            ok, code, ops = self._deliver(self._detail(), screen=scr)
+            self.assertFalse(ok)
+            self.assertEqual(code, want)
+            self.assertNotIn("inject_doorbell", ops)
+
+    def test_sendable_flag_matches_delivery_and_switch_rule_unchanged(self) -> None:
+        from unittest import mock
+        from core import ai_gateway
+        from core.adapters import get_adapter, make_empty_inflight_work
+
+        adapter = get_adapter("agy")
+        inflight = {**make_empty_inflight_work(), **self._detail()["inflight"]}
+        fg = {"activity": "idle", "turn_finished": True, "idle_seconds": 30.0, "signal": "agy_planner_done"}
+        with mock.patch.object(type(adapter), "_tail_activity", return_value=dict(fg)), \
+             mock.patch.object(type(adapter), "inspect_inflight_work", return_value=inflight):
+            detail = adapter.detect_activity_detail("conv-bg")
+            inst = {"agent": "agy", "state": "running", "last_conversation_id": "conv-bg", "wrap_pid": 5}
+            ai_gateway.attach_activity(inst, reconcile_screen=False)
+        self.assertEqual((detail["activity"], detail["turn_finished"]), ("running_tool", False), "切号与界面仍须看到后台任务在跑")
+        self.assertEqual(detail["foreground"]["signal"], "agy_planner_done")
+        self.assertTrue(detail["inflight"]["blocking_busy"])
+        self.assertTrue(ai_gateway.is_instance_activity_sendable(inst))
+        inst["background_only"] = False
+        self.assertFalse(ai_gateway.is_instance_activity_sendable(inst))
+
+    @staticmethod
+    def _setup_temp_agy_conv(
+        base: Path,
+        cid: str,
+        rows: list[tuple[int, int, int, bytes]],
+        *,
+        last_event: dict[str, Any] | None = None,
+        transcript_age_sec: float = 30.0,
+    ) -> None:
+        import sqlite3
+
+        conv_dir = base / "conversations"
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        dbp = conv_dir / f"{cid}.db"
+        con = sqlite3.connect(dbp)
+        try:
+            con.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)")
+            con.executemany("INSERT INTO steps VALUES (?, ?, ?, ?)", rows)
+            con.commit()
+        finally:
+            con.close()
+        logs_dir = base / "brain" / cid / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        tr = logs_dir / "transcript.jsonl"
+        ev = last_event or {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "已完成。"}
+        tr.write_text(json.dumps(ev, ensure_ascii=False) + "\n", encoding="utf-8")
+        old_t = time.time() - transcript_age_sec
+        os.utime(tr, (old_t, old_t))
+        os.utime(dbp, (old_t, old_t))
+
+    def test_bg_only_rejects_foreground_tool_kind_post_done_idx_and_unknown_statuses(self) -> None:
+        """第一批漏洞 1：
+        - kind='tool'（call_mcp_tool/edit_file）、idx > max_done_planner_idx 的前台 run_command、
+          status=1/8/9/11 或未知未结束状态（如 99）、以及 max_done_planner_idx 之后出现新 USER_INPUT/SYSTEM_MESSAGE 均判忙不放行；
+        - 仅 idx < max_done_planner_idx 且 status=2 的 run_command（即使后面有已完成 CHECKPOINT step_type=17 status=3）允许 background_only=True；
+        - 全为终态（3/4/5/6/7/12）的空闲库 blocking_busy=False，绝不误挡切号。
+        """
+        from unittest import mock
+        from core import ai_gateway
+        from core.adapters import agy as agy_mod, get_adapter
+
+        ad = get_adapter("agy")
+        run_cmd_payload = b'call_1 run_command {"CommandLine":"npm test","toolSummary":"Run tests"}'
+        mcp_payload = b'call_2 call_mcp_tool {"ToolName":"read_message"}'
+
+        with tempfile.TemporaryDirectory() as td:
+            agy_home = Path(td)
+            with mock.patch.object(agy_mod, "AGY_CLI_HOME", agy_home):
+                agy_mod.clear_agy_inflight_cache()
+
+                # 1) 健康后台任务（idx=9 < done_planner=10）+ 后面有已完成 CHECKPOINT(17, 3) -> 允许 background_only=True
+                cid_ok = "11111111-1111-4111-8111-111111111111"
+                self._setup_temp_agy_conv(
+                    agy_home,
+                    cid_ok,
+                    [
+                        (9, 132, 2, run_cmd_payload),
+                        (10, 15, 3, b"done reply"),
+                        (11, 17, 3, b"checkpoint"),
+                    ],
+                )
+                det_ok = ad.detect_activity_detail(cid_ok, bypass_cache=True)
+                self.assertTrue(ai_gateway.is_background_only_activity("agy", det_ok), det_ok)
+
+                # 2) 前台工具 kind='tool'（即使 idx < done_planner）-> 拒绝放行
+                cid_tool = "22222222-2222-4222-8222-222222222222"
+                self._setup_temp_agy_conv(
+                    agy_home,
+                    cid_tool,
+                    [(9, 132, 2, mcp_payload), (10, 15, 3, b"done")],
+                )
+                det_tool = ad.detect_activity_detail(cid_tool, bypass_cache=True)
+                self.assertFalse(ai_gateway.is_background_only_activity("agy", det_tool), det_tool)
+
+                # 3) idx > max_done_planner_idx 的新前台 run_command（status=2）-> 拒绝放行
+                cid_fg = "33333333-3333-4333-8333-333333333333"
+                self._setup_temp_agy_conv(
+                    agy_home,
+                    cid_fg,
+                    [(10, 15, 3, b"done"), (11, 132, 2, run_cmd_payload)],
+                )
+                det_fg = ad.detect_activity_detail(cid_fg, bypass_cache=True)
+                self.assertFalse(ai_gateway.is_background_only_activity("agy", det_fg), det_fg)
+
+                # 4) status=1(PENDING)、8(GENERATING)、9(WAITING)、11(QUEUED) 及未知未结束状态 99 -> 一律 blocking_busy 且绝不放行
+                for st_code in (1, 8, 9, 11, 99):
+                    cid_st = f"44444444-4444-4444-8444-444444444{st_code:03d}"
+                    self._setup_temp_agy_conv(
+                        agy_home,
+                        cid_st,
+                        [(8, 132, 2, run_cmd_payload), (9, 132, st_code, run_cmd_payload), (10, 15, 3, b"done")],
+                    )
+                    det_st = ad.detect_activity_detail(cid_st, bypass_cache=True)
+                    self.assertTrue((det_st.get("inflight") or {}).get("blocking_busy"), f"status={st_code} 必须判忙")
+                    self.assertFalse(ai_gateway.is_background_only_activity("agy", det_st), f"status={st_code} 绝不能放行: {det_st}")
+
+                # 5) max_done_planner_idx 之后出现新 SYSTEM_MESSAGE(101) 或 USER_INPUT(14)（模拟高 TTFT >5s 新回合）-> 拒绝放行
+                for post_type in (14, 101):
+                    cid_post = f"55555555-5555-4555-8555-555555555{post_type:03d}"
+                    self._setup_temp_agy_conv(
+                        agy_home,
+                        cid_post,
+                        [(9, 132, 2, run_cmd_payload), (10, 15, 3, b"done"), (11, post_type, 3, b"wake")],
+                    )
+                    det_post = ad.detect_activity_detail(cid_post, bypass_cache=True)
+                    self.assertFalse(ai_gateway.is_background_only_activity("agy", det_post), f"post step_type={post_type} 不得放行")
+
+                # 6) transcript 最后事件为 CANCELED 时 signal 不得冒充 agy_planner_done
+                cid_can = "66666666-6666-4666-8666-666666666666"
+                self._setup_temp_agy_conv(
+                    agy_home,
+                    cid_can,
+                    [(9, 132, 2, run_cmd_payload), (10, 15, 3, b"done")],
+                    last_event={"type": "GENERIC", "status": "CANCELED"},
+                )
+                det_can = ad.detect_activity_detail(cid_can, bypass_cache=True)
+                self.assertFalse(ai_gateway.is_background_only_activity("agy", det_can), det_can)
+
+                # 7) 全为终态（3/4/5/6/7/12）的空闲库 -> blocking_busy=False，绝不影响切号
+                cid_idle = "77777777-7777-4777-8777-777777777777"
+                self._setup_temp_agy_conv(
+                    agy_home,
+                    cid_idle,
+                    [
+                        (1, 132, 3, run_cmd_payload),
+                        (2, 132, 4, run_cmd_payload),
+                        (3, 132, 5, run_cmd_payload),
+                        (4, 132, 6, run_cmd_payload),
+                        (5, 132, 7, run_cmd_payload),
+                        (6, 132, 12, run_cmd_payload),
+                        (7, 15, 3, b"done"),
+                    ],
+                )
+                inf_idle = ad.inspect_inflight_work(cid_idle, bypass_cache=True)
+                self.assertFalse(inf_idle["blocking_busy"], inf_idle)
+                self.assertFalse(inf_idle["uncertain"], inf_idle)
+
+    def test_bg_only_fails_closed_when_summaries_db_unreadable(self) -> None:
+        """第一批漏洞 1：conversation_summaries.db 存在但读锁失败时必须置 uncertain=True，禁止 fail-open 放行。"""
+        import sqlite3
+        from unittest import mock
+        from core import ai_gateway
+        from core.adapters import agy as agy_mod, get_adapter
+
+        ad = get_adapter("agy")
+        run_cmd_payload = b'call_1 run_command {"CommandLine":"npm test","toolSummary":"Run tests"}'
+        with tempfile.TemporaryDirectory() as td:
+            agy_home = Path(td)
+            cid = "88888888-8888-4888-8888-888888888888"
+            self._setup_temp_agy_conv(agy_home, cid, [(9, 132, 2, run_cmd_payload), (10, 15, 3, b"done")])
+            cs_db = agy_home / "conversation_summaries.db"
+            cs_db.write_bytes(b"corrupt_or_locked")
+            orig_connect = sqlite3.connect
+
+            def _locked_connect(target, *a, **kw):
+                if "conversation_summaries.db" in str(target):
+                    raise sqlite3.OperationalError("database is locked")
+                return orig_connect(target, *a, **kw)
+
+            with mock.patch.object(agy_mod, "AGY_CLI_HOME", agy_home), \
+                 mock.patch.object(agy_mod.sqlite3, "connect", side_effect=_locked_connect):
+                agy_mod.clear_agy_inflight_cache()
+                det = ad.detect_activity_detail(cid, bypass_cache=True)
+            self.assertTrue((det.get("inflight") or {}).get("uncertain"), det)
+            self.assertFalse(ai_gateway.is_background_only_activity("agy", det), det)
+
+    def test_bg_only_over_300s_not_stalled_and_wrap_pty_double_screen_check(self) -> None:
+        """第一批漏洞 2 & 3：
+        1) 健康后台任务超过 300s + IDLE 画面不被 reconcile_activity_with_screen 错标 stalled_background；
+        2) activity='stalled_background' 即使带 background_only=True，is_instance_activity_sendable 仍返回 False；
+        3) WrapPtyBus 放行 background_only 时若 screen_quiet_sec < 1.0 或缺失，必须做二次 inspect 确认画面未变化。
+        """
+        from unittest import mock
+        from core import ai_gateway, pty_bus
+        from core.adapters import get_adapter, make_empty_inflight_work
+
+        # 漏洞 2a：400s 健康后台任务不误标 stalled_background
+        adapter = get_adapter("agy")
+        inflight = {**make_empty_inflight_work(), **self._detail()["inflight"]}
+        fg = {"activity": "idle", "turn_finished": True, "idle_seconds": 400.0, "signal": "agy_planner_done"}
+        inst = {"agent": "agy", "state": "running", "last_conversation_id": "conv-bg-400", "wrap_pid": 55}
+        with mock.patch.object(type(adapter), "_tail_activity", return_value=dict(fg)), \
+             mock.patch.object(type(adapter), "inspect_inflight_work", return_value=inflight), \
+             mock.patch.object(ai_gateway, "_probe_screen_verdict_nonintrusive", return_value="IDLE"):
+            ai_gateway.attach_activity(inst, reconcile_screen=True)
+        self.assertNotEqual(inst.get("activity"), "stalled_background", "健康后台任务超 300s 不得误标 stalled_background")
+        self.assertTrue(inst.get("background_only"))
+        self.assertTrue(ai_gateway.is_instance_activity_sendable(inst))
+
+        # 漏洞 2b：显式 stalled_background 绝不允许放行
+        self.assertFalse(
+            ai_gateway.is_instance_activity_sendable(
+                {"agent": "agy", "activity": "stalled_background", "turn_finished": False, "background_only": True}
+            )
+        )
+
+        # 漏洞 3a：WrapPtyBus background_only 且 screen_quiet_sec=0.2 -> 必须二次 inspect，画面变化则判 TARGET_BUSY 拦截
+        gw_chg = self._gw()
+        gw_chg.activity_reader = lambda _i, _c: self._detail()
+        gw_chg.tool_children_fn = lambda _pid: True
+        insp_seq = [
+            TestWindowGhostAutoRedraw._base_insp(screen=TestWindowGhostAutoRedraw._idle_screen(), screen_quiet_sec=0.2),
+            TestWindowGhostAutoRedraw._base_insp(screen="正在思考…\nesc to cancel\n", screen_quiet_sec=0.05),
+        ]
+        ops_chg: list[str] = []
+
+        def _bus_chg(_s, _r, _w, op, extra=None, timeout=2.5):
+            ops_chg.append(op)
+            if op == "inspect":
+                return dict(insp_seq.pop(0))
+            return {"ok": True, "submitted": True}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_bus_chg), \
+             mock.patch.object(gw_chg.bus, "is_halted", return_value=False):
+            ok_c, _ch, code_c, _err = gw_chg._deliver_bus_doorbell_local(
+                TestWindowGhostAutoRedraw._base_inst(), "【AI总线来信 #m_bg_chg】测试"
+            )
+        self.assertFalse(ok_c)
+        self.assertEqual(code_c, "TARGET_BUSY")
+        self.assertEqual(ops_chg.count("inspect"), 2)
+        self.assertNotIn("inject_doorbell", ops_chg)
+
+        # 漏洞 3b：两次 inspect 画面稳定均为 IDLE -> 放行投递
+        gw_ok = self._gw()
+        gw_ok.activity_reader = lambda _i, _c: self._detail()
+        gw_ok.tool_children_fn = lambda _pid: True
+        ops_ok: list[str] = []
+
+        def _bus_ok(_s, _r, _w, op, extra=None, timeout=2.5):
+            ops_ok.append(op)
+            if op == "inspect":
+                return TestWindowGhostAutoRedraw._base_insp(screen=TestWindowGhostAutoRedraw._idle_screen(), screen_quiet_sec=0.2)
+            return {"ok": True, "submitted": True}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_bus_ok), \
+             mock.patch.object(gw_ok.bus, "is_halted", return_value=False):
+            ok_s, _ch, code_s, _err = gw_ok._deliver_bus_doorbell_local(
+                TestWindowGhostAutoRedraw._base_inst(), "【AI总线来信 #m_bg_ok】测试"
+            )
+        self.assertTrue(ok_s, code_s)
+        self.assertEqual(ops_ok.count("inspect"), 2)
+        self.assertEqual(ops_ok.count("inject_doorbell"), 1)
+
+
+class TestPersistentAutoQueueAndAguxLocator(unittest.TestCase):
+    """第二批 TDD：15.2 持久自动排队（含 K132 补充 a/b/c/d）与 Agux 右键复制两行格式定位。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name) / "state"
+        root.mkdir(parents=True, exist_ok=True)
+        self._orig_state_root = engine.STATE_ROOT
+        self._orig_instances_dir = engine.INSTANCES_DIR
+        self._orig_switch_file = engine.SWITCH_STATE_FILE
+        self._orig_cfg_file = ui_config.CONFIG_FILE
+        self._orig_env_sk = os.environ.get("SHELLKEEP_STATE_DIR")
+        self._orig_env_ak = os.environ.get("AGY_KEEP_STATE_DIR")
+
+        engine.STATE_ROOT = root
+        engine.INSTANCES_DIR = root / "instances"
+        engine.SWITCH_STATE_FILE = root / "switch.state.json"
+        ui_config.CONFIG_FILE = root / "ui_config.json"
+        os.environ["SHELLKEEP_STATE_DIR"] = str(root)
+        os.environ["AGY_KEEP_STATE_DIR"] = str(root)
+        engine.ensure_state_dirs()
+        ui_config.update_ui_config_atomic(
+            lambda c: c["ai_access"].update(
+                {
+                    "mode": "all_agent_bus",
+                    "require_first_send_confirm": False,
+                    "blocked_projects": [],
+                }
+            )
+        )
+        self._gateways: list[Any] = []
+
+    def tearDown(self) -> None:
+        for gw in self._gateways:
+            stop = getattr(gw, "stop_queue_dispatcher", None)
+            if callable(stop):
+                try:
+                    stop(join_timeout=1.5)
+                except Exception:
+                    pass
+        engine.STATE_ROOT = self._orig_state_root
+        engine.INSTANCES_DIR = self._orig_instances_dir
+        engine.SWITCH_STATE_FILE = self._orig_switch_file
+        ui_config.CONFIG_FILE = self._orig_cfg_file
+        if self._orig_env_sk is None:
+            os.environ.pop("SHELLKEEP_STATE_DIR", None)
+        else:
+            os.environ["SHELLKEEP_STATE_DIR"] = self._orig_env_sk
+        if self._orig_env_ak is None:
+            os.environ.pop("AGY_KEEP_STATE_DIR", None)
+        else:
+            os.environ["AGY_KEEP_STATE_DIR"] = self._orig_env_ak
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _caller(wrap_pid: int = 9101, keep_id: str = "K10", project: str = "proj_sender") -> dict[str, Any]:
+        return {
+            "known": True,
+            "verified": True,
+            "project": project,
+            "project_key": f"dir:/tmp/{project}",
+            "project_display": project,
+            "agent": "claude",
+            "keep_id": keep_id,
+            "wrap_pid": wrap_pid,
+            "started_at_ms": 1000,
+            "wrap_id": f"{wrap_pid}:1000",
+            "endpoint_id": f"shellkeep:wrap:{wrap_pid}:1000",
+        }
+
+    @staticmethod
+    def _target_inst(
+        wrap_pid: int = 9201,
+        child_pid: int = 9202,
+        keep_id: str = "K20",
+        project: str = "proj_target",
+        cid: str = "conv-target-1",
+        state: str = "running",
+    ) -> dict[str, Any]:
+        return {
+            "wrap_pid": wrap_pid,
+            "started_at_ms": 2000,
+            "child_pid": child_pid,
+            "state": state,
+            "agent": "agy",
+            "keep_id": keep_id,
+            "project_key": f"dir:/tmp/{project}",
+            "project_display": project,
+            "cwd": f"/tmp/{project}",
+            "tty": f"/dev/ttys9{wrap_pid % 100:02d}",
+            "app": "iGhostVT",
+            "last_conversation_id": cid,
+            "pty_bus_socket": f"/tmp/sk-test/w_{wrap_pid}.sock",
+            "owner_bus": "shellkeep",
+            "endpoint_id": f"shellkeep:wrap:{wrap_pid}:2000",
+        }
+
+    def _make_gw(
+        self,
+        insts_ref: list[dict[str, Any]],
+        *,
+        clock_ref: list[float] | None = None,
+        activity_fn=None,
+        cid_fn=None,
+        proc_start_fn=None,
+        auto_start: bool = False,
+    ):
+        from core import ai_gateway
+
+        clk = (lambda: clock_ref[0]) if clock_ref is not None else time.time
+        gw = ai_gateway.AiGateway()
+        gw.instances_loader = lambda: [dict(i) for i in insts_ref]
+        gw.pid_alive = lambda pid: int(pid) > 1
+        gw.proc_start_reader = proc_start_fn or (lambda pid: int(pid) * 10)
+        gw.cid_reader = cid_fn or (lambda inst: str(inst.get("last_conversation_id") or ""))
+        gw.activity_reader = activity_fn or (lambda inst, cid: {"activity": "idle", "turn_finished": True, "idle_seconds": 15.0})
+        gw.tool_children_fn = lambda pid: False
+        gw.sid_details_loader = lambda: {}
+        gw.clock = clk
+        gw.sleep = lambda _s: None
+        gw.queue_poll_schedule = (0.02, 0.02, 0.03)  # type: ignore[attr-defined]
+        gw.auto_start_queue_dispatcher = auto_start  # type: ignore[attr-defined]
+        self._gateways.append(gw)
+        return gw
+
+    def test_agux_two_line_copy_locator_resolves_endpoint_id(self) -> None:
+        """Agux 右键复制的两行格式（第1行名称、第2行 agux: 开头地址）可精确解析并命中目标。"""
+        from core import ai_gateway
+
+        parsed1 = ai_gateway.parse_terminal_locator("26agux · AGY #12\nagux:free:conv_abc123")
+        self.assertEqual(parsed1, {"endpoint_id": "agux:free:conv_abc123"})
+
+        parsed2 = ai_gateway.parse_terminal_locator("自定义标签 [AGY · other] #K99\r\nagux:term:s_42  ")
+        self.assertEqual(parsed2, {"endpoint_id": "agux:term:s_42"})
+
+        agux_inst = {
+            "wrap_pid": 0,
+            "started_at_ms": 0,
+            "child_pid": 0,
+            "state": "running",
+            "agent": "agy",
+            "keep_id": "",
+            "agux_short_id": "12",
+            "project_key": "dir:/tmp/26agux",
+            "project_display": "26agux",
+            "cwd": "/tmp/26agux",
+            "owner_bus": "agux",
+            "endpoint_id": "agux:free:conv_abc123",
+            "activity": "idle",
+            "turn_finished": True,
+        }
+        gw = self._make_gw([agux_inst], auto_start=False)
+        res = gw.resolve_target(locator="任意自定义名字 #K99\nagux:free:conv_abc123", caller=self._caller())
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res.get("target") or {}).get("endpoint_id"), "agux:free:conv_abc123")
+
+    def test_persistent_queue_enqueues_on_busy_and_delivers_once_when_idle(self) -> None:
+        """15.4 #6 + K132 c/d：目标忙入队并返明确文案，空闲后自动送恰好 1 次，敏感正文不另存副本。"""
+        import stat
+        from unittest import mock
+        from core import pty_bus
+
+        insts = [self._target_inst()]
+        state = {"busy": True, "injected": []}
+        gw = self._make_gw(
+            insts,
+            activity_fn=lambda inst, cid: (
+                {"activity": "generating", "turn_finished": False, "idle_seconds": 0.5}
+                if state["busy"]
+                else {"activity": "idle", "turn_finished": True, "idle_seconds": 12.0}
+            ),
+            auto_start=True,
+        )
+
+        def _fake_pty(_s, _r, _w, op, extra=None, timeout=2.5):
+            if op == "inspect":
+                return TestWindowGhostAutoRedraw._base_insp(screen=TestWindowGhostAutoRedraw._idle_screen())
+            if op == "inject_doorbell":
+                state["injected"].append((extra or {}).get("doorbell"))
+                return {"ok": True, "submitted": True}
+            return {"ok": True}
+
+        secret_body = "机密排查正文_ONLY_IN_MAILBOX_BODY_7788"
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_fake_pty):
+            res = gw.ask_terminal(
+                target="#K20",
+                text=secret_body,
+                caller=self._caller(),
+                if_busy="queue",
+                expect_reply=True,
+                wait_sec=0,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res.get("queued"), res)
+            self.assertFalse(res.get("delivered"), res)
+            self.assertEqual(res.get("status"), "queued", res)
+            self.assertEqual(res.get("queue_position"), 1, res)
+            self.assertIn("已排队，会自动送达，不要重发", str(res.get("message") or ""))
+            self.assertEqual(len(state["injected"]), 0)
+
+            # K132 d：bus_mailbox.json 保持 0600，正文只存在 rec["body"]，rec["queue"] 不复制敏感正文
+            mb_path = engine.STATE_ROOT / "bus_mailbox.json"
+            self.assertTrue(mb_path.exists())
+            self.assertEqual(stat.S_IMODE(mb_path.stat().st_mode), 0o600)
+            mb_doc = json.loads(mb_path.read_text(encoding="utf-8"))
+            rec_disk = next(m for m in mb_doc["messages"] if m["msg_id"] == res["msg_id"])
+            self.assertEqual(rec_disk["body"], secret_body)
+            self.assertNotIn(secret_body, json.dumps(rec_disk.get("queue") or {}, ensure_ascii=False))
+
+            # 转空闲后后台排班器自动送达恰好 1 次
+            state["busy"] = False
+            deadline = time.time() + 2.0
+            while time.time() < deadline and len(state["injected"]) == 0:
+                time.sleep(0.02)
+            self.assertEqual(len(state["injected"]), 1)
+            # 再多跑几轮确认绝不重复投递
+            gw.process_queue_once()
+            gw.process_queue_once()
+            self.assertEqual(len(state["injected"]), 1)
+
+            # 回复后 wait_for_reply 拿到答复
+            target_caller = self._caller(wrap_pid=9201, keep_id="K20", project="proj_target")
+            target_caller["started_at_ms"] = 2000
+            target_caller["wrap_id"] = "9201:2000"
+            target_caller["endpoint_id"] = "shellkeep:wrap:9201:2000"
+            rep = gw.reply_terminal(res["msg_id"], "已收到排队消息并处理完毕", caller=target_caller)
+            self.assertTrue(rep["ok"], rep)
+            waited = gw.wait_for_reply(res["msg_id"], wait_sec=0.5, caller=self._caller())
+            self.assertTrue(waited["ok"] and waited.get("replied"), waited)
+            self.assertEqual(waited.get("reply_text"), "已收到排队消息并处理完毕")
+
+            # 单向通知（expect_reply=False）送达后 wait_for_reply 立即返回 delivered=True
+            state["busy"] = True
+            res_notify = gw.ask_terminal(
+                target="#K20",
+                text="单向排队通知",
+                caller=self._caller(),
+                if_busy="queue",
+                expect_reply=False,
+                wait_sec=0,
+            )
+            self.assertTrue(res_notify.get("queued"), res_notify)
+            state["busy"] = False
+            w_notify = gw.wait_for_reply(res_notify["msg_id"], wait_sec=1.5, caller=self._caller())
+            self.assertTrue(w_notify["ok"], w_notify)
+            self.assertEqual(w_notify.get("status"), "delivered", w_notify)
+            self.assertTrue(w_notify.get("delivered"), w_notify)
+
+    def test_persistent_queue_zero_disk_writes_while_target_remains_busy(self) -> None:
+        """15.4 #7：目标连续 5 轮巡检仍忙（忙碌 / 用户输入 / 切号暂停），等待期间写盘次数必须为 0。"""
+        import stat
+        from unittest import mock
+        from core import pty_bus
+
+        insts = [self._target_inst()]
+        mode = {"phase": "busy"}
+        gw = self._make_gw(
+            insts,
+            activity_fn=lambda inst, cid: (
+                {"activity": "running_tool", "turn_finished": False, "idle_seconds": 1.0}
+                if mode["phase"] == "busy"
+                else {"activity": "idle", "turn_finished": True, "idle_seconds": 10.0}
+            ),
+            auto_start=False,
+        )
+
+        def _fake_pty(_s, _r, _w, op, extra=None, timeout=2.5):
+            if op == "inspect":
+                if mode["phase"] == "typing":
+                    return TestWindowGhostAutoRedraw._base_insp(screen="> 正在打草稿", human_idle_sec=0.3)
+                return TestWindowGhostAutoRedraw._base_insp(screen=TestWindowGhostAutoRedraw._idle_screen())
+            return {"ok": True, "submitted": True}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_fake_pty):
+            res = gw.ask_terminal(
+                target="#K20",
+                text="等待期间零写盘测试",
+                caller=self._caller(),
+                if_busy="queue",
+                expect_reply=False,
+                wait_sec=0,
+            )
+            self.assertTrue(res.get("queued"), res)
+
+            writes = {"count": 0}
+            orig_write = engine.write_private_json
+
+            def _spy_write(*a, **kw):
+                writes["count"] += 1
+                return orig_write(*a, **kw)
+
+            with mock.patch.object(engine, "write_private_json", side_effect=_spy_write):
+                for ph in ("busy", "typing", "paused", "busy", "typing"):
+                    mode["phase"] = ph
+                    insts[0]["state"] = "paused" if ph == "paused" else "running"
+                    gw.process_queue_once(force=True)
+            self.assertEqual(writes["count"], 0, "排队等待巡检期间绝不能写盘")
+
+    def test_persistent_queue_survives_daemon_restart_and_never_duplicates_delivering(self) -> None:
+        """15.4 #8：后台重启后未过期 queued 保留并自动送 1 次；delivering 判 SEND_RESULT_UNKNOWN 绝不重发。"""
+        import stat
+        from unittest import mock
+        from core import pty_bus
+
+        insts = [self._target_inst()]
+        state = {"busy": True, "injected": []}
+        gw1 = self._make_gw(
+            insts,
+            activity_fn=lambda inst, cid: (
+                {"activity": "generating", "turn_finished": False, "idle_seconds": 0.5}
+                if state["busy"]
+                else {"activity": "idle", "turn_finished": True, "idle_seconds": 12.0}
+            ),
+            auto_start=False,
+        )
+
+        def _fake_pty(_s, _r, _w, op, extra=None, timeout=2.5):
+            if op == "inspect":
+                return TestWindowGhostAutoRedraw._base_insp(screen=TestWindowGhostAutoRedraw._idle_screen())
+            if op == "inject_doorbell":
+                state["injected"].append((extra or {}).get("doorbell"))
+                return {"ok": True, "submitted": True}
+            return {"ok": True}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_fake_pty):
+            res_a = gw1.ask_terminal(
+                target="#K20",
+                text="重启后应自动送达的 A",
+                caller=self._caller(),
+                if_busy="queue",
+                expect_reply=False,
+                wait_sec=0,
+            )
+            self.assertTrue(res_a.get("queued"), res_a)
+            msg_a = res_a["msg_id"]
+
+            # 构造一条正在 delivering 的记录 B 落盘，模拟投递途中崩溃
+            msg_b = "m_delivering_crash"
+            gw1.bus.register_message(
+                msg_id=msg_b,
+                thread_id="t_crash_b",
+                hop=1,
+                max_hops=6,
+                reply_to="",
+                active_chain=["shellkeep:wrap:9101:1000", "shellkeep:wrap:9201:2000"],
+                sender={"endpoint_id": "shellkeep:wrap:9101:1000", "project": "proj_sender", "agent": "claude", "short_id": "K10"},
+                target={"endpoint_id": "shellkeep:wrap:9201:2000", "project": "proj_target", "agent": "agy", "short_id": "K20"},
+                body="投递途中崩掉的 B",
+                expect_reply=False,
+                status="delivering",
+            )
+
+            # 模拟后台重启：新建独立 AiGateway 实例从磁盘恢复
+            state["busy"] = False
+            gw2 = self._make_gw(
+                insts,
+                activity_fn=lambda inst, cid: {"activity": "idle", "turn_finished": True, "idle_seconds": 12.0},
+                auto_start=False,
+            )
+            rec_a = gw2.bus.get_message(msg_a)
+            rec_b = gw2.bus.get_message(msg_b)
+            self.assertEqual((rec_a or {}).get("status"), "queued", rec_a)
+            self.assertEqual((rec_b or {}).get("status"), "failed", rec_b)
+            self.assertEqual((rec_b or {}).get("error_code"), "SEND_RESULT_UNKNOWN", rec_b)
+
+            # B 查询结果应报 SEND_RESULT_UNKNOWN 且绝不重发
+            wb = gw2.wait_for_reply(msg_b, wait_sec=0, caller=self._caller())
+            self.assertFalse(wb["ok"], wb)
+            self.assertEqual(wb.get("code"), "SEND_RESULT_UNKNOWN", wb)
+
+            # A 由新进程排班器自动投递 1 次
+            gw2.process_queue_once(force=True)
+            self.assertEqual(len(state["injected"]), 1)
+            self.assertIn(msg_a, str(state["injected"][0]))
+            self.assertEqual((gw2.bus.get_message(msg_a) or {}).get("status"), "delivered")
+
+    def test_persistent_queue_limits_ttl_fifo_and_trim_protection(self) -> None:
+        """15.4 #9 + K132 b：单目标 10 / 全局 30 上限、FIFO 顺序、TTL 过期可查精确原因、220 条历史不淘汰排队。"""
+        import stat
+        from unittest import mock
+        from core import pty_bus
+
+        clk = [10000.0]
+        insts = [
+            self._target_inst(wrap_pid=9201, child_pid=9202, keep_id="K20", project="p1", cid="c1"),
+            self._target_inst(wrap_pid=9203, child_pid=9204, keep_id="K21", project="p2", cid="c2"),
+            self._target_inst(wrap_pid=9205, child_pid=9206, keep_id="K22", project="p3", cid="c3"),
+            self._target_inst(wrap_pid=9207, child_pid=9208, keep_id="K23", project="p4", cid="c4"),
+        ]
+        busy_map = {"K20": True, "K21": True, "K22": True, "K23": True}
+        order: list[str] = []
+        gw = self._make_gw(
+            insts,
+            clock_ref=clk,
+            activity_fn=lambda inst, cid: (
+                {"activity": "generating", "turn_finished": False, "idle_seconds": 0.5}
+                if busy_map.get(str(inst.get("keep_id") or ""), True)
+                else {"activity": "idle", "turn_finished": True, "idle_seconds": 12.0}
+            ),
+            auto_start=False,
+        )
+
+        def _fake_pty(_s, _r, _w, op, extra=None, timeout=2.5):
+            if op == "inspect":
+                return TestWindowGhostAutoRedraw._base_insp(screen=TestWindowGhostAutoRedraw._idle_screen())
+            if op == "inject_doorbell":
+                order.append(str((extra or {}).get("doorbell") or ""))
+                return {"ok": True, "submitted": True}
+            return {"ok": True}
+
+        # 放宽速率桶仅用于测队列容量边界
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_fake_pty), \
+             mock.patch.object(gw.bus, "check_rate_and_backoff", return_value=None):
+            k20_ids = []
+            for idx in range(10):
+                r = gw.ask_terminal(target="#K20", text=f"k20-{idx}", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+                self.assertTrue(r.get("queued"), r)
+                self.assertEqual(r.get("queue_position"), idx + 1)
+                k20_ids.append(r["msg_id"])
+            # 单目标第 11 条 -> QUEUE_FULL
+            r11 = gw.ask_terminal(target="#K20", text="k20-overflow", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+            self.assertFalse(r11["ok"], r11)
+            self.assertEqual(r11.get("code"), "QUEUE_FULL", r11)
+
+            # 再向 K21 / K22 各塞 10 条达到全局 30 条，第 31 条（发给 K23）-> QUEUE_FULL
+            for tgt in ("#K21", "#K22"):
+                for idx in range(10):
+                    r = gw.ask_terminal(target=tgt, text=f"{tgt}-{idx}", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+                    self.assertTrue(r.get("queued"), r)
+            r31 = gw.ask_terminal(target="#K23", text="global-overflow", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+            self.assertFalse(r31["ok"], r31)
+            self.assertEqual(r31.get("code"), "QUEUE_FULL", r31)
+
+            # 插入 220 条已结算历史触发 _trim_locked，排队消息必须全部存活
+            for idx in range(220):
+                gw.bus.register_message(
+                    msg_id=f"m_old_{idx}",
+                    thread_id=f"t_old_{idx}",
+                    hop=1,
+                    max_hops=6,
+                    reply_to="",
+                    active_chain=[],
+                    sender={"endpoint_id": "shellkeep:wrap:9101:1000", "project": "proj_sender", "agent": "claude", "short_id": "K10"},
+                    target={"endpoint_id": "shellkeep:wrap:9201:2000", "project": "p1", "agent": "agy", "short_id": "K20"},
+                    body="old",
+                    expect_reply=False,
+                    status="replied",
+                )
+            for mid in k20_ids:
+                self.assertIsNotNone(gw.bus.get_message(mid), f"未过期排队消息 {mid} 不得被 _trim_locked 淘汰")
+
+            # FIFO：释放 K20，每轮推进 1 条，顺序严格等于 k20_ids[0], k20_ids[1]
+            busy_map["K20"] = False
+            gw.process_queue_once(force=True)
+            self.assertEqual(len(order), 1)
+            self.assertIn(k20_ids[0], order[0])
+            gw.process_queue_once(force=True)
+            self.assertEqual(len(order), 2)
+            self.assertIn(k20_ids[1], order[1])
+
+            # TTL 默认 30 分钟（1800s）、上限 2 小时（7200s）：推进 1700s 仍未过期，推进超过 1800s 结算 QUEUE_EXPIRED
+            from core import ai_bus as _ab
+
+            self.assertEqual(_ab.QUEUE_TTL_DEFAULT_SEC, 1800.0)
+            self.assertEqual(_ab.QUEUE_TTL_MAX_SEC, 7200.0)
+            clk[0] += 1700.0
+            busy_map["K20"] = True
+            gw.process_queue_once(force=True)
+            expired_id = k20_ids[2]
+            self.assertEqual((gw.bus.get_message(expired_id) or {}).get("status"), "queued")
+
+            clk[0] += 110.0
+            gw.process_queue_once(force=True)
+            w_exp = gw.wait_for_reply(expired_id, wait_sec=0, caller=self._caller())
+            self.assertFalse(w_exp["ok"], w_exp)
+            self.assertEqual(w_exp.get("code"), "QUEUE_EXPIRED", w_exp)
+            r_exp = gw.read_message(expired_id, caller=self._caller())
+            self.assertTrue(r_exp["ok"], r_exp)
+            self.assertEqual(r_exp.get("status"), "failed")
+            self.assertEqual(r_exp.get("error_code"), "QUEUE_EXPIRED")
+
+    def test_persistent_queue_respects_halt_policy_identity_recheck_and_non_queueable_blocks(self) -> None:
+        """15.4 #10 + K132 复审 2.3：
+        - 满意度调查弹窗与永久裸 Shell 直接拦截不入队；
+        - 等待审批（AWAITING_APPROVAL）继续排到过期且绝不自动按键；
+        - 短暂 NOT_AGENT_FOREGROUND（如跑 bash 20s 后恢复）走 60s 宽限等待不判失败，超过 60s 再判失败；
+        - 急停挂起不丢、解除恢复；换会话与拉黑项目拦截。"""
+        from unittest import mock
+        from core import pty_bus
+
+        clk = [20000.0]
+        mono_clk = [1000.0]
+        insts = [self._target_inst()]
+        state = {"busy": True, "injected": [], "screen": TestWindowGhostAutoRedraw._idle_screen(), "fg": True}
+        gw = self._make_gw(
+            insts,
+            clock_ref=clk,
+            activity_fn=lambda inst, cid: (
+                {"activity": "generating", "turn_finished": False, "idle_seconds": 0.5}
+                if state["busy"]
+                else {"activity": "idle", "turn_finished": True, "idle_seconds": 12.0}
+            ),
+            auto_start=False,
+        )
+        gw.mono = lambda: mono_clk[0]
+
+        def _fake_pty(_s, _r, _w, op, extra=None, timeout=2.5):
+            if op == "inspect":
+                return TestWindowGhostAutoRedraw._base_insp(screen=state["screen"], is_agent_foreground=state["fg"])
+            if op == "inject_doorbell":
+                state["injected"].append((extra or {}).get("doorbell"))
+                return {"ok": True, "submitted": True}
+            return {"ok": True}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_fake_pty), \
+             mock.patch.object(gw.bus, "check_rate_and_backoff", return_value=None):
+            # 1) 满意度调查弹窗绝不入队
+            state["busy"] = False
+            state["screen"] = "How's the CLI experience so far?\nHelp us improve: [1] Good [2] Fine [3] Bad [0] Skip\n"
+            r_srv = gw.ask_terminal(target="#K20", text="调查弹窗不排", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+            self.assertFalse(r_srv["ok"], r_srv)
+            self.assertIn("满意度调查", str(r_srv.get("error") or ""))
+
+            # 2) 等待审批：继续排到过期，期间绝不按键；过期后结算 QUEUE_EXPIRED
+            state["screen"] = "Grant requested permission?\n1. Yes\n2. No\n"
+            r_app = gw.ask_terminal(target="#K20", text="审批继续排到过期", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+            self.assertTrue(r_app.get("queued"), r_app)
+            for _ in range(3):
+                mono_clk[0] += 30.0
+                gw.process_queue_once(force=True)
+            self.assertEqual(len(state["injected"]), 0, "等待审批期间绝不能自动按键或投递")
+            self.assertEqual((gw.bus.get_message(r_app["msg_id"]) or {}).get("status"), "queued")
+            clk[0] += 1805.0
+            gw.process_queue_once(force=True)
+            w_app = gw.wait_for_reply(r_app["msg_id"], wait_sec=0, caller=self._caller())
+            self.assertFalse(w_app["ok"], w_app)
+            self.assertEqual(w_app.get("code"), "QUEUE_EXPIRED", w_app)
+
+            # 3) 短暂 NOT_AGENT_FOREGROUND（如 K94 跑 bash 20 秒恢复）：宽限等待不失败，恢复后送达；持续超 60s 再判失败
+            state["screen"] = TestWindowGhostAutoRedraw._idle_screen()
+            state["fg"] = False
+            r_fg_ok = gw.ask_terminal(target="#K20", text="短暂bash后恢复", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+            self.assertTrue(r_fg_ok.get("queued"), r_fg_ok)
+            gw.process_queue_once(force=True)
+            mono_clk[0] += 20.0
+            gw.process_queue_once(force=True)
+            self.assertEqual((gw.bus.get_message(r_fg_ok["msg_id"]) or {}).get("status"), "queued", "20 秒内短暂 bash 不得判失败")
+            state["fg"] = True
+            gw.process_queue_once(force=True)
+            self.assertEqual(len(state["injected"]), 1)
+
+            state["fg"] = False
+            r_fg_fail = gw.ask_terminal(target="#K20", text="持续超过60秒bash", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+            self.assertTrue(r_fg_fail.get("queued"), r_fg_fail)
+            gw.process_queue_once(force=True)
+            mono_clk[0] += 65.0
+            gw.process_queue_once(force=True)
+            w_fg_fail = gw.wait_for_reply(r_fg_fail["msg_id"], wait_sec=0, caller=self._caller())
+            self.assertFalse(w_fg_fail["ok"], w_fg_fail)
+            self.assertEqual(w_fg_fail.get("code"), "NOT_AGENT_FOREGROUND", w_fg_fail)
+
+            # 4) 急停暂停投递但不丢单，解除急停后恢复送达
+            state["fg"] = True
+            state["busy"] = True
+            r_halt = gw.ask_terminal(target="#K20", text="急停挂起测试", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+            self.assertTrue(r_halt.get("queued"), r_halt)
+            gw.bus.set_halted(True, reason="test_halt")
+            state["busy"] = False
+            gw.process_queue_once(force=True)
+            self.assertEqual(len(state["injected"]), 1)
+            self.assertEqual((gw.bus.get_message(r_halt["msg_id"]) or {}).get("status"), "queued")
+            gw.bus.set_halted(False)
+            gw.process_queue_once(force=True)
+            self.assertEqual(len(state["injected"]), 2)
+
+            # 5) K132 a：确认空闲后、写门铃前目标换了会话 -> 必须拦下报 STALE_ENDPOINT，绝不投递
+            state["busy"] = True
+            r_id = gw.ask_terminal(target="#K20", text="换会话拦截测试", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+            self.assertTrue(r_id.get("queued"), r_id)
+            state["busy"] = False
+            insts[0]["last_conversation_id"] = "conv-target-NEW-2"
+            gw.process_queue_once(force=True)
+            self.assertEqual(len(state["injected"]), 2)
+            w_id = gw.wait_for_reply(r_id["msg_id"], wait_sec=0, caller=self._caller())
+            self.assertFalse(w_id["ok"], w_id)
+            self.assertEqual(w_id.get("code"), "STALE_ENDPOINT", w_id)
+
+            # 6) 排队期间项目被拉黑 -> 结算 PROJECT_BLOCKED，发送方可查原因，绝不投递
+            insts[0]["last_conversation_id"] = "conv-target-1"
+            state["busy"] = True
+            r_blk = gw.ask_terminal(target="#K20", text="拉黑拦截测试", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+            self.assertTrue(r_blk.get("queued"), r_blk)
+            ui_config.update_ui_config_atomic(lambda c: c["ai_access"].update({"blocked_projects": ["dir:/tmp/proj_target"]}))
+            state["busy"] = False
+            gw.process_queue_once(force=True)
+            self.assertEqual(len(state["injected"]), 2)
+            w_blk = gw.wait_for_reply(r_blk["msg_id"], wait_sec=0, caller=self._caller())
+            self.assertFalse(w_blk["ok"], w_blk)
+            self.assertEqual(w_blk.get("code"), "PROJECT_BLOCKED", w_blk)
+
+    def test_survey_inner_never_overridden_by_host_idle_and_mismatch_resamples_then_blocks(self) -> None:
+        """K132 复审 2.1：
+        1) 内层画面已正面识别满意度调查时，即使宿主画面返回 IDLE 也绝不覆盖，且不读宿主画面直接拦下；
+        2) 内层 UNKNOWN_STATE 与宿主 IDLE 不一致时重新采样：重采仍不一致绝不以宿主 IDLE 覆盖发消息，重采一致变 IDLE 才放行。"""
+        from unittest import mock
+        from core import ai_gateway, pty_bus
+
+        insts = [self._target_inst()]
+        gw = self._make_gw(insts, auto_start=False)
+        survey_scr = "How's the CLI experience so far?\nHelp us improve: [1] Good [2] Fine [3] Bad [0] Skip\n"
+        idle_scr = TestWindowGhostAutoRedraw._idle_screen()
+        ghost_scr = "正在生成…\nesc to cancel\n"
+
+        # 1) 内层满意度调查 + 宿主 IDLE -> 必须直接拦下，甚至不调用宿主抓屏
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=TestWindowGhostAutoRedraw._base_insp(screen=survey_scr)), \
+             mock.patch.object(ai_gateway, "_capture_verified_host_screen_for_pty", return_value=idle_scr) as m_host:
+            ok, _ch, code, err = gw._deliver_bus_doorbell_local(insts[0], "【AI总线来信 #m_s1】测试")
+        self.assertFalse(ok)
+        self.assertEqual(code, "UNKNOWN_STATE")
+        self.assertIn("满意度调查", err)
+        m_host.assert_not_called()
+
+        # 2) 内层 UNKNOWN_STATE（无重画能力的老 wrap）+ 宿主 IDLE -> 重采后仍不一致，绝不发送
+        insp_calls = {"n": 0}
+        def _pty_mismatch(_s, _r, _w, op, extra=None, timeout=2.5):
+            if op == "inspect":
+                insp_calls["n"] += 1
+                return TestWindowGhostAutoRedraw._base_insp(screen=ghost_scr, vt_version=1, supports_redraw=False)
+            return {"ok": True, "submitted": True}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_pty_mismatch), \
+             mock.patch.object(ai_gateway, "_capture_verified_host_screen_for_pty", return_value=idle_scr) as m_host2:
+            ok2, _ch2, code2, _err2 = gw._deliver_bus_doorbell_local(insts[0], "【AI总线来信 #m_s2】测试")
+        self.assertFalse(ok2, "重采后两边仍不一致时绝不能放行发送")
+        self.assertEqual(code2, "UNKNOWN_STATE")
+        self.assertEqual(insp_calls["n"], 2, "不一致时必须触发重新采样")
+        self.assertEqual(m_host2.call_count, 2)
+
+        # 3) 首次不一致、重采后内层已变为 IDLE 与宿主一致 -> 放行
+        seq_scr = [ghost_scr, idle_scr]
+        injected: list[str] = []
+        def _pty_converge(_s, _r, _w, op, extra=None, timeout=2.5):
+            if op == "inspect":
+                s_use = seq_scr.pop(0) if seq_scr else idle_scr
+                return TestWindowGhostAutoRedraw._base_insp(screen=s_use, vt_version=1, supports_redraw=False)
+            if op == "inject_doorbell":
+                injected.append(str((extra or {}).get("doorbell") or ""))
+                return {"ok": True, "submitted": True}
+            return {"ok": True}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_pty_converge), \
+             mock.patch.object(ai_gateway, "_capture_verified_host_screen_for_pty", return_value=idle_scr):
+            ok3, _ch3, code3, _err3 = gw._deliver_bus_doorbell_local(insts[0], "【AI总线来信 #m_s3】测试")
+        self.assertTrue(ok3, code3)
+        self.assertEqual(len(injected), 1)
+
+    def test_queued_ghost_window_reuses_host_check_and_auto_redraw_to_deliver(self) -> None:
+        """K132 复审 2.2：残影窗口排队消息复用同一套宿主核验与自动重画逻辑，自愈后自动送达恰好 1 次。"""
+        from unittest import mock
+        from core import ai_gateway, pty_bus
+        from core.adapters import make_empty_inflight_work
+
+        insts = [self._target_inst()]
+        st = {
+            "quiet": 3.0,
+            "idle": 3.0,
+            "redrawn": False,
+            "redraw_calls": 0,
+            "injected": [],
+        }
+        gw = self._make_gw(
+            insts,
+            activity_fn=lambda inst, cid: {"activity": "idle", "turn_finished": True, "idle_seconds": st["idle"]},
+            auto_start=False,
+        )
+        gw.inflight_reader = lambda inst, cid: make_empty_inflight_work()
+        ghost_scr = "正在生成…\nesc to cancel\n"
+        idle_scr = TestWindowGhostAutoRedraw._idle_screen()
+
+        def _pty_ghost(_s, _r, _w, op, extra=None, timeout=2.5):
+            if op == "inspect":
+                if st["redrawn"]:
+                    return TestWindowGhostAutoRedraw._base_insp(screen=idle_scr, screen_quiet_sec=1.5, human_idle_sec=30.0, output_seq=2)
+                return TestWindowGhostAutoRedraw._base_insp(screen=ghost_scr, screen_quiet_sec=st["quiet"], human_idle_sec=30.0, output_seq=1)
+            if op == "redraw":
+                st["redraw_calls"] += 1
+                st["redrawn"] = True
+                return {"ok": True, "output_seq_before": 1}
+            if op == "inject_doorbell":
+                st["injected"].append(str((extra or {}).get("doorbell") or ""))
+                return {"ok": True, "submitted": True}
+            return {"ok": True}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_pty_ghost), \
+             mock.patch.object(ai_gateway, "_capture_verified_host_screen_for_pty", return_value=""):
+            # 刚结束 3s 残影 -> 进入持久排队（不报错丢单）
+            r_q = gw.ask_terminal(target="#K20", text="残影窗口排队自愈测试", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+            self.assertTrue(r_q.get("queued"), r_q)
+            self.assertEqual(st["redraw_calls"], 0)
+            self.assertEqual(len(st["injected"]), 0)
+
+            # 静默满 15s -> 排班器通过单一真源触发自动重画自愈并自动送达恰好 1 次
+            st["quiet"] = 15.0
+            st["idle"] = 15.0
+            gw.process_queue_once(force=True)
+            self.assertEqual(st["redraw_calls"], 1, "排队巡检必须能走到自动重画")
+            self.assertEqual(len(st["injected"]), 1, "重画自愈后必须自动送达恰好 1 次")
+            self.assertEqual((gw.bus.get_message(r_q["msg_id"]) or {}).get("status"), "delivered")
+
+    def test_queued_survives_switch_child_pid_replacement_same_cid_delivers_once(self) -> None:
+        """K132 复审 2.3 & 2.5：切号前后目标暂停、子进程退出、恢复瞬间 cid 暂空，随后新子进程恢复同一会话 -> 仅送达 1 次。"""
+        from unittest import mock
+        from core import pty_bus
+
+        clk = [30000.0]
+        mono_clk = [2000.0]
+        insts = [self._target_inst(wrap_pid=9201, child_pid=9202, cid="conv-same-switch-1")]
+        st = {"busy": True, "alive_pids": {9202}, "injected": []}
+        gw = self._make_gw(
+            insts,
+            clock_ref=clk,
+            activity_fn=lambda inst, cid: (
+                {"activity": "generating", "turn_finished": False, "idle_seconds": 0.5}
+                if st["busy"]
+                else {"activity": "idle", "turn_finished": True, "idle_seconds": 15.0}
+            ),
+            proc_start_fn=lambda pid: int(pid) * 100,
+            auto_start=False,
+        )
+        gw.pid_alive = lambda pid: int(pid) in st["alive_pids"]
+        gw.mono = lambda: mono_clk[0]
+
+        def _fake_pty(_s, _r, _w, op, extra=None, timeout=2.5):
+            if op == "inspect":
+                return TestWindowGhostAutoRedraw._base_insp(
+                    screen=TestWindowGhostAutoRedraw._idle_screen(),
+                    paused=(insts[0]["state"] == "paused"),
+                )
+            if op == "inject_doorbell":
+                st["injected"].append(str((extra or {}).get("doorbell") or ""))
+                return {"ok": True, "submitted": True}
+            return {"ok": True}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_fake_pty):
+            # 1) 切号前目标忙碌 -> 消息入队
+            r_sw = gw.ask_terminal(target="#K20", text="切号换子进程不丢不重测试", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+            self.assertTrue(r_sw.get("queued"), r_sw)
+
+            # 2) 切号中：暂停且旧子进程 9202 退出 -> 走宽限等待，绝不判失败
+            insts[0]["state"] = "paused"
+            insts[0]["child_pid"] = 0
+            st["alive_pids"].clear()
+            gw.process_queue_once(force=True)
+            self.assertEqual((gw.bus.get_message(r_sw["msg_id"]) or {}).get("status"), "queued")
+
+            # 3) 切号恢复瞬间：新子进程 9888 刚拉起，会话号暂时读不到（cid=""）-> 25 秒内宽限继续等不失败
+            insts[0]["state"] = "running"
+            insts[0]["child_pid"] = 9888
+            insts[0]["last_conversation_id"] = ""
+            st["alive_pids"] = {9888}
+            st["busy"] = False
+            mono_clk[0] += 10.0
+            gw.process_queue_once(force=True)
+            mono_clk[0] += 15.0
+            gw.process_queue_once(force=True)
+            self.assertEqual((gw.bus.get_message(r_sw["msg_id"]) or {}).get("status"), "queued")
+            self.assertEqual(len(st["injected"]), 0)
+
+            # 4) 新子进程 9888 恢复原会话 conv-same-switch-1 且空闲 -> 自动送达恰好 1 次，后续不再重复送
+            insts[0]["last_conversation_id"] = "conv-same-switch-1"
+            gw.process_queue_once(force=True)
+            self.assertEqual(len(st["injected"]), 1)
+            self.assertEqual((gw.bus.get_message(r_sw["msg_id"]) or {}).get("status"), "delivered")
+            gw.process_queue_once(force=True)
+            gw.process_queue_once(force=True)
+            self.assertEqual(len(st["injected"]), 1, "同一会话切号换子进程后绝不可重复投递")
+
+            # 5) 若切号后持续超 60 秒仍读不到原会话编号 -> 结算 STALE_ENDPOINT，绝不盲发
+            st["busy"] = True
+            r_miss = gw.ask_terminal(target="#K20", text="长期读不到cid超时失败", caller=self._caller(), if_busy="queue", expect_reply=False, wait_sec=0)
+            self.assertTrue(r_miss.get("queued"), r_miss)
+            insts[0]["child_pid"] = 9999
+            insts[0]["last_conversation_id"] = ""
+            st["alive_pids"] = {9999}
+            st["busy"] = False
+            gw.process_queue_once(force=True)
+            mono_clk[0] += 65.0
+            gw.process_queue_once(force=True)
+            w_miss = gw.wait_for_reply(r_miss["msg_id"], wait_sec=0, caller=self._caller())
+            self.assertFalse(w_miss["ok"], w_miss)
+            self.assertEqual(w_miss.get("code"), "STALE_ENDPOINT", w_miss)
+            self.assertEqual(len(st["injected"]), 1)
+
+    def test_agy_bg_tray_block_structure_and_unknown_screen_error_reason(self) -> None:
+        """K132 07:08 真实误判回归（m_a8c8f0803c05）：
+        1) K133 真实样例（空输入框下边线与底部分隔线之间的任务托盘块，含 Agent 行与 ↓ 1 more / ↑ 2 more）判 IDLE；
+        2) 同结构下输入框有草稿判 USER_TYPING；
+        3) 夹在两条边线间的审批、菜单、满意度调查或底栏 esc to cancel 仍必须严格拦截；
+        4) 画面不明（UNKNOWN_STATE）时，即使存在子进程，提示也不能写成「正在执行工具命令」，必须写明真实原因。"""
+        from unittest import mock
+        from core import ai_gateway, pty_bus
+
+        # K133 真实样例
+        k133_real = (
+            ">\n"
+            "──────── ctx 100% ──\n"
+            "  ● [06:58:58] mkdir -p /Users/tester/tmp/demo running\n"
+            "  ● Agent(research: audit)  Waiting for 2 backgroun... · 11m47s\n"
+            "  ● [06:44:54] set -euo pipefail ... running\n"
+            "  ↓ 1 more\n"
+            "────────\n"
+            "? for shortcuts     auto · Gemini Carbon · high · 1 subagent · /agents · 3 task(s) · /tasks\n"
+        )
+        self.assertEqual(ai_gateway.classify_prompt_screen(k133_real, "agy"), "IDLE")
+
+        # 含 ↑ N more 与 ↓ N more 及折行续行
+        both_arrows = (
+            ">\n"
+            "──────── ctx 82% ──\n"
+            "  ↑ 2 more\n"
+            "  ● [06:58:58] python3 -m unittest discover -s tests\n"
+            "    --verbose running\n"
+            "  ● Agent(worker: build)  Running · 3m12s\n"
+            "  ↓ 1 more\n"
+            "────────\n"
+            "? for shortcuts     auto · Gemini Carbon · high · 1 subagent · /agents · 5 task(s) · /tasks\n"
+        )
+        self.assertEqual(ai_gateway.classify_prompt_screen(both_arrows, "agy"), "IDLE")
+
+        # 有草稿 -> USER_TYPING
+        with_draft = k133_real.replace(">\n", "> 还有没发出去的草稿\n", 1)
+        self.assertEqual(ai_gateway.classify_prompt_screen(with_draft, "agy"), "USER_TYPING")
+
+        # 块内出现审批 -> AWAITING_APPROVAL
+        tray_approval = (
+            ">\n"
+            "──────── ctx 100% ──\n"
+            "  ● [06:58:58] mkdir -p /tmp/x running\n"
+            "  Grant requested permission? (y/n)\n"
+            "  1. Yes, grant permission\n"
+            "  2. No, deny permission\n"
+            "────────\n"
+            "? for shortcuts     auto · Gemini Carbon · high\n"
+        )
+        self.assertEqual(ai_gateway.classify_prompt_screen(tray_approval, "agy"), "AWAITING_APPROVAL")
+
+        # 块内出现菜单 -> UNKNOWN_STATE
+        tray_menu = (
+            ">\n"
+            "──────── ctx 100% ──\n"
+            "  ● [06:58:58] demo running\n"
+            "  Select a model:\n"
+            "  1. Gemini Carbon\n"
+            "  2. Claude Opus\n"
+            "  ↑/↓ navigate · enter to select\n"
+            "────────\n"
+            "? for shortcuts     auto · Gemini Carbon · high\n"
+        )
+        self.assertEqual(ai_gateway.classify_prompt_screen(tray_menu, "agy"), "UNKNOWN_STATE")
+
+        # 块内出现满意度调查 -> UNKNOWN_STATE
+        tray_survey = (
+            ">\n"
+            "──────── ctx 100% ──\n"
+            "  ● [06:58:58] demo running\n"
+            "  How's the CLI experience so far? Help us improve: [1] Good [2] Fine [3] Bad [0] Skip\n"
+            "────────\n"
+            "? for shortcuts     auto · Gemini Carbon · high\n"
+        )
+        self.assertEqual(ai_gateway.classify_prompt_screen(tray_survey, "agy"), "UNKNOWN_STATE")
+
+        # 底栏含 esc to cancel -> UNKNOWN_STATE
+        tray_busy_footer = k133_real.replace("? for shortcuts", "esc to cancel · ? for shortcuts")
+        self.assertEqual(ai_gateway.classify_prompt_screen(tray_busy_footer, "agy"), "UNKNOWN_STATE")
+
+        # 4) 画面不明（UNKNOWN_STATE）时，不得把报错写成「正在执行工具命令」，必须写清真实原因
+        insts = [self._target_inst()]
+        gw = self._make_gw(
+            insts,
+            activity_fn=lambda inst, cid: {"activity": "unknown", "turn_finished": None, "idle_seconds": 12.0, "signal": "mtime"},
+            auto_start=False,
+        )
+        gw.tool_children_fn = lambda pid: True
+        with mock.patch.object(
+            pty_bus,
+            "call_wrap_pty_bus",
+            return_value=TestWindowGhostAutoRedraw._base_insp(screen="未知弹窗状态，无提示符\n", supports_redraw=False, vt_version=1),
+        ):
+            ok_u, _ch_u, code_u, err_u = gw._deliver_bus_doorbell_local(insts[0], "【AI总线来信 #m_u1】测试")
+        self.assertFalse(ok_u)
+        self.assertEqual(code_u, "UNKNOWN_STATE", (code_u, err_u))
+        self.assertNotIn("正在执行工具命令", err_u)
+
+
+class TestWrapExecvReliableUpgradeAndRollback(unittest.TestCase):
+    """第三批 TDD：15.3 一级切号可靠原地自升级（多文件指纹、-B、agy_keep.py wrap 入口与启动失败回退保会话）。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _copy_project(self, dst: Path) -> Path:
+        dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(PROJECT_ROOT / "agy_keep.py", dst / "agy_keep.py")
+        shutil.copytree(PROJECT_ROOT / "core", dst / "core", ignore=shutil.ignore_patterns("__pycache__"))
+        return dst
+
+    def test_wrap_runtime_fingerprint_and_execv_argv_builder(self) -> None:
+        """指纹必须覆盖 engine.py / pty_bus.py / adapters/__init__.py / adapters/<agent>.py，
+        修改 pty_bus.py 或 adapters/agy.py（不改 engine.py）时指纹必须变化；
+        构造 execv 参数必须含 -B 且兼容 *-wrap 与 agy_keep.py wrap 两种入口。"""
+        proj = self._copy_project(self.tmp / "proj")
+        core_dir = proj / "core"
+
+        fp1 = engine.wrap_runtime_fingerprint("agy", core_dir=core_dir)
+        self.assertGreaterEqual(len(fp1), 4)
+
+        # 仅修改 pty_bus.py（不碰 engine.py） -> 指纹必须变化
+        pty_file = core_dir / "pty_bus.py"
+        pty_file.write_text(pty_file.read_text(encoding="utf-8") + "\n# touch pty_bus\n", encoding="utf-8")
+        fp2 = engine.wrap_runtime_fingerprint("agy", core_dir=core_dir)
+        self.assertNotEqual(fp1, fp2, "仅修改 pty_bus.py 时聚合指纹必须变化")
+
+        # 仅修改 adapters/agy.py -> 指纹必须变化
+        agy_ad = core_dir / "adapters" / "agy.py"
+        agy_ad.write_text(agy_ad.read_text(encoding="utf-8") + "\n# touch agy adapter\n", encoding="utf-8")
+        fp3 = engine.wrap_runtime_fingerprint("agy", core_dir=core_dir)
+        self.assertNotEqual(fp2, fp3, "仅修改 adapters/agy.py 时聚合指纹必须变化")
+
+        # execv argv：支持 *-wrap 和 agy_keep.py wrap，且必须携带 -B
+        wrap_link = self.tmp / "agy-wrap"
+        wrap_link.symlink_to(proj / "agy_keep.py")
+        cmd1 = engine.build_wrap_execv_argv(sys.executable, wrap_link, "agy", ["--conversation", "cid-1"])
+        self.assertEqual(cmd1, [sys.executable, "-B", str(wrap_link), "--conversation", "cid-1"])
+
+        cmd2 = engine.build_wrap_execv_argv(sys.executable, proj / "agy_keep.py", "agy", ["--conversation", "cid-1"])
+        self.assertEqual(cmd2, [sys.executable, "-B", str(proj / "agy_keep.py"), "agy-wrap", "--conversation", "cid-1"])
+
+        # 健康新版通过预检；新版语法损坏时预检必须失败（阻止自杀式 execv）
+        ok_good, _ = engine.verify_wrap_reload_candidate(sys.executable, proj / "agy_keep.py", "agy")
+        self.assertTrue(ok_good)
+        pty_file.write_text("def broken_syntax(:\n", encoding="utf-8")
+        ok_bad, reason_bad = engine.verify_wrap_reload_candidate(sys.executable, proj / "agy_keep.py", "agy")
+        self.assertFalse(ok_bad, "损坏的新版代码绝不能通过重载预检")
+        self.assertTrue(bool(reason_bad))
+
+    def test_wrap_execv_e2e_reloads_on_pty_bus_change_and_rolls_back_on_broken_upgrade(self) -> None:
+        """端到端实测（隔离临时目录）：
+        1) 以 agy_keep.py wrap 启动托管，仅修改 pty_bus.py（不改 engine.py），切号恢复后触发带 -B 的 os.execv
+           并保住原 wrap_pid、keep_id 与 conversation_id；
+        2) 若磁盘上新版 pty_bus.py 被破坏（语法错误），再次切号恢复时预检拦截并原地回退继续运行原进程，
+           原会话与 keep_id 零丢失。"""
+        proj = self._copy_project(self.tmp / "proj_e2e")
+        state_dir = self.tmp / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        runs_log = self.tmp / "runs.log"
+        fake_agy = self.tmp / "fake_agy"
+        fake_agy.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys, time\n"
+            "if '--help' in sys.argv[1:]:\n"
+            "    print('--settings')\n"
+            "    sys.exit(0)\n"
+            f"with open({str(runs_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(f'{os.getpid()}|{os.getppid()}|{\" \".join(sys.argv[1:])}\\n')\n"
+            "while True:\n"
+            "    time.sleep(0.15)\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+        cid = "56565656-1111-4222-8333-444444444444"
+        env = dict(os.environ)
+        env.pop("SHELLKEEP_WRAPPED", None)
+        env.pop("AGY_KEEP_WRAPPED", None)
+        env["SHELLKEEP_STATE_DIR"] = str(state_dir)
+        env["AGY_KEEP_STATE_DIR"] = str(state_dir)
+        env["AGY_REAL_BIN"] = str(fake_agy)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        err_log = self.tmp / "wrap.err"
+
+        def _runs() -> list[str]:
+            if not runs_log.exists():
+                return []
+            return [ln for ln in runs_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+        def _inst(wpid: int) -> dict[str, Any]:
+            p = state_dir / "instances" / f"{wpid}.json"
+            if not p.exists():
+                return {}
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except ValueError:
+                return {}
+
+        def _wait(cond, timeout: float = 8.0) -> bool:
+            dl = time.time() + timeout
+            while time.time() < dl:
+                if cond():
+                    return True
+                time.sleep(0.08)
+            return False
+
+        with err_log.open("wb") as ef:
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(proj / "agy_keep.py"), "wrap", "--conversation", cid],
+                cwd=str(self.tmp),
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=ef,
+            )
+        try:
+            self.assertTrue(_wait(lambda: len(_runs()) >= 1 and _inst(proc.pid).get("state") == "running"), "wrap 未启动")
+            orig_keep_id = _inst(proc.pid).get("keep_id")
+            self.assertTrue(orig_keep_id)
+
+            # 1) 仅修改 pty_bus.py（不修改 engine.py），发 SIGUSR1 暂停 + SIGUSR2 恢复 -> 必须触发原地热重载
+            pty_file = proj / "core" / "pty_bus.py"
+            pty_file.write_text(pty_file.read_text(encoding="utf-8") + "\n_E2E_UPGRADE_MARK = 1\n", encoding="utf-8")
+
+            sw_file = state_dir / "switch.state.json"
+            sw_file.write_text(json.dumps({"state": "switching", "generation": 1, "updated_at": time.time()}), encoding="utf-8")
+            os.kill(proc.pid, signal.SIGUSR1)
+            self.assertTrue(_wait(lambda: _inst(proc.pid).get("state") == "paused"), "wrap 未进入 paused")
+
+            sw_file.write_text(json.dumps({"state": "idle", "generation": 2, "reason": "ui_switch_ok", "updated_at": time.time()}), encoding="utf-8")
+            os.kill(proc.pid, signal.SIGUSR2)
+            self.assertTrue(_wait(lambda: len(_runs()) >= 2 and _inst(proc.pid).get("state") == "running"), "重载后未恢复 running")
+            err_txt1 = err_log.read_text(encoding="utf-8", errors="replace")
+            self.assertIn("原地热重载", err_txt1, err_txt1)
+            self.assertEqual(_inst(proc.pid).get("keep_id"), orig_keep_id, "热重载后 keep_id 必须保持不变")
+            self.assertIn(cid, _runs()[-1], "热重载后必须保留原 conversation_id")
+            # 确认未向代码目录写入 __pycache__（-B 生效）
+            self.assertFalse((proj / "core" / "__pycache__").exists(), "execv 必须携带 -B，不得生成 __pycache__")
+
+            # 2) 破坏磁盘上的 pty_bus.py（语法错误）再切号 -> 必须拦截损坏新版、回退原进程继续保住会话！
+            pty_file.write_text("def broken_upgrade(:\n", encoding="utf-8")
+            sw_file.write_text(json.dumps({"state": "switching", "generation": 3, "updated_at": time.time()}), encoding="utf-8")
+            os.kill(proc.pid, signal.SIGUSR1)
+            self.assertTrue(_wait(lambda: _inst(proc.pid).get("state") == "paused"), "二次暂停失败")
+
+            sw_file.write_text(json.dumps({"state": "idle", "generation": 4, "reason": "ui_switch_ok", "updated_at": time.time()}), encoding="utf-8")
+            os.kill(proc.pid, signal.SIGUSR2)
+            self.assertTrue(_wait(lambda: len(_runs()) >= 3 and _inst(proc.pid).get("state") == "running"), "损坏新版回退后原会话必须正常恢复")
+            self.assertIsNone(proc.poll(), "回退后原托管进程必须继续存活")
+            self.assertEqual(_inst(proc.pid).get("keep_id"), orig_keep_id)
+            self.assertIn(cid, _runs()[-1])
+            err_txt2 = err_log.read_text(encoding="utf-8", errors="replace")
+            self.assertIn("已回退保留当前托管进程", err_txt2, err_txt2)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+
+
+class TestQuotaInterruptedAutoContinue(unittest.TestCase):
+    """第十七节 TDD：本轮因额度耗尽中断在切号恢复后自动续跑一次（132/14/101 三类、步骤自身时间、状态 5/6、防重账本与上限清理）。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.state_dir = self.tmp / "state"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.agy_home = self.tmp / "agy_home"
+        (self.agy_home / "conversations").mkdir(parents=True, exist_ok=True)
+        self._orig_state_root = engine.STATE_ROOT
+        self._orig_instances_dir = engine.INSTANCES_DIR
+        self._orig_switch_file = engine.SWITCH_STATE_FILE
+        self._orig_cfg_file = ui_config.CONFIG_FILE
+        self._restore_env = _isolate_state_env(self.state_dir)
+        engine.STATE_ROOT = self.state_dir
+        engine.INSTANCES_DIR = self.state_dir / "instances"
+        engine.SWITCH_STATE_FILE = self.state_dir / "switch.state.json"
+        ui_config.CONFIG_FILE = self.state_dir / "ui_config.json"
+        engine.ensure_state_dirs()
+
+    def tearDown(self) -> None:
+        engine.STATE_ROOT = self._orig_state_root
+        engine.INSTANCES_DIR = self._orig_instances_dir
+        engine.SWITCH_STATE_FILE = self._orig_switch_file
+        ui_config.CONFIG_FILE = self._orig_cfg_file
+        self._restore_env()
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _encode_varint(val: int) -> bytes:
+        out = bytearray()
+        v = int(val)
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            if v:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    @classmethod
+    def _encode_len_field(cls, field_no: int, data: bytes) -> bytes:
+        return cls._encode_varint((field_no << 3) | 2) + cls._encode_varint(len(data)) + data
+
+    @classmethod
+    def _make_quota_payload(cls, ts_sec: int | None, text: str = "Individual quota reached. Please upgrade your subscription.") -> bytes:
+        parts = bytearray()
+        if ts_sec is not None:
+            # 模拟真实 agy Protobuf 结构：.5.1.1 = created_at.seconds
+            ts_msg = cls._encode_varint((1 << 3) | 0) + cls._encode_varint(ts_sec)
+            meta_msg = cls._encode_len_field(1, ts_msg)
+            parts.extend(cls._encode_len_field(5, meta_msg))
+        err_inner = cls._encode_len_field(1, text.encode("utf-8"))
+        err_msg = cls._encode_len_field(3, err_inner)
+        parts.extend(cls._encode_len_field(24, err_msg))
+        return bytes(parts)
+
+    def _create_conv_db(self, cid: str, rows: list[tuple[int, int, int, bytes]]) -> Path:
+        import sqlite3
+
+        db = self.agy_home / "conversations" / f"{cid}.db"
+        con = sqlite3.connect(str(db))
+        try:
+            con.execute(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, "
+                "status INTEGER NOT NULL DEFAULT 0, metadata BLOB, step_payload BLOB)"
+            )
+            for idx, stype, status, payload in rows:
+                con.execute(
+                    "INSERT INTO steps(idx, step_type, status, metadata, step_payload) VALUES(?, ?, ?, ?, ?)",
+                    (idx, stype, status, b"", payload),
+                )
+            con.commit()
+        finally:
+            con.close()
+        return db
+
+    def test_detects_quota_interrupted_after_132_14_and_101_and_builds_plain_prompts(self) -> None:
+        """132（工具）、14（消息）、101（任务完成通知）之后遇额度耗尽均能识别，并生成对应的普通人大白话提示词。"""
+        from unittest import mock
+        from core.adapters import agy as agy_mod
+
+        now_ts = 1798842500
+        err_ts = now_ts - 120  # 2 分钟前
+
+        cases = [
+            (
+                "cid-after-132",
+                [
+                    (10, 15, 3, b"planner"),
+                    (11, 132, 3, b'call_1 run_command {"CommandLine":"npm test"}'),
+                    (12, 17, 3, self._make_quota_payload(err_ts)),
+                ],
+                "quota_after_tool",
+                12,
+                "工具命令",
+            ),
+            (
+                "cid-after-14",
+                [
+                    (20, 15, 3, b"planner"),
+                    (21, 14, 3, b"user or bus message"),
+                    (22, 17, 3, self._make_quota_payload(err_ts)),
+                ],
+                "quota_after_user_input",
+                22,
+                "新消息",
+            ),
+            (
+                "cid-after-101",
+                [
+                    (2652, 15, 3, b"planner"),
+                    (2653, 101, 3, b'Task id "task-1" finished with result: OK'),
+                    (2654, 17, 3, self._make_quota_payload(err_ts)),
+                ],
+                "quota_after_notice",
+                2654,
+                "完成通知",
+            ),
+        ]
+
+        with mock.patch.object(agy_mod, "AGY_CLI_HOME", self.agy_home):
+            for cid, rows, exp_kind, exp_err_idx, exp_kw in cases:
+                self._create_conv_db(cid, rows)
+                info = agy_mod.inspect_agy_quota_interrupted(cid, now_ts=float(now_ts))
+                self.assertIsNotNone(info, cid)
+                assert info is not None
+                self.assertEqual(info["resume_kind"], exp_kind)
+                self.assertEqual(info["quota_error_idx"], exp_err_idx)
+                self.assertEqual(int(info["quota_error_ts"]), err_ts)
+
+                # 通过 capture_terminal_interrupted_work 落盘快照并生成大白话提示词
+                inst = {
+                    "wrap_pid": 8800 + exp_err_idx,
+                    "keep_id": "K98",
+                    "agent": "agy",
+                    "state": "running",
+                    "last_conversation_id": cid,
+                }
+                with mock.patch.object(agy_mod.AgyAdapter, "inspect_inflight_work", return_value=agy_mod.make_empty_inflight_work()), \
+                     mock.patch.object(engine.time, "time", return_value=float(now_ts)):
+                    snap = engine.capture_terminal_interrupted_work(inst, paused_gen=1, root=self.state_dir)
+                self.assertTrue((snap.get("inflight") or {}).get("needs_resume"), snap)
+                self.assertEqual(snap.get("resume_kind"), exp_kind)
+                self.assertEqual(snap.get("quota_error_idx"), exp_err_idx)
+
+                prompt = engine.build_interrupted_continue_prompt(snap, generation=2)
+                self.assertIn(exp_kw, prompt)
+                self.assertIn("副作用", prompt)
+                self.assertIn("不要重复", prompt)
+
+    def test_never_triggers_on_canceled_cleared_new_input_stale_ts_missing_ts_or_restart_notice(self) -> None:
+        """用户取消(6)、状态5(CLEARED)、报错后已有新14输入、超时(>30分钟即使DB刚改mtime)、缺时间戳、正常收尾(15)、重启提示均不续跑。"""
+        from unittest import mock
+        from core.adapters import agy as agy_mod
+
+        now_ts = 1798842500
+        fresh_ts = now_ts - 60
+        stale_ts = now_ts - 1900  # 超过 30 分钟
+
+        neg_cases = [
+            # 1) 用户取消（status=6 在报错前或后）
+            ("neg-canceled-prev", [(10, 132, 6, b"canceled"), (11, 17, 3, self._make_quota_payload(fresh_ts))]),
+            ("neg-canceled-after", [(10, 132, 3, b"tool"), (11, 17, 3, self._make_quota_payload(fresh_ts)), (12, 15, 6, b"canceled")]),
+            # 2) 状态 5 (CLEARED) 绝不放行
+            ("neg-cleared-err", [(10, 132, 3, b"tool"), (11, 17, 5, self._make_quota_payload(fresh_ts))]),
+            ("neg-cleared-prev", [(10, 132, 5, b"tool"), (11, 17, 3, self._make_quota_payload(fresh_ts))]),
+            # 3) 报错之后已有新 14 用户输入（用户已接管）
+            ("neg-user-after", [(10, 101, 3, b"Task id finished"), (11, 17, 3, self._make_quota_payload(fresh_ts)), (12, 14, 3, b"user took over")]),
+            # 4) 报错之后已有模型回复 15
+            ("neg-planner-after", [(10, 14, 3, b"hi"), (11, 17, 3, self._make_quota_payload(fresh_ts)), (12, 15, 3, b"replied")]),
+            # 5) 步骤自身时间戳超 30 分钟（即使 DB 文件 mtime 刚刚刷新）
+            ("neg-stale-ts", [(10, 101, 3, b"Task id finished"), (11, 17, 3, self._make_quota_payload(stale_ts))]),
+            # 6) 缺失步骤自身时间戳 -> 绝不回退读 DB mtime，不续跑
+            ("neg-missing-ts", [(10, 101, 3, b"Task id finished"), (11, 17, 3, self._make_quota_payload(None))]),
+            # 7) 正常收尾（15 DONE 之后直接跟 17）
+            ("neg-normal-done", [(10, 15, 3, b"done"), (11, 17, 3, self._make_quota_payload(fresh_ts))]),
+            # 8) 101 为 server restart 提示 -> 不自循环触发
+            ("neg-server-restart", [(10, 15, 3, b"done"), (11, 101, 3, b"All your subagents and background tasks have been stopped due to server restart."), (12, 17, 3, self._make_quota_payload(fresh_ts))]),
+        ]
+
+        with mock.patch.object(agy_mod, "AGY_CLI_HOME", self.agy_home):
+            for cid, rows in neg_cases:
+                self._create_conv_db(cid, rows)
+                res = agy_mod.inspect_agy_quota_interrupted(cid, now_ts=float(now_ts))
+                self.assertIsNone(res, f"{cid} 不应触发自动续跑，却返回了 {res}")
+
+    def test_quota_resume_ledger_dedup_prewrite_cap_cleanup_and_draft_guard(self) -> None:
+        """防重账本按 (cid, quota_error_idx) 在发出前落盘：连续两次切号绝不重复发、草稿跳过、上限 200 与 24h 自动清理。"""
+        from unittest import mock
+        from core.adapters import agy as agy_mod
+
+        cid = "cid-double-switch"
+        now_ts = 1798842500
+        self._create_conv_db(
+            cid,
+            [
+                (100, 15, 3, b"done"),
+                (101, 101, 3, b'Task id "t-9" finished with result: ok'),
+                (102, 17, 3, self._make_quota_payload(now_ts - 30)),
+            ],
+        )
+
+        # 1) 首次切号捕获快照并抢占账本槽位（发出前落盘）-> 成功
+        with mock.patch.object(agy_mod, "AGY_CLI_HOME", self.agy_home), \
+             mock.patch.object(agy_mod.AgyAdapter, "inspect_inflight_work", return_value=agy_mod.make_empty_inflight_work()), \
+             mock.patch.object(engine.time, "time", return_value=float(now_ts)):
+            snap1 = engine.capture_terminal_interrupted_work(
+                {"wrap_pid": 9501, "keep_id": "K98", "agent": "agy", "state": "running", "last_conversation_id": cid},
+                paused_gen=1,
+                root=self.state_dir,
+            )
+            self.assertTrue((snap1.get("inflight") or {}).get("needs_resume"))
+            self.assertTrue(engine.claim_quota_resume_slot(snap1, wake_gen=2, root=self.state_dir))
+            # 同一 (cid, 102) 第二次尝试（即便上次发送结果不明）-> 必须返回 False 绝不重发
+            self.assertFalse(engine.claim_quota_resume_slot(snap1, wake_gen=3, root=self.state_dir))
+
+            # 连续第二次切号再扫同一会话 -> 因为账本已有 (cid, 102)，快照不再标 needs_resume
+            snap2 = engine.capture_terminal_interrupted_work(
+                {"wrap_pid": 9501, "keep_id": "K98", "agent": "agy", "state": "running", "last_conversation_id": cid},
+                paused_gen=3,
+                root=self.state_dir,
+            )
+            self.assertFalse((snap2.get("inflight") or {}).get("needs_resume"), "连续两次切号绝不能重复触发同一次额度报错续跑")
+
+            # 2) 存在未发草稿时：快照记 had_user_draft=True（恢复时跳过续跑不误发）
+            cid_draft = "cid-with-draft"
+            self._create_conv_db(
+                cid_draft,
+                [(10, 14, 3, b"msg"), (11, 17, 3, self._make_quota_payload(now_ts - 30))],
+            )
+            snap_d = engine.capture_terminal_interrupted_work(
+                {"wrap_pid": 9502, "keep_id": "K99", "agent": "agy", "state": "running", "last_conversation_id": cid_draft},
+                paused_gen=4,
+                screen_text="> 未发出的草稿文字",
+                root=self.state_dir,
+            )
+            self.assertTrue(snap_d.get("had_user_draft"))
+            self.assertEqual(snap_d.get("skip_reason"), "user_draft")
+
+        # 3) 账本容量上限（200 条）与 24 小时过期自动清理
+        base_t = 1800000000.0
+        for i in range(215):
+            ok_r = engine.record_quota_resume_dispatched(
+                f"cid-cap-{i}",
+                i + 1,
+                resume_kind="quota_after_tool",
+                wake_gen=i,
+                root=self.state_dir,
+                now_ts=base_t + i,
+                max_entries=200,
+                ttl_sec=86400.0,
+            )
+            self.assertTrue(ok_r)
+        ledger_path = engine.quota_resume_ledger_path(root=self.state_dir)
+        ledger_doc = json.loads(ledger_path.read_text(encoding="utf-8"))
+        self.assertLessEqual(len(ledger_doc.get("entries") or {}), 200, "账本条目数不得超过上限 200")
+        self.assertIn("cid-cap-214:215", ledger_doc["entries"])
+        self.assertNotIn("cid-cap-0:1", ledger_doc["entries"])
+
+        # 超过 24 小时后写入新记录自动清理过期旧条目
+        engine.record_quota_resume_dispatched(
+            "cid-after-24h",
+            1,
+            resume_kind="quota_after_notice",
+            wake_gen=999,
+            root=self.state_dir,
+            now_ts=base_t + 90000.0,
+            max_entries=200,
+            ttl_sec=86400.0,
+        )
+        ledger_after = json.loads(ledger_path.read_text(encoding="utf-8"))
+        self.assertEqual(list((ledger_after.get("entries") or {}).keys()), ["cid-after-24h:1"])
+
+    def test_quota_recovery_notifies_user_without_resend_and_combines_with_existing_inflight_once(self) -> None:
+        """K132 07:31 补两点：
+        1) 账本已登记但恢复启动失败或超时未见模型开工 -> 绝不重发，且必须明确通知用户「哪个终端没有自动接上，需要手动继续」；
+        2) 同一终端既有原有正在进行的任务、又有尾部额度报错 -> 合并只发 1 条，且后续切号不再叠发额度续跑。"""
+        from unittest import mock
+        from core.adapters import agy as agy_mod
+
+        now_ts = 1798842500
+        # 1) 账本已登记、恢复后超时未见模型开工 -> 绝不走 fallback 重发，且明确推送桌面通知与日志告警
+        cid_stuck = "cid-quota-stuck"
+        self._create_conv_db(
+            cid_stuck,
+            [
+                (10, 15, 3, b"done"),
+                (11, 101, 3, b'Task id "t-stuck" finished with result: ok'),
+                (12, 17, 3, self._make_quota_payload(now_ts - 20)),
+            ],
+        )
+        # 模拟 wrap 发出前已占好账本（但恢复后一直没开工 / 或启动失败）
+        self.assertTrue(engine.record_quota_resume_dispatched(cid_stuck, 12, resume_kind="quota_after_notice", wake_gen=5, root=self.state_dir, now_ts=float(now_ts)))
+
+        svc = server.AgyKeepStateService(preferred_provider="magpie")
+        try:
+            notified: list[tuple[str, str]] = []
+            svc._notify_desktop = lambda title, body: notified.append((title, body))  # type: ignore[method-assign]
+            fb_calls: list[str] = []
+            svc.ai_gateway._deliver_bus_doorbell_local = lambda inst, txt: (fb_calls.append(txt) or (True, "mock", "", ""))  # type: ignore[method-assign]
+
+            paused = [{"wrap_pid": 9601, "keep_id": "K98", "child_pid": 9602, "state": "running", "last_conversation_id": cid_stuck}]
+            interrupted_map = {
+                9601: {
+                    "wrap_pid": 9601,
+                    "keep_id": "K98",
+                    "conversation_id": cid_stuck,
+                    "pre_pause_max_step_idx": 12,
+                    "continue_nonce": "cnt_stuck",
+                    "dispatched_gen": 0,
+                    "resume_kind": "quota_after_notice",
+                    "quota_error_idx": 12,
+                    "had_user_draft": False,
+                    "inflight": {"needs_resume": True},
+                }
+            }
+            with mock.patch.object(agy_mod, "AGY_CLI_HOME", self.agy_home), \
+                 mock.patch.object(engine, "load_live_instances", return_value=paused), \
+                 mock.patch.object(engine, "is_pid_alive", return_value=True), \
+                 mock.patch.object(agy_mod, "verify_agy_continue_started", return_value=False):
+                rep = svc._verify_switch_recovery(
+                    ag="agy",
+                    target="b@example.com",
+                    expected_gen=5,
+                    paused_instances=paused,
+                    interrupted_by_wrap=interrupted_map,
+                    resumed_at=time.time() - 10.0,
+                    timeout_sec=0.5,
+                    poll_interval_sec=0.1,
+                )
+            self.assertFalse(rep["ok"], rep)
+            self.assertEqual(fb_calls, [], "账本已登记时绝不能通过 server_bus_fallback 重发")
+            self.assertIn("#K98", rep["failed_continue"])
+            self.assertIn("#K98", rep["quota_not_resumed"])
+            self.assertTrue(notified, "未自动接上时必须明确通知用户，不能静默")
+            self.assertIn("#K98", notified[-1][1])
+            self.assertIn("需要手动继续", notified[-1][1])
+        finally:
+            svc.shutdown_background_tasks()
+
+        # 2) 同一终端既有正在进行的任务（原有逻辑），又有尾部额度报错 -> 合并只发 1 条
+        cid_combo = "cid-combo-inflight-and-quota"
+        self._create_conv_db(
+            cid_combo,
+            [
+                (10, 15, 3, b"done"),
+                (11, 132, 3, b"tool"),
+                (12, 17, 3, self._make_quota_payload(now_ts - 20)),
+            ],
+        )
+        inflight_busy = {
+            **agy_mod.make_empty_inflight_work(),
+            "needs_resume": True,
+            "blocking_busy": True,
+            "busy": True,
+            "tasks": [{"id": "task-9", "kind": "background_task", "summary": "跑构建"}],
+        }
+        with mock.patch.object(agy_mod, "AGY_CLI_HOME", self.agy_home), \
+             mock.patch.object(engine.time, "time", return_value=float(now_ts)):
+            snap_combo = engine.capture_terminal_interrupted_work(
+                {"wrap_pid": 9605, "keep_id": "K99", "agent": "agy", "state": "running", "last_conversation_id": cid_combo},
+                paused_gen=10,
+                inflight_override=inflight_busy,
+                root=self.state_dir,
+            )
+            # 保持原有逻辑（无 resume_kind 覆盖、不双发），仅挂载 linked_quota_error_idx=12
+            self.assertTrue((snap_combo.get("inflight") or {}).get("needs_resume"))
+            self.assertFalse(snap_combo.get("resume_kind"))
+            self.assertEqual(snap_combo.get("linked_quota_error_idx"), 12)
+            # 发出原有任务续跑前 claim 一次 -> 放行原有续跑，同时把 12 记入防重账本
+            self.assertTrue(engine.claim_quota_resume_slot(snap_combo, wake_gen=11, root=self.state_dir))
+            snap_combo["dispatched_gen"] = 11
+            snap_combo["verified_started"] = True
+            engine.write_interrupted_work(9605, snap_combo, root=self.state_dir)
+            self.assertTrue(engine.is_quota_resume_recorded(cid_combo, 12, root=self.state_dir, now_ts=float(now_ts)))
+            # 后续常规任务完成后再次切号 -> 不会再为同一条 12 补发第二条额度续跑
+            snap_after = engine.capture_terminal_interrupted_work(
+                {"wrap_pid": 9605, "keep_id": "K99", "agent": "agy", "state": "running", "last_conversation_id": cid_combo},
+                paused_gen=12,
+                inflight_override=agy_mod.make_empty_inflight_work(),
+                root=self.state_dir,
+            )
+            self.assertFalse((snap_after.get("inflight") or {}).get("needs_resume"), "已有原有任务续跑覆盖过的额度步，后续绝不再发第二条")
+
+    def test_wal_uncheckpointed_quota_and_new_user_input(self) -> None:
+        """K132 07:41 复审必测（真实 WAL 模式、写连接未关闭未 checkpoint）：
+        1) 额度报错步仅存在于 -wal 未合并到主库 -> inspect_agy_quota_interrupted 必须能识别；
+        2) 额度报错在主库、报错后的新用户输入(14)仅存在于 -wal -> 必须看到新 14 并返回 None 不误续跑。"""
+        import sqlite3
+        from unittest import mock
+        from core.adapters import agy as agy_mod
+
+        now_ts = 1798842500
+        err_ts = now_ts - 30
+
+        # 场景 1：主库只有 15 + 101，额度报错 17 写入 WAL 且不 checkpoint
+        cid_wal_err = "cid-wal-only-quota"
+        db1 = self.agy_home / "conversations" / f"{cid_wal_err}.db"
+        w1 = sqlite3.connect(str(db1))
+        try:
+            w1.execute("PRAGMA journal_mode=WAL")
+            w1.execute("PRAGMA wal_autocheckpoint=0")
+            w1.execute(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, "
+                "status INTEGER NOT NULL DEFAULT 0, metadata BLOB, step_payload BLOB)"
+            )
+            w1.execute("INSERT INTO steps VALUES (10, 15, 3, ?, ?)", (b"", b"done"))
+            w1.execute("INSERT INTO steps VALUES (11, 101, 3, ?, ?)", (b"", b'Task id "t-wal" finished with result: ok'))
+            w1.commit()
+            w1.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            # 仅写入 WAL，不 checkpoint，且保持写连接打开
+            w1.execute("INSERT INTO steps VALUES (12, 17, 3, ?, ?)", (b"", self._make_quota_payload(err_ts)))
+            w1.commit()
+            wal1 = Path(f"{db1}-wal")
+            self.assertTrue(wal1.exists() and wal1.stat().st_size > 0, "必须确认写入停留在 -wal 中")
+
+            with mock.patch.object(agy_mod, "AGY_CLI_HOME", self.agy_home):
+                info1 = agy_mod.inspect_agy_quota_interrupted(cid_wal_err, now_ts=float(now_ts))
+            self.assertIsNotNone(info1, "仅在 WAL 中的额度报错必须能被识别")
+            assert info1 is not None
+            self.assertEqual(info1["resume_kind"], "quota_after_notice")
+            self.assertEqual(info1["quota_error_idx"], 12)
+        finally:
+            w1.close()
+
+        # 场景 2：主库有 101 + 17(quota)，但新用户输入 14 仅存在于 -wal 未 checkpoint -> 绝不能误续跑
+        cid_wal_user = "cid-wal-only-user-input"
+        db2 = self.agy_home / "conversations" / f"{cid_wal_user}.db"
+        w2 = sqlite3.connect(str(db2))
+        try:
+            w2.execute("PRAGMA journal_mode=WAL")
+            w2.execute("PRAGMA wal_autocheckpoint=0")
+            w2.execute(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, "
+                "status INTEGER NOT NULL DEFAULT 0, metadata BLOB, step_payload BLOB)"
+            )
+            w2.execute("INSERT INTO steps VALUES (10, 15, 3, ?, ?)", (b"", b"done"))
+            w2.execute("INSERT INTO steps VALUES (11, 101, 3, ?, ?)", (b"", b'Task id "t-wal2" finished with result: ok'))
+            w2.execute("INSERT INTO steps VALUES (12, 17, 3, ?, ?)", (b"", self._make_quota_payload(err_ts)))
+            w2.commit()
+            w2.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            # 新用户输入 14 仅写入 WAL，不 checkpoint
+            w2.execute("INSERT INTO steps VALUES (13, 14, 3, ?, ?)", (b"", b"user already took over in WAL"))
+            w2.commit()
+            wal2 = Path(f"{db2}-wal")
+            self.assertTrue(wal2.exists() and wal2.stat().st_size > 0, "必须确认新用户输入停留在 -wal 中")
+
+            with mock.patch.object(agy_mod, "AGY_CLI_HOME", self.agy_home):
+                info2 = agy_mod.inspect_agy_quota_interrupted(cid_wal_user, now_ts=float(now_ts))
+            self.assertIsNone(info2, "报错后的新用户输入仅在 WAL 中时也必须读到并禁止误续跑")
+        finally:
+            w2.close()
+
+    def test_post_exit_discovered_quota_snapshot_picked_up_by_verify_recovery_and_notifies_without_resend(self) -> None:
+        """K132 07:45 复审必测：切号前 interrupted_by_wrap 未发现额度中断、子进程退出后 wrap_post_exit 才写入磁盘快照；
+        恢复后 30 秒内未开工时，_verify_switch_recovery 必须从磁盘补进核查名单，提醒用户且绝不重发。"""
+        from unittest import mock
+        from core.adapters import agy as agy_mod
+
+        now_ts = 1798842500
+        cid = "cid-post-exit-quota"
+        self._create_conv_db(
+            cid,
+            [
+                (10, 15, 3, b"done"),
+                (11, 101, 3, b'Task id "t-post" finished with result: ok'),
+                (12, 17, 3, self._make_quota_payload(now_ts - 15)),
+            ],
+        )
+        # 模拟退出后 wrap_post_exit 写入的磁盘快照（paused_gen=4 对应 expected_gen=5），且 wrap 发出前已占好账本
+        post_snap = {
+            "wrap_pid": 9701,
+            "keep_id": "K135",
+            "agent": "agy",
+            "conversation_id": cid,
+            "paused_gen": 4,
+            "pre_pause_max_step_idx": 12,
+            "recorded_at": float(now_ts),
+            "source": "wrap_post_exit",
+            "inflight": {"needs_resume": True, "quota_interrupted": {"resume_kind": "quota_after_notice", "quota_error_idx": 12}},
+            "had_user_draft": False,
+            "continue_nonce": "cnt_post_exit",
+            "dispatched_gen": 0,
+            "resume_kind": "quota_after_notice",
+            "quota_error_idx": 12,
+        }
+        engine.write_interrupted_work(9701, post_snap, root=self.state_dir)
+        self.assertTrue(engine.record_quota_resume_dispatched(cid, 12, resume_kind="quota_after_notice", wake_gen=5, root=self.state_dir, now_ts=float(now_ts)))
+
+        # 另放一个旧切号代数（paused_gen=2 != 4）的残留快照，验证不会被误纳入本次核查
+        stale_snap = {**post_snap, "wrap_pid": 9702, "keep_id": "K136", "conversation_id": "cid-other-old", "paused_gen": 2}
+        engine.write_interrupted_work(9702, stale_snap, root=self.state_dir)
+
+        svc = server.AgyKeepStateService(preferred_provider="magpie")
+        try:
+            notified: list[tuple[str, str]] = []
+            svc._notify_desktop = lambda title, body: notified.append((title, body))  # type: ignore[method-assign]
+            fb_calls: list[str] = []
+            svc.ai_gateway._deliver_bus_doorbell_local = lambda inst, txt: (fb_calls.append(txt) or (True, "mock", "", ""))  # type: ignore[method-assign]
+
+            paused = [
+                {"wrap_pid": 9701, "keep_id": "K135", "child_pid": 9711, "state": "running", "last_conversation_id": cid},
+                {"wrap_pid": 9702, "keep_id": "K136", "child_pid": 9712, "state": "running", "last_conversation_id": "cid-other-old"},
+            ]
+            with mock.patch.object(agy_mod, "AGY_CLI_HOME", self.agy_home), \
+                 mock.patch.object(engine, "load_live_instances", return_value=paused), \
+                 mock.patch.object(engine, "is_pid_alive", return_value=True), \
+                 mock.patch.object(agy_mod, "verify_agy_continue_started", return_value=False):
+                rep = svc._verify_switch_recovery(
+                    ag="agy",
+                    target="b@example.com",
+                    expected_gen=5,
+                    paused_instances=paused,
+                    interrupted_by_wrap={},  # 切号前未发现！
+                    resumed_at=time.time() - 10.0,
+                    timeout_sec=0.5,
+                    poll_interval_sec=0.1,
+                )
+            self.assertFalse(rep["ok"], rep)
+            self.assertEqual(fb_calls, [], "账本已登记时绝不通过 fallback 重发")
+            self.assertIn("#K135", rep["failed_continue"], rep)
+            self.assertIn("#K135", rep["quota_not_resumed"], rep)
+            self.assertNotIn("#K136", rep["failed_continue"], "旧 paused_gen 的快照不得误纳入本次核查")
+            self.assertTrue(notified, "退出后才发现但未开工的终端必须明确通知用户")
+            self.assertIn("#K135", notified[-1][1])
+            self.assertIn("需要手动继续", notified[-1][1])
+        finally:
+            svc.shutdown_background_tasks()
+
+    def test_probe_agy_supports_settings_never_caches_transient_failures_and_caches_definite_results(self) -> None:
+        """K132 07:56 终审必测（m_8dcc4fb96696）：
+        1) 默认探测超时放宽至 5.0 秒；
+        2) 第一次超时 / 非 0 退出 / 启动失败 / 空帮助输出不得写入内存或磁盘缓存，第二次正常探测必须得到 True；
+        3) 明确不支持（returncode=0 且有非空帮助文本、无 --settings）仍缓存 False；
+        4) 同文件 _detect_pid_cwd_cached 遇到 lsof 超时同样不得把空串写入缓存。"""
+        from unittest import mock
+
+        self.assertGreaterEqual(engine._AGY_SETTINGS_PROBE_TIMEOUT_SEC, 5.0)
+        fake_bin = self.tmp / "fake_agy_cap_bin"
+        fake_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        fake_old = self.tmp / "fake_agy_old_bin"
+        fake_old.write_text("#!/bin/sh\necho old\n", encoding="utf-8")
+        fake_old.chmod(0o755)
+
+        with engine._AGY_SETTINGS_CAP_LOCK:
+            engine._AGY_SETTINGS_CAP_CACHE.clear()
+
+        # (a) 第一次超时、第二次非 0 退出、第三次帮助为空 -> 全不缓存；第四次正常返回含 --settings -> 必须得到 True 且写入缓存
+        seq = [
+            subprocess.TimeoutExpired([str(fake_bin), "--help"], 5.0),
+            subprocess.CompletedProcess([str(fake_bin), "--help"], 1, stdout="", stderr="err"),
+            subprocess.CompletedProcess([str(fake_bin), "--help"], 0, stdout="   ", stderr=""),
+            subprocess.CompletedProcess([str(fake_bin), "--help"], 0, stdout="Usage: agy\n  --settings <json>\n", stderr=""),
+        ]
+        calls = {"n": 0}
+
+        def _fake_run(*args, **kwargs):
+            calls["n"] += 1
+            item = seq.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with mock.patch.object(engine.subprocess, "run", side_effect=_fake_run):
+            self.assertFalse(engine.probe_agy_supports_settings(str(fake_bin)))
+            self.assertFalse(engine.probe_agy_supports_settings(str(fake_bin)))
+            self.assertFalse(engine.probe_agy_supports_settings(str(fake_bin)))
+            self.assertEqual(calls["n"], 3, "超时/非0/空输出均不得缓存，必须重新探测")
+            self.assertTrue(engine.probe_agy_supports_settings(str(fake_bin)), "恢复正常后必须得到 True")
+            # 已明确得到 True 并缓存：再次调用不再启动子进程
+            self.assertTrue(engine.probe_agy_supports_settings(str(fake_bin)))
+            self.assertEqual(calls["n"], 4)
+
+        # (b) 明确不支持（returncode=0 且读到非空帮助文本但不含 --settings）-> 缓存 False，不再重复探测
+        old_calls = {"n": 0}
+
+        def _fake_run_old(*args, **kwargs):
+            old_calls["n"] += 1
+            return subprocess.CompletedProcess(args[0], 0, stdout="Usage: agy\n  --conversation <id>\n", stderr="")
+
+        with mock.patch.object(engine.subprocess, "run", side_effect=_fake_run_old):
+            self.assertFalse(engine.probe_agy_supports_settings(str(fake_old)))
+            self.assertFalse(engine.probe_agy_supports_settings(str(fake_old)))
+            self.assertEqual(old_calls["n"], 1, "明确不支持的结果应缓存 False")
+
+        # (c) 同类检查：_detect_pid_cwd_cached 遇到 lsof 超时不缓存空串，下次正常返回真实目录
+        engine._PID_CWD_CACHE.pop(77777, None)
+        cwd_seq = [
+            subprocess.TimeoutExpired(["lsof"], 2.0),
+            subprocess.CompletedProcess(["lsof"], 0, stdout="p77777\nn/tmp/real-cwd\n", stderr=""),
+        ]
+
+        def _fake_lsof(*args, **kwargs):
+            it = cwd_seq.pop(0)
+            if isinstance(it, Exception):
+                raise it
+            return it
+
+        with mock.patch.object(engine.subprocess, "run", side_effect=_fake_lsof):
+            self.assertEqual(engine._detect_pid_cwd_cached(77777, ttl=60.0), "")
+            self.assertEqual(engine._detect_pid_cwd_cached(77777, ttl=60.0), "/tmp/real-cwd")
+        engine._PID_CWD_CACHE.pop(77777, None)
+
+
+class TestPostInstallThreeFixes(unittest.TestCase):
+    """安装核对发现的 3 处边界问题回归测试（方案 18）：
+    1) Pi 终端多宽度真实画面识别 + 忙碌/草稿/补全/审批严格拦截；
+    2) 老版本 wrap 进程缺失 AgentAdapter 新字段时的向后兼容、单平台加载隔离与可读报错；
+    3) Gemini.app (#G1) 无辅助功能权限时的阶梯退避与授权后快速恢复。"""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self._orig_state = engine.STATE_ROOT
+        self._orig_env = {k: os.environ.get(k) for k in ("SHELLKEEP_STATE_DIR", "AGY_KEEP_STATE_DIR", "SHELLKEEP_GEMINI_AX_BIN")}
+        os.environ["SHELLKEEP_STATE_DIR"] = str(self.tmp)
+        os.environ["AGY_KEEP_STATE_DIR"] = str(self.tmp)
+        engine.STATE_ROOT = self.tmp
+        engine.ensure_state_dirs()
+
+    def tearDown(self) -> None:
+        engine.STATE_ROOT = self._orig_state
+        for k, v in self._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._td.cleanup()
+
+    def test_pi_screen_classification_real_widths_and_busy_draft_guards(self) -> None:
+        from core import ai_gateway
+
+        # 1) 真实 K138 80 列空闲画面（裸 ~ 目录）
+        k138_80 = "\n".join([
+            " 你好！有什么我可以帮你的吗？",
+            " Model: gemini-4-carbon",
+            "",
+            "─" * 80,
+            "",
+            "─" * 80,
+            "~",
+            "↑5.6k ↓25 $0.000 (sub) 0.5%/1.0M (auto)                 gemini-4-carbon • medium",
+        ])
+        self.assertEqual(ai_gateway.classify_prompt_screen(k138_80, "pi"), "IDLE")
+
+        # 2) 根目录 / + 各种宽度（40 / 60 / 80 / 120 / 200 列），含无 $cost 新会话与 ?/200k 未知占比
+        idle_samples = {
+            "root_80": "\n".join([
+                "─" * 80,
+                "",
+                "─" * 80,
+                "/",
+                "↑1.2k ↓80 $0.000 (sub) 0.2%/1.0M (auto)                 gemini-4-carbon • medium",
+            ]),
+            "narrow_40_no_cost_fresh": "\n".join([
+                "─" * 40,
+                "",
+                "─" * 40,
+                "~ (main)",
+                "0.0%/1.0M (auto)      gemini-4-carbon...",
+            ]),
+            "mid_60_unknown_ctx_branch": "\n".join([
+                "─" * 60,
+                "",
+                "─" * 60,
+                "~/work/repo (feat/x) • task-1",
+                "?/200k (auto)                    claude-sonnet-4 • high",
+            ]),
+            "wide_120_full_stats": "\n".join([
+                "─" * 120,
+                "",
+                "─" * 120,
+                "~/Desktop/shellkeep (main)",
+                "↑12k ↓340 R4.2k W1.1k CH78.5% $0.042 12.3%/1.0M (auto)                     (google) gemini-4-carbon • medium",
+            ]),
+            "ultrawide_200_zero_window": "\n".join([
+                "─" * 200,
+                "",
+                "─" * 200,
+                "/Users/tester/Desktop/DeskTop/Ai/Projects/shellkeep (main) • 回归验证",
+                "0.0%/0 (auto)                                                                                                                               (google) gemini-4-carbon • thinking off → gemini-4-neon • high",
+            ]),
+        }
+        for name, scr in idle_samples.items():
+            with self.subTest(idle_sample=name):
+                self.assertEqual(ai_gateway.classify_prompt_screen(scr, "pi"), "IDLE")
+
+        # 2b) 极窄窗口截断统计行（上下文占比不完整）与正文巧含双横线 + ~：宁可判 UNKNOWN_STATE，绝不误放行
+        narrow_truncated_stats = "\n".join([
+            "─" * 30,
+            "",
+            "─" * 30,
+            "~/Desktop/DeskTop/Ai/Projec...",
+            "↑5.6k ↓25 $0.000 (sub) 0.5%...",
+        ])
+        prose_two_rules_tilde_only = "\n".join([
+            "输出正文示例：",
+            "─" * 40,
+            "",
+            "─" * 40,
+            "~",
+        ])
+        prose_two_rules_tilde_with_fake_ratio = "\n".join([
+            "进度说明：",
+            "─" * 40,
+            "",
+            "─" * 40,
+            "~",
+            "summary: 50%/100M done",
+        ])
+        self.assertEqual(ai_gateway.classify_prompt_screen(narrow_truncated_stats, "pi"), "UNKNOWN_STATE")
+        self.assertEqual(ai_gateway.classify_prompt_screen(prose_two_rules_tilde_only, "pi"), "UNKNOWN_STATE")
+        self.assertEqual(ai_gateway.classify_prompt_screen(prose_two_rules_tilde_with_fake_ratio, "pi"), "UNKNOWN_STATE")
+
+        # 3) 有草稿（单行、多行、长草稿滚动溢出边框）一律 USER_TYPING，绝不误判 IDLE
+        draft_single = "\n".join([
+            "─" * 80,
+            "帮我检查一下这个脚本",
+            "─" * 80,
+            "~",
+            "↑5.6k ↓25 $0.000 (sub) 0.5%/1.0M (auto)                 gemini-4-carbon • medium",
+        ])
+        draft_multi = "\n".join([
+            "─" * 80,
+            "第一行草稿",
+            "第二行草稿",
+            "─" * 80,
+            "~",
+            "0.5%/1.0M (auto)                                        gemini-4-carbon • medium",
+        ])
+        draft_overflow = "\n".join([
+            "─────────────────────────────── ↑ 2 more ───────────────────────────────",
+            "最后一行可见草稿",
+            "─" * 72,
+            "~",
+            "0.5%/1.0M (auto)                                        gemini-4-carbon • medium",
+        ])
+        self.assertEqual(ai_gateway.classify_prompt_screen(draft_single, "pi"), "USER_TYPING")
+        self.assertEqual(ai_gateway.classify_prompt_screen(draft_multi, "pi"), "USER_TYPING")
+        self.assertEqual(ai_gateway.classify_prompt_screen(draft_overflow, "pi"), "USER_TYPING")
+
+        # 4) 忙碌（嵌入式顶边线 Working... / 上置 Loader / esc to interrupt）与补全下拉、审批弹窗一律拦截
+        busy_embedded = "\n".join([
+            "─── ⠋ Working... (esc to interrupt) ───────────────────────────────────────────",
+            "",
+            "─" * 80,
+            "~",
+            "↑5.6k ↓25 $0.000 (sub) 0.5%/1.0M (auto)                 gemini-4-carbon • medium",
+        ])
+        busy_above_loader = "\n".join([
+            "⠋ Working... (esc to interrupt)",
+            "─" * 80,
+            "",
+            "─" * 80,
+            "~",
+            "↑5.6k ↓25 $0.000 (sub) 0.5%/1.0M (auto)                 gemini-4-carbon • medium",
+        ])
+        busy_above_thinking = "\n".join([
+            "⠙ Thinking...",
+            "─" * 80,
+            "",
+            "─" * 80,
+            "~",
+            "0.5%/1.0M (auto)                                        gemini-4-carbon • medium",
+        ])
+        autocomplete_open = "\n".join([
+            "─" * 80,
+            "/mo",
+            "─" * 80,
+            "  /model      Switch model",
+            "~",
+            "0.5%/1.0M (auto)                                        gemini-4-carbon • medium",
+        ])
+        approval_screen = "\n".join([
+            "Do you want to run bash command? (y/n)",
+            "─" * 80,
+            "",
+            "─" * 80,
+            "~",
+            "0.5%/1.0M (auto)                                        gemini-4-carbon • medium",
+        ])
+        approval_numbered = "\n".join([
+            "请选择操作：",
+            "1. Yes, allow",
+            "2. No, deny",
+            "↑/↓ navigate · Enter to select",
+            "─" * 80,
+            "",
+            "─" * 80,
+            "~",
+            "0.5%/1.0M (auto)                                        gemini-4-carbon • medium",
+        ])
+        self.assertEqual(ai_gateway.classify_prompt_screen(busy_embedded, "pi"), "UNKNOWN_STATE")
+        self.assertEqual(ai_gateway.classify_prompt_screen(busy_above_loader, "pi"), "UNKNOWN_STATE")
+        self.assertEqual(ai_gateway.classify_prompt_screen(busy_above_thinking, "pi"), "UNKNOWN_STATE")
+        self.assertEqual(ai_gateway.classify_prompt_screen(autocomplete_open, "pi"), "UNKNOWN_STATE")
+        self.assertEqual(ai_gateway.classify_prompt_screen(approval_screen, "pi"), "AWAITING_APPROVAL")
+        self.assertEqual(ai_gateway.classify_prompt_screen(approval_numbered, "pi"), "UNKNOWN_STATE")
+
+    def test_legacy_wrap_adapter_init_compat_and_readable_mismatch_error(self) -> None:
+        from dataclasses import dataclass
+        from unittest import mock
+        from core import ai_gateway, pty_bus
+        from core.adapters import AgentAdapter, claude as claude_mod, codex as codex_mod, extra as extra_mod
+
+        # 1) 模拟老进程内存里缺少 hot_switch_without_restart 的 AgentAdapter 基类：
+        #    磁盘新版各适配器 __init__ 必须自动兼容、不抛出 unexpected keyword argument TypeError
+        @dataclass(frozen=True)
+        class _LegacyAgentAdapter:
+            agent_id: str
+            display_name: str
+            short_label: str
+            magpie_agent: str
+            wrap_cmd: str
+            bin_name: str
+            keychain_service: str = ""
+            keychain_account: str = ""
+            supports_resume: bool = True
+
+        with mock.patch.object(AgentAdapter, "__init__", _LegacyAgentAdapter.__init__), \
+             mock.patch.object(AgentAdapter, "__dataclass_fields__", _LegacyAgentAdapter.__dataclass_fields__):
+            for mod, cls_name in (
+                (claude_mod, "ClaudeAdapter"),
+                (codex_mod, "CodexAdapter"),
+                (extra_mod, "CopilotAdapter"),
+                (extra_mod, "KimiAdapter"),
+                (extra_mod, "DeepSeekAdapter"),
+                (extra_mod, "PiAdapter"),
+            ):
+                inst_ad = getattr(mod, cls_name)()
+                self.assertTrue(inst_ad.agent_id, f"{cls_name} 在旧基类下应成功实例化")
+
+        # 2) verify_tty_agent_foreground：
+        #    a) 指定 expected_agent 时只加载目标适配器，不被其他损坏适配器连累；
+        #    b) 目标平台自身加载失败时必须 fail-closed 拒绝，绝不当作通过；
+        #    c) 未指定 expected_agent 时局部隔离无关平台异常，但全部加载失败仍须拒绝。
+        fake_ps = subprocess.CompletedProcess(
+            ["ps"], 0,
+            stdout="10334 10333 10334 10334 S+ claude claude --resume abc\n",
+            stderr="",
+        )
+        with mock.patch.object(pty_bus._darwin_proc, "DARWIN_FAST_PROC_AVAILABLE", False), \
+             mock.patch.object(pty_bus.subprocess, "run", return_value=fake_ps), \
+             mock.patch.object(pty_bus, "list_adapters", side_effect=TypeError("should not load all adapters")):
+            ok_fg, reason_fg = pty_bus.verify_tty_agent_foreground(
+                "/dev/ttys928", expected_child_pid=10334, expected_agent="claude"
+            )
+            self.assertTrue(ok_fg, reason_fg)
+
+        with mock.patch.object(pty_bus._darwin_proc, "DARWIN_FAST_PROC_AVAILABLE", False), \
+             mock.patch.object(pty_bus.subprocess, "run", return_value=fake_ps), \
+             mock.patch.object(pty_bus, "get_adapter", side_effect=TypeError("target adapter broken")):
+            ok_bad, reason_bad = pty_bus.verify_tty_agent_foreground(
+                "/dev/ttys928", expected_child_pid=10334, expected_agent="claude"
+            )
+            self.assertFalse(ok_bad, "目标平台加载失败必须拒绝发送")
+            self.assertIn("加载目标平台适配器失败", reason_bad)
+
+        real_get_adapter = pty_bus.get_adapter
+
+        def _partial_fail_get_adapter(ag_name: str):
+            if ag_name == "codex":
+                raise TypeError("unrelated codex broken")
+            return real_get_adapter(ag_name)
+
+        with mock.patch.object(pty_bus._darwin_proc, "DARWIN_FAST_PROC_AVAILABLE", False), \
+             mock.patch.object(pty_bus.subprocess, "run", return_value=fake_ps), \
+             mock.patch.object(pty_bus, "get_adapter", side_effect=_partial_fail_get_adapter):
+            ok_iso, reason_iso = pty_bus.verify_tty_agent_foreground(
+                "/dev/ttys928", expected_child_pid=10334, expected_agent=""
+            )
+            self.assertTrue(ok_iso, reason_iso)
+
+        # 2d) 隔离旧版子进程实测（不碰真实 K107）：
+        #     验证 A) 旧进程已将旧 codex.py 载入 sys.modules 并抛错后，换盘文件无法令同一进程自愈（必须如实提示重开/热重载）；
+        #     验证 B) 旧进程尚未载入 codex.py 到 sys.modules 时，换上兼容新文件后同一进程无需重启即可恢复。
+        iso_pkg = self.tmp / "iso_legacy_pkg"
+        (iso_pkg / "adapters").mkdir(parents=True)
+        (iso_pkg / "adapters" / "__init__.py").write_text(
+            "from dataclasses import dataclass\n"
+            "@dataclass(frozen=True)\n"
+            "class AgentAdapter:\n"
+            "    agent_id: str\n"
+            "def load_codex():\n"
+            "    from .codex import CodexAdapter\n"
+            "    return CodexAdapter()\n",
+            encoding="utf-8",
+        )
+        broken_codex = (
+            "from . import AgentAdapter\n"
+            "class CodexAdapter(AgentAdapter):\n"
+            "    def __init__(self):\n"
+            "        super().__init__(agent_id='codex', hot_switch_without_restart=True)\n"
+        )
+        fixed_codex = (
+            "from . import AgentAdapter\n"
+            "class CodexAdapter(AgentAdapter):\n"
+            "    def __init__(self):\n"
+            "        kw = {'agent_id': 'codex'}\n"
+            "        if 'hot_switch_without_restart' in getattr(AgentAdapter, '__dataclass_fields__', ()):\n"
+            "            kw['hot_switch_without_restart'] = True\n"
+            "        super().__init__(**kw)\n"
+        )
+        (iso_pkg / "adapters" / "codex.py").write_text(broken_codex, encoding="utf-8")
+        # Case A: 先触发一次报错（codex 模块进入 sys.modules），再覆写磁盘为 fixed_codex，同一进程再次调用仍失败
+        probe_a = subprocess.run(
+            [
+                sys.executable, "-B", "-c",
+                "import pathlib, sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import adapters\n"
+                "e1 = ''\n"
+                "try:\n"
+                "    adapters.load_codex()\n"
+                "except Exception as e:\n"
+                "    e1 = f'{type(e).__name__}:{e}'\n"
+                "pathlib.Path(sys.argv[2]).write_text(sys.argv[3], encoding='utf-8')\n"
+                "e2 = 'OK'\n"
+                "try:\n"
+                "    adapters.load_codex()\n"
+                "except Exception as e:\n"
+                "    e2 = f'{type(e).__name__}:{e}'\n"
+                "print(f'{e1} || {e2}')\n",
+                str(iso_pkg), str(iso_pkg / "adapters" / "codex.py"), fixed_codex,
+            ],
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        out_a = probe_a.stdout.strip()
+        self.assertIn("unexpected keyword argument", out_a.split(" || ")[0])
+        self.assertIn("unexpected keyword argument", out_a.split(" || ")[1], f"已缓存 sys.modules 换盘不会自愈：{out_a}")
+
+        # Case B: 旧进程仅导入旧 AgentAdapter，尚未导入 codex.py；换盘为 fixed_codex 后同一进程直接成功
+        (iso_pkg / "adapters" / "codex.py").write_text(broken_codex, encoding="utf-8")
+        probe_b = subprocess.run(
+            [
+                sys.executable, "-B", "-c",
+                "import pathlib, sys; sys.path.insert(0, sys.argv[1]); "
+                "import adapters; "
+                "pathlib.Path(sys.argv[2]).write_text(sys.argv[3], encoding='utf-8'); "
+                "ad = adapters.load_codex(); print(ad.agent_id)",
+                str(iso_pkg), str(iso_pkg / "adapters" / "codex.py"), fixed_codex,
+            ],
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        self.assertEqual(probe_b.stdout.strip(), "codex")
+
+        # 3) 当老 wrap 仍返回参数不兼容错误时，_evaluate_local_target_for_delivery 必须返回可读中文提示，
+        #    不得回退去查外层 TTY 误报「当前前台：Python」或裸露 Python TypeError
+        gw = ai_gateway.AiGateway()
+        gw.instances_loader = lambda: []
+        gw.pid_alive = lambda pid: True
+        gw.sleep = lambda _: None
+        target_inst = {
+            "keep_id": "K107",
+            "agent": "claude",
+            "wrap_pid": 10333,
+            "child_pid": 62116,
+            "started_at_ms": 1798600000000,
+            "state": "running",
+            "activity": "idle",
+            "turn_finished": True,
+            "pty_bus_socket": "/tmp/sk-501/w_10333.sock",
+            "app": "iGhostVT",
+            "tty": "/dev/ttys928",
+        }
+        legacy_err = {
+            "ok": False,
+            "code": "DELIVERY_FAILED",
+            "error": "AgentAdapter.__init__() got an unexpected keyword argument 'hot_switch_without_restart'",
+        }
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=legacy_err), \
+             mock.patch.object(pty_bus, "verify_tty_agent_foreground", side_effect=AssertionError("不得误查外层 TTY")):
+            ev = gw._evaluate_local_target_for_delivery(target_inst, allow_redraw=False)
+            self.assertFalse(ev["ready"])
+            self.assertEqual(ev["code"], "WRAP_VERSION_MISMATCH")
+            self.assertIn("包装进程版本较旧", ev["error"])
+            self.assertNotIn("unexpected keyword argument", ev["error"])
+
+        # 4) 反例测试（K132 #1）：普通代码错误绝不得被误判成“旧版包装进程”，必须照原样返回并记录日志
+        self.assertTrue(ai_gateway._is_legacy_wrap_compat_error(
+            "AgentAdapter.__init__() got an unexpected keyword argument 'hot_switch_without_restart'"
+        ))
+        self.assertTrue(ai_gateway._is_legacy_wrap_compat_error(
+            "cannot import name 'new_helper' from 'core.adapters'"
+        ))
+        for non_legacy in (
+            "'NoneType' object has no attribute 'split'",
+            "helper() takes 1 positional argument but 2 were given",
+            "other_func() got an unexpected keyword argument 'foo'",
+            "cannot import name 'foo' from 'json'",
+        ):
+            self.assertFalse(ai_gateway._is_legacy_wrap_compat_error(non_legacy), f"不应误判普通异常：{non_legacy}")
+
+        logged_warns: list[tuple[str, str, str]] = []
+        gw._log = lambda level, title, detail: logged_warns.append((level, title, detail))  # type: ignore[method-assign]
+        non_legacy_inj = {"ok": False, "code": "DELIVERY_FAILED", "error": "helper() takes 1 positional argument but 2 were given"}
+        with mock.patch.object(
+            gw, "_evaluate_local_target_for_delivery",
+            return_value={"ready": True, "mode": "wrap_pty_bus", "channel": "wrap_pty_bus", "sock_p": "/tmp/sk-501/w_10333.sock", "wpid": 10333},
+        ), mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=non_legacy_inj):
+            ok_d, ch_d, code_d, err_d = gw._deliver_bus_doorbell_local(target_inst, "hello")
+            self.assertFalse(ok_d)
+            self.assertEqual(ch_d, "wrap_pty_bus")
+            self.assertEqual(code_d, "DELIVERY_FAILED", "普通异常不得误报 WRAP_VERSION_MISMATCH")
+            self.assertIn("takes 1 positional argument", err_d)
+            self.assertTrue(any("takes 1 positional argument" in d for _, _, d in logged_warns), "普通异常必须写日志")
+
+    def test_gemini_app_ax_untrusted_backoff_and_fast_recovery(self) -> None:
+        from unittest import mock
+        from core import config as ui_config, gemini_app_bridge
+
+        fake_driver = self.tmp / "fake-gemini-ax"
+        fake_driver.write_text("#!/bin/sh\necho '{}'\n", encoding="utf-8")
+        fake_driver.chmod(0o755)
+        os.environ["SHELLKEEP_GEMINI_AX_BIN"] = str(fake_driver)
+
+        clock = {"now": 1000.0}
+        driver_calls = {"status": 0, "dispatch": 0}
+        ax_state = {"trusted": False}
+        bumped = {"n": 0}
+
+        class _FakeGateway:
+            class _Bus:
+                @staticmethod
+                def is_halted() -> bool:
+                    return False
+
+            bus = _Bus()
+
+            def _bump(self) -> None:
+                bumped["n"] += 1
+
+            @staticmethod
+            def _access() -> dict[str, Any]:
+                return ui_config.normalize_ai_access({"mode": "all_agent_bus"})
+
+            @staticmethod
+            def _log(level: str, title: str, detail: str) -> None:
+                pass
+
+        bridge = gemini_app_bridge.GeminiAppBridge(_FakeGateway())
+
+        def _fake_run(subcmd: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+            driver_calls[subcmd] = driver_calls.get(subcmd, 0) + 1
+            if subcmd == "status":
+                return {
+                    "ok": True,
+                    "installed": True,
+                    "app_path": "/Applications/Gemini.app",
+                    "version": "1.0",
+                    "running": True,
+                    "pid": 1234,
+                    "ax_trusted": ax_state["trusted"],
+                    "window_ready": ax_state["trusted"],
+                    "composer_ready": ax_state["trusted"],
+                }
+            return {"ok": False, "code": "AX_PERMISSION_REQUIRED", "error": "no ax"}
+
+        with mock.patch.object(bridge, "_run_driver", side_effect=_fake_run), \
+             mock.patch.object(gemini_app_bridge.time, "monotonic", side_effect=lambda: clock["now"]):
+            # 1) 首次冷启动探测 -> ax_trusted=False，进入第 1 档退避（5s）
+            st0 = bridge.status()
+            self.assertFalse(st0["ax_trusted"])
+            self.assertEqual(driver_calls["status"], 1)
+
+            # 2) 2 秒、4 秒内高频调用（模拟 .bridge 0.6s 轮询）绝不重复调驱动
+            clock["now"] += 2.0
+            bridge.status()
+            clock["now"] += 2.5
+            bridge.status()
+            self.assertEqual(driver_calls["status"], 1, "第 1 档 5s 退避期内不得每 2 秒重试")
+
+            # 3) 跨过 5s -> 第 2 次探测，进入第 2 档 15s 退避
+            clock["now"] += 1.0  # t=1005.5
+            bridge.status()
+            self.assertEqual(driver_calls["status"], 2)
+            clock["now"] += 10.0  # t=1015.5 (< 15s)
+            bridge.status()
+            self.assertEqual(driver_calls["status"], 2, "第 2 档 15s 退避期内不得重试")
+
+            # 4) 逐步推到 30s -> 60s -> 120s 上限
+            clock["now"] += 6.0  # t=1021.5 (>= 15s) -> 第 3 次，进入 30s
+            bridge.status()
+            self.assertEqual(driver_calls["status"], 3)
+            clock["now"] += 31.0  # -> 第 4 次，进入 60s
+            bridge.status()
+            self.assertEqual(driver_calls["status"], 4)
+            clock["now"] += 61.0  # -> 第 5 次，进入 120s
+            bridge.status()
+            self.assertEqual(driver_calls["status"], 5)
+            clock["now"] += 100.0  # < 120s
+            bridge.status()
+            self.assertEqual(driver_calls["status"], 5, "最高档 120s 退避期内不得重试")
+
+            # 5) 用户点击「授权辅助功能」开启短期观察窗口 -> 3 秒后用户授权立刻自动恢复并复位退避
+            bridge.begin_ax_grant_watch(60.0)
+            ax_state["trusted"] = True
+            clock["now"] += 3.5
+            st_ok = bridge.status()
+            self.assertTrue(st_ok["ax_trusted"], "授权观察窗口内应在约 3 秒内自动发现授权成功")
+            self.assertEqual(driver_calls["status"], 6)
+
+            # 6) 权限再次丢失后验证 force=True 与主动发消息在退避中仍可立即重查恢复，且缺权限提示写明系统设置路径
+            ax_state["trusted"] = False
+            clock["now"] += 2.0  # 正常 TTL 1.5s 已过 -> 重新回到无权限第 1 档
+            self.assertFalse(bridge.status()["ax_trusted"])
+            self.assertEqual(driver_calls["status"], 7)
+            self.assertIn("系统设置 → 隐私与安全性 → 辅助功能", gemini_app_bridge._ERROR_TEXT["AX_PERMISSION_REQUIRED"])
+
+            # 退避期间用户主动发消息：必须绕过状态退避直接调驱动；驱动返回 TARGET_BUSY（证明已授权）时立刻清零退避并失效陈旧未授权缓存
+            def _fake_run_busy_after_grant(subcmd: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+                driver_calls[subcmd] = driver_calls.get(subcmd, 0) + 1
+                if subcmd == "dispatch":
+                    return {"ok": False, "code": "TARGET_BUSY", "error": "busy"}
+                return {
+                    "ok": True, "installed": True, "app_path": "/Applications/Gemini.app",
+                    "version": "1.0", "running": True, "pid": 1234,
+                    "ax_trusted": True, "window_ready": True, "composer_ready": True,
+                }
+
+            with mock.patch.object(bridge, "_run_driver", side_effect=_fake_run_busy_after_grant):
+                clock["now"] += 0.5  # 仍在 5s 退避期内
+                res_send = bridge.dispatch_message(msg_id="m_active_send", text="hi", on_bus=False)
+                self.assertEqual(res_send["code"], "TARGET_BUSY", "退避期内主动发消息必须立刻直调驱动")
+                self.assertEqual(driver_calls["dispatch"], 1)
+                self.assertTrue(bridge.status()["ax_trusted"], "驱动证实已授权后缓存应立刻失效并刷新为 trusted=True")
+
+            # force=True 同样立刻穿透退避恢复
+            ax_state["trusted"] = False
+            clock["now"] += 2.0
+            self.assertFalse(bridge.status()["ax_trusted"])
+            ax_state["trusted"] = True
+            clock["now"] += 0.5
+            st_force = bridge.status(force=True)
+            self.assertTrue(st_force["ax_trusted"])
+
+    def test_build_app_install_staging_rollback_and_preserves_user_backups(self) -> None:
+        """K132 #5：在隔离临时目录验证 build_app.sh 的 install_app_bundle 先暂存再替换、失败自动恢复旧版且不碰用户备份。"""
+        import shlex
+
+        script_text = (PROJECT_ROOT / "macos-menubar" / "build_app.sh").read_text(encoding="utf-8")
+        self.assertIn("install_app_bundle()", script_text)
+        self.assertIn("ditto", script_text)
+        self.assertNotIn("shellkeep-backup", script_text)
+        self.assertNotIn("shellkeep-migration-backup", script_text)
+
+        # 提取 install_app_bundle 函数在纯临时目录里实测：替换阶段 mv 失败时必须自动还原旧版 ShellKeep.app
+        fn_start = script_text.index("install_app_bundle() {")
+        fn_end = script_text.index("\nfor arg in", fn_start)
+        fn_body = script_text[fn_start:fn_end]
+
+        src_app = self.tmp / "new_build" / "ShellKeep.app"
+        (src_app / "Contents").mkdir(parents=True)
+        (src_app / "Contents" / "marker.txt").write_text("new-version", encoding="utf-8")
+
+        target_dir = self.tmp / "Apps"
+        old_app = target_dir / "ShellKeep.app"
+        (old_app / "Contents").mkdir(parents=True)
+        (old_app / "Contents" / "marker.txt").write_text("old-version", encoding="utf-8")
+
+        user_backup = self.tmp / "shellkeep-backup-user"
+        user_backup.mkdir()
+        (user_backup / "keep.txt").write_text("precious", encoding="utf-8")
+
+        # 1) 模拟第二次 mv（staged -> target）失败但恢复旧版成功：自动还原 old-version、清理临时目录、提示已自动恢复旧版
+        test_sh = (
+            "set -euo pipefail\n"
+            f"APP_BUNDLE={shlex.quote(str(src_app))}\n"
+            f"{fn_body}\n"
+            "mv() {\n"
+            "  if [[ \"$1\" == *\".ShellKeep.app.staging.\"* ]]; then\n"
+            "    return 1\n"
+            "  fi\n"
+            "  command mv \"$@\"\n"
+            "}\n"
+            f"if install_app_bundle {shlex.quote(str(target_dir))}; then exit 99; fi\n"
+        )
+        r_fail = subprocess.run(["bash", "-c", test_sh], capture_output=True, text=True, timeout=15)
+        self.assertEqual(r_fail.returncode, 0, f"回滚测试执行异常：{r_fail.stderr}")
+        self.assertIn("已自动恢复旧版", r_fail.stderr)
+        self.assertEqual((old_app / "Contents" / "marker.txt").read_text(encoding="utf-8"), "old-version")
+        self.assertEqual(list(target_dir.glob(".ShellKeep.app.*")), [], "失败后不得遗留 staging/old 临时目录")
+        self.assertTrue((user_backup / "keep.txt").is_file(), "绝不得触碰用户备份")
+
+        # 2) 模拟第二次 mv 失败且恢复旧版也失败（K132 #2）：不得谎称“已自动恢复旧版”，必须写出暂存旧版路径且保留不删
+        test_double_fail = (
+            "set -euo pipefail\n"
+            f"APP_BUNDLE={shlex.quote(str(src_app))}\n"
+            f"{fn_body}\n"
+            "mv() {\n"
+            "  if [[ \"$1\" == *\".ShellKeep.app.staging.\"* || \"$1\" == *\".ShellKeep.app.old.\"* ]]; then\n"
+            "    return 1\n"
+            "  fi\n"
+            "  command mv \"$@\"\n"
+            "}\n"
+            f"if install_app_bundle {shlex.quote(str(target_dir))}; then exit 99; fi\n"
+        )
+        r_df = subprocess.run(["bash", "-c", test_double_fail], capture_output=True, text=True, timeout=15)
+        self.assertEqual(r_df.returncode, 0, f"双失败回滚测试执行异常：{r_df.stderr}")
+        self.assertNotIn("已自动恢复旧版", r_df.stderr, "恢复失败时绝不得谎称已自动恢复")
+        self.assertIn("未能自动恢复", r_df.stderr)
+        self.assertIn(".ShellKeep.app.old.", r_df.stderr)
+        leftovers = list(target_dir.glob(".ShellKeep.app.old.*"))
+        self.assertEqual(len(leftovers), 1, "未恢复成功的旧版暂存目录绝不得被删除")
+        self.assertEqual((leftovers[0] / "Contents" / "marker.txt").read_text(encoding="utf-8"), "old-version")
+        self.assertEqual(list(target_dir.glob(".ShellKeep.app.staging.*")), [], "staging 目录应已清理")
+
+        # 3) 上次中断遗留 .ShellKeep.app.old.* 且当前无 ShellKeep.app 时，下次安装前必须识别并提示中止，不静默忽略或删除
+        ok_sh = (
+            "set -euo pipefail\n"
+            f"APP_BUNDLE={shlex.quote(str(src_app))}\n"
+            f"{fn_body}\n"
+            f"install_app_bundle {shlex.quote(str(target_dir))}\n"
+        )
+        r_left = subprocess.run(["bash", "-c", ok_sh], capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(r_left.returncode, 0, "检测到中断遗留旧版且无目标应用时必须中止提示")
+        self.assertIn("上次安装中断遗留", r_left.stderr)
+        self.assertTrue(leftovers[0].exists(), "中断遗留的旧版目录绝不得被静默删除")
+
+        # 把遗留目录恢复回 ShellKeep.app 后，正常安装路径原子替换为 new-version 且无残留
+        leftovers[0].rename(old_app)
+        r_ok = subprocess.run(["bash", "-c", ok_sh], capture_output=True, text=True, timeout=15)
+        self.assertEqual(r_ok.returncode, 0, f"正常替换失败：{r_ok.stderr}")
+        self.assertEqual((old_app / "Contents" / "marker.txt").read_text(encoding="utf-8"), "new-version")
+        self.assertEqual(list(target_dir.glob(".ShellKeep.app.*")), [])
+        self.assertTrue((user_backup / "keep.txt").is_file())
+
+
+class TestUnsubmittedDoorbellRecovery(unittest.TestCase):
+    """K132 必修复盘（K100-1510.md / 方案 19）：门铃写进输入框未提交导致终端卡死的机制修复与四重安全门禁测试。"""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self._orig_state = engine.STATE_ROOT
+        self._orig_env = {k: os.environ.get(k) for k in ("SHELLKEEP_STATE_DIR", "AGY_KEEP_STATE_DIR")}
+        os.environ["SHELLKEEP_STATE_DIR"] = str(self.tmp)
+        os.environ["AGY_KEEP_STATE_DIR"] = str(self.tmp)
+        engine.STATE_ROOT = self.tmp
+        engine.ensure_state_dirs()
+
+    def tearDown(self) -> None:
+        engine.STATE_ROOT = self._orig_state
+        for k, v in self._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._td.cleanup()
+
+    def _run_wrap_rpc(self, sess: Any, req: dict[str, Any]) -> dict[str, Any]:
+        import socket as _sock
+        c1, c2 = _sock.socketpair()
+        try:
+            c1.sendall((json.dumps({**req, "token": sess._auth_token}, ensure_ascii=False) + "\n").encode("utf-8"))
+            sess._handle_bus_client(c2)
+            c1.settimeout(2.0)
+            raw = b""
+            while b"\n" not in raw:
+                chunk = c1.recv(16384)
+                if not chunk:
+                    break
+                raw += chunk
+            return json.loads(raw.decode("utf-8").strip())
+        finally:
+            try:
+                c1.close()
+            except OSError:
+                pass
+            try:
+                c2.close()
+            except OSError:
+                pass
+
+    def test_transient_sh_after_doorbell_write_recovers_within_3s_and_submits_once(self) -> None:
+        from unittest import mock
+        from core import pty_bus
+
+        r_fd, w_fd = os.pipe()
+        os.set_blocking(r_fd, False)
+        os.set_blocking(w_fd, False)
+        try:
+            sess = pty_bus.WrapPtySession(
+                wrap_pid=99001,
+                started_at_ms=1798800000000,
+                agent="agy",
+                state_root=self.tmp,
+            )
+            sess.master_fd = w_fd
+            sess.child_pid = os.getpid()  # 存活子进程（模拟 AI 仍在跑，仅短命 sh 抢前台）
+            sess._post_write_fg_wait_sec = 0.6
+            sess._post_write_fg_poll_sec = 0.03
+
+            # 1) 写前正常，写后前 2 次遇到短命 sh，第 3 次恢复 AI 前台 -> 自动补发 1 次 \r 且只写 1 次门铃
+            fg_seq = [
+                (True, 100, "ok"),
+                (False, 200, "目标终端前台存在普通命令行或交互程序（sh），已硬拦截"),
+                (False, 200, "目标终端前台存在普通命令行或交互程序（sh），已硬拦截"),
+                (True, 100, "ok"),
+            ]
+            with mock.patch.object(pty_bus, "_PRE_ENTER_SETTLE_SEC", 0.01), \
+                 mock.patch.object(sess, "_check_foreground_inside", side_effect=fg_seq):
+                resp = self._run_wrap_rpc(sess, {"op": "inject_doorbell", "doorbell": "【AI总线来信 #m_k133】请读信"})
+            self.assertTrue(resp.get("ok"), resp)
+            self.assertTrue(resp.get("submitted"), resp)
+            written = os.read(r_fd, 65536).decode("utf-8")
+            self.assertEqual(written, "【AI总线来信 #m_k133】请读信\r")
+
+            # 2) 写后遇到裸 Shell（AI 子进程已退出）：立即中止绝不补回车，并标明 text_written=True
+            sess.child_pid = 999999  # 不存在的 PID
+            with mock.patch.object(pty_bus, "_PRE_ENTER_SETTLE_SEC", 0.01), \
+                 mock.patch.object(sess, "_check_foreground_inside", side_effect=[(True, 100, "ok"), (False, 200, "前台是 zsh")]):
+                resp_bare = self._run_wrap_rpc(sess, {"op": "inject_doorbell", "doorbell": "【AI总线来信 #m_bare】请读信"})
+            self.assertFalse(resp_bare.get("ok"))
+            self.assertEqual(resp_bare.get("code"), "NOT_AGENT_FOREGROUND")
+            self.assertTrue(resp_bare.get("text_written"), "写后失败必须标明 text_written=True")
+            written_bare = os.read(r_fd, 65536).decode("utf-8")
+            self.assertEqual(written_bare, "【AI总线来信 #m_bare】请读信", "裸 Shell 绝不得补发回车")
+
+            # 3) 写后等待期间用户敲键 -> 立即中止绝不补回车
+            sess.child_pid = os.getpid()
+
+            def _fg_then_type():
+                if not getattr(_fg_then_type, "called", False):
+                    _fg_then_type.called = True
+                    return (True, 100, "ok")
+                sess.last_human_input_mono = time.monotonic()
+                return (False, 200, "sh")
+
+            with mock.patch.object(pty_bus, "_PRE_ENTER_SETTLE_SEC", 0.01), \
+                 mock.patch.object(sess, "_check_foreground_inside", side_effect=_fg_then_type):
+                resp_type = self._run_wrap_rpc(sess, {"op": "inject_doorbell", "doorbell": "【AI总线来信 #m_type】请读信"})
+            self.assertFalse(resp_type.get("ok"))
+            self.assertEqual(resp_type.get("code"), "USER_TYPING")
+            self.assertTrue(resp_type.get("text_written"))
+            self.assertEqual(os.read(r_fd, 65536).decode("utf-8"), "【AI总线来信 #m_type】请读信")
+
+            # 4) 写后等待期间触发急停 -> 立即中止绝不补回车
+            sess.last_human_input_mono = 0.0
+            halt_flag = {"on": False}
+
+            def _fg_then_halt():
+                if not getattr(_fg_then_halt, "called", False):
+                    _fg_then_halt.called = True
+                    return (True, 100, "ok")
+                halt_flag["on"] = True
+                return (False, 200, "sh")
+
+            with mock.patch.object(pty_bus, "_PRE_ENTER_SETTLE_SEC", 0.01), \
+                 mock.patch.object(pty_bus, "_is_state_root_halted", side_effect=lambda _r: halt_flag["on"]), \
+                 mock.patch.object(sess, "_check_foreground_inside", side_effect=_fg_then_halt):
+                resp_halt = self._run_wrap_rpc(sess, {"op": "inject_doorbell", "doorbell": "【AI总线来信 #m_halt】请读信"})
+            self.assertFalse(resp_halt.get("ok"))
+            self.assertEqual(resp_halt.get("code"), "BUS_HALTED")
+            self.assertTrue(resp_halt.get("text_written"))
+            self.assertEqual(os.read(r_fd, 65536).decode("utf-8"), "【AI总线来信 #m_halt】请读信")
+
+            # 5) 新增 submit_enter：只写 \r；若检测到近期人工敲键或 output_seq 变化（TOCTOU）一律拒绝
+            sess.last_human_input_mono = time.monotonic() - 10.0
+            cur_seq = sess.output_seq
+            with mock.patch.object(sess, "_check_foreground_inside", return_value=(True, 100, "ok")):
+                r_ent = self._run_wrap_rpc(sess, {"op": "submit_enter", "min_human_idle_sec": 2.0, "expected_output_seq": cur_seq})
+            self.assertTrue(r_ent.get("ok"), r_ent)
+            self.assertEqual(os.read(r_fd, 65536), b"\r")
+
+            sess.last_human_input_mono = time.monotonic() - 0.2
+            with mock.patch.object(sess, "_check_foreground_inside", return_value=(True, 100, "ok")):
+                r_ent_deny = self._run_wrap_rpc(sess, {"op": "submit_enter", "min_human_idle_sec": 2.0})
+            self.assertFalse(r_ent_deny.get("ok"))
+            self.assertEqual(r_ent_deny.get("code"), "USER_TYPING")
+
+            sess.last_human_input_mono = time.monotonic() - 10.0
+            sess.output_seq = cur_seq + 5
+            with mock.patch.object(sess, "_check_foreground_inside", return_value=(True, 100, "ok")):
+                r_ent_seq = self._run_wrap_rpc(sess, {"op": "submit_enter", "min_human_idle_sec": 2.0, "expected_output_seq": cur_seq})
+            self.assertFalse(r_ent_seq.get("ok"))
+            self.assertEqual(r_ent_seq.get("code"), "TARGET_BUSY", "画面输出变化后 submit_enter 必须拒绝以防 TOCTOU")
+
+            # 6) 真实旧版 wrap（独立 AF_UNIX Socket 服务，仅实现旧版 inspect + inject_doorbell，无 submit_enter）
+            #    不 mock call_wrap_pty_bus，真走 Socket + 管道端到端验证：
+            #    长门铃折行写入后遇 sh 未提交回车 -> 后台先落盘防重标记，再经真实内层 PTY Socket 单次写“。”提交，正文绝不重复！
+            import socket as _sock
+            from core import ai_gateway, config as ui_config
+            cfg = ui_config.load_ui_config()
+            cfg["ai_access"]["mode"] = "all_agent_bus"
+            cfg["ai_access"]["require_first_send_confirm"] = False
+            ui_config.save_ui_config(cfg)
+
+            long_doorbell = (
+                "【AI总线来信 #m_legacy_wrap｜来自 26test/Claude #K132｜第1/6跳｜仅通知】"
+                "请立即调用 shellkeep 的 read_message 读取 m_legacy_wrap 的长通知正文并核对折行提交"
+            )
+            legacy_wpid = 99002
+            legacy_token = "tok_legacy_real_sock"
+            tok_dir = self.tmp / "bus"
+            tok_dir.mkdir(parents=True, exist_ok=True)
+            key_p = tok_dir / f"{legacy_wpid}.key"
+            key_p.write_text(legacy_token, encoding="ascii")
+            os.chmod(key_p, 0o600)
+            sock_dir = Path(tempfile.mkdtemp(prefix="sk_leg_"))
+            legacy_sock_path = str(sock_dir / "w_99002.sock")
+            legacy_ops_seen: list[str] = []
+            stop_srv = threading.Event()
+            srv = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+            srv.bind(legacy_sock_path)
+            srv.listen(8)
+            srv.settimeout(0.1)
+
+            # 模拟真实旧版 wrap 行为：第 1 次 inject_doorbell 写正文后因 sh 未写 \r；第 2 次 inject_doorbell("。") 正常写 "。\r"
+            legacy_inj_calls = {"n": 0}
+            def _legacy_sock_loop() -> None:
+                while not stop_srv.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except _sock.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        raw = b""
+                        while b"\n" not in raw:
+                            chunk = conn.recv(65536)
+                            if not chunk:
+                                break
+                            raw += chunk
+                        req = json.loads(raw.decode("utf-8").strip())
+                        op_l = str(req.get("op") or "")
+                        legacy_ops_seen.append(op_l)
+                        if req.get("token") != legacy_token:
+                            resp_l = {"ok": False, "code": "UNAUTHORIZED", "error": "bad token"}
+                        elif op_l == "inspect":
+                            scr = "\n".join([
+                                "─" * 44,
+                                f"> {long_doorbell[:34]}",
+                                f"  {long_doorbell[34:68]}",
+                                f"  {long_doorbell[68:]}",
+                                "─" * 44,
+                                "? for shortcuts  auto · Gemini Neon · high · 90%(4h)",
+                            ])
+                            resp_l = {
+                                "ok": True, "paused": False, "is_agent_foreground": True,
+                                "human_idle_sec": 20.0, "output_seq": 3, "screen": scr,
+                            }
+                        elif op_l == "inject_doorbell":
+                            legacy_inj_calls["n"] += 1
+                            db_txt = str(req.get("doorbell") or "")
+                            os.write(w_fd, db_txt.encode("utf-8"))
+                            if legacy_inj_calls["n"] == 1:
+                                resp_l = {"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": "写门铃后前台发生变化（sh），已停止补发回车。"}
+                            else:
+                                os.write(w_fd, b"\r")
+                                resp_l = {"ok": True, "submitted": True}
+                        else:
+                            # 真实旧版 wrap 没有 submit_enter，直接返回 UNKNOWN_OP
+                            resp_l = {"ok": False, "code": "UNKNOWN_OP", "error": f"未知操作 {op_l}"}
+                        conn.sendall((json.dumps(resp_l, ensure_ascii=False) + "\n").encode("utf-8"))
+
+            srv_th = threading.Thread(target=_legacy_sock_loop, daemon=True)
+            srv_th.start()
+            try:
+                # 第 1 步：经真实 call_wrap_pty_bus 调老版 wrap 写长门铃，遇 sh 中止（未发 \r）
+                r_first = pty_bus.call_wrap_pty_bus(
+                    legacy_sock_path, self.tmp, legacy_wpid, "inject_doorbell", {"doorbell": long_doorbell}, timeout=3.0,
+                )
+                self.assertIsNotNone(r_first)
+                self.assertFalse(r_first.get("ok"))
+
+                # 第 2 步：后台服务侧执行恢复 -> 真实 Socket 收到 submit_enter(UNKNOWN_OP) -> 落盘标记后写单个“。”提交
+                gw = ai_gateway.AiGateway()
+                gw.auto_start_queue_dispatcher = False
+                gw.clock = lambda: 5000.0
+                gw.mono = lambda: 500.0
+                gw.pid_alive = lambda _pid: True
+                gw.cid_reader = lambda inst: str(inst.get("last_conversation_id") or "")
+                legacy_inst = {
+                    "endpoint_id": "shellkeep:wrap:99002:1798800000000",
+                    "owner_bus": "shellkeep", "node_kind": "external_terminal",
+                    "keep_id": "K133", "short_id": "K133", "agent": "agy",
+                    "project": "26agux", "project_display": "26agux", "project_key": "091193d9:26agux",
+                    "wrap_pid": legacy_wpid, "child_pid": os.getpid(), "started_at_ms": 1798800000000,
+                    "last_conversation_id": "11111111-1111-4111-8111-111111111111",
+                    "state": "running", "activity": "idle", "turn_finished": True,
+                    "pty_bus_socket": legacy_sock_path, "app": "ighostvt", "tty": "/dev/ttys902",
+                }
+                gw.instances_loader = lambda: [dict(legacy_inst)]
+                gw.bus.register_message(
+                    msg_id="m_legacy_wrap", thread_id="th_leg1", hop=1, max_hops=6,
+                    reply_to="", active_chain=[],
+                    sender={"endpoint_id": "shellkeep:wrap:99132:1", "project": "26test", "agent": "claude", "short_id": "K132"},
+                    target={"endpoint_id": legacy_inst["endpoint_id"], "project": "26agux", "agent": "agy", "short_id": "K133"},
+                    body="真实旧版 wrap 验证正文", expect_reply=False,
+                )
+                gw._register_unsubmitted_doorbell(
+                    target_inst=legacy_inst, msg_id="m_legacy_wrap", doorbell=long_doorbell,
+                    channel="wrap_pty_bus", code="NOT_AGENT_FOREGROUND", error="sh", written_wall=4995.0,
+                )
+                rec_leg = gw.bus.get_message("m_legacy_wrap")
+                res_leg = gw._try_recover_unsubmitted_doorbell(rec_leg, legacy_inst)
+                self.assertEqual(res_leg["outcome"], "submitted", res_leg)
+                self.assertEqual(res_leg["channel"], "wrap_pty_bus_period")
+                self.assertEqual(legacy_ops_seen, ["inject_doorbell", "inspect", "submit_enter", "inject_doorbell"])
+                pipe_bytes = os.read(r_fd, 65536).decode("utf-8")
+                self.assertEqual(pipe_bytes, f"{long_doorbell}。\r", "旧版 wrap 兜底必须只追加单句号+一次回车，绝不重复写入门铃正文")
+                # 原子提交：提交完成后 status 立即为 delivered 且 unsubmitted_doorbell 已清除
+                rec_leg_after = gw.bus.get_message("m_legacy_wrap") or {}
+                self.assertEqual(rec_leg_after.get("status"), "delivered")
+                self.assertNotIn("unsubmitted_doorbell", rec_leg_after)
+            finally:
+                stop_srv.set()
+                srv.close()
+                srv_th.join(timeout=1.5)
+                shutil.rmtree(sock_dir, ignore_errors=True)
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+
+    def test_daemon_side_residual_doorbell_recovery_and_four_safety_guards(self) -> None:
+        from unittest import mock
+        from core import ai_gateway, config as ui_config, pty_bus
+
+        cfg = ui_config.load_ui_config()
+        cfg["ai_access"]["mode"] = "all_agent_bus"
+        cfg["ai_access"]["require_first_send_confirm"] = False
+        ui_config.save_ui_config(cfg)
+
+        doorbell = "【AI总线来信 #m_res001｜来自 26test/Claude #K132｜第1/6跳｜仅通知】请调用 read_message 读取 m_res001"
+        wrapped_agy_screen = "\n".join([
+            "─" * 50,
+            "> 【AI总线来信 #m_res001｜来自 26test/Claude #K132｜第1/6跳｜仅通知】",
+            "  请调用 read_message 读取 m_res001",
+            "─" * 50,
+            "? for shortcuts  auto · Gemini Neon · high · 90%(4h)",
+        ])
+        wrapped_period_screen = "\n".join([
+            "─" * 50,
+            "> 【AI总线来信 #m_res001｜来自 26test/Claude #K132｜第1/6跳｜仅通知】",
+            "  请调用 read_message 读取 m_res001。",
+            "─" * 50,
+            "? for shortcuts  auto · Gemini Neon · high · 90%(4h)",
+        ])
+        modified_agy_screen = "\n".join([
+            "─" * 50,
+            "> 【AI总线来信 #m_res001｜来自 26test/Claude #K132｜第1/6跳｜仅通知】",
+            "  请调用 read_message 读取 m_res001 等下再看",
+            "─" * 50,
+            "? for shortcuts  auto · Gemini Neon · high · 90%(4h)",
+        ])
+        idle_agy_screen = "\n".join([
+            "─" * 50,
+            ">",
+            "─" * 50,
+            "? for shortcuts  auto · Gemini Neon · high · 90%(4h)",
+        ])
+
+        # 验证精确折行提取与比对：完全一致 True，改 1 字 False；allow_trailing_period 仅在允许时识别末尾单句号
+        st_box, box_lines = ai_gateway.extract_prompt_input_text(wrapped_agy_screen, "agy")
+        self.assertEqual(st_box, "TEXT")
+        self.assertTrue(ai_gateway._doorbell_exact_wrap_match(doorbell, box_lines))
+        st_per, per_lines = ai_gateway.extract_prompt_input_text(wrapped_period_screen, "agy")
+        self.assertEqual(st_per, "TEXT")
+        self.assertFalse(ai_gateway._doorbell_exact_wrap_match(doorbell, per_lines, allow_trailing_period=False))
+        self.assertTrue(ai_gateway._doorbell_exact_wrap_match(doorbell, per_lines, allow_trailing_period=True))
+        st_mod, mod_lines = ai_gateway.extract_prompt_input_text(modified_agy_screen, "agy")
+        self.assertEqual(st_mod, "TEXT")
+        self.assertFalse(ai_gateway._doorbell_exact_wrap_match(doorbell, mod_lines, allow_trailing_period=True))
+
+        clock_val = {"t": 2000.0}
+        mono_val = {"m": 100.0}
+        gw = ai_gateway.AiGateway()
+        gw.auto_start_queue_dispatcher = False
+        gw.sid_details_loader = lambda: {}
+        gw.clock = lambda: clock_val["t"]
+        gw.mono = lambda: mono_val["m"]
+        gw.sleep = lambda sec: (clock_val.__setitem__("t", clock_val["t"] + sec), mono_val.__setitem__("m", mono_val["m"] + sec))
+        gw.pid_alive = lambda _pid: True
+        gw.proc_start_reader = lambda _pid: 1798800000
+        gw.cid_reader = lambda inst: str(inst.get("last_conversation_id") or "")
+
+        target_inst = {
+            "endpoint_id": "shellkeep:wrap:99133:1798800000000",
+            "owner_bus": "shellkeep", "node_kind": "external_terminal",
+            "keep_id": "K133", "short_id": "K133", "agent": "agy",
+            "project": "26agux", "project_display": "26agux", "project_key": "091193d9:26agux",
+            "wrap_pid": 99133, "child_pid": 99134, "started_at_ms": 1798800000000,
+            "last_conversation_id": "11111111-1111-4111-8111-111111111111",
+            "state": "running", "activity": "idle", "turn_finished": True,
+            "pty_bus_socket": "/tmp/sk-501/w_99133.sock",
+            "app": "ighostvt", "tty": "/dev/ttys933",
+        }
+        gw.instances_loader = lambda: [dict(target_inst)]
+        # 即便是同目录多标签 iGhostVT（exact=False），也全程走内层 PTY 总线不碰宿主通道！
+        gw.sid_details_loader = lambda: {"/dev/ttys933": {"sid": "196", "state": "attached", "exact": False}}
+
+        def _reg_msg(mid: str, *, status: str = "queued") -> dict[str, Any]:
+            rec = gw.bus.register_message(
+                msg_id=mid, thread_id=f"th_{mid}", hop=1, max_hops=6,
+                reply_to="", active_chain=[],
+                sender={"endpoint_id": "shellkeep:wrap:99132:1798800000000", "project": "26test", "agent": "claude", "short_id": "K132"},
+                target={"endpoint_id": target_inst["endpoint_id"], "project": "26agux", "agent": "agy", "short_id": "K133"},
+                body=f"正文 {mid}", expect_reply=False,
+            )
+            gw.bus.update_delivery_state(mid, status=status)
+            gw._register_unsubmitted_doorbell(
+                target_inst=target_inst, msg_id=mid, doorbell=doorbell,
+                channel="wrap_pty_bus", code="NOT_AGENT_FOREGROUND",
+                error="写门铃后前台发生变化（sh），已停止补发回车。",
+                written_wall=clock_val["t"],
+            )
+            return gw.bus.get_message(mid)  # type: ignore[return-value]
+
+        # 场景 A：四重安全门禁（1 有人打字 / 2 内容被改 / 3 急停 / 4 裸 shell）+ 已结算消息，一律绝不调用 submit_enter 或 inject_doorbell
+        write_ops: list[tuple[str, Any]] = []
+
+        def _make_rpc(inspect_resp: dict[str, Any], submit_resp: dict[str, Any] | None = None, period_resp: dict[str, Any] | None = None):
+            def _rpc(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+                if op == "inspect":
+                    return dict(inspect_resp)
+                write_ops.append((op, extra))
+                if op == "submit_enter":
+                    return submit_resp
+                if op == "inject_doorbell":
+                    return period_resp
+                return {"ok": False, "code": "UNKNOWN_OP"}
+            return _rpc
+
+        rec_g1 = _reg_msg("m_guard1")
+        clock_val["t"] += 5.0
+        # A1: 用户敲过键 -> 不提交
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc({"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 1.0, "output_seq": 7, "screen": wrapped_agy_screen})):
+            res_g1 = gw._try_recover_unsubmitted_doorbell(rec_g1, target_inst)
+            self.assertEqual(res_g1["outcome"], "blocked_human")
+            self.assertEqual(write_ops, [], "有人敲过键绝不得补发回车或句号")
+
+        # A2: 内容被改过 -> 不提交
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc({"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 30.0, "output_seq": 7, "screen": modified_agy_screen})):
+            res_g2 = gw._try_recover_unsubmitted_doorbell(rec_g1, target_inst)
+            self.assertEqual(res_g2["outcome"], "blocked_modified")
+            self.assertEqual(write_ops, [], "内容被修改绝不得补发回车或句号")
+
+        # A3: 急停 -> 不提交
+        gw.bus.set_halted(True, reason="test_halt")
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc({"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 30.0, "output_seq": 7, "screen": wrapped_agy_screen})):
+            res_g3 = gw._try_recover_unsubmitted_doorbell(rec_g1, target_inst)
+            self.assertEqual(res_g3["outcome"], "halted")
+            self.assertEqual(write_ops, [], "急停时绝不得补发回车或句号")
+        gw.bus.set_halted(False, reason="test_resume")
+
+        # A4: 裸 shell -> 不提交
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc({"ok": True, "paused": False, "is_agent_foreground": False, "fg_reason": "前台是 zsh", "human_idle_sec": 30.0, "output_seq": 7, "screen": wrapped_agy_screen})):
+            res_g4 = gw._try_recover_unsubmitted_doorbell(rec_g1, target_inst)
+            self.assertEqual(res_g4["outcome"], "waiting_fg")
+            self.assertEqual(write_ops, [], "裸 shell 时绝不得补发回车或句号")
+
+        # A5: submit_enter 响应超时（返回 None）-> 绝不降级写“。”，且记录 enter_result_unknown=True 后续巡检也绝不再按回车（Codex P1-5）
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc({"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 30.0, "output_seq": 7, "screen": wrapped_agy_screen}, submit_resp=None)):
+            res_to = gw._try_recover_unsubmitted_doorbell(rec_g1, target_inst)
+            self.assertEqual(res_to["outcome"], "cannot_auto_submit")
+            self.assertEqual(res_to["code"], "SEND_RESULT_UNKNOWN")
+            self.assertEqual([op for op, _ in write_ops], ["submit_enter"], "submit_enter 超时绝不得降级写句号")
+        write_ops.clear()
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc({"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 35.0, "output_seq": 7, "screen": wrapped_agy_screen}, submit_resp={"ok": True})):
+            res_to2 = gw._try_recover_unsubmitted_doorbell(gw.bus.get_message("m_guard1"), target_inst)  # type: ignore[arg-type]
+            self.assertEqual(res_to2["outcome"], "cannot_auto_submit")
+            self.assertEqual(res_to2["code"], "SEND_RESULT_UNKNOWN")
+            self.assertEqual(write_ops, [], "submit_enter 超时后后续巡检绝不得再次补发回车")
+        # 验证即便磁盘未写入 enter_result_unknown，内存锁 _enter_unknown_mem 仍绝不再按回车（Codex v3 P1-3）
+        gw.bus.update_unsubmitted_doorbell("m_guard1", enter_result_unknown=False)
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc({"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 35.0, "output_seq": 7, "screen": wrapped_agy_screen}, submit_resp={"ok": True})):
+            res_to3 = gw._try_recover_unsubmitted_doorbell(gw.bus.get_message("m_guard1"), target_inst)  # type: ignore[arg-type]
+            self.assertEqual(res_to3["outcome"], "cannot_auto_submit")
+            self.assertEqual(write_ops, [], "内存锁必须防止超时后再次补发回车")
+        gw._enter_unknown_mem.discard("m_guard1")
+
+        # A5b（Codex v4 P1-2）：即便实例仍带旧缓存 last_conversation_id，只要实时 cid_reader 返回空就必须 fail-closed 不提交！
+        orig_cid_reader = gw.cid_reader
+        gw.cid_reader = lambda _inst: ""
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc({"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 30.0, "output_seq": 7, "screen": wrapped_agy_screen}, submit_resp={"ok": True})):
+            res_ncid = gw._try_recover_unsubmitted_doorbell(rec_g1, target_inst)
+            self.assertEqual(res_ncid["outcome"], "waiting_screen")
+            self.assertEqual(write_ops, [], "实时 cid_reader 为空时绝不得回退旧缓存 last_conversation_id 放行")
+        gw.cid_reader = orig_cid_reader
+
+        # A6: 已结算消息（如 failed/QUEUE_EXPIRED）-> 绝不再自动提交，仅被动监控输入框清空
+        gw.bus.update_delivery_state("m_guard1", status="failed", error_code="QUEUE_EXPIRED", error_detail="expired")
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc({"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 30.0, "output_seq": 7, "screen": wrapped_agy_screen})):
+            res_set = gw._try_recover_unsubmitted_doorbell(rec_g1, target_inst)
+            self.assertEqual(res_set["outcome"], "settled_monitoring")
+            self.assertEqual(write_ops, [], "已结算消息绝不得再自动提交回车")
+        gw.bus.clear_unsubmitted_doorbell("m_guard1")
+
+        # A7（Codex P1-1）：写旧版句号前防重标记严格落盘失败 -> 绝不写句号！
+        rec_pf = _reg_msg("m_persist_fail")
+        clock_val["t"] += 5.0
+        with mock.patch.object(gw.bus, "_persist_locked", return_value=False), \
+             mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc(
+                 {"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 30.0, "output_seq": 8, "screen": wrapped_agy_screen},
+                 submit_resp={"ok": False, "code": "UNKNOWN_OP", "error": "未知操作 submit_enter"},
+                 period_resp={"ok": True},
+             )):
+            res_pf = gw._try_recover_unsubmitted_doorbell(rec_pf, target_inst)
+            self.assertEqual(res_pf["outcome"], "cannot_auto_submit")
+            self.assertEqual(res_pf["code"], "LEGACY_PERIOD_FAILED")
+            self.assertEqual([op for op, _ in write_ops], ["submit_enter"], "防重标记落盘失败绝不得写句号")
+        gw.bus.clear_unsubmitted_doorbell("m_persist_fail")
+        gw.bus.update_delivery_state("m_persist_fail", status="failed", error_code="UNSUBMITTED_DOORBELL_STUCK")
+        write_ops.clear()
+
+        # A8（Codex P1-2 & v3 P1-1）：接收方直接调用 read_message 读走 queued 残留消息 -> 原子转 processing 且脱离队列，
+        # 即使随后有并发迟到的 enqueue_message 也必须拒绝覆盖（返回 ALREADY_DELIVERED），绝不双投！
+        _reg_msg("m_read_queued", status="queued")
+        tgt_caller_rd = {"known": True, "verified": True, "owner_bus": "shellkeep", "endpoint_id": target_inst["endpoint_id"], "wrap_pid": 99133}
+        rd_res = gw.bus.read_message("m_read_queued", tgt_caller_rd)
+        self.assertTrue(rd_res.get("ok"), rd_res)
+        rec_rd_now = gw.bus.get_message("m_read_queued") or {}
+        self.assertEqual(rec_rd_now.get("status"), "processing")
+        self.assertNotIn("unsubmitted_doorbell", rec_rd_now)
+        self.assertEqual([r["msg_id"] for r in gw.bus.list_queued_records()], [], "读信后 queued 必须同步退出排队以防双投")
+        ok_late_enq, late_code, _ = gw.bus.enqueue_message(
+            "m_read_queued",
+            queue_meta={"target_endpoint_id": target_inst["endpoint_id"], "doorbell": doorbell, "expires_at": clock_val["t"] + 600},
+        )
+        self.assertFalse(ok_late_enq)
+        self.assertEqual(late_code, "ALREADY_DELIVERED")
+        self.assertEqual((gw.bus.get_message("m_read_queued") or {}).get("status"), "processing")
+        # 并且 update_delivery_state 不得将 processing 降级回 delivered，replied 入队同样返回 ALREADY_DELIVERED（Codex v4 P1-1）
+        gw.bus.update_delivery_state("m_read_queued", status="delivered", channel="wrap_pty_bus")
+        self.assertEqual((gw.bus.get_message("m_read_queued") or {}).get("status"), "processing")
+        gw.bus.update_delivery_state("m_read_queued", status="replied", direct_reply_text="done")
+        ok_rep_enq, rep_code, _ = gw.bus.enqueue_message(
+            "m_read_queued",
+            queue_meta={"target_endpoint_id": target_inst["endpoint_id"], "doorbell": doorbell, "expires_at": clock_val["t"] + 600},
+        )
+        self.assertFalse(ok_rep_enq)
+        self.assertEqual(rep_code, "ALREADY_DELIVERED")
+
+        # 场景 B：老版 wrap（明确返回 UNKNOWN_OP）即使在 exact=False 同目录多标签 iGhostVT 下，
+        #         也经内层 PTY 单次写“。”自愈；若句号提交失败则落盘 legacy_period_attempted=True 且绝不重试第 2 次！
+        rec_leg_ok = _reg_msg("m_leg_ok")
+        clock_val["t"] += 5.0
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc(
+            {"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 30.0, "output_seq": 9, "screen": wrapped_agy_screen},
+            submit_resp={"ok": False, "code": "UNKNOWN_OP", "error": "未知操作 submit_enter"},
+            period_resp={"ok": True, "submitted": True},
+        )):
+            res_ok = gw._try_recover_unsubmitted_doorbell(rec_leg_ok, target_inst)
+            self.assertEqual(res_ok["outcome"], "submitted")
+            self.assertEqual(res_ok["channel"], "wrap_pty_bus_period")
+            self.assertEqual(write_ops, [
+                ("submit_enter", {"min_human_idle_sec": 5.3, "expected_output_seq": 9}),
+                ("inject_doorbell", {"doorbell": "。"}),
+            ])
+        write_ops.clear()
+
+        # 场景 B2：老版 wrap 补写句号后仍未提交成功 -> 绝不再次写句号（单次规则），立即触发卡住告警！
+        rec_leg_fail = _reg_msg("m_leg_fail")
+        clock_val["t"] += 5.0
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc(
+            {"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 30.0, "output_seq": 10, "screen": wrapped_agy_screen},
+            submit_resp={"ok": False, "code": "UNKNOWN_OP", "error": "未知操作 submit_enter"},
+            period_resp={"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": "写句号后又遇 sh"},
+        )):
+            res_lf1 = gw._try_recover_unsubmitted_doorbell(rec_leg_fail, target_inst)
+            self.assertEqual(res_lf1["outcome"], "cannot_auto_submit")
+            self.assertEqual(res_lf1["code"], "LEGACY_PERIOD_FAILED")
+            self.assertTrue((gw.bus.get_message("m_leg_fail") or {}).get("unsubmitted_doorbell", {}).get("legacy_period_attempted"))
+        write_ops.clear()
+        # 第二次巡检（此时输入框末尾带有一个“。”）：必须识别为 LEGACY_PERIOD_EXHAUSTED，绝不再发第二次“。”！
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc(
+            {"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 40.0, "output_seq": 11, "screen": wrapped_period_screen},
+            submit_resp={"ok": False, "code": "UNKNOWN_OP", "error": "未知操作 submit_enter"},
+            period_resp={"ok": True},
+        )):
+            res_lf2 = gw._try_recover_unsubmitted_doorbell(gw.bus.get_message("m_leg_fail"), target_inst)  # type: ignore[arg-type]
+            self.assertEqual(res_lf2["outcome"], "cannot_auto_submit")
+            self.assertEqual(res_lf2["code"], "LEGACY_PERIOD_EXHAUSTED")
+            self.assertEqual([op for op, _ in write_ops], ["submit_enter"], "绝不得写第二次句号")
+        gw.bus.clear_unsubmitted_doorbell("m_leg_fail")
+        write_ops.clear()
+
+        # 场景 C：输入框变空（用户手动按了回车或清空）-> 清除残留并把 queued 结算为 SEND_RESULT_UNKNOWN，绝不重投！
+        rec_clr = _reg_msg("m_manual_clr", status="queued")
+        clock_val["t"] += 3.0
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_rpc({"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 30.0, "output_seq": 12, "screen": idle_agy_screen})):
+            res_cleared = gw._try_recover_unsubmitted_doorbell(rec_clr, target_inst)
+            self.assertEqual(res_cleared["outcome"], "already_cleared")
+            self.assertEqual(write_ops, [], "输入框已空不得补发回车")
+            rec_clr_now = gw.bus.get_message("m_manual_clr") or {}
+            self.assertEqual(rec_clr_now.get("status"), "failed")
+            self.assertEqual(rec_clr_now.get("error_code"), "SEND_RESULT_UNKNOWN")
+            self.assertEqual(gw.bus.list_queued_records(), [], "清空后消息绝不得留在队列里重投")
+
+        # 场景 D（K132 #2 必测）：后台服务重启后，从 bus_mailbox.json 自动接管未提交残留门铃并补发一次提交完成投递！
+        _reg_msg("m_restart_rec", status="queued")
+        # 丢弃旧 gw 实例，模拟后台 daemon 重启拉起新 AiGateway
+        gw2 = ai_gateway.AiGateway()
+        gw2.auto_start_queue_dispatcher = False
+        gw2.clock = lambda: clock_val["t"] + 6.0
+        gw2.mono = lambda: mono_val["m"] + 6.0
+        gw2.pid_alive = lambda _pid: True
+        gw2.proc_start_reader = lambda _pid: 1798800000
+        gw2.cid_reader = lambda inst: str(inst.get("last_conversation_id") or "")
+        gw2.instances_loader = lambda: [dict(target_inst)]
+
+        restart_ops: list[tuple[str, Any]] = []
+
+        def _restart_rpc(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+            if op == "inspect":
+                return {"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 30.0, "output_seq": 21, "screen": wrapped_agy_screen}
+            restart_ops.append((op, extra))
+            if op == "submit_enter":
+                return {"ok": True, "submitted": True}
+            return {"ok": False, "code": "UNKNOWN_OP"}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_restart_rpc):
+            gw2.process_queue_once(force=True)
+        self.assertEqual(restart_ops, [("submit_enter", {"min_human_idle_sec": 6.3, "expected_output_seq": 21})])
+        rec_after_restart = gw2.bus.get_message("m_restart_rec") or {}
+        self.assertEqual(rec_after_restart.get("status"), "delivered", f"重启后应自动恢复并提交完成：{rec_after_restart}")
+        self.assertEqual(gw2.bus.list_unsubmitted_doorbell_records(), [])
+
+    def test_unsubmitted_doorbell_stuck_alerts_within_60s_in_ui_and_sender_receipt(self) -> None:
+        from unittest import mock
+        from core import ai_gateway, config as ui_config, pty_bus
+
+        cfg = ui_config.load_ui_config()
+        cfg["ai_access"]["mode"] = "all_agent_bus"
+        cfg["ai_access"]["require_first_send_confirm"] = False
+        ui_config.save_ui_config(cfg)
+
+        clock_val = {"t": 3000.0}
+        mono_val = {"m": 500.0}
+        gw = ai_gateway.AiGateway()
+        gw.auto_start_queue_dispatcher = False
+        gw.sid_details_loader = lambda: {}
+        gw.unsubmitted_stuck_sec = 60.0
+        gw.clock = lambda: clock_val["t"]
+        gw.mono = lambda: mono_val["m"]
+        gw.sleep = lambda sec: (clock_val.__setitem__("t", clock_val["t"] + sec), mono_val.__setitem__("m", mono_val["m"] + sec))
+        gw.pid_alive = lambda _pid: True
+        gw.proc_start_reader = lambda _pid: 1798800000
+        gw.cid_reader = lambda inst: str(inst.get("last_conversation_id") or "")
+
+        logs: list[tuple[str, str, str]] = []
+        gw._log = lambda level, title, detail: logs.append((level, title, detail))  # type: ignore[method-assign]
+
+        sender_inst = {
+            "endpoint_id": "shellkeep:wrap:99132:1798800000000",
+            "owner_bus": "shellkeep", "node_kind": "external_terminal",
+            "keep_id": "K132", "short_id": "K132", "agent": "claude",
+            "project": "26test", "project_display": "26test", "project_key": "83c8ef9f:26test",
+            "wrap_pid": 99132, "child_pid": 99135, "started_at_ms": 1798800000000,
+            "last_conversation_id": "22222222-2222-4222-8222-222222222222",
+            "state": "running", "activity": "idle", "turn_finished": True,
+        }
+        target_inst = {
+            "endpoint_id": "shellkeep:wrap:99133:1798800000000",
+            "owner_bus": "shellkeep", "node_kind": "external_terminal",
+            "keep_id": "K133", "short_id": "K133", "agent": "agy",
+            "project": "26agux", "project_display": "26agux", "project_key": "091193d9:26agux",
+            "wrap_pid": 99133, "child_pid": 99134, "started_at_ms": 1798800000000,
+            "last_conversation_id": "11111111-1111-4111-8111-111111111111",
+            "state": "running", "activity": "idle", "turn_finished": True,
+            "pty_bus_socket": "/tmp/sk-501/w_99133.sock", "app": "ighostvt", "tty": "/dev/ttys933",
+        }
+        gw.instances_loader = lambda: [dict(sender_inst), dict(target_inst)]
+        gw.sid_details_loader = lambda: {"/dev/ttys933": {"sid": "196", "state": "attached", "exact": False}}
+
+        caller = {
+            "known": True, "verified": True, "owner_bus": "shellkeep",
+            "wrap_id": "99132:1798800000000", "endpoint_id": sender_inst["endpoint_id"],
+            "wrap_pid": 99132, "keep_id": "K132", "short_id": "K132",
+            "agent": "claude", "project": "26test", "project_key": "83c8ef9f:26test",
+            "terminal": "iGhostVT #225",
+        }
+        idle_scr = "─" * 50 + "\n>\n" + "─" * 50 + "\n? for shortcuts  auto · Gemini Neon · high · 90%(4h)"
+        written_box = {"doorbell": "", "period_calls": 0}
+
+        def _legacy_period_fail_rpc(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+            if op == "inspect":
+                if written_box["doorbell"]:
+                    scr = "─" * 50 + f"\n> {written_box['doorbell']}\n" + "─" * 50 + "\n? for shortcuts  auto · Gemini Neon · high · 90%(4h)"
+                    return {"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 80.0, "output_seq": 5, "screen": scr}
+                return {"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 80.0, "output_seq": 5, "screen": idle_scr}
+            if op == "inject_doorbell":
+                db = str((extra or {}).get("doorbell") or "")
+                if db == "。":
+                    written_box["period_calls"] += 1
+                    written_box["doorbell"] += "。"
+                    return {"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": "写句号后前台又被抢占"}
+                written_box["doorbell"] = db
+                return {"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": "写门铃后前台发生变化（sh），已停止补发回车。"}
+            if op == "submit_enter":
+                return {"ok": False, "code": "UNKNOWN_OP", "error": "未知操作 submit_enter"}
+            return {"ok": False, "code": "UNKNOWN_OP", "error": "unknown"}
+
+        notified: list[tuple[str, str]] = []
+        gw.notify_fn = lambda title, body: notified.append((title, body))
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_legacy_period_fail_rpc):
+            # 第 1 条：旧 wrap 写门铃遇 sh -> 就地 3s 兜底遇到 UNKNOWN_OP 绝不未落盘就写句号，转交持久化恢复器（Codex P1-1）
+            res1 = gw.ask_terminal(caller=caller, target="#K133", text="请核对构建结果", expect_reply=False, if_busy="queue", wait_sec=0)
+            msg1 = res1["msg_id"]
+            self.assertEqual(written_box["period_calls"], 0, "未落盘前就地 3s 循环绝不得提前写句号")
+
+            # 第 2 条紧随其后排队发给 K133
+            res2 = gw.ask_terminal(caller=caller, target="#K133", text="第二条跟进消息", expect_reply=False, if_busy="queue", wait_sec=0)
+            msg2 = res2["msg_id"]
+
+            # 第 1 次巡检：持久化落盘 legacy_period_attempted=True 后单次写“。”失败 -> 立刻告警且同步中止排在后面的 msg2
+            clock_val["t"] += 5.0
+            mono_val["m"] += 5.0
+            gw.process_queue_once(force=True)
+            self.assertEqual(written_box["period_calls"], 1, "只允许持久化后尝试写一次句号")
+
+            # 第 2 次巡检：绝不再写第二次句号
+            clock_val["t"] += 5.0
+            mono_val["m"] += 5.0
+            gw.process_queue_once(force=True)
+            self.assertEqual(written_box["period_calls"], 1, "句号失败后绝不得重试第二次")
+
+            w1 = gw.wait_for_reply(caller=caller, msg_id=msg1, wait_sec=0)
+            self.assertFalse(w1.get("ok"), f"旧句号失败必须立刻告警而非静默排队：{w1}")
+            self.assertEqual(w1.get("code"), "UNSUBMITTED_DOORBELL_STUCK", w1)
+            self.assertIn("未能自动提交回车", w1.get("error") or "")
+            self.assertIn("残留", w1.get("error") or "")
+
+            # 排在后面的第 2 条也应立刻收到 UNSUBMITTED_DOORBELL_STUCK，绝不傻等 30 分钟
+            w2 = gw.wait_for_reply(caller=caller, msg_id=msg2, wait_sec=0)
+            self.assertFalse(w2.get("ok"), w2)
+            self.assertEqual(w2.get("code"), "UNSUBMITTED_DOORBELL_STUCK", w2)
+
+            self.assertTrue(any("未提交" in title or "未提交" in detail for _, title, detail in logs), logs)
+            self.assertTrue(notified, "卡住时应触发桌面提醒")
+            summary = gw.bus.ui_summary()
+            self.assertTrue(summary.get("unsubmitted_doorbells"), f"界面状态必须展示未提交卡住的门铃：{summary}")
+            self.assertTrue(summary["unsubmitted_doorbells"][0]["stuck"])
+
+        # 场景 2：普通残留（如被用户敲键阻断）严格验证 59 秒不误报、60 秒临界必报！
+        gw.bus.clear_unsubmitted_doorbell(msg1)
+        notified.clear()
+        logs.clear()
+        clock_val["t"] = 4000.0
+        mono_val["m"] = 600.0
+        gw.bus.register_message(
+            msg_id="m_60s_edge", thread_id="th_60s", hop=1, max_hops=6,
+            reply_to="", active_chain=[],
+            sender={"endpoint_id": sender_inst["endpoint_id"], "project": "26test", "agent": "claude", "short_id": "K132"},
+            target={"endpoint_id": target_inst["endpoint_id"], "project": "26agux", "agent": "agy", "short_id": "K133"},
+            body="60 秒临界测试正文", expect_reply=False,
+        )
+        gw.bus.update_delivery_state("m_60s_edge", status="queued")
+        gw._register_unsubmitted_doorbell(
+            target_inst=target_inst, msg_id="m_60s_edge", doorbell="【AI总线来信 #m_60s_edge】请读信",
+            channel="wrap_pty_bus", code="USER_TYPING", error="用户敲键", written_wall=4000.0,
+        )
+        scr_60 = "─" * 50 + "\n> 【AI总线来信 #m_60s_edge】请读信\n" + "─" * 50 + "\n? for shortcuts  auto · Gemini Neon · high · 90%(4h)"
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value={"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 0.5, "output_seq": 9, "screen": scr_60}):
+            # 59 秒：尚未达到 60 秒告警线，不触发告警
+            clock_val["t"] = 4059.0
+            mono_val["m"] = 659.0
+            gw.process_queue_once(force=True)
+            self.assertEqual(notified, [], "59 秒时尚未到 1 分钟线，不应提前告警")
+            self.assertEqual((gw.bus.get_message("m_60s_edge") or {}).get("status"), "queued")
+
+            # 60.5 秒：先验证严格写盘失败时原地原子回滚（protect_msg_id 透传、rec/u_meta 对象身份不变、即使写前被误删也恢复索引、零回调，Codex v7 P2-2）
+            clock_val["t"] = 4060.5
+            mono_val["m"] = 660.5
+            settled_events: list[dict[str, Any]] = []
+            gw.bus.add_settlement_listener(lambda ev: settled_events.append(dict(ev)))
+            rec_obj_before = gw.bus._messages["m_60s_edge"]
+            u_meta_before = rec_obj_before["unsubmitted_doorbell"]
+            persist_calls: list[dict[str, Any]] = []
+
+            def _fail_persist_and_drop(*, strict: bool = False, protect_msg_id: str = "") -> bool:
+                persist_calls.append({"strict": strict, "protect_msg_id": protect_msg_id})
+                # 模拟极端情况下内部误删索引后写盘失败，验证回滚恢复索引
+                gw.bus._messages.pop("m_60s_edge", None)
+                return False
+
+            with mock.patch.object(gw.bus, "_persist_locked", side_effect=_fail_persist_and_drop):
+                gw.process_queue_once(force=True)
+            gw.bus.flush_settlements()
+            self.assertEqual(persist_calls, [{"strict": True, "protect_msg_id": "m_60s_edge"}])
+            self.assertEqual(notified, [], "告警落盘失败时必须回滚状态，绝不假成功")
+            self.assertEqual(settled_events, [], "告警落盘失败时外部结算监听器必须零回调")
+            self.assertIn("m_60s_edge", gw.bus._messages, "写盘失败回滚必须恢复消息索引")
+            self.assertIs(gw.bus._messages["m_60s_edge"], rec_obj_before, "回滚必须原地恢复原 rec 对象")
+            self.assertIs(gw.bus._messages["m_60s_edge"]["unsubmitted_doorbell"], u_meta_before, "回滚必须原地恢复原 u_meta 对象")
+            self.assertEqual(rec_obj_before.get("status"), "queued")
+            self.assertEqual(rec_obj_before.get("error_code"), "")
+            self.assertEqual(rec_obj_before.get("error_detail"), "")
+            self.assertFalse(u_meta_before.get("stuck_notified"))
+
+            # 恢复写盘后重跑：一次性原子落盘标记 stuck_notified + 结算 UNSUBMITTED_DOORBELL_STUCK + 桌面提醒
+            gw.process_queue_once(force=True)
+            self.assertTrue(notified, "超过 60 秒必须立即触发桌面告警")
+            rec_60 = gw.bus.get_message("m_60s_edge") or {}
+            self.assertEqual(rec_60.get("status"), "failed")
+            self.assertEqual(rec_60.get("error_code"), "UNSUBMITTED_DOORBELL_STUCK")
+
+    def test_expired_residual_notification_read_message_returns_body_and_expired_notice(self) -> None:
+        from core import ai_bus, ai_gateway, config as ui_config
+
+        cfg = ui_config.load_ui_config()
+        cfg["ai_access"]["mode"] = "all_agent_bus"
+        ui_config.save_ui_config(cfg)
+
+        # K132 #3 & Codex P1-6：不做独立 expired_archive，按 24h 时间淘汰 + 条数上限 2000 + 文件上限 64MiB 与 48MiB 写前字节预算
+        self.assertGreaterEqual(ai_bus.MAILBOX_MAX_MESSAGES, 2000)
+        self.assertGreaterEqual(ai_bus.MAILBOX_TTL_SEC, 86400.0)
+        self.assertGreaterEqual(ai_bus.MAILBOX_FILE_MAX_BYTES, 64 * 1024 * 1024)
+        self.assertLess(ai_bus.MAILBOX_PERSIST_BUDGET_BYTES, ai_bus.MAILBOX_FILE_MAX_BYTES)
+
+        gw = ai_gateway.AiGateway()
+        gw.auto_start_queue_dispatcher = False
+        gw.sid_details_loader = lambda: {}
+        sender = {"endpoint_id": "shellkeep:wrap:1001:1", "project": "26test", "agent": "claude", "short_id": "K132", "terminal": "iGhostVT #225"}
+        target = {"endpoint_id": "shellkeep:wrap:1002:1", "project": "26agux", "agent": "agy", "short_id": "K133", "terminal": "iGhostVT #196"}
+        target_caller = {"known": True, "verified": True, "owner_bus": "shellkeep", "endpoint_id": target["endpoint_id"], "wrap_pid": 1002}
+        stranger_caller = {"known": True, "verified": True, "owner_bus": "shellkeep", "endpoint_id": "shellkeep:wrap:9999:1", "wrap_pid": 9999}
+
+        # 1) 已结算为 QUEUE_EXPIRED 的消息：read_message 必须返回正文 + expired=True + 明确中文过期提示
+        rec1 = gw.bus.register_message(
+            msg_id="m_exp_in_box", thread_id="th_exp1", hop=1, max_hops=6,
+            reply_to="", active_chain=[],
+            sender=sender, target=target, body="这是过期前想通知 K133 的关键正文 A", expect_reply=False,
+        )
+        gw.bus.update_delivery_state(rec1["msg_id"], status="failed", error_code="QUEUE_EXPIRED", error_detail="排队超时已过期")
+        r_box = gw.bus.read_message("m_exp_in_box", target_caller)
+        self.assertTrue(r_box.get("ok"), r_box)
+        self.assertTrue(r_box.get("expired"), r_box)
+        self.assertEqual(r_box.get("text"), "这是过期前想通知 K133 的关键正文 A")
+        self.assertIn("已过期", r_box.get("expired_notice") or "")
+
+        # 2) 连续涌入 250 条新消息（旧版 200 条上限下早就淘汰报 MESSAGE_NOT_FOUND）并模拟后台重启重读磁盘：
+        #    24 小时内的过期/卡死残留消息仍完整保留在主信箱中，且权限校验不变（无关终端仍拒绝）
+        rec2 = gw.bus.register_message(
+            msg_id="m_exp_high_traffic", thread_id="th_exp2", hop=1, max_hops=6,
+            reply_to="", active_chain=[],
+            sender=sender, target=target, body="这是高流量 250 条消息后仍须保留的原始正文 B", expect_reply=True,
+        )
+        gw.bus.update_delivery_state(rec2["msg_id"], status="failed", error_code="UNSUBMITTED_DOORBELL_STUCK", error_detail="门铃未提交卡住")
+        for idx in range(250):
+            mid_n = f"m_fill_{idx:04d}"
+            gw.bus.register_message(
+                msg_id=mid_n, thread_id=f"th_f_{idx}", hop=1, max_hops=6,
+                reply_to="", active_chain=[],
+                sender=sender, target=target, body=f"fill {idx}", expect_reply=False,
+            )
+            gw.bus.update_delivery_state(mid_n, status="delivered")
+
+        gw2 = ai_gateway.AiGateway()
+        gw2.auto_start_queue_dispatcher = False
+        r_stranger = gw2.bus.read_message("m_exp_high_traffic", stranger_caller)
+        self.assertFalse(r_stranger.get("ok"), "无关终端绝不能读取过期残留消息")
+        r_kept = gw2.bus.read_message("m_exp_high_traffic", target_caller)
+        self.assertTrue(r_kept.get("ok"), f"250 条流量后 24 小时内的残留消息不应被过早淘汰：{r_kept}")
+        self.assertTrue(r_kept.get("expired"), r_kept)
+        self.assertEqual(r_kept.get("text"), "这是高流量 250 条消息后仍须保留的原始正文 B")
+        self.assertIn("已过期", r_kept.get("expired_notice") or "")
+
+        # 3) Codex P1-6 / P2-1 / v3 P1-4 & P1-5：
+        #    (a) 压低常规预算只淘汰普通已结算消息，绝不淘汰受保护的 UNSUBMITTED_DOORBELL_STUCK；
+        #    (b) 即使受保护记录已占满上限，新注册消息（protect_msg_id）绝不被自身淘汰！
+        from unittest import mock as _mock
+        with _mock.patch.object(ai_bus, "MAILBOX_PERSIST_BUDGET_BYTES", 20 * 1024):
+            with gw2.bus._cond:
+                ok_p = gw2.bus._persist_locked(strict=True)
+            self.assertTrue(ok_p)
+        self.assertIsNotNone(gw2.bus.get_message("m_exp_high_traffic"), "受保护的残留告警消息绝不得被字节预算或条数淘汰挤出")
+        self.assertLess(gw2.bus._mailbox_file().stat().st_size, 64 * 1024)
+
+        with _mock.patch.object(ai_bus, "MAILBOX_MAX_MESSAGES", 1):
+            gw2.bus.register_message(
+                msg_id="m_brand_new_safe", thread_id="th_new", hop=1, max_hops=6,
+                reply_to="", active_chain=[],
+                sender=sender, target=target, body="新注册消息绝不能被自身淘汰", expect_reply=False,
+            )
+        self.assertIsNotNone(gw2.bus.get_message("m_brand_new_safe"), "新注册消息绝不得在 register_message 落盘时自淘汰")
+
+        # (c) 极端防损坏硬红线（Codex v4）：当受保护记录本身撑破文件硬上限时强制裁剪旧记录，确保落盘文件严格 < MAILBOX_FILE_MAX_BYTES
+        for idx_s in range(4):
+            mid_s = f"m_stuck_big_{idx_s}"
+            gw2.bus.register_message(
+                msg_id=mid_s, thread_id=f"th_sb_{idx_s}", hop=1, max_hops=6,
+                reply_to="", active_chain=[],
+                sender=sender, target=target, body=("X" * 3000), expect_reply=False,
+            )
+            gw2.bus.update_delivery_state(mid_s, status="failed", error_code="UNSUBMITTED_DOORBELL_STUCK")
+        size_before_hc = gw2.bus._mailbox_file().stat().st_size
+        with _mock.patch.object(ai_bus, "MAILBOX_PERSIST_BUDGET_BYTES", 4096), \
+             _mock.patch.object(ai_bus, "MAILBOX_FILE_MAX_BYTES", 6 * 1024 + 1024 * 1024):
+            # 构造 hard_ceiling = 6 KiB 验证极端硬裁剪真正触发并保护最新消息
+            with gw2.bus._cond:
+                ok_hc = gw2.bus._persist_locked(strict=True, protect_msg_id="m_stuck_big_3")
+            self.assertTrue(ok_hc)
+        self.assertIsNotNone(gw2.bus.get_message("m_stuck_big_3"))
+        self.assertIsNone(gw2.bus.get_message("m_stuck_big_0"), "触发极端硬红线时必须裁剪最老的已结算受保护记录")
+        self.assertLess(gw2.bus._mailbox_file().stat().st_size, size_before_hc)
+
+    def test_k97_spinner_busy_queues_and_10m_quiet_marks_suspected_stalled_without_keys(self) -> None:
+        """K132（K100-1620.md）：以 K97 真实脱敏画面结构为样本，验证：
+        1) 转圈行 + esc to cancel + 空输入框（含 2 个后台任务托盘）判忙碌走排队，绝不再返回 UNKNOWN_STATE 拒收；
+        2) 画面静默超 10 分钟且仍显示转圈 -> 列表与状态明确标为「疑似停滞」，提醒用户查看且绝不自动按键/打断/重画；
+        3) 有草稿或审批弹窗时仍照旧拦截；并补齐 Codex v5 剩余 3 处边界回归（空实时基线不采信旧 accepted_pair、
+           即时补回车超时内存防重锁、0.4s 短重试 text_written 统一残留登记）。"""
+        from unittest import mock
+        from core import ai_gateway, config as ui_config, pty_bus
+
+        cfg = ui_config.load_ui_config()
+        cfg["ai_access"]["mode"] = "all_agent_bus"
+        cfg["ai_access"]["require_first_send_confirm"] = False
+        ui_config.save_ui_config(cfg)
+
+        # K97 真实画面脱敏结构样本（保留完整视觉层次与符号，不含真实项目内容）
+        k97_screen_busy = "\n".join([
+            "● Explored 1 file (demo-review.md)",
+            "● Ran 1 command, checked 1 task (...) (ctrl+o to expand)",
+            "",
+            "▸ Thought for 7s, 354 tokens",
+            "",
+            "  Summary paragraph line 1",
+            "⣻ Process observation reveals background build is still running...",
+            "",
+            ">",
+            "────────────────────────────────────────────────────────────────────────────── ctx 52% ─",
+            "  ● [12:32:31] worker_job_a ... running",
+            "  ● [12:16:13] worker_job_b ... running",
+            "────────────────────────────────────────────────────────────────────────────────────────",
+            "esc to cancel                          auto · Gemini Neon · high · ▇ 77%(1h) · 2 task(s) · /task",
+            "? for shortcuts",
+        ])
+        k97_screen_draft = k97_screen_busy.replace("\n>\n", "\n> 用户草稿尚未提交\n")
+        k97_screen_approval = k97_screen_busy.replace(
+            "\n>\n",
+            "\nGrant requested permission?\n> 1. Yes, grant permission\n  2. No, deny permission\n",
+        )
+        k97_screen_survey = (
+            "How's the CLI experience so far?\n"
+            "Help us improve: [1] Good [2] Fine [3] Bad [0] Skip\n"
+            "esc to cancel\n"
+        )
+
+        k97_screen_interrupt = k97_screen_busy.replace("esc to cancel", "esc to interrupt")
+        # K97 按 Esc 后的真实脱敏画面结构：esc to cancel 消失、空输入框、孤立 ⣻ 残影、2 个后台任务托盘、底栏 press esc again to rewind
+        k97_screen_post_esc = "\n".join([
+            "▸ Thought for 7s, 354 tokens",
+            "",
+            "  Summary paragraph line 1",
+            "⣻",
+            "────────────────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "────────────────────────────────────────────────────────────────────────────── ctx 52% ─",
+            "  ● [12:32:31] worker_job_a ... running",
+            "  ● [12:16:13] worker_job_b ... running",
+            "────────────────────────────────────────────────────────────────────────────────────────",
+            "  press esc again to rewind",
+            "? for shortcuts",
+        ])
+        k97_screen_post_esc_redrawn = k97_screen_post_esc.replace("\n⣻\n", "\n")
+
+        # 1) 分类验证：空输入框+转圈+esc to cancel/interrupt -> BUSY；草稿 -> USER_TYPING；审批 -> AWAITING_APPROVAL；满意度 -> ''
+        self.assertEqual(ai_gateway.detect_screen_spinner_busy(k97_screen_busy, "agy"), "BUSY")
+        self.assertEqual(ai_gateway.detect_screen_spinner_busy(k97_screen_interrupt, "agy"), "BUSY")
+        self.assertEqual(ai_gateway.detect_screen_spinner_busy(k97_screen_draft, "agy"), "USER_TYPING")
+        self.assertEqual(ai_gateway.detect_screen_spinner_busy(k97_screen_approval, "agy"), "AWAITING_APPROVAL")
+        self.assertEqual(ai_gateway.detect_screen_spinner_busy(k97_screen_survey, "agy"), "")
+        # 按 Esc 后孤立 ⣻ 残影 -> UNKNOWN_STATE（不直判 IDLE，交给无按键重画）；重画清掉 ⣻ 后即使底栏保留 press esc again to rewind 也判 IDLE
+        self.assertEqual(ai_gateway.classify_prompt_screen(k97_screen_post_esc, "agy"), "UNKNOWN_STATE")
+        self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(k97_screen_post_esc))
+        self.assertEqual(ai_gateway.classify_prompt_screen(k97_screen_post_esc_redrawn, "agy"), "IDLE")
+
+        # 2) 真正在生成中（background_only=False）且画面静默：899 秒不标停滞，900 秒（15 分钟）起标「疑似停滞」并仅发通知、绝不按 Esc
+        k97_inst_gen = {
+            "endpoint_id": "shellkeep:wrap:99097:1798800000000",
+            "owner_bus": "shellkeep", "node_kind": "external_terminal",
+            "keep_id": "K97", "short_id": "K97", "agent": "agy",
+            "project": "26agux", "project_display": "26agux", "project_key": "091193d9:26agux",
+            "wrap_pid": 99097, "child_pid": 99098, "started_at_ms": 1798800000000,
+            "last_conversation_id": "97979797-1620-4162-8162-1234567890ab",
+            "state": "running", "activity": "generating", "idle_seconds": 1260.0,
+            "turn_finished": False, "background_only": False,
+            "pty_bus_socket": "/tmp/sk-501/w_99097.sock", "app": "ighostvt", "tty": "/dev/ttys997",
+        }
+        ops_called: list[str] = []
+
+        def _make_k97_rpc(screen: str, quiet_sec: float):
+            def _rpc(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+                ops_called.append(op)
+                if op == "inspect":
+                    return {
+                        "ok": True, "paused": False, "is_agent_foreground": True,
+                        "human_idle_sec": 3600.0, "screen_quiet_sec": quiet_sec,
+                        "output_seq": 100, "vt_version": 3, "supports_redraw": True, "screen": screen,
+                    }
+                raise AssertionError(f"疑似停滞或忙碌场景绝不得自动调用 {op}")
+            return _rpc
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_k97_rpc(k97_screen_busy, 899.0)):
+            ai_gateway.reconcile_activity_with_screen(k97_inst_gen, allow_host_probe=False)
+        self.assertFalse(k97_inst_gen.get("suspected_stalled"), "899 秒未满 15 分钟不应标为疑似停滞")
+        self.assertEqual(ops_called, ["inspect"])
+        ops_called.clear()
+
+        k97_inst_900 = dict(k97_inst_gen)
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_k97_rpc(k97_screen_busy, 900.0)):
+            ai_gateway.reconcile_activity_with_screen(k97_inst_900, allow_host_probe=False)
+        self.assertEqual(k97_inst_900.get("activity"), "suspected_stalled")
+        self.assertTrue(k97_inst_900.get("suspected_stalled"))
+        self.assertEqual(ops_called, ["inspect"])
+        ops_called.clear()
+
+        k97_inst_stalled = dict(k97_inst_gen)
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_k97_rpc(k97_screen_busy, 1260.0)):
+            ai_gateway.reconcile_activity_with_screen(k97_inst_stalled, allow_host_probe=False)
+        self.assertEqual(k97_inst_stalled.get("activity"), "suspected_stalled")
+        self.assertTrue(k97_inst_stalled.get("suspected_stalled"))
+        self.assertEqual(k97_inst_stalled.get("stalled_quiet_sec"), 1260)
+        self.assertIn("疑似停滞", k97_inst_stalled.get("activity_hint") or "")
+        self.assertIn("21 分钟", k97_inst_stalled.get("activity_hint") or "")
+        self.assertFalse(ai_gateway.is_instance_activity_sendable(k97_inst_stalled))
+        self.assertEqual(ops_called, ["inspect"])
+        ops_called.clear()
+
+        # 3) K132 K100-1645 核心验收：
+        #    3a) 真正在生成中（foreground 未结束）+ esc to cancel -> 判 TARGET_BUSY 走排队，绝不重画、绝不按 Esc，15m+ 仅发系统通知；
+        gw = ai_gateway.AiGateway()
+        gw.auto_start_queue_dispatcher = False
+        gw.sid_details_loader = lambda: {}
+        gw.pid_alive = lambda _pid: True
+        gw.proc_start_reader = lambda _pid: 1798800000
+        gw.cid_reader = lambda inst: str(inst.get("last_conversation_id") or "")
+        gw.tool_children_fn = lambda _pid: False
+        gw.sleep = lambda _s: None
+        notified_k97: list[tuple[str, str]] = []
+        gw.notify_fn = lambda t, b: notified_k97.append((t, b))
+        gw.enrich_ui_flags(k97_inst_stalled)
+        self.assertTrue(any("疑似停滞" in t for t, _ in notified_k97), "真挂住 15 分钟以上应发送系统通知")
+        notified_k97.clear()
+
+        bg_inflight = {
+            "busy": True, "blocking_busy": True, "uncertain": False, "generating": False,
+            "max_done_planner_idx": 1710,
+            "tasks": [
+                {"kind": "background_task", "step_idx": 1637, "step_status": 2},
+                {"kind": "background_task", "step_idx": 1668, "step_status": 2},
+            ],
+            "pending_steps": [], "timers": [], "subagents": [], "tool_children": [], "daemons": [],
+            "has_post_done_activity": False,
+        }
+        gw.inflight_reader = lambda _inst, _cid: dict(bg_inflight)
+        sender_inst = {
+            "endpoint_id": "shellkeep:wrap:99132:1798800000000",
+            "owner_bus": "shellkeep", "node_kind": "external_terminal",
+            "keep_id": "K132", "short_id": "K132", "agent": "claude",
+            "project": "26test", "project_display": "26test", "project_key": "83c8ef9f:26test",
+            "wrap_pid": 99132, "child_pid": 99135, "started_at_ms": 1798800000000,
+            "last_conversation_id": "22222222-2222-4222-8222-222222222222",
+            "state": "running", "activity": "idle", "turn_finished": True,
+        }
+        live_k97_box = {"inst": dict(k97_inst_stalled)}
+        gw.instances_loader = lambda: [dict(sender_inst), dict(live_k97_box["inst"])]
+        caller = {
+            "known": True, "verified": True, "owner_bus": "shellkeep",
+            "wrap_id": "99132:1798800000000", "endpoint_id": sender_inst["endpoint_id"],
+            "wrap_pid": 99132, "keep_id": "K132", "short_id": "K132",
+            "agent": "claude", "project": "26test", "project_key": "83c8ef9f:26test",
+            "terminal": "iGhostVT #225",
+        }
+        pub_k97 = gw.public_terminal(k97_inst_stalled, caller)
+        self.assertEqual(pub_k97["activity"], "suspected_stalled")
+        self.assertTrue(pub_k97.get("suspected_stalled"))
+        self.assertFalse(pub_k97["can_send"])
+        self.assertIn("疑似停滞", pub_k97.get("activity_hint") or "")
+
+        # 3a) 前台确实仍在生成中（turn_finished=False）+ 转圈 + esc to cancel -> 判 TARGET_BUSY 走排队，零重画、零按键
+        gw.activity_reader = lambda _inst, _cid: {
+            "activity": "generating", "idle_seconds": 1260.0, "turn_finished": False, "signal": "agy_generating",
+        }
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_k97_rpc(k97_screen_busy, 1260.0)), \
+             mock.patch.object(ai_gateway, "_capture_verified_host_screen_for_pty", return_value=""):
+            r_q = gw.ask_terminal(caller=caller, target="#K97", text="请同步最新进度", expect_reply=False, if_busy="queue", wait_sec=0)
+        self.assertTrue(r_q.get("ok"), f"K97 前台生成中画面应进入排队而非拒收：{r_q}")
+        self.assertTrue(r_q.get("queued"), r_q)
+        self.assertEqual(ops_called, ["inspect"], "前台真正在生成中时绝不得自动按键或触发 redraw")
+        ops_called.clear()
+
+        # 3b) K132 K100-1645 最高优先级验收：「已结束 + 后台任务在跑 + 旧画面带 esc to cancel」无人值守自动重画并直接送达！
+        gw.activity_reader = lambda _inst, _cid: {
+            "activity": "running_tool",
+            "idle_seconds": 1260.0,
+            "turn_finished": False,
+            "signal": "agy_inflight_work",
+            "inflight": dict(bg_inflight),
+            "foreground": {"activity": "idle", "idle_seconds": 1260.0, "turn_finished": True, "signal": "agy_planner_done"},
+        }
+        k97_idle_after_redraw = "\n".join([
+            "────────────────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "────────────────────────────────────────────────────────────────────────────── ctx 52% ─",
+            "  ● [12:32:31] worker_job_a ... running",
+            "  ● [12:16:13] worker_job_b ... running",
+            "────────────────────────────────────────────────────────────────────────────────────────",
+            "? for shortcuts                        auto · Gemini Neon · high · ▇ 77%(1h) · 2 task(s)",
+        ])
+        pre_esc_state = {"redrawn": False, "ops": [], "injected": []}
+
+        def _pre_esc_unattended_rpc(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+            pre_esc_state["ops"].append(op)
+            if op == "inspect":
+                scr_now = k97_idle_after_redraw if pre_esc_state["redrawn"] else k97_screen_busy
+                return {
+                    "ok": True, "paused": False, "is_agent_foreground": True,
+                    "human_idle_sec": 1260.0, "screen_quiet_sec": 1260.0,
+                    "output_seq": 301 if pre_esc_state["redrawn"] else 300,
+                    "vt_version": 3, "supports_redraw": True, "screen": scr_now,
+                }
+            if op == "redraw":
+                pre_esc_state["redrawn"] = True
+                return {"ok": True, "redrawn": True, "output_seq_before": 300, "output_seq_after": 301}
+            if op == "inject_doorbell":
+                pre_esc_state["injected"].append((extra or {}).get("doorbell"))
+                return {"ok": True, "submitted": True}
+            raise AssertionError(f"意外操作 {op}")
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_pre_esc_unattended_rpc), \
+             mock.patch.object(ai_gateway, "_capture_verified_host_screen_for_pty", return_value=""):
+            r_unatt = gw.ask_terminal(caller=caller, target="#K97", text="无人按Esc也必须自动送达", expect_reply=False, if_busy="queue", wait_sec=0)
+        self.assertTrue(r_unatt.get("ok") and not r_unatt.get("queued"), f"已结束+后台任务+旧画面应自动无按键重画并直接送达：{r_unatt}")
+        self.assertIn("redraw", pre_esc_state["ops"])
+        self.assertEqual(len(pre_esc_state["injected"]), 1, "无人操作下必须自动送达 1 次且绝不按 Esc")
+
+        # 3c) 按 Esc 后（孤立 ⣻ 残影 + press esc again to rewind + 2 个后台任务）同样允许无按键 redraw 自愈！
+        gw._redraw_state.clear()
+        post_esc_state = {"redrawn": False, "ops": []}
+
+        def _post_esc_rpc(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+            post_esc_state["ops"].append(op)
+            if op == "inspect":
+                scr_now = k97_screen_post_esc_redrawn if post_esc_state["redrawn"] else k97_screen_post_esc
+                return {
+                    "ok": True, "paused": False, "is_agent_foreground": True,
+                    "human_idle_sec": 358.0, "screen_quiet_sec": 358.0,
+                    "output_seq": 201 if post_esc_state["redrawn"] else 200,
+                    "vt_version": 3, "supports_redraw": True, "screen": scr_now,
+                }
+            if op == "redraw":
+                post_esc_state["redrawn"] = True
+                return {"ok": True, "redrawn": True, "output_seq_before": 200, "output_seq_after": 201}
+            raise AssertionError(f"仅允许无按键 redraw，绝不得调用 {op}")
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_post_esc_rpc), \
+             mock.patch.object(ai_gateway, "_capture_verified_host_screen_for_pty", return_value=""):
+            ev_post = gw._evaluate_local_target_for_delivery(k97_inst_stalled, allow_redraw=True)
+        self.assertTrue(ev_post["ready"], f"按 Esc 后仅有后台任务的残影应允许无按键自动重画并自愈：{ev_post}")
+        self.assertIn("redraw", post_esc_state["ops"])
+        self.assertNotIn("inject_doorbell", post_esc_state["ops"])
+
+        # 3d) 重画 2 次仍不恢复（K132 K100-1645）：保留排队不丢消息、列表标「画面未刷新」、发系统通知！
+        gw._redraw_state.clear()
+        notified_k97.clear()
+        mono_r = {"m": 1000.0}
+        gw.mono = lambda: mono_r["m"]
+
+        def _always_ghost_rpc(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+            if op == "inspect":
+                return {
+                    "ok": True, "paused": False, "is_agent_foreground": True,
+                    "human_idle_sec": 358.0, "screen_quiet_sec": 358.0,
+                    "output_seq": 200, "vt_version": 3, "supports_redraw": True, "screen": k97_screen_post_esc,
+                }
+            if op == "redraw":
+                return {"ok": True, "redrawn": True, "output_seq_before": 200, "output_seq_after": 200}
+            return {"ok": False, "code": "UNKNOWN_OP"}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_always_ghost_rpc), \
+             mock.patch.object(ai_gateway, "_capture_verified_host_screen_for_pty", return_value=""):
+            r_unr1 = gw.ask_terminal(caller=caller, target="#K97", text="重画第1次失败保留排队", expect_reply=False, if_busy="queue", wait_sec=0)
+            self.assertTrue(r_unr1.get("ok") and r_unr1.get("queued"), r_unr1)
+            mono_r["m"] += 65.0
+            r_unr2 = gw.ask_terminal(caller=caller, target="#K97", text="重画第2次失败标画面未刷新并保留排队", expect_reply=False, if_busy="queue", wait_sec=0)
+            self.assertTrue(r_unr2.get("ok") and r_unr2.get("queued"), f"重画 2 次仍未恢复必须保留排队不丢消息：{r_unr2}")
+        self.assertTrue(any("画面未刷新" in t for t, _ in notified_k97), f"重画 2 次未恢复必须发系统通知：{notified_k97}")
+        pub_unr = gw.public_terminal(dict(k97_inst_gen), caller)
+        self.assertTrue(pub_unr.get("screen_unrefreshed"), pub_unr)
+        self.assertIn("画面未刷新", pub_unr.get("activity_hint") or "")
+        # 目标自然恢复 IDLE 后自动清除「画面未刷新」标记（非手工清空状态，Codex v8 P2-3）
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_k97_rpc(k97_idle_after_redraw, 20.0)), \
+             mock.patch.object(ai_gateway, "_capture_verified_host_screen_for_pty", return_value=""):
+            ev_rec = gw._evaluate_local_target_for_delivery(k97_inst_gen, allow_redraw=True)
+        self.assertTrue(ev_rec["ready"], ev_rec)
+        pub_unr_cleared = gw.public_terminal(dict(k97_inst_gen), caller)
+        self.assertFalse(pub_unr_cleared.get("screen_unrefreshed"), "自然恢复 IDLE 后必须自动清除画面未刷新标记")
+
+        # 3e) 原生宿主降级路径（无 PTY socket）同样把转圈+esc to cancel 判为 TARGET_BUSY 走排队（Codex v6 P2-2）
+        k97_no_pty = {**k97_inst_stalled, "pty_bus_socket": ""}
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=None), \
+             mock.patch.object(pty_bus, "verify_tty_agent_foreground", return_value=(True, "")), \
+             mock.patch.object(pty_bus, "host_capture_screen", return_value=(k97_screen_busy, "")):
+            gw.sid_details_loader = lambda: {"/dev/ttys997": {"sid": "220", "state": "attached", "exact": True}}
+            with mock.patch.object(engine, "resolve_ighostvt_cli_bin", return_value="/usr/local/bin/ighostvt"):
+                ev_host_busy = gw._evaluate_local_target_for_delivery(k97_no_pty, allow_redraw=False)
+        self.assertFalse(ev_host_busy["ready"])
+        self.assertEqual(ev_host_busy["code"], "TARGET_BUSY")
+
+        # 4) 草稿、审批弹窗、满意度调查仍照旧严格拦截（满意度调查绝不重画、绝不按键、绝不排队）
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_k97_rpc(k97_screen_draft, 1260.0)), \
+             mock.patch.object(ai_gateway, "_capture_verified_host_screen_for_pty", return_value=""):
+            ev_d = gw._evaluate_local_target_for_delivery(k97_inst_stalled, allow_redraw=False)
+        self.assertFalse(ev_d["ready"])
+        self.assertEqual(ev_d["code"], "USER_TYPING")
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_k97_rpc(k97_screen_approval, 1260.0)), \
+             mock.patch.object(ai_gateway, "_capture_verified_host_screen_for_pty", return_value=""):
+            ev_a = gw._evaluate_local_target_for_delivery(k97_inst_stalled, allow_redraw=False)
+        self.assertFalse(ev_a["ready"])
+        self.assertEqual(ev_a["code"], "AWAITING_APPROVAL")
+        ops_called.clear()
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_make_k97_rpc(k97_screen_survey, 1260.0)), \
+             mock.patch.object(ai_gateway, "_capture_verified_host_screen_for_pty", return_value=""):
+            r_srv_k97 = gw.ask_terminal(caller=caller, target="#K97", text="调查弹窗不排队", expect_reply=False, if_busy="queue", wait_sec=0)
+        self.assertFalse(r_srv_k97.get("ok"), "满意度调查绝不排队")
+        self.assertIn("满意度调查", r_srv_k97.get("error") or "")
+        self.assertEqual(ops_called, ["inspect"], "满意度调查绝不得触发 redraw 或按键")
+
+        # 5) Codex v5/v6/v7 边界回归：
+        #    (a) 空实时基线绝不回退到旧 accepted_pair[4]；
+        gw.cid_reader = lambda _inst: ""
+        meta_empty_cid = gw._register_unsubmitted_doorbell(
+            target_inst=k97_inst_stalled, msg_id=r_q["msg_id"], doorbell="【AI总线来信 #x】test",
+            channel="wrap_pty_bus", code="NOT_AGENT_FOREGROUND", error="sh",
+            accepted_pair=("s", "t", 99098, 1798800000, "stale-old-cid-should-not-leak"),
+            wake=False,
+        )
+        self.assertEqual(meta_empty_cid["expected_cid"], "", "空实时 CID 绝不得回退采信旧 accepted_pair[4]")
+
+        #    (b) 即时 3s 补回车超时（submit_enter 返回 None）透传 msg_id 并立即写入 _enter_unknown_mem；
+        gw.cid_reader = lambda inst: str(inst.get("last_conversation_id") or "")
+        gw.activity_reader = lambda _inst, _cid: {"activity": "idle", "idle_seconds": 30.0, "turn_finished": True, "signal": "agy_planner_done"}
+        gw.mono = lambda: 2000.0
+        idle_scr = "─" * 50 + "\n>\n" + "─" * 50 + "\n? for shortcuts  auto · Gemini Neon · high · 90%(4h)"
+        db_to = "【AI总线来信 #m_fast_to】测试即时超时"
+        scr_with_db = "─" * 50 + f"\n> {db_to}\n" + "─" * 50 + "\n? for shortcuts  auto · Gemini Neon · high · 90%(4h)"
+        insp_n = {"n": 0}
+
+        def _fast_timeout_rpc(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+            if op == "inspect":
+                insp_n["n"] += 1
+                return {
+                    "ok": True, "paused": False, "is_agent_foreground": True,
+                    "human_idle_sec": 30.0, "output_seq": 11,
+                    "screen": idle_scr if insp_n["n"] == 1 else scr_with_db,
+                }
+            if op == "inject_doorbell":
+                return {"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": "写门铃后前台发生变化（sh），已停止补发回车。"}
+            if op == "submit_enter":
+                return None
+            return {"ok": False, "code": "UNKNOWN_OP"}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_fast_timeout_rpc):
+            res_ft = gw._deliver_once(k97_inst_stalled, db_to, {"msg_id": "m_fast_to", "text": "hello"}, caller=caller)
+        self.assertFalse(res_ft["ok"])
+        self.assertTrue(res_ft["text_written"])
+        self.assertTrue(res_ft["enter_result_unknown"])
+        self.assertIn("m_fast_to", gw._enter_unknown_mem, "即时补回车超时必须透传 msg_id 并写入内存防重锁")
+
+        #    (c) 3s 补回车循环期间独立会话纪元变化 & 目标实例消失（Codex v7 P1-1）-> 立即以 STALE_ENDPOINT 中止绝不补发回车！
+        live_k97_box["inst"] = {**k97_inst_stalled, "conversation_epoch": "epoch-v1"}
+        ep_inst = dict(live_k97_box["inst"])
+        ep_ops: list[str] = []
+
+        def _epoch_change_rpc(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+            ep_ops.append(op)
+            if op == "inspect":
+                return {"ok": True, "paused": False, "is_agent_foreground": True, "human_idle_sec": 30.0, "output_seq": 12, "screen": idle_scr}
+            if op == "inject_doorbell":
+                live_k97_box["inst"] = {**k97_inst_stalled, "conversation_epoch": "epoch-v2"}
+                return {"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": "写门铃后前台发生变化（sh），已停止补发回车。"}
+            if op == "submit_enter":
+                raise AssertionError("会话纪元变化后绝不得补发回车")
+            return {"ok": False, "code": "UNKNOWN_OP"}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_epoch_change_rpc):
+            res_ep = gw._deliver_once(ep_inst, "【AI总线来信 #m_ep】test", {"msg_id": "m_ep", "text": "hello"}, caller=caller)
+        self.assertFalse(res_ep["ok"])
+        self.assertEqual(res_ep["code"], "STALE_ENDPOINT")
+        self.assertNotIn("submit_enter", ep_ops)
+
+        # 目标实例消失时绝不回退旧快照
+        gw.instances_loader = lambda: [dict(sender_inst)]
+        ep_ops.clear()
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_epoch_change_rpc):
+            res_gone = gw._deliver_once(ep_inst, "【AI总线来信 #m_gone】test", {"msg_id": "m_gone", "text": "hello"}, caller=caller)
+        self.assertFalse(res_gone["ok"])
+        self.assertEqual(res_gone["code"], "STALE_ENDPOINT")
+        self.assertNotIn("submit_enter", ep_ops)
+
+        # (d) 首次实时核验通过后，在 sleep/inspect 窗口内纪元发生变化 -> 提交前二次核验立即拦截 STALE_ENDPOINT（Codex v8 P2-3）
+        live_k97_box["inst"] = {**k97_inst_stalled, "conversation_epoch": "epoch-v3"}
+        ep_inst2 = dict(live_k97_box["inst"])
+        gw.instances_loader = lambda: [dict(sender_inst), dict(live_k97_box["inst"])]
+        win_ops: list[str] = []
+        win_insp = {"n": 0}
+        db_win = "【AI总线来信 #m_win】test"
+        scr_win_db = "─" * 50 + f"\n> {db_win}\n" + "─" * 50 + "\n? for shortcuts  auto · Gemini Neon · high · 90%(4h)"
+
+        def _window_race_rpc(_sock, _root, _wpid, op, extra=None, timeout=2.5):
+            win_ops.append(op)
+            if op == "inspect":
+                win_insp["n"] += 1
+                if win_insp["n"] == 2:
+                    # 模拟首次实时核验通过后、inspect 完成瞬间纪元改变
+                    live_k97_box["inst"] = {**k97_inst_stalled, "conversation_epoch": "epoch-v4"}
+                return {
+                    "ok": True, "paused": False, "is_agent_foreground": True,
+                    "human_idle_sec": 30.0, "output_seq": 15,
+                    "screen": idle_scr if win_insp["n"] == 1 else scr_win_db,
+                }
+            if op == "inject_doorbell":
+                return {"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": "写门铃后前台发生变化（sh），已停止补发回车。"}
+            if op == "submit_enter":
+                raise AssertionError("提交前二次核验必须拦下 inspect 窗口内变化的纪元")
+            return {"ok": False, "code": "UNKNOWN_OP"}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_window_race_rpc):
+            res_win = gw._deliver_once(ep_inst2, db_win, {"msg_id": "m_win", "text": "hello"}, caller=caller)
+        self.assertFalse(res_win["ok"])
+        self.assertEqual(res_win["code"], "STALE_ENDPOINT")
+        self.assertNotIn("submit_enter", win_ops)
+
+    def test_auto_term_input_re_kitty_and_decrpm_replies_and_redraw_user_typing_log(self) -> None:
+        """K132（K100-1745.md）：
+        1) 正例：iGhostVT 重画/启动自动应答 CSI ? <flags> u（如 ESC[?5u）与 DECRPM（ESC[?2026;2$y / ESC[?2027;1$y）不计入用户按键；
+        2) 反例：真实按键（普通字符、回车、Esc、Kitty 真实按键 CSI 97u / CSI 13;5u、混合串 ESC[?5ua）照旧判定为用户按键并拦截；
+        3) 重画成功但随后检测到 USER_TYPING（敲键或露出草稿）时，仍必须写入「已自动重画」运行日志。"""
+        from unittest import mock
+        from core import ai_gateway, config as ui_config, pty_bus
+
+        auto_re = pty_bus._AUTO_TERM_INPUT_RE
+        # 正例：终端自动查询应答
+        for seq in (
+            b"\x1b[?5u",
+            b"\x1b[?0u",
+            b"\x1b[?2026;2$y",
+            b"\x1b[?2027;1$y",
+            b"\x1b[?2026;2$y\x1b[?5u",
+            b"\x1b[9;3R",
+            b"\x1b]11;rgb:ffff/ffff/ffff\x07",
+        ):
+            self.assertIsNotNone(auto_re.match(seq), f"终端自动应答不应误算用户按键：{seq!r}")
+
+        # 反例：真实按键与混合输入必须拦截
+        for key_seq in (
+            b"a",
+            b"\r",
+            b"\x1b",
+            b"\x1b[97u",      # Kitty 协议真实按键 'a'（无问号）
+            b"\x1b[13;5u",    # Kitty 协议 Ctrl+Enter（无问号）
+            b"\x1b[27u",      # Kitty 协议 Esc（无问号）
+            b"\x1b[?5ua",     # 自动应答后紧跟真实字符
+            b"\x1b[?2026;9$y",  # 非法 DECRPM 状态码
+        ):
+            self.assertIsNone(auto_re.match(key_seq), f"真实按键绝不得被自动应答白名单放行：{key_seq!r}")
+
+        # 3) 重画成功但紧接着命中 USER_TYPING（human_idle < 1.2 或露出草稿）时，必须记录「已自动重画」日志
+        cfg = ui_config.load_ui_config()
+        cfg["ai_access"]["mode"] = "all_agent_bus"
+        ui_config.save_ui_config(cfg)
+        gw = ai_gateway.AiGateway()
+        gw.auto_start_queue_dispatcher = False
+        gw.sleep = lambda _s: None
+        gw.inflight_reader = lambda _i, _c: {"blocking_busy": False, "uncertain": False, "generating": False, "tasks": [], "pending_steps": [], "timers": [], "subagents": [], "has_post_done_activity": False}
+        logs: list[tuple[str, str, str]] = []
+        gw._log = lambda level, title, detail: logs.append((level, title, detail))  # type: ignore[method-assign]
+        t_inst = {"keep_id": "K97", "agent": "agy", "project": "26agux", "wrap_pid": 99097, "started_at_ms": 1798800000000}
+        act_d = {"activity": "idle", "turn_finished": True, "idle_seconds": 30.0}
+        base_insp = {
+            "ok": True, "paused": False, "is_agent_foreground": True,
+            "human_idle_sec": 30.0, "screen_quiet_sec": 30.0,
+            "output_seq": 10, "vt_version": 3, "supports_redraw": True, "screen": "⣻\n",
+        }
+
+        # 3a) 重画成功，随后 inspect 检测到 human_idle_sec < 1.2 -> 仍记「已自动重画」日志
+        def _rpc_typing_after(_s, _r, _w, op, extra=None, timeout=2.5):
+            if op == "redraw":
+                return {"ok": True, "redrawn": True, "output_seq_before": 10, "output_seq_after": 11}
+            return {**base_insp, "human_idle_sec": 0.1, "output_seq": 11, "screen": "─" * 20 + "\n>\n" + "─" * 20 + "\n? for shortcuts"}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_rpc_typing_after):
+            ok1, code1, _ = gw._try_auto_redraw_agy_ghost(
+                target_inst=t_inst, sock_p="/tmp/x.sock", wpid=99097, cid="c1",
+                act_detail=act_d, insp=base_insp, scr_pty="⣻\n", vt_ver=3,
+            )
+        self.assertFalse(ok1)
+        self.assertEqual(code1, "USER_TYPING")
+        self.assertTrue(any("已自动重画" in detail for _, _, detail in logs), logs)
+
+        # 3b) 重画成功，随后露出草稿 -> 同样记「已自动重画」日志
+        logs.clear()
+        gw._redraw_state.clear()
+
+        def _rpc_draft_after(_s, _r, _w, op, extra=None, timeout=2.5):
+            if op == "redraw":
+                return {"ok": True, "redrawn": True, "output_seq_before": 10, "output_seq_after": 11}
+            return {**base_insp, "human_idle_sec": 30.0, "output_seq": 11, "screen": "─" * 20 + "\n> 草稿\n" + "─" * 20 + "\n? for shortcuts"}
+
+        with mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_rpc_draft_after):
+            ok2, code2, _ = gw._try_auto_redraw_agy_ghost(
+                target_inst=t_inst, sock_p="/tmp/x.sock", wpid=99097, cid="c1",
+                act_detail=act_d, insp=base_insp, scr_pty="⣻\n", vt_ver=3,
+            )
+        self.assertFalse(ok2)
+        self.assertEqual(code2, "USER_TYPING")
+        self.assertTrue(any("已自动重画" in detail for _, _, detail in logs), logs)
+
+
+class TestTtyTitleOwnershipAndSelfHeal(unittest.TestCase):
+    """回归覆盖 K100-1830：外层 TTY 标题写前归属校验、60 秒低频自愈、零转义序列交错与六重测试总闸。"""
+
+    def setUp(self) -> None:
+        with engine._SYNCED_TTY_TITLES_LOCK:
+            engine._SYNCED_TTY_TITLES.clear()
+            engine._INFLIGHT_TTY_TITLES.clear()
+
+    def tearDown(self) -> None:
+        with engine._SYNCED_TTY_TITLES_LOCK:
+            engine._SYNCED_TTY_TITLES.clear()
+            engine._INFLIGHT_TTY_TITLES.clear()
+
+    def test_verify_wrap_owns_outer_tty_rejects_fake_recycled_and_inner_tty(self) -> None:
+        from unittest import mock
+
+        m_fd, s_fd = pty.openpty()
+        try:
+            slave_tty = os.ttyname(s_fd)
+            my_uid = os.getuid()
+
+            # 1) 死进程 / 非法 PID / 缺失启动时间 一律拒绝（fail-closed）
+            self.assertFalse(engine._verify_wrap_owns_outer_tty(0, slave_tty, started_at_ms=1700000000000))
+            self.assertFalse(engine._verify_wrap_owns_outer_tty(1, slave_tty, started_at_ms=1700000000000))
+            self.assertFalse(engine._verify_wrap_owns_outer_tty(999999, slave_tty, started_at_ms=1700000000000))
+            self.assertFalse(engine._verify_wrap_owns_outer_tty(42424, slave_tty, started_at_ms=0))
+            self.assertFalse(engine._verify_wrap_owns_outer_tty(42424, slave_tty, started_at_ms="bad"))
+
+            # 2) 内层 PTY 一律拒绝（即使 wrap_pid 存活）
+            self.assertFalse(engine._verify_wrap_owns_outer_tty(os.getpid(), slave_tty, inner_tty=slave_tty, started_at_ms=1700000000000))
+
+            # 3) 真实存活但不是 ShellKeep *-wrap 的进程（当前测试进程）一律拒绝
+            self.assertFalse(engine._verify_wrap_owns_outer_tty(os.getpid(), slave_tty, started_at_ms=1700000000000))
+
+            # 4) 命令行与 agy_keep.py:main 共用 resolve_wrap_entry_agent（严格区分大小写 + --wrap-help + 真实脚本校验）
+            for bad_cmd in (
+                "python3 /usr/local/bin/shellkeep ui --no-open",
+                "python3 /usr/local/bin/shellkeep run",
+                "python3 /usr/local/bin/shellkeep wrap",
+                "python3 /usr/local/bin/shellkeep --wrap",
+                "python3 /usr/local/bin/shellkeep AGY-WRAP",
+                "python3 /usr/local/bin/agy_keep.py --wrap",
+                "python3 /usr/local/bin/agy_keep.py RUN",
+                "python3 /usr/local/bin/agy_keep.py mcp",
+                "python3 /nonexistent/bin/agy-wrap --wrap-help",
+            ):
+                self.assertFalse(engine.is_cmdline_shellkeep_wrap(bad_cmd), f"非 wrap 入口不应通过: {bad_cmd}")
+            for ok_cmd in (
+                "python3 /nonexistent/bin/agy-wrap --conversation abc",
+                "python3 /nonexistent/bin/shellkeep pi-wrap",
+                "python3 /nonexistent/agy_keep.py wrap",
+                "python3 /nonexistent/agy_keep.py run",
+            ):
+                self.assertTrue(engine.is_cmdline_shellkeep_wrap(ok_cmd), f"合法 wrap 入口应通过: {ok_cmd}")
+            with tempfile.TemporaryDirectory() as td:
+                spoof = Path(td) / "agy-wrap"
+                spoof.write_text("#!/bin/sh\necho fake\n", encoding="utf-8")
+                self.assertFalse(
+                    engine.is_cmdline_shellkeep_wrap(f"python3 {spoof}"),
+                    "磁盘上真实存在但 realpath 非 agy_keep.py 的同名冒充脚本必须拒绝",
+                )
+                spoof_main = Path(td) / "agy_keep.py"
+                spoof_main.write_text("#!/usr/bin/env python3\nprint('spoof')\n", encoding="utf-8")
+                self.assertFalse(
+                    engine.is_cmdline_shellkeep_wrap(f"python3 {spoof_main} wrap"),
+                    "无配套 core/engine.py 的同名冒充 agy_keep.py 必须拒绝",
+                )
+            # 严格模式（写外层 TTY 前使用）：相对路径与不存在的绝对路径一律 fail-closed 拒绝
+            self.assertFalse(engine.is_cmdline_shellkeep_wrap("python3 /nonexistent/bin/agy-wrap", require_verified_script=True))
+            self.assertFalse(engine.is_cmdline_shellkeep_wrap("python3 agy_keep.py wrap", require_verified_script=True))
+            real_agy_keep = str(PROJECT_ROOT / "agy_keep.py")
+            self.assertTrue(engine.is_cmdline_shellkeep_wrap(f"python3 {real_agy_keep} wrap", require_verified_script=True))
+
+            # 4b) ps etime= 回退解析器核验
+            self.assertEqual(engine._parse_ps_etime_sec("01:23"), 83)
+            self.assertEqual(engine._parse_ps_etime_sec("02:01:05"), 7265)
+            self.assertEqual(engine._parse_ps_etime_sec("1-00:00:10"), 86410)
+            self.assertEqual(engine._parse_ps_etime_sec("invalid"), -1)
+
+            # 5) 真实控制终端与目标 tty 不一致一律拒绝
+            with mock.patch.object(engine, "is_pid_alive", return_value=True), \
+                 mock.patch.object(
+                     engine,
+                     "_read_proc_owner_tty_and_cmdline",
+                     return_value=(my_uid, "ttys999", 1700000000000, f"python3 {real_agy_keep} wrap"),
+                 ):
+                self.assertFalse(engine._verify_wrap_owns_outer_tty(42424, slave_tty, started_at_ms=1700000000000))
+
+            # 6) UID 不匹配一律拒绝
+            with mock.patch.object(engine, "is_pid_alive", return_value=True), \
+                 mock.patch.object(
+                     engine,
+                     "_read_proc_owner_tty_and_cmdline",
+                     return_value=(my_uid + 1, os.path.basename(slave_tty), 1700000000000, f"python3 {real_agy_keep} wrap"),
+                 ):
+                self.assertFalse(engine._verify_wrap_owns_outer_tty(42424, slave_tty, started_at_ms=1700000000000))
+
+            # 7) PID 复用窗口严格 <=2s（>2s 或 proc_start_ms==0 均 fail-closed 拒绝）
+            for bad_proc_ms in (0, 1700000003000, 1699999997000):
+                with mock.patch.object(engine, "is_pid_alive", return_value=True), \
+                     mock.patch.object(
+                         engine,
+                         "_read_proc_owner_tty_and_cmdline",
+                         return_value=(my_uid, os.path.basename(slave_tty), bad_proc_ms, f"python3 {real_agy_keep} wrap"),
+                     ):
+                    self.assertFalse(
+                        engine._verify_wrap_owns_outer_tty(42424, slave_tty, started_at_ms=1700000000000),
+                        f"proc_start_ms={bad_proc_ms} 必须拒绝",
+                    )
+
+            # 8) 非字符设备（普通文件或符号链接）或不存在的假脚本路径一律拒绝
+            with tempfile.TemporaryDirectory() as td:
+                reg = Path(td) / "ttys123"
+                reg.write_text("x", encoding="utf-8")
+                self.assertFalse(engine._verify_wrap_owns_outer_tty(42424, str(reg), started_at_ms=1700000000000))
+            with mock.patch.object(engine, "is_pid_alive", return_value=True), \
+                 mock.patch.object(
+                     engine,
+                     "_read_proc_owner_tty_and_cmdline",
+                     return_value=(my_uid, os.path.basename(slave_tty), 1700000001000, "python3 /nonexistent/agy-wrap"),
+                 ):
+                self.assertFalse(engine._verify_wrap_owns_outer_tty(42424, slave_tty, started_at_ms=1700000000000))
+
+            # 9) 全部核验通过：存活 + 同 UID + 同控制终端 + 真实可信脚本 + 启动时间一致（<=2s） -> 允许
+            with mock.patch.object(engine, "is_pid_alive", return_value=True), \
+                 mock.patch.object(
+                     engine,
+                     "_read_proc_owner_tty_and_cmdline",
+                     return_value=(my_uid, os.path.basename(slave_tty), 1700000001000, f"python3 {real_agy_keep} wrap --conversation x"),
+                 ):
+                self.assertTrue(engine._verify_wrap_owns_outer_tty(42424, slave_tty, started_at_ms=1700000000000))
+        finally:
+            os.close(m_fd)
+            os.close(s_fd)
+
+    def test_sync_title_low_freq_self_heal_bus_fail_closed_and_head_legacy_protocol(self) -> None:
+        from unittest import mock
+
+        m_fd, s_fd = pty.openpty()
+        os.set_blocking(m_fd, False)
+        try:
+            slave_tty = os.ttyname(s_fd)
+            inst = {
+                "agent": "agy",
+                "wrap_pid": 42425,
+                "started_at_ms": 1700000000000,
+                "tty": slave_tty,
+                "keep_id": "K97",
+                "project_display": "26agux",
+                "cwd": "/tmp/demo-26agux",
+                "pty_bus_socket": "/tmp/nonexistent-test-bus.sock",
+                "state": "running",
+                "activity": "running_tool",
+                "background_only": True,
+            }
+            fake_now = [1000.0]
+
+            # 1) 优先走 WrapPtyBus set_title（0 次直接 os.open）且 30s 内幂等跳过、超过 30s 后低频重写恢复
+            bus_calls: list[tuple[str, dict]] = []
+
+            def _bus_ok(_s, _r, _w, op, extra=None, timeout=0.8):
+                bus_calls.append((op, dict(extra or {})))
+                return {"ok": True, "channel": "wrap_pty_bus"}
+
+            with mock.patch.object(engine, "_verify_wrap_owns_outer_tty", return_value=True), \
+                 mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_bus_ok), \
+                 mock.patch.object(engine.time, "monotonic", side_effect=lambda: fake_now[0]):
+                self.assertTrue(engine.sync_outer_tty_title_if_needed(inst))
+                self.assertEqual(len(bus_calls), 1)
+                self.assertEqual(bus_calls[0][0], "set_title")
+                self.assertIn("#K97", bus_calls[0][1]["title"])
+                # 15 秒后再调：未过 TTY_TITLE_REFRESH_SEC，跳过
+                fake_now[0] += 15.0
+                self.assertFalse(engine.sync_outer_tty_title_if_needed(inst))
+                self.assertEqual(len(bus_calls), 1)
+                # 累计 31 秒后再调：触发低频自愈重写（即使之前已被子程序改掉标题，也能在 60s 内恢复）
+                fake_now[0] += 16.0
+                self.assertTrue(engine.sync_outer_tty_title_if_needed(inst))
+                self.assertEqual(len(bus_calls), 2)
+
+            # 2) set_title 返回 SCREEN_ACTIVE 或总线超时返回 None（有 pty_bus_socket）时严格 fail-closed，绝不降级直写外层 TTY
+            fake_now[0] += 40.0
+            for bad_res in ({"ok": False, "code": "SCREEN_ACTIVE"}, {"ok": False, "code": "TIMEOUT"}, None):
+                with mock.patch.object(engine, "_verify_wrap_owns_outer_tty", return_value=True), \
+                     mock.patch.object(pty_bus, "call_wrap_pty_bus", return_value=bad_res), \
+                     mock.patch.object(engine.time, "monotonic", side_effect=lambda: fake_now[0]):
+                    self.assertFalse(engine.sync_outer_tty_title_if_needed(inst))
+
+            # 3) 真实 HEAD 旧版 wrap（inspect 响应不含 screen_quiet_sec）：
+            #    (a) human_idle_sec 不足或 TTY st_mtime 刚被写入 -> 拒绝；
+            #    (b) human_idle_sec >= 2s 且 TTY st_mtime 静默 >= 2s -> 放行并写入隔离 PTY。
+            def _bus_head_legacy_typing(_s, _r, _w, op, extra=None, timeout=0.8):
+                if op == "set_title":
+                    return {"ok": False, "code": "UNKNOWN_OP"}
+                return {"ok": True, "paused": False, "human_idle_sec": 0.4, "screen": ">"}
+
+            with mock.patch.object(engine, "_verify_wrap_owns_outer_tty", return_value=True), \
+                 mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_bus_head_legacy_typing), \
+                 mock.patch.object(engine.time, "monotonic", side_effect=lambda: fake_now[0]):
+                self.assertFalse(engine.sync_outer_tty_title_if_needed(inst))
+
+            def _bus_head_legacy_quiet(_s, _r, _w, op, extra=None, timeout=0.8):
+                if op == "set_title":
+                    return {"ok": False, "code": "UNKNOWN_OP"}
+                return {"ok": True, "paused": False, "human_idle_sec": 5.0, "screen": ">"}
+
+            # 刚写过 TTY（st_mtime 距今 < 2s）必须拒绝
+            fake_stat_fresh = mock.Mock(st_mtime=time.time() - 0.3)
+            with mock.patch.object(engine, "_verify_wrap_owns_outer_tty", return_value=True), \
+                 mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_bus_head_legacy_quiet), \
+                 mock.patch.object(engine.os, "stat", return_value=fake_stat_fresh), \
+                 mock.patch.object(engine.time, "monotonic", side_effect=lambda: fake_now[0]):
+                self.assertFalse(engine.sync_outer_tty_title_if_needed(inst))
+
+            # TTY 静默 >= 2s 且 human_idle_sec >= 2s -> 允许兼容直写隔离 PTY
+            fake_stat_quiet = mock.Mock(st_mtime=time.time() - 5.0)
+            with _allow_test_pty_write(slave_tty), \
+                 mock.patch.object(engine, "_verify_wrap_owns_outer_tty", return_value=True), \
+                 mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_bus_head_legacy_quiet), \
+                 mock.patch.object(engine.os, "stat", return_value=fake_stat_quiet), \
+                 mock.patch.object(engine.time, "monotonic", side_effect=lambda: fake_now[0]):
+                self.assertTrue(engine.sync_outer_tty_title_if_needed(inst))
+            data = os.read(m_fd, 4096)
+            self.assertIn(b"\x1b]0;26agux \xc2\xb7 AGY \xc2\xb7 #K97\x07", data)
+
+            # 4) 并发调用同一 (wrap_pid, tty_path) 时 _INFLIGHT_TTY_TITLES 互斥去重，绝不并发双写
+            fake_now[0] += 40.0
+            entered = threading.Event()
+            release = threading.Event()
+            conc_calls = [0]
+
+            def _slow_bus(_s, _r, _w, op, extra=None, timeout=0.8):
+                conc_calls[0] += 1
+                entered.set()
+                release.wait(timeout=2.0)
+                return {"ok": True, "channel": "wrap_pty_bus"}
+
+            res_t1: list[bool] = []
+            with mock.patch.object(engine, "_verify_wrap_owns_outer_tty", return_value=True), \
+                 mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=_slow_bus), \
+                 mock.patch.object(engine.time, "monotonic", side_effect=lambda: fake_now[0]):
+                t1 = threading.Thread(target=lambda: res_t1.append(engine.sync_outer_tty_title_if_needed(inst)))
+                t1.start()
+                self.assertTrue(entered.wait(timeout=1.5))
+                # 第二个并发调用必须立即返回 False，绝不二次进入总线
+                self.assertFalse(engine.sync_outer_tty_title_if_needed(inst))
+                release.set()
+                t1.join(timeout=2.0)
+            self.assertEqual(res_t1, [True])
+            self.assertEqual(conc_calls[0], 1)
+        finally:
+            os.close(m_fd)
+            os.close(s_fd)
+
+    def test_wrap_pty_session_set_title_serializes_and_blocks_mid_escape_and_overflow_csi(self) -> None:
+        """验证 WrapPtySession 的 set_title 在 I/O 线程串行写出，且在活跃输出、未闭合 OSC、超长未闭合 CSI 中间严格拒绝。"""
+        with tempfile.TemporaryDirectory() as td:
+            outer_m, outer_s = pty.openpty()
+            os.set_blocking(outer_m, False)
+            sess = pty_bus.WrapPtySession(
+                wrap_pid=os.getpid(),
+                started_at_ms=int(time.time() * 1000),
+                agent="agy",
+                state_root=Path(td),
+                outer_stdin_fd=outer_s,
+                outer_stdout_fd=outer_s,
+            )
+            sess._title_min_quiet_sec = 0.25
+            try:
+                slave_fd, _inner_tty, sock_path = sess.open_for_child(None)
+                self.assertTrue(sock_path)
+                # 1) 刚输出字节（静默不足 0.25s）时，set_title 必须返回 SCREEN_ACTIVE
+                os.write(slave_fd, b"hello")
+                time.sleep(0.05)
+                res_active = pty_bus.call_wrap_pty_bus(
+                    sock_path, Path(td), os.getpid(), "set_title", {"title": "proj · AGY · #K97", "cwd": td}, timeout=1.0
+                )
+                self.assertIsNotNone(res_active)
+                self.assertFalse(res_active["ok"])
+                self.assertEqual(res_active["code"], "SCREEN_ACTIVE")
+
+                # 2) 输出半截未闭合 OSC 转义序列后即使静默 >0.25s，仍必须拒绝
+                os.write(slave_fd, b"\x1b]0;half-title")
+                time.sleep(0.32)
+                self.assertTrue(sess.screen.is_in_escape_sequence())
+                res_mid = pty_bus.call_wrap_pty_bus(
+                    sock_path, Path(td), os.getpid(), "set_title", {"title": "proj · AGY · #K97", "cwd": td}, timeout=1.0
+                )
+                self.assertIsNotNone(res_mid)
+                self.assertFalse(res_mid["ok"])
+                self.assertEqual(res_mid["code"], "SCREEN_ACTIVE")
+                os.write(slave_fd, b"\x07")
+                time.sleep(0.05)
+
+                # 3) 超长未闭合 CSI（>=128 字符）同样必须保持 is_in_escape_sequence()=True，阻止中途写标题
+                os.write(slave_fd, b"\x1b[" + (b"1;" * 80))
+                time.sleep(0.32)
+                self.assertTrue(sess.screen.is_in_escape_sequence())
+                res_csi = pty_bus.call_wrap_pty_bus(
+                    sock_path, Path(td), os.getpid(), "set_title", {"title": "proj · AGY · #K97", "cwd": td}, timeout=1.0
+                )
+                self.assertIsNotNone(res_csi)
+                self.assertFalse(res_csi["ok"])
+                self.assertEqual(res_csi["code"], "SCREEN_ACTIVE")
+
+                # 4) 半截多字节 UTF-8（中文 3 字节与 Emoji 4 字节分片到达）同样必须阻止中途写标题
+                os.write(slave_fd, b"m")
+                time.sleep(0.05)
+                for partial_utf8, tail_utf8 in (
+                    ("中".encode("utf-8")[:2], "中".encode("utf-8")[2:]),
+                    ("🦀".encode("utf-8")[:2], "🦀".encode("utf-8")[2:]),
+                ):
+                    os.write(slave_fd, partial_utf8)
+                    time.sleep(0.32)
+                    self.assertTrue(sess.screen.is_in_escape_sequence(), f"半截 UTF-8 必须判为未闭合输出边界: {partial_utf8!r}")
+                    res_u8 = pty_bus.call_wrap_pty_bus(
+                        sock_path, Path(td), os.getpid(), "set_title", {"title": "proj · AGY · #K97", "cwd": td}, timeout=1.0
+                    )
+                    self.assertIsNotNone(res_u8)
+                    self.assertFalse(res_u8["ok"])
+                    self.assertEqual(res_u8["code"], "SCREEN_ACTIVE")
+                    os.write(slave_fd, tail_utf8)
+                    time.sleep(0.05)
+
+                # 5) 静默 >=0.25s 且输出流闭合后，set_title 串行写出完整 OSC 7 + OSC 0
+                time.sleep(0.32)
+                try:
+                    while os.read(outer_m, 4096):
+                        pass
+                except BlockingIOError:
+                    pass
+                self.assertFalse(sess.screen.is_in_escape_sequence())
+                res_ok = pty_bus.call_wrap_pty_bus(
+                    sock_path, Path(td), os.getpid(), "set_title", {"title": "26agux · AGY · #K97", "cwd": td}, timeout=1.0
+                )
+                self.assertIsNotNone(res_ok)
+                self.assertTrue(res_ok["ok"], res_ok)
+                time.sleep(0.05)
+                out_bytes = os.read(outer_m, 4096)
+                self.assertIn(b"\x1b]7;file://", out_bytes)
+                self.assertIn(b"\x1b]0;26agux \xc2\xb7 AGY \xc2\xb7 #K97\x07", out_bytes)
+
+                # 6) 同批重置序列 ESC c + 后续中文首字节到达时，is_in_escape_sequence() 必须仍为 True（不清空后续 UTF-8 缓冲）
+                scr_rst = pty_bus.VirtualTerminalScreen()
+                scr_rst.feed(b"\x1bc\xe4")
+                self.assertTrue(scr_rst.is_in_escape_sequence())
+                scr_rst.feed(b"\xb8\xad")
+                self.assertFalse(scr_rst.is_in_escape_sequence())
+
+                # 7) 过期请求与 select 迟返超过绝对截止时间：绝不发生超时后迟写
+                from unittest import mock
+
+                req_expired = {
+                    "payload": b"\x1b]0;LATE_WRITE_SHOULD_DROP\x07",
+                    "min_quiet": 0.0,
+                    "deadline": time.monotonic() - 0.05,
+                    "state": "queued",
+                    "done": threading.Event(),
+                    "res": {},
+                }
+                with sess._title_lock:
+                    sess._pending_title_req = req_expired
+                sess._flush_pending_title(master_was_ready=False)
+                self.assertTrue(req_expired["done"].is_set())
+                self.assertEqual(req_expired["res"].get("code"), "TIMEOUT")
+                self.assertEqual(req_expired["state"], "cancelled")
+                # 模拟 select 迟返已超过 deadline_mono：_write_all_nonblocking_counted 必须 0 次 os.write
+                fake_t = [100.0]
+                writes: list[bytes] = []
+
+                def _late_select(_r, w, _x, _to):
+                    fake_t[0] = 100.70  # 超过 100.35 截止时间
+                    return [], list(w), []
+
+                with mock.patch.object(pty_bus.time, "monotonic", side_effect=lambda: fake_t[0]), \
+                     mock.patch.object(pty_bus.select, "select", side_effect=_late_select), \
+                     mock.patch.object(pty_bus.os, "write", side_effect=lambda _fd, b: writes.append(bytes(b)) or len(b)):
+                    ok_w, sent_w = pty_bus._write_all_nonblocking_counted(outer_s, b"abc", deadline_mono=100.35)
+                self.assertFalse(ok_w)
+                self.assertEqual(sent_w, 0)
+                self.assertEqual(writes, [])
+                # 模拟 fcntl 迟返超过 deadline_mono 或 fcntl 抛 OSError：均必须 0 次 os.write（fail-closed）
+                fake_t2 = [100.0]
+                writes2: list[bytes] = []
+
+                def _late_fcntl(fd_arg, cmd_arg, *rest):
+                    fake_t2[0] = 100.70
+                    return os.O_NONBLOCK
+
+                with mock.patch.object(pty_bus.time, "monotonic", side_effect=lambda: fake_t2[0]), \
+                     mock.patch.object(pty_bus.select, "select", return_value=([], [outer_s], [])), \
+                     mock.patch.object(pty_bus.fcntl, "fcntl", side_effect=_late_fcntl), \
+                     mock.patch.object(pty_bus.os, "write", side_effect=lambda _fd, b: writes2.append(bytes(b)) or len(b)):
+                    ok_w2, sent_w2 = pty_bus._write_all_nonblocking_counted(outer_s, b"abc", deadline_mono=100.35)
+                self.assertFalse(ok_w2)
+                self.assertEqual(sent_w2, 0)
+                self.assertEqual(writes2, [])
+
+                with mock.patch.object(pty_bus.select, "select", return_value=([], [outer_s], [])), \
+                     mock.patch.object(pty_bus.fcntl, "fcntl", side_effect=OSError("bad fd")), \
+                     mock.patch.object(pty_bus.os, "write", side_effect=lambda _fd, b: writes2.append(bytes(b)) or len(b)):
+                    ok_w3, sent_w3 = pty_bus._write_all_nonblocking_counted(outer_s, b"abc", deadline_mono=time.monotonic() + 1.0)
+                self.assertFalse(ok_w3)
+                self.assertEqual(sent_w3, 0)
+                self.assertEqual(writes2, [])
+                try:
+                    late_data = os.read(outer_m, 4096)
+                except BlockingIOError:
+                    late_data = b""
+                self.assertNotIn(b"LATE_WRITE_SHOULD_DROP", late_data)
+                os.close(slave_fd)
+            finally:
+                sess.stop_and_restore()
+                os.close(outer_m)
+                os.close(outer_s)
+
+    def test_server_sync_running_tty_titles_attaches_activity_covers_bg_and_skips_switch_window(self) -> None:
+        from unittest import mock
+
+        svc = server.AgyKeepStateService(preferred_provider="native")
+        try:
+            synced_calls: list[tuple[str, str, str]] = []
+            fake_insts = [
+                {
+                    "wrap_pid": 51001,
+                    "tty": "/dev/ttys023",
+                    "state": "running",
+                    "agent": "agy",
+                    "keep_id": "K97",
+                    "project_display": "26agux",
+                    "cwd": "/tmp/26agux",
+                },
+                {
+                    "wrap_pid": 51002,
+                    "tty": "/dev/ttys024",
+                    "state": "paused",
+                    "agent": "agy",
+                    "keep_id": "K98",
+                    "project_display": "26agux",
+                    "cwd": "/tmp/26agux",
+                },
+            ]
+
+            def _fake_attach(item, proc_graph=None):
+                item["activity"] = "running_tool"
+                item["background_only"] = True
+
+            def _fake_sync(inst, *, note="", force=False, write_guard=None):
+                synced_calls.append((str(inst.get("keep_id") or ""), str(inst.get("activity") or ""), note))
+                return True
+
+            with mock.patch.object(engine, "load_live_instances", return_value=[dict(x) for x in fake_insts]), \
+                 mock.patch.object(server.ai_gateway, "attach_activity", side_effect=_fake_attach), \
+                 mock.patch.object(engine, "sync_outer_tty_title_if_needed", side_effect=_fake_sync):
+                # 1) 后台巡检（instances=None）同样补充 activity，后台任务态纳入同步、paused 态跳过
+                cnt = svc._sync_running_tty_titles()
+                self.assertEqual(cnt, 1)
+                self.assertEqual(synced_calls, [("K97", "running_tool", "")])
+
+                # 2) 切号窗口内必须让路
+                synced_calls.clear()
+                svc._switch_window = True
+                self.assertEqual(svc._sync_running_tty_titles(), 0)
+                self.assertEqual(synced_calls, [])
+
+                # 3) 50 个慢终端（每终端 0.55s）有界并发巡检：单轮 5s 硬预算内 100% 全部完成（稳定 <=60s）
+                svc._switch_window = False
+                many_insts = [
+                    {
+                        "wrap_pid": 60000 + idx,
+                        "tty": f"/dev/ttys{idx:03d}",
+                        "state": "running",
+                        "agent": "agy",
+                        "keep_id": f"K{idx}",
+                        "project_display": "demo",
+                        "cwd": "/tmp/demo",
+                        "pty_bus_socket": f"/tmp/sk-test/w_{60000 + idx}.sock",
+                        "activity": "idle",
+                    }
+                    for idx in range(50)
+                ]
+                seen_ids: set[str] = set()
+                seen_lk = threading.Lock()
+
+                def _slow_sync_many(inst, *, note="", force=False, write_guard=None):
+                    time.sleep(0.55)
+                    with seen_lk:
+                        seen_ids.add(str(inst.get("keep_id")))
+                    return True
+
+                with mock.patch.object(engine, "sync_outer_tty_title_if_needed", side_effect=_slow_sync_many):
+                    t_m0 = time.monotonic()
+                    cnt_many = svc._sync_running_tty_titles(instances=many_insts, cfg={}, budget_sec=5.0)
+                    dt_many = time.monotonic() - t_m0
+                self.assertEqual(cnt_many, 50)
+                self.assertEqual(len(seen_ids), 50)
+                self.assertLess(dt_many, 4.5, f"50 个 0.55s 慢终端并发巡检应在单轮 5s 预算内完成，实际 {dt_many:.2f}s")
+
+                # 4) 1/4/6 个卡死终端均严格遵守单轮硬预算（budget_sec=0.3s），第二轮派发次数为 0 且线程数恒 <=12
+                release_stuck = threading.Event()
+                for n_stuck in (1, 4, 6):
+                    stuck_slice = [
+                        {**many_insts[i], "wrap_pid": 70000 + n_stuck * 100 + i}
+                        for i in range(n_stuck)
+                    ]
+                    dispatch_cnt = [0]
+                    disp_lk = threading.Lock()
+
+                    def _stuck_sync(*_a, **_kw):
+                        with disp_lk:
+                            dispatch_cnt[0] += 1
+                        release_stuck.wait(timeout=3.0)
+                        return True
+
+                    with mock.patch.object(engine, "sync_outer_tty_title_if_needed", side_effect=_stuck_sync):
+                        t_s0 = time.monotonic()
+                        svc._sync_running_tty_titles(instances=stuck_slice, cfg={}, budget_sec=0.3)
+                        dt_stuck = time.monotonic() - t_s0
+                        self.assertLess(dt_stuck, 0.7, f"{n_stuck} 个卡死终端应受硬预算约束，实际 {dt_stuck:.2f}s")
+                        after_round1 = dispatch_cnt[0]
+                        # 连续第二轮触发同一批卡死终端，验证在途去重（新增派发次数必须为 0）且线程池上限 <=12
+                        t_s1 = time.monotonic()
+                        svc._sync_running_tty_titles(instances=stuck_slice, cfg={}, budget_sec=0.3)
+                        dt_stuck2 = time.monotonic() - t_s1
+                        self.assertLess(dt_stuck2, 0.7, f"{n_stuck} 个卡死终端连续第二轮超时，实际 {dt_stuck2:.2f}s")
+                        self.assertEqual(dispatch_cnt[0], after_round1, f"{n_stuck} 终端第二轮不应重复派发在途任务")
+                    alive_title_workers = [t for t in threading.enumerate() if t.name.startswith("sk-title-w")]
+                    self.assertLessEqual(len(alive_title_workers), 12, f"跨轮标题工作线程不得超过 12，实测 {len(alive_title_workers)}")
+                release_stuck.set()
+
+                # 5) 前置实例扫描慢于预算且连续多轮超时：单飞去重（累计只发起 1 次扫描）且每轮准时退出；配置读取慢于预算同样受硬预算约束
+                scan_release = threading.Event()
+                scan_calls = [0]
+
+                def _slow_scan(**_kw):
+                    scan_calls[0] += 1
+                    scan_release.wait(timeout=2.0)
+                    return []
+
+                with mock.patch.object(engine, "load_live_instances", side_effect=_slow_scan):
+                    for _ in range(5):
+                        t_scan0 = time.monotonic()
+                        self.assertEqual(svc._sync_running_tty_titles(budget_sec=0.12), 0)
+                        self.assertLess(time.monotonic() - t_scan0, 0.35)
+                scan_release.set()
+                self.assertEqual(scan_calls[0], 1, "连续多轮扫描超时必须跨轮单飞去重，绝不占满线程池")
+
+                cfg_release = threading.Event()
+                with mock.patch.object(ui_config, "load_ui_config", side_effect=lambda **_kw: cfg_release.wait(timeout=2.0) and {}):
+                    t_cfg0 = time.monotonic()
+                    self.assertEqual(svc._sync_running_tty_titles(instances=many_insts[:1], budget_sec=0.12), 0)
+                    self.assertLess(time.monotonic() - t_cfg0, 0.35, "配置读取超时同样必须受硬预算约束")
+                cfg_release.set()
+
+            # 6) 停机 / 切号 / 超时竞态：使用真实 sync_outer_tty_title_if_needed + write_guard，
+            #    在真正调用总线/设备前再次复核停机/切号/截止时间，确保 3 种竞态下均 0 次落盘写入
+            for race_mode in ("stop", "switch", "deadline"):
+                svc2 = server.AgyKeepStateService(preferred_provider="native")
+                entered_ov = threading.Event()
+                unblock_ov = threading.Event()
+                bus_writes = [0]
+
+                def _blocking_override(*_a, **_kw):
+                    entered_ov.set()
+                    unblock_ov.wait(timeout=2.0)
+                    return {}
+
+                try:
+                    race_inst = [{
+                        "wrap_pid": 88001, "started_at_ms": 1700000000000, "tty": "/dev/ttys023",
+                        "state": "running", "agent": "agy", "keep_id": "K88",
+                        "project_display": "demo", "cwd": "/tmp/demo",
+                        "pty_bus_socket": "/tmp/nonexistent-race.sock",
+                    }]
+                    with mock.patch.object(engine, "load_live_instances", return_value=race_inst), \
+                         mock.patch.object(ui_config, "get_override_for_session", side_effect=_blocking_override), \
+                         mock.patch.object(engine, "_verify_wrap_owns_outer_tty", return_value=True), \
+                         mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=lambda *_a, **_kw: bus_writes.__setitem__(0, bus_writes[0] + 1) or {"ok": True}):
+                        b_sec = 0.12 if race_mode == "deadline" else 3.0
+                        t_run = threading.Thread(target=lambda: svc2._sync_running_tty_titles(budget_sec=b_sec))
+                        t_run.start()
+                        self.assertTrue(entered_ov.wait(timeout=1.0))
+                        if race_mode == "stop":
+                            svc2.shutdown_background_tasks(join_timeout=0.5)
+                        elif race_mode == "switch":
+                            svc2._switch_window = True
+                        else:
+                            time.sleep(0.16)
+                        unblock_ov.set()
+                        t_run.join(timeout=2.0)
+                    self.assertEqual(bus_writes[0], 0, f"race_mode={race_mode} 绝不得发起真实标题写入")
+                finally:
+                    unblock_ov.set()
+                    svc2.shutdown_background_tasks(join_timeout=0.5)
+
+            # 直接验证 sync_outer_tty_title_if_needed 内部的 write_guard 二次门禁（即便已过归属核验）
+            guard_bus_hits = [0]
+            with mock.patch.object(engine, "_verify_wrap_owns_outer_tty", return_value=True), \
+                 mock.patch.object(pty_bus, "call_wrap_pty_bus", side_effect=lambda *_a, **_kw: guard_bus_hits.__setitem__(0, guard_bus_hits[0] + 1) or {"ok": True}):
+                ok_g = engine.sync_outer_tty_title_if_needed(
+                    {"wrap_pid": 88002, "started_at_ms": 1700000000000, "tty": "/dev/ttys023", "agent": "agy", "keep_id": "K89", "project_display": "demo", "cwd": "/tmp/demo", "pty_bus_socket": "/tmp/x.sock"},
+                    write_guard=lambda: False,
+                )
+            self.assertFalse(ok_g)
+            self.assertEqual(guard_bus_hits[0], 0)
+        finally:
+            svc.shutdown_background_tasks(join_timeout=1.0)
+
+    def test_global_test_guardrails_block_all_real_env_side_effects(self) -> None:
+        """验证测试总闸 6 类真实环境防污染拦截均处于强制激活状态（底层原语双保险置空，零真实副作用风险）。"""
+        from unittest import mock
+
+        def _never_reach(*_a, **_kw):
+            raise RuntimeError("UNDERLYING_PRIMITIVE_SHOULD_NEVER_BE_REACHED")
+
+        # 双保险：将底层真实系统调用（含文件、信号、子进程与 Socket）全部替换为哨兵，即使未来守卫失效也零副作用风险
+        dev_fd = _ORIG_OS_OPEN("/dev", os.O_RDONLY)
+        try:
+            with mock.patch.object(sys.modules[__name__], "_ORIG_OS_OPEN", side_effect=_never_reach), \
+                 mock.patch.object(sys.modules[__name__], "_ORIG_BUILTINS_OPEN", side_effect=_never_reach), \
+                 mock.patch.object(sys.modules[__name__], "_ORIG_IO_OPEN", side_effect=_never_reach), \
+                 mock.patch.object(sys.modules[__name__], "_ORIG_OS_UNLINK", side_effect=_never_reach), \
+                 mock.patch.object(sys.modules[__name__], "_ORIG_OS_KILL", side_effect=_never_reach), \
+                 mock.patch.object(sys.modules[__name__], "_ORIG_OS_KILLPG", side_effect=_never_reach), \
+                 mock.patch.object(_ORIG_SUBPROCESS_POPEN, "__init__", side_effect=_never_reach):
+                # 1) 真实 /dev/ttys* 写打开必须立即报错，且非本测试 openpty() 分配或已关闭的 PTY 拒绝放行
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_TTY_WRITE"):
+                    os.open("/dev/ttys002", os.O_WRONLY | os.O_NONBLOCK)
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_TTY_WRITE"):
+                    open("/dev/ttys023", "w")
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_TTY_WRITE"):
+                    with _allow_test_pty_write("/dev/ttys002"):
+                        pass
+                # openpty 分配的从端关闭后，所有权立即回收
+                m_tmp, s_tmp = pty.openpty()
+                closed_tty = os.ttyname(s_tmp)
+                os.close(s_tmp)
+                os.close(m_tmp)
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_TTY_WRITE"):
+                    with _allow_test_pty_write(closed_tty):
+                        pass
+
+                # 2) 真实状态目录 / ShellKeep.app / 旧版 AgyKeep.app / 真实 /dev dir_fd 与无效 dir_fd 均必须立即报错
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_REAL_PATH_WRITE"):
+                    open(os.path.expanduser("~/.local/state/shellkeep/run_logs.json"), "w")
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_REAL_PATH_WRITE"):
+                    os.unlink("/Applications/ShellKeep.app/Contents/Info.plist")
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_REAL_PATH_WRITE"):
+                    os.unlink("/Applications/AgyKeep.app/Contents/Info.plist")
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_TTY_WRITE"):
+                    os.open("ttys002", os.O_WRONLY, dir_fd=dev_fd)
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_REAL_PATH_WRITE"):
+                    os.open("ttys002", os.O_WRONLY, dir_fd=999999)
+
+                # 3) 真实外部宿主命令（含 osascript / ighostvt-cli / pi）必须立即报错
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_REAL_SUBPROCESS"):
+                    subprocess.run(["osascript", "-e", "return 1"], capture_output=True)
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_REAL_SUBPROCESS"):
+                    subprocess.run(["/Applications/iGhostVT.app/Contents/MacOS/ighostvt-cli", "list"], capture_output=True)
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_REAL_SUBPROCESS"):
+                    subprocess.run(["pi", "--version"], capture_output=True)
+
+                # 4) 向非本测试派生的进程/进程组发送非零信号必须立即报错；零启动指纹记录必须 fail-closed 拒绝
+                with _TEST_GUARD_LOCK:
+                    _TEST_SPAWNED_PIDS[888888] = 0
+                self.assertFalse(_is_recorded_test_pid_valid(888888))
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_REAL_SIGNAL"):
+                    os.kill(1, signal.SIGTERM)
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_REAL_SIGNAL"):
+                    os.killpg(1, signal.SIGTERM)
+
+                # 5) 真实管理端口 19527 与外部 PTY Socket 连接必须立即报错（底层 _ORIG_SOCKET_CLASS 同样用哨兵替身验证）
+                class _SentinelBaseSocket:
+                    def bind(self, _a):
+                        _never_reach()
+
+                    def connect(self, _a):
+                        _never_reach()
+
+                    def connect_ex(self, _a):
+                        _never_reach()
+
+                class _SentinelGuardedSocket(_SocketGuardMixin, _SentinelBaseSocket):
+                    pass
+
+                ss = _SentinelGuardedSocket()
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_REAL_PORT"):
+                    ss.bind(("127.0.0.1", 19527))
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_REAL_PORT"):
+                    ss.connect(("127.0.0.1", 19527))
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_REAL_PORT"):
+                    ss.connect_ex(("127.0.0.1", 19527))
+                with self.assertRaisesRegex(AssertionError, "TEST_GUARD_REAL_PTY_SOCK"):
+                    ss.connect(f"/tmp/sk-{os.getuid()}/w_1.sock")
+                # 验证非受限端口能真实穿透 _SocketGuardMixin 到达底层哨兵（证明 MRO 继承正确无 TypeError）
+                with self.assertRaisesRegex(RuntimeError, "UNDERLYING_PRIMITIVE_SHOULD_NEVER_BE_REACHED"):
+                    ss.bind(("127.0.0.1", 12345))
+
+                # 6) 未 mock 的真实宿主画面与会话扫描必须立即报错
+                with self.assertRaises(AssertionError):
+                    pty_bus.host_capture_screen({"tty": "/dev/ttys002"})
+                with self.assertRaises(AssertionError):
+                    engine.resolve_ighostvt_sid_details()
+        finally:
+            _ORIG_OS_CLOSE(dev_fd)
+
+
+class TestWindowClosedOrphanHandling(unittest.TestCase):
+    """回归覆盖第二十一节（K138）：外层窗口关闭自动保存退出、孤儿残留识别为 window_closed（不强杀）、定位与 AI 总线隔离。"""
+
+    def test_wrap_auto_exits_and_cleans_child_when_outer_pty_master_closes_without_sighup(self) -> None:
+        """真实隔离外层 PTY + 真实 WrapPtySession：关闭外层主端且无 SIGHUP 时，包装层自动触发回调、保存并优雅退出，子进程零残留。"""
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir(mode=0o700)
+            proj_dir = Path(td) / "demo-proj"
+            proj_dir.mkdir()
+            fake_cli = Path(td) / "fake_pi.py"
+            child_pid_file = Path(td) / "child.pid"
+            fake_cli.write_text(
+                f"""#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+if "--help" in sys.argv or "--version" in sys.argv or "-h" in sys.argv:
+    sys.exit(0)
+Path({str(child_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+sys.stdout.write("> \\n")
+sys.stdout.flush()
+while True:
+    time.sleep(0.2)
+""",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cli, 0o755)
+
+            # 屏蔽 SIGHUP 再进入真实 agy_keep.py wrap（带已知会话 ID，以便同步核验 session_memory.json 最终归档原因）
+            outer_m, outer_s = pty.openpty()
+            cid_run = "12121212-3434-4567-8901-abcdef123456"
+            boot_script = (
+                "import os, signal, sys\n"
+                "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP})\n"
+                f"sys.path.insert(0, {str(PROJECT_ROOT)!r})\n"
+                "import agy_keep\n"
+                f"raise SystemExit(agy_keep.main(['agy-wrap', '--conversation', {cid_run!r}]))\n"
+            )
+            env = {
+                **os.environ,
+                **_state_env(state_dir),
+                "SHELLKEEP_WRAP_BIN": str(fake_cli),
+                "TERM_PROGRAM": "Apple_Terminal",
+            }
+            for k_pop in ("SHELLKEEP_WRAPPED", "AGY_KEEP_WRAPPED", "SHELLKEEP_NO_WRAP", "AGY_KEEP_NO_WRAP"):
+                env.pop(k_pop, None)
+
+            def _preexec() -> None:
+                import termios as _tio
+
+                os.setsid()
+                fcntl.ioctl(0, _tio.TIOCSCTTY, 0)
+
+            wrap_proc = subprocess.Popen(
+                [sys.executable, "-B", "-c", boot_script],
+                cwd=str(proj_dir),
+                env=env,
+                stdin=outer_s,
+                stdout=outer_s,
+                stderr=outer_s,
+                preexec_fn=_preexec,
+                close_fds=True,
+            )
+            os.close(outer_s)
+            child_pid = 0
+            try:
+                # 等待子进程和 instances/<wrap_pid>.json 就绪
+                inst_file = state_dir / "instances" / f"{wrap_proc.pid}.json"
+                dl = time.monotonic() + 10.0
+                while time.monotonic() < dl:
+                    if inst_file.exists() and child_pid_file.exists():
+                        data_live = json.loads(inst_file.read_text(encoding="utf-8"))
+                        if data_live.get("state") == "running" and data_live.get("pty_bus_socket"):
+                            child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+                            break
+                    time.sleep(0.05)
+                self.assertGreater(child_pid, 1, "隔离 wrap 及子进程未在 10s 内就绪")
+                self.assertTrue(engine.is_pid_alive(child_pid))
+
+                # 关闭外层 PTY 主端（不发任何信号）：模拟窗口被关闭
+                os.close(outer_m)
+                outer_m = -1
+
+                # 新版包装层必须在 5 秒内感知外层 PTY 失效、优雅终止子进程并自行退出、清理实例文件
+                try:
+                    wrap_proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    self.fail("外层 PTY 主端关闭（无 SIGHUP）后，wrap 进程 5 秒内未自动退出，留下无窗孤儿进程！")
+                self.assertFalse(inst_file.exists(), "wrap 自动退出后必须清理 instances/<pid>.json")
+                time.sleep(0.15)
+                self.assertFalse(engine.is_pid_alive(child_pid), "wrap 自动退出后内层子进程必须一并退出，零孤儿残留")
+                mem_file = state_dir / "session_memory.json"
+                self.assertTrue(mem_file.exists(), "外层关窗退出后必须归档 session_memory.json")
+                mem_doc = json.loads(mem_file.read_text(encoding="utf-8"))
+                all_sess = [
+                    v
+                    for p in (mem_doc.get("projects") or {}).values()
+                    if isinstance(p, dict)
+                    for v in (p.get("sessions") or {}).values()
+                    if isinstance(v, dict)
+                ]
+                hit_mem = next((v for v in all_sess if v.get("conversation_id") == cid_run), None)
+                self.assertIsNotNone(hit_mem, f"未在 session_memory.json 找到 {cid_run}: {mem_doc}")
+                self.assertEqual(hit_mem.get("lifecycle"), "unexpected_exit")
+                self.assertEqual(hit_mem.get("end_reason"), "window_closed")
+            finally:
+                if outer_m >= 0:
+                    try:
+                        os.close(outer_m)
+                    except OSError:
+                        pass
+                if wrap_proc.poll() is None:
+                    wrap_proc.kill()
+                    wrap_proc.wait(timeout=3.0)
+                if child_pid > 1 and engine.is_pid_alive(child_pid):
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+    def test_wrap_auto_exits_when_outer_pty_master_closes_while_paused_without_sighup(self) -> None:
+        """paused 等待态下外层 PTY 主端关闭（且 SIGHUP 被屏蔽）时，包装层也必须自动退出并清理实例文件。"""
+        import fcntl
+        import pty
+        import select
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            proj_dir = root / "proj"
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            fake_cli = root / "fake_pi_pause.py"
+            fake_cli.write_text(
+                "#!/usr/bin/env python3\n"
+                "import signal, sys, time\n"
+                "if '--help' in sys.argv or '--version' in sys.argv or '-h' in sys.argv: raise SystemExit(0)\n"
+                "signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(0)))\n"
+                "while True:\n"
+                "    time.sleep(0.2)\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_cli, 0o755)
+
+            outer_m, outer_s = pty.openpty()
+            stop_drain = threading.Event()
+
+            def _drain_master() -> None:
+                while not stop_drain.is_set():
+                    try:
+                        r_m, _, _ = select.select([outer_m], [], [], 0.05)
+                        if not r_m:
+                            continue
+                        if not os.read(outer_m, 4096):
+                            break
+                    except OSError:
+                        break
+
+            drain_th = threading.Thread(target=_drain_master, daemon=True)
+            drain_th.start()
+            cid_pause = "34343434-5656-4789-8901-abcdef654321"
+            boot_script = (
+                "import os, signal, sys\n"
+                "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP})\n"
+                f"sys.path.insert(0, {str(PROJECT_ROOT)!r})\n"
+                "import agy_keep\n"
+                f"raise SystemExit(agy_keep.main(['agy-wrap', '--conversation', {cid_pause!r}]))\n"
+            )
+            env = {
+                **os.environ,
+                **_state_env(state_dir),
+                "SHELLKEEP_WRAP_BIN": str(fake_cli),
+                "TERM_PROGRAM": "Apple_Terminal",
+            }
+            for k_pop in ("SHELLKEEP_WRAPPED", "AGY_KEEP_WRAPPED", "SHELLKEEP_NO_WRAP", "AGY_KEEP_NO_WRAP"):
+                env.pop(k_pop, None)
+
+            def _preexec() -> None:
+                import termios as _tio
+
+                os.setsid()
+                fcntl.ioctl(0, _tio.TIOCSCTTY, 0)
+
+            wrap_proc = subprocess.Popen(
+                [sys.executable, "-B", "-c", boot_script],
+                cwd=str(proj_dir),
+                env=env,
+                stdin=outer_s,
+                stdout=outer_s,
+                stderr=outer_s,
+                preexec_fn=_preexec,
+                close_fds=True,
+            )
+            os.close(outer_s)
+            try:
+                inst_file = state_dir / "instances" / f"{wrap_proc.pid}.json"
+                dl = time.monotonic() + 10.0
+                ready = False
+                while time.monotonic() < dl:
+                    if inst_file.exists():
+                        data_live = json.loads(inst_file.read_text(encoding="utf-8"))
+                        if data_live.get("state") == "running" and data_live.get("pty_bus_socket"):
+                            ready = True
+                            break
+                    time.sleep(0.05)
+                self.assertTrue(ready, "隔离 wrap 未在 10s 内就绪")
+
+                # 写入 switch.state.json paused 状态并发送 SIGUSR1 让其进入 paused 等待循环
+                engine.write_switch_state("paused", 1, reason="unit_test", agent="agy", root=state_dir)
+                os.kill(wrap_proc.pid, signal.SIGUSR1)
+                dl_p = time.monotonic() + 8.0
+                paused_ok = False
+                while time.monotonic() < dl_p:
+                    if inst_file.exists():
+                        d_p = json.loads(inst_file.read_text(encoding="utf-8"))
+                        if d_p.get("state") == "paused":
+                            paused_ok = True
+                            break
+                    time.sleep(0.05)
+                self.assertTrue(paused_ok, "隔离 wrap 未在 8s 内进入 paused 态")
+
+                # 先停止读取线程再关闭外层 PTY 主端（不发 SIGHUP）
+                stop_drain.set()
+                drain_th.join(timeout=1.0)
+                os.close(outer_m)
+                outer_m = -1
+
+                try:
+                    wrap_proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    self.fail("paused 态下外层 PTY 关闭后，wrap 5 秒内未自动退出！")
+                self.assertFalse(inst_file.exists(), "paused 态下自动退出后必须清理 instances/<pid>.json")
+                mem_file_p = state_dir / "session_memory.json"
+                self.assertTrue(mem_file_p.exists(), "paused 态关窗退出后必须归档 session_memory.json")
+                mem_doc_p = json.loads(mem_file_p.read_text(encoding="utf-8"))
+                all_sess_p = [
+                    v
+                    for p in (mem_doc_p.get("projects") or {}).values()
+                    if isinstance(p, dict)
+                    for v in (p.get("sessions") or {}).values()
+                    if isinstance(v, dict)
+                ]
+                hit_mem_p = next((v for v in all_sess_p if v.get("conversation_id") == cid_pause), None)
+                self.assertIsNotNone(hit_mem_p, f"未在 session_memory.json 找到 {cid_pause}: {mem_doc_p}")
+                self.assertEqual(hit_mem_p.get("lifecycle"), "unexpected_exit")
+                self.assertIn(hit_mem_p.get("end_reason"), ("closed_while_paused", "window_closed"))
+            finally:
+                stop_drain.set()
+                drain_th.join(timeout=1.0)
+                if outer_m >= 0:
+                    try:
+                        os.close(outer_m)
+                    except OSError:
+                        pass
+                if wrap_proc.poll() is None:
+                    wrap_proc.kill()
+                    wrap_proc.wait(timeout=3.0)
+
+    def test_load_live_instances_marks_revoked_tty_as_window_closed_without_killing_and_preserves_detached(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            restore_env = _isolate_state_env(td)
+            orig_root = engine.STATE_ROOT
+            orig_inst = engine.INSTANCES_DIR
+            try:
+                engine.STATE_ROOT = Path(td)
+                engine.INSTANCES_DIR = Path(td) / "instances"
+                engine.INSTANCES_DIR.mkdir(parents=True, exist_ok=True)
+                now_ms = int(time.time() * 1000)
+
+                def _write_inst(wpid: int, tty: str, app: str = "Terminal") -> None:
+                    engine.write_private_json(
+                        engine.INSTANCES_DIR / f"{wpid}.json",
+                        {
+                            "agent": "pi",
+                            "wrap_pid": wpid,
+                            "child_pid": wpid + 1,
+                            "cwd": td,
+                            "tty": tty,
+                            "inner_tty": "/dev/ttys073",
+                            "pty_bus_socket": f"/tmp/sk-test/w_{wpid}.sock",
+                            "app": app,
+                            "started_at_ms": now_ms,
+                            "keep_id": f"K{wpid % 1000}",
+                            "project_key": "demo:p",
+                            "project_display": "demo",
+                            "state": "running",
+                            "argv": [],
+                            "resume_command": "pi",
+                            "updated_at": time.time(),
+                        },
+                    )
+
+                _write_inst(41001, "/dev/ttys063", "Terminal")   # 窗口已关：kernel_tty == "??"
+                _write_inst(41002, "/dev/ttys064", "Terminal")   # TTY 失配：kernel_tty == "ttys099"
+                _write_inst(41003, "/dev/ttys065", "tmux")       # detached 会话：kernel_tty == "ttys065"（必须保持 running）
+                _write_inst(41004, "unknown", "Terminal")        # 无 TTY 管道进程（必须保持 running）
+
+                tty_map = {
+                    41001: (os.getuid(), "??", now_ms // 1000),
+                    41002: (os.getuid(), "ttys099", now_ms // 1000),
+                    41003: (os.getuid(), "ttys065", now_ms // 1000),
+                    41004: (os.getuid(), "??", now_ms // 1000),
+                }
+                kill_signals: list[tuple[int, int]] = []
+
+                with mock.patch.object(engine, "_is_wrap_instance_alive", return_value=True), \
+                     mock.patch.object(engine, "_read_kernel_pid_tty", side_effect=lambda p: tty_map[p][1]):
+                    orig_k = os.kill
+                    with mock.patch.object(engine.os, "kill", side_effect=lambda p, s: kill_signals.append((p, s)) if s != 0 else None):
+                        live = engine.load_live_instances(cleanup_stale=False, refresh_cid=False, agent=None)
+                    _ = orig_k
+
+                by_pid = {int(i["wrap_pid"]): i for i in live}
+                self.assertEqual(kill_signals, [], "检测窗口已关闭绝不能自动向残留进程发终止信号")
+                # 41001 & 41002 必须标为 window_closed
+                for closed_pid in (41001, 41002):
+                    self.assertTrue(by_pid[closed_pid].get("window_closed"), by_pid[closed_pid])
+                    self.assertEqual(by_pid[closed_pid].get("state"), "window_closed")
+                # 41003 (detached tmux) & 41004 (headless) 绝不得误判
+                self.assertFalse(by_pid[41003].get("window_closed", False))
+                self.assertEqual(by_pid[41003].get("state"), "running")
+                self.assertFalse(by_pid[41004].get("window_closed", False))
+                self.assertEqual(by_pid[41004].get("state"), "running")
+            finally:
+                engine.STATE_ROOT = orig_root
+                engine.INSTANCES_DIR = orig_inst
+                restore_env()
+
+    def test_ai_gateway_and_server_isolate_window_closed_from_online_send_and_focus(self) -> None:
+        from unittest import mock
+        from core import ai_gateway
+
+        svc = server.AgyKeepStateService(preferred_provider="native")
+        try:
+            closed_inst = {
+                "agent": "pi",
+                "wrap_pid": 38570,
+                "child_pid": 38572,
+                "started_at_ms": 1798823671000,
+                "cwd": "/Users/demo",
+                "tty": "/dev/ttys063",
+                "inner_tty": "/dev/ttys073",
+                "pty_bus_socket": "/tmp/sk-test/w_38570.sock",
+                "app": "Terminal",
+                "keep_id": "K138",
+                "project_key": "demo:p",
+                "project_display": "demo",
+                "state": "window_closed",
+                "window_closed": True,
+                "can_send": True,
+            }
+            live_inst = {
+                **closed_inst,
+                "wrap_pid": 38580,
+                "child_pid": 38582,
+                "tty": "/dev/ttys070",
+                "keep_id": "K139",
+                "state": "running",
+                "window_closed": False,
+            }
+
+            # 1) attach_activity 必须直接标 activity="window_closed"，绝不探测内层屏幕翻转回 idle
+            item_act = dict(closed_inst)
+            ai_gateway.attach_activity(item_act, proc_graph=None, reconcile_screen=True, allow_host_probe=False)
+            self.assertEqual(item_act.get("activity"), "window_closed")
+
+            # 2) AI 网关 public_terminal / 投递检查 / 排队判定均拒绝 window_closed
+            gw = svc.ai_gateway
+            pub = gw.public_terminal(item_act, caller={"known": True, "verified": True, "project_key": "demo:p", "wrap_pid": 99999})
+            self.assertFalse(pub["can_send"])
+            self.assertTrue(pub.get("window_closed"))
+            self.assertEqual(pub.get("state"), "window_closed")
+            self.assertEqual(pub.get("activity"), "window_closed")
+
+            ev = gw._evaluate_local_target_for_delivery(item_act, allow_redraw=False)
+            self.assertFalse(ev["ready"])
+            self.assertEqual(ev["code"], "WINDOW_CLOSED")
+            self.assertFalse(gw._is_queueable_block("WINDOW_CLOSED", item_act, ev["error"]))
+
+            # 3) 徽标在线统计不含 window_closed，且 focus_terminal 拒绝定位（绝不调用 osascript 误跳复用 tty 的新窗）
+            svc._cached_instances = [dict(closed_inst), dict(live_inst)]
+            svc._cached_unmanaged = []
+            badge = svc.get_badge_summary(agent="pi")
+            self.assertEqual(badge["managed"], 1, f"窗口已关闭的残留进程不应计入在线受管数: {badge}")
+
+            code_f, res_f = svc.focus_terminal({"wrap_pid": 38570, "app": "Terminal", "tty": "/dev/ttys063"})
+            self.assertEqual(code_f, 409)
+            self.assertFalse(res_f["ok"])
+            self.assertEqual(res_f.get("code"), "WINDOW_CLOSED")
+        finally:
+            svc.shutdown_background_tasks(join_timeout=1.0)
+
+    def test_web_ui_contains_window_closed_labels(self) -> None:
+        idx_txt = (PROJECT_ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        pop_txt = (PROJECT_ROOT / "web" / "popover.html").read_text(encoding="utf-8")
+        self.assertIn("window_closed", idx_txt)
+        self.assertIn("窗口已关闭", idx_txt)
+        self.assertIn("payload.wrap_pid = Number(term.wrap_pid)", idx_txt)
+        self.assertIn("isWindowClosedInst", idx_txt)
+        self.assertIn("closedCount", idx_txt)
+        self.assertIn("if (!visibleInstances.length && !visibleUnmanaged.length && !visibleMemories.length) {\n        updateRestartBtnLabel();", idx_txt)
+        self.assertIn("window_closed", pop_txt)
+        self.assertIn("窗口已关闭", pop_txt)
+        self.assertIn("focusPayload.wrap_pid = Number(w.wrap_pid)", pop_txt)
+
+    def test_window_closed_reused_tty_batch_pause_archive_and_devname_safety(self) -> None:
+        """覆盖 Codex 复审全项边界：TTY 复用防误跳、批量暂停不 504、devname 失败不误报、有效 PTY 无控制终端不误杀、队列消费拦截。"""
+        from unittest import mock
+        from core import _darwin_proc, ai_bus
+
+        # 1) devname() 失败返回 ""（不缓存、不冒充 "??"），_read_kernel_pid_tty 返回 None
+        fake_dev = 0x10999999
+        _darwin_proc._TTY_DEV_CACHE.pop(fake_dev, None)
+        with mock.patch.object(_darwin_proc, "_LIBC", mock.Mock(devname=mock.Mock(return_value=None))):
+            self.assertEqual(_darwin_proc._resolve_tty_name(fake_dev), "")
+            self.assertNotIn(fake_dev, _darwin_proc._TTY_DEV_CACHE)
+        with mock.patch.object(_darwin_proc, "DARWIN_FAST_PROC_AVAILABLE", True), \
+             mock.patch.object(_darwin_proc, "read_pid_uid_tty_start", return_value=(os.getuid(), "", 1)):
+            self.assertIsNone(engine._read_kernel_pid_tty(os.getpid()))
+
+        # 2) 持有有效 PTY FD 但无控制终端（??）的进程，_is_outer_tty_fd_closed 绝不误判为关窗
+        m_fd, s_fd = pty.openpty()
+        try:
+            with mock.patch.object(engine, "_read_kernel_pid_tty", return_value="??"):
+                self.assertFalse(engine._is_outer_tty_fd_closed(s_fd, s_fd, os.getpid()))
+        finally:
+            os.close(m_fd)
+            os.close(s_fd)
+
+        # 3) 旧窗口 A 关窗 + 新窗口 B 复用相同 /dev/ttys063：传旧 A 的 wrap_pid 必须 409 WINDOW_CLOSED，绝不跳到 B；
+        #    传不存在的 wrap_pid 也必须 409 WINDOW_CLOSED；批量暂停/恢复/重启自动隔离关窗实例，绝不返回 504！
+        svc = server.AgyKeepStateService(preferred_provider="native")
+        try:
+            closed_a = {
+                "agent": "pi",
+                "wrap_pid": 38570,
+                "child_pid": 38572,
+                "started_at_ms": 1798823671000,
+                "cwd": "/Users/demo",
+                "tty": "/dev/ttys063",
+                "app": "Terminal",
+                "keep_id": "K138",
+                "project_key": "demo:p",
+                "project_display": "demo",
+                "state": "window_closed",
+                "window_closed": True,
+            }
+            live_b = {
+                **closed_a,
+                "wrap_pid": 38590,
+                "child_pid": 38592,
+                "keep_id": "K140",
+                "state": "running",
+                "window_closed": False,
+            }
+            svc._cached_instances = [dict(closed_a), dict(live_b)]
+            with mock.patch.object(engine, "load_live_instances", return_value=[dict(closed_a), dict(live_b)]), \
+                 mock.patch.object(engine, "_read_kernel_pid_tty", side_effect=lambda p: "??" if p == 38570 else "ttys063"):
+                c_old, r_old = svc.focus_terminal({"wrap_pid": 38570, "app": "Terminal", "tty": "/dev/ttys063"})
+                self.assertEqual(c_old, 409)
+                self.assertEqual(r_old.get("code"), "WINDOW_CLOSED")
+
+                c_gone, r_gone = svc.focus_terminal({"wrap_pid": 39999, "app": "Terminal", "tty": "/dev/ttys063"})
+                self.assertEqual(c_gone, 409)
+                self.assertEqual(r_gone.get("code"), "WINDOW_CLOSED")
+
+            # P1-1 fail-closed：内核 TTY 查询返回 None、或请求未传 TTY（空 safe_tty）时，受管定位均必须拒绝
+            with mock.patch.object(engine, "load_live_instances", return_value=[dict(live_b)]), \
+                 mock.patch.object(engine, "_read_kernel_pid_tty", return_value=None):
+                c_none, r_none = svc.focus_terminal({"wrap_pid": 38590, "app": "Terminal", "tty": "/dev/ttys063"})
+                self.assertEqual(c_none, 409)
+                self.assertEqual(r_none.get("code"), "WINDOW_CLOSED")
+
+            with mock.patch.object(engine, "load_live_instances", return_value=[dict(live_b)]), \
+                 mock.patch.object(engine, "_read_kernel_pid_tty", return_value="ttys063"):
+                c_empty_tty, r_empty_tty = svc.focus_terminal({"wrap_pid": 38590, "app": "tmux", "terminal_id": "%7"})
+                self.assertEqual(c_empty_tty, 409)
+                self.assertEqual(r_empty_tty.get("code"), "WINDOW_CLOSED")
+
+            # P1-2：全部重启遇到唤醒 0 个或暂停失败时绝不虚报 ok=True / restarted_count=1
+            with mock.patch.object(engine, "pause_all_instances", return_value=(1, [{**live_b, "state": "paused"}])), \
+                 mock.patch.object(engine, "wake_all_instances", return_value=[]):
+                c_ra0, r_ra0 = svc.restart_instances(wrap_pids=None, agent="pi")
+                self.assertEqual(c_ra0, 504)
+                self.assertFalse(r_ra0.get("ok"))
+                self.assertEqual(r_ra0.get("restarted_count"), 0)
+
+            with mock.patch.object(engine, "pause_all_instances", return_value=(1, [{**live_b, "state": "stop_failed"}])), \
+                 mock.patch.object(engine, "wake_all_instances", return_value=[{**live_b, "state": "stop_failed"}]) as m_wa_sf:
+                c_rasf, r_rasf = svc.restart_instances(wrap_pids=None, agent="pi")
+                self.assertEqual(c_rasf, 504)
+                self.assertFalse(r_rasf.get("ok"))
+                self.assertEqual(r_rasf.get("restarted_count"), 0)
+                # 全部暂停失败时仍须调用 wake_all_instances(reason="ui_restart_rollback") 复位 draining -> idle，防迟到暂停挂起
+                m_wa_sf.assert_called_once_with(reason="ui_restart_rollback", agent="pi")
+
+            # P1-1 真实回滚链路故障注入：
+            # 1) pause_all_instances 末尾 write_snapshot 抛 PermissionError 不得中断暂停；
+            # 2) pause_all_instances 进入 draining 后 load_live_instances 持续抛 ValueError，
+            #    真实 wake_all_instances 仍须把共享 switch_state 从 draining 复位为 idle（generation 递增）
+            sw_box = {"state": "idle", "generation": 1}
+            row_r = {"wrap_pid": 44200, "child_pid": 44201, "started_at_ms": 1, "agent": "pi", "tty": "/dev/ttys063", "state": "running"}
+            with mock.patch.object(engine, "load_live_instances", return_value=[{**row_r, "state": "paused"}]), \
+                 mock.patch.object(engine, "read_switch_state", side_effect=lambda *_a, **_kw: dict(sw_box)), \
+                 mock.patch.object(engine, "write_switch_state", side_effect=lambda st, gen, **_kw: sw_box.update(state=st, generation=gen)), \
+                 mock.patch.object(engine, "is_pid_alive", return_value=True), \
+                 mock.patch.object(engine, "write_snapshot", side_effect=PermissionError("ro")), \
+                 mock.patch.object(engine.os, "kill"):
+                g_ok, insts_ok = engine.pause_all_instances(agent="pi")
+                self.assertEqual(g_ok, 1)
+                self.assertEqual(len(insts_ok), 1)
+
+            sw_box2 = {"state": "idle", "generation": 1}
+            scan_seq = iter([[dict(row_r)], ValueError("bad pid"), ValueError("bad pid")])
+            def _scan_flaky(*_a, **_kw):
+                nxt = next(scan_seq)
+                if isinstance(nxt, Exception):
+                    raise nxt
+                return nxt
+            with mock.patch.object(engine, "load_live_instances", side_effect=_scan_flaky), \
+                 mock.patch.object(engine, "read_switch_state", side_effect=lambda *_a, **_kw: dict(sw_box2)), \
+                 mock.patch.object(engine, "write_switch_state", side_effect=lambda st, gen, **_kw: sw_box2.update(state=st, generation=gen)), \
+                 mock.patch.object(engine, "is_pid_alive", return_value=True), \
+                 mock.patch.object(engine.os, "kill"):
+                with self.assertRaises(ValueError):
+                    svc.restart_instances(wrap_pids=None, agent="pi")
+                self.assertEqual(sw_box2["state"], "idle", "实例扫描异常后共享状态仍必须从 draining 复位为 idle")
+                self.assertEqual(sw_box2["generation"], 2)
+
+            # Codex v7 P1-1：单个损坏成员目录（generation="bad"）绝不得阻断主状态与其他工具的全局回滚
+            prim_states = {a: {"state": "draining", "generation": 1} for a in engine.AGENT_ORDER}
+            bad_mroot = Path("/tmp/sk_corrupt_member_ro_test")
+            def _rd_sw(a, root=None):
+                if root == bad_mroot:
+                    return {"state": "draining", "generation": "bad"}
+                return dict(prim_states[a])
+            def _wr_sw(st, gen, reason="", agent="agy", root=None):
+                if root == bad_mroot:
+                    raise PermissionError("corrupt member ro")
+                prim_states[agent] = {"state": st, "generation": gen}
+            with mock.patch.object(engine, "load_live_instances", side_effect=ValueError("scan err")), \
+                 mock.patch.object(engine, "_iter_instance_dirs", return_value=[engine.INSTANCES_DIR, bad_mroot / "instances"]), \
+                 mock.patch.object(engine, "read_switch_state", side_effect=_rd_sw), \
+                 mock.patch.object(engine, "write_switch_state", side_effect=_wr_sw):
+                engine.wake_all_instances(reason="ui_restart_rollback", agent=None)
+            self.assertTrue(all(v["state"] == "idle" and v["generation"] == 2 for v in prim_states.values()), prim_states)
+
+            # Codex v8 P1-1：_iter_instance_dirs 逐成员隔离 OSError（成员 B 无权限绝不截断后续健康成员 C 的发现与复位）
+            import stat as _stat
+            import types as _types
+
+            m_base = engine.STATE_ROOT / "agux-members"
+            def _probe_stat(path_self, **kw):
+                if path_self == m_base / "b" / "instances":
+                    raise PermissionError(13, "denied")
+                return _types.SimpleNamespace(st_mode=_stat.S_IFDIR)
+            with mock.patch.object(Path, "stat", _probe_stat), \
+                 mock.patch.object(Path, "iterdir", return_value=[m_base / n for n in ("a", "b", "c")]), \
+                 mock.patch.object(engine, "load_live_instances", side_effect=ValueError("scan err")), \
+                 mock.patch.object(engine, "read_switch_state", return_value={"state": "draining", "generation": 1}), \
+                 mock.patch.object(engine, "write_switch_state") as m_wr_abc:
+                engine.wake_all_instances(reason="ui_restart_rollback", agent=None)
+            wrote_roots = {c.kwargs.get("root") for c in m_wr_abc.call_args_list}
+            self.assertIn(None, wrote_roots)
+            self.assertIn(m_base / "a", wrote_roots)
+            self.assertIn(m_base / "c", wrote_roots)
+
+            # P1-2：引擎入口 pause_single_instance / wake_single_instance 发信号前实时复核关窗；
+            #       且 restart_instances 遇 stop_failed 绝不唤醒也不计入成功
+            with tempfile.TemporaryDirectory() as td_s1:
+                orig_r1, orig_i1 = engine.STATE_ROOT, engine.INSTANCES_DIR
+                try:
+                    engine.STATE_ROOT = Path(td_s1)
+                    engine.INSTANCES_DIR = Path(td_s1) / "instances"
+                    engine.INSTANCES_DIR.mkdir(parents=True, exist_ok=True)
+                    engine.write_private_json(
+                        engine.INSTANCES_DIR / "44100.json",
+                        {"wrap_pid": 44100, "child_pid": 44101, "started_at_ms": 1, "tty": "/dev/ttys063", "state": "running"},
+                    )
+                    sigs_eng: list[tuple[int, int]] = []
+                    with mock.patch.object(engine, "is_pid_alive", return_value=True), \
+                         mock.patch.object(engine, "_is_wrap_instance_alive", return_value=True), \
+                         mock.patch.object(engine, "_read_kernel_pid_tty", return_value="??"), \
+                         mock.patch.object(engine.os, "kill", side_effect=lambda p, s: sigs_eng.append((p, s))):
+                        res_ps = engine.pause_single_instance(44100, timeout=0.5)
+                        self.assertTrue(engine.is_window_closed_instance(res_ps))
+                        self.assertFalse(engine.wake_single_instance(44100))
+                        self.assertEqual(sigs_eng, [], "引擎入口发现已关窗绝不可发送 SIGUSR1/SIGUSR2")
+                finally:
+                    engine.STATE_ROOT, engine.INSTANCES_DIR = orig_r1, orig_i1
+
+            with mock.patch.object(engine, "load_live_instances", return_value=[dict(live_b)]), \
+                 mock.patch.object(engine, "pause_single_instance", return_value={**live_b, "state": "stop_failed"}), \
+                 mock.patch.object(engine, "wake_single_instance") as m_wk:
+                c_sf, r_sf = svc.restart_instances(wrap_pids=[38590])
+                self.assertEqual(r_sf.get("restarted_count"), 0)
+                self.assertFalse(r_sf.get("ok"))
+                m_wk.assert_not_called()
+
+            with mock.patch.object(engine, "load_live_instances", return_value=[dict(closed_a), dict(live_b)]), \
+                 mock.patch.object(engine, "_read_kernel_pid_tty", side_effect=lambda p: "??" if p == 38570 else "ttys063"):
+                # 单终端暂停/恢复/重启对 window_closed 均返回 409 WINDOW_CLOSED
+                c_p1, r_p1 = svc.pause_instances(wrap_pid=38570)
+                self.assertEqual(c_p1, 409)
+                self.assertEqual(r_p1.get("code"), "WINDOW_CLOSED")
+
+                c_r1, r_r1 = svc.resume_instances(wrap_pid=38570)
+                self.assertEqual(c_r1, 409)
+                self.assertEqual(r_r1.get("code"), "WINDOW_CLOSED")
+
+                c_rs1, r_rs1 = svc.restart_instances(wrap_pids=[38570])
+                self.assertEqual(c_rs1, 409)
+                self.assertEqual(r_rs1.get("code"), "WINDOW_CLOSED")
+
+            # 批量暂停存在关窗残留 + 1 个正常终端（已进入 paused）-> 返回 200（绝不 504），且未向关窗残留发信号
+            paused_b = {**live_b, "state": "paused"}
+            sent_sigs: list[tuple[int, int]] = []
+            with mock.patch.object(engine, "load_live_instances", return_value=[dict(closed_a), dict(paused_b)]), \
+                 mock.patch.object(engine, "is_pid_alive", return_value=True), \
+                 mock.patch.object(engine, "write_switch_state"), \
+                 mock.patch.object(engine, "write_snapshot"), \
+                 mock.patch.object(engine.os, "kill", side_effect=lambda p, s: sent_sigs.append((p, s))):
+                c_bp, r_bp = svc.pause_instances(agent="pi")
+                self.assertEqual(c_bp, 200, r_bp)
+                self.assertEqual(r_bp.get("paused_count"), 1)
+                self.assertNotIn((38570, signal.SIGUSR1), sent_sigs)
+
+            # 已入队消息在消费阶段发现目标已关窗 -> 立刻标记 failed(WINDOW_CLOSED)，绝不无限排队
+            with tempfile.TemporaryDirectory() as td_q:
+                restore_q = _isolate_state_env(td_q)
+                orig_r_q = engine.STATE_ROOT
+                try:
+                    engine.STATE_ROOT = Path(td_q)
+                    gw = svc.ai_gateway
+                    gw.bus = ai_bus.AiBusEngine(gw)
+                    ep_id = "shellkeep:wrap:38570:1798823671000"
+                    closed_q = {**closed_a, "endpoint_id": ep_id}
+                    msg_id = "m_q_win_closed_test"
+                    gw.bus.register_message(
+                        msg_id=msg_id,
+                        thread_id="th_win_closed_q",
+                        hop=1,
+                        max_hops=6,
+                        reply_to="",
+                        active_chain=["shellkeep:wrap:100:1", ep_id],
+                        sender={"endpoint_id": "shellkeep:wrap:100:1", "project": "demo", "agent": "claude", "short_id": "K1"},
+                        target={"endpoint_id": ep_id, "project": "demo", "agent": "pi", "short_id": "K138"},
+                        body="hello queued",
+                        expect_reply=False,
+                        status="queued",
+                    )
+                    gw.bus.enqueue_message(
+                        msg_id,
+                        queue_meta={
+                            "target_endpoint_id": ep_id,
+                            "target_wrap_pid": 38570,
+                            "target_started_at_ms": 1798823671000,
+                            "doorbell": "hello",
+                            "expires_at": time.time() + 600.0,
+                            "caller_snapshot": {"known": True, "verified": True, "project_key": "demo:p", "wrap_pid": 100, "endpoint_id": "shellkeep:wrap:100:1"},
+                            "accepted_pair": [ep_id, "pi", 38570, 1798823671000, ""],
+                        },
+                    )
+                    with mock.patch.object(gw, "_access", return_value={"mode": "all_agent_bus", "blocked_projects": [], "max_hops": 6}), \
+                         mock.patch.object(gw, "_raw_instances", return_value=[dict(closed_q)]), \
+                         mock.patch.object(engine, "load_live_instances", return_value=[dict(closed_q)]):
+                        gw.process_queue_once(force=True)
+                    after_m = gw.bus.get_message(msg_id) or {}
+                    self.assertEqual(after_m.get("status"), "failed", after_m)
+                    self.assertEqual(after_m.get("error_code"), "WINDOW_CLOSED", after_m)
+                finally:
+                    engine.STATE_ROOT = orig_r_q
+                    restore_q()
+        finally:
+            svc.shutdown_background_tasks(join_timeout=1.0)
+
+
+class TestOscTitleInlineRewriter(unittest.TestCase):
+    """第 XXII 节 / K132：包装进程流式原地改写子程序 OSC 0/2 标题，解决 Claude 连续改标题导致 #K 编号被覆盖且永不静默。"""
+
+    def test_rewriter_continuous_claude_titles_and_every_chunk_split_boundary(self) -> None:
+        from core.pty_bus import OscTitleRewriter
+
+        managed = "26test · Claude · #K132"
+        # 1) 模拟 Claude 连续高频发 50 次混合 OSC 0/2（含 BEL 与 ST 终止符）并夹杂正文与中文 UTF-8
+        stream_parts: list[bytes] = []
+        for idx in range(50):
+            if idx % 2 == 0:
+                stream_parts.append(f"\x1b]0;✳ Claude 正在处理第 {idx} 步\x07正文输出-{idx}\r\n".encode("utf-8"))
+            else:
+                stream_parts.append(f"\x1b]2;⠂ Running bash {idx}\x1b\\中文输出-{idx}\r\n".encode("utf-8"))
+        full_in = b"".join(stream_parts)
+
+        rw_whole = OscTitleRewriter(managed)
+        out_whole = rw_whole.process(full_in) + rw_whole.flush()
+        self.assertEqual(rw_whole.rewrite_count, 50)
+        self.assertNotIn("✳ Claude".encode("utf-8"), out_whole)
+        self.assertNotIn(b"Running bash", out_whole)
+        self.assertEqual(out_whole.count(f"\x1b]0;{managed}\x07".encode("utf-8")), 25)
+        self.assertEqual(out_whole.count(f"\x1b]2;{managed}\x1b\\".encode("utf-8")), 25)
+        self.assertIn("中文输出-49\r\n".encode("utf-8"), out_whole)
+
+        # 2) 按 1 字节、2 字节、3 字节、7 字节逐一拆块读取（覆盖所有跨 read 截断边界）：输出必须与整块完全一致！
+        for step in (1, 2, 3, 7):
+            rw_split = OscTitleRewriter(managed)
+            chunks_out = [rw_split.process(full_in[k : k + step]) for k in range(0, len(full_in), step)]
+            chunks_out.append(rw_split.flush())
+            self.assertEqual(b"".join(chunks_out), out_whole, f"step={step} 跨块拆分改写结果与整块不一致")
+            self.assertEqual(rw_split.rewrite_count, 50)
+
+    def test_rewriter_preserves_non_title_osc_and_recovers_malformed_osc(self) -> None:
+        from core.pty_bus import OscTitleRewriter
+
+        managed = "26test · Claude · #K132"
+        rw = OscTitleRewriter(managed, max_body_bytes=64)
+        osc7 = b"\x1b]7;file://host/Users/demo/26test\x07"
+        osc8 = b"\x1b]8;;https://example.com\x07link\x1b]8;;\x07"
+        osc52 = b"\x1b]52;c;" + (b"A" * 2048) + b"\x07"
+        osc133 = b"\x1b]133;A\x07"
+        osc20 = b"\x1b]20;keepme\x07"
+        csi = b"\x1b[32mOK\x1b[0m"
+        sample = osc7 + osc8 + osc52 + osc133 + osc20 + csi
+        self.assertEqual(rw.process(sample) + rw.flush(), sample)
+        self.assertEqual(rw.rewrite_count, 0)
+
+        # 畸形未闭合 OSC 0 紧跟 CSI 颜色码：原样放行旧串并保留后续 CSI，绝不吞后续画面
+        malformed_csi = b"\x1b]0;unterminated\x1b[31mRED\x1b[0m"
+        self.assertEqual(rw.process(malformed_csi) + rw.flush(), malformed_csi)
+
+        # 畸形未闭合 OSC 0 后紧跟新的合法 OSC 0：旧的放行、新的正常改写
+        malformed_then_valid = b"\x1b]0;broken\x1b]0;real title\x07tail"
+        out_mv = rw.process(malformed_then_valid) + rw.flush()
+        self.assertIn(f"\x1b]0;{managed}\x07tail".encode("utf-8"), out_mv)
+
+        # 超长合法中文标题（>512 字节且 <=2048 字节）仍须正常改写（Codex P2-4）
+        rw_long = OscTitleRewriter(managed)
+        long_cn = "长中文标题测试" * 45  # > 900 bytes UTF-8
+        out_long = rw_long.process(f"\x1b]0;{long_cn}\x07".encode("utf-8")) + rw_long.flush()
+        self.assertEqual(rw_long.rewrite_count, 1)
+        self.assertEqual(out_long, f"\x1b]0;{managed}\x07".encode("utf-8"))
+
+        # C1 全段控制字符（含 U+009B CSI 与 U+009C ST）在两条标题写入路径统一过滤（Codex P2-5）
+        from core.pty_bus import _format_osc_title_and_cwd
+
+        dirty_title = "proj\u009b31m · \u009cClaude · #K132\x07"
+        rw_c1 = OscTitleRewriter(dirty_title)
+        out_c1 = rw_c1.process(b"\x1b]0;hi\x07") + rw_c1.flush()
+        self.assertNotIn("\u009b".encode("utf-8"), out_c1)
+        self.assertNotIn("\u009c".encode("utf-8"), out_c1)
+        fmt_c1 = _format_osc_title_and_cwd(dirty_title)
+        fmt_eng_c1 = engine.format_osc_title_and_cwd(dirty_title)
+        for s_chk in (fmt_c1, fmt_eng_c1):
+            self.assertNotIn("\u009b", s_chk)
+            self.assertNotIn("\u009c", s_chk)
+
+        # 超长未闭合 OSC 0（> max_body_bytes）：触发上限保护立即放行，绝不阻塞
+        too_long = b"\x1b]0;" + (b"X" * 100) + b"normal"
+        self.assertEqual(rw.process(too_long) + rw.flush(), too_long)
+
+    def test_rewriter_back_to_back_osc_resets_seq_timer_in_io_loop(self) -> None:
+        """Codex P1-3 & P2-1/P2-2 离散事件仿真抗变异受控时钟回归：
+        模拟 select 严格按 min(下一事件时间, 当前时钟 + sel_timeout) 推进，同时拦截：
+        - 移除新序列计时重置变异（0/1000/1600/1700ms 背靠背）；
+        - 正文超时 1.5s->2.0s 与 1.5s->1.2s 双向变异（上下界精确约束 [1.48, 1.52]）；
+        - 正文剩余 <150ms 取消收缩（固定 150ms）变异（1400ms 处断言收缩至 100ms）；
+        - 孤立 ESC 剩余 30ms 收缩及 0.08s 准点冲刷（且到期允许 0.0s 无额外 1ms 阻塞）。"""
+        from unittest import mock
+        from core import pty_bus as pb
+
+        def _drive(events: list[tuple[int, bytes]]) -> tuple[list[tuple[float, bytes]], list[float]]:
+            ev = sorted(events, key=lambda x: x[0])
+            fake_s = mock.Mock(
+                _stop_flag=False,
+                master_fd=9,
+                _wake_r=-1,
+                paused=True,
+                _srv_sock=None,
+                _pending_title_req=None,
+                _outer_was_tty=False,
+                output_seq=0,
+                _title_rewriter=pb.OscTitleRewriter("26test · Claude · #K132"),
+            )
+            clk = {"t": 10.0}
+            sel_timeouts: list[float] = []
+            writes: list[tuple[float, bytes]] = []
+            steps = {"n": 0}
+
+            def _sel(_r, _w, _e, to):
+                steps["n"] += 1
+                sel_timeouts.append(round(float(to), 4))
+                if not ev or steps["n"] > 120:
+                    if not fake_s._title_rewriter.has_pending() or steps["n"] > 120:
+                        fake_s._stop_flag = True
+                        return [], [], []
+                    clk["t"] += float(to)
+                    return [], [], []
+                next_t = 10.0 + ev[0][0] / 1000.0
+                wake_t = clk["t"] + float(to)
+                if next_t <= wake_t + 1e-9:
+                    _, ch = ev.pop(0)
+                    clk["t"] = max(clk["t"], next_t)
+                    m_rd.return_value = ch
+                    return [9], [], []
+                clk["t"] = wake_t
+                return [], [], []
+
+            def _wr(_fd, data, **_kw):
+                writes.append((round(clk["t"] - 10.0, 4), bytes(data)))
+                return True
+
+            with mock.patch.object(pb.select, "select", side_effect=_sel), \
+                 mock.patch.object(pb.time, "monotonic", side_effect=lambda: clk["t"]), \
+                 mock.patch.object(pb.os, "read") as m_rd, \
+                 mock.patch.object(pb, "_write_all_nonblocking", side_effect=_wr):
+                pb.WrapPtySession._io_loop(fake_s)
+                return writes, sel_timeouts
+
+        # 1) 背靠背跨越 1.5s 边界（0ms 起第 1 条 -> 1000ms 结束第 1 条并起第 2 条 -> 1700ms 结束第 2 条）：
+        #    总时长 1700ms > 1500ms，但第 2 条仅历时 700ms < 1500ms，若未重置计时 1500ms 处必提前冲刷失败
+        w_btb, _ = _drive([(0, b"\x1b]2;a"), (1000, b"\x07\x1b]2;b"), (1700, b"\x07")])
+        out_btb = b"".join(d for _, d in w_btb)
+        self.assertEqual(out_btb, b"\x1b]2;26test \xc2\xb7 Claude \xc2\xb7 #K132\x07" * 2)
+        self.assertEqual(len(w_btb), 2)
+        self.assertAlmostEqual(w_btb[0][0], 1.0, places=3)
+        self.assertAlmostEqual(w_btb[1][0], 1.7, places=3)
+
+        # 2) 持续慢速输出跨越 1.5s（每 100ms 1 字节至 2100ms）：首次冲刷时间必须同时满足下界 >=1.48s 与上界 <=1.52s
+        trickle = [(0, b"\x1b]2;a")] + [(t, b"x") for t in range(100, 2001, 100)] + [(2100, b"\x07")]
+        w_tr, _ = _drive(trickle)
+        out_tr = b"".join(d for _, d in w_tr)
+        self.assertNotIn(b"#K132", out_tr)
+        self.assertTrue(w_tr and w_tr[0][1].startswith(b"\x1b]2;a"))
+        self.assertGreaterEqual(w_tr[0][0], 1.48, f"OSC 正文过早冲刷，实际首次写出={w_tr[0][0]}s")
+        self.assertLessEqual(w_tr[0][0], 1.52, f"OSC 正文超时冲刷滞后，实际首次写出={w_tr[0][0]}s")
+
+        # 3) 正文剩余不足 150ms 时的精确收缩断言（0ms 起 OSC 正文 -> 1400ms 来 1 字节 -> 剩余恰好 100ms）：
+        #    必须向 select 请求 0.1s（而非固定 0.15s）并在 t=1.50s 准点冲刷
+        w_sh, to_sh = _drive([(0, b"\x1b]2;a"), (1400, b"y"), (1800, b"\x07")])
+        self.assertIn(0.1, to_sh, f"正文剩余 100ms 时 select 未收缩至 0.1s: {to_sh}")
+        self.assertAlmostEqual(w_sh[0][0], 1.5, places=3)
+        self.assertEqual(w_sh[0][1], b"\x1b]2;ay")
+
+        # 4) 孤立前缀 ESC：50ms 处 select 超时收缩至 30ms（0.03s），80ms 处准点冲刷 ESC（早于 90ms 后续到达）
+        w_pre, to_pre = _drive([(0, b"\x1b"), (90, b"]2;a\x07")])
+        self.assertIn(0.03, to_pre, f"select 未按剩余期限收缩至 30ms: {to_pre}")
+        self.assertEqual(w_pre[0], (0.08, b"\x1b"))
+        self.assertEqual(b"".join(d for _, d in w_pre), b"\x1b]2;a\x07")
+
+        # 5) 零等待下限抗变异（Codex v6 P2-1）：进入 select 前期限已耗尽时，必须请求 0.0s（而非 0.001s）
+        fake_z = mock.Mock(
+            _stop_flag=False,
+            master_fd=9,
+            _wake_r=-1,
+            paused=True,
+            _srv_sock=None,
+            _pending_title_req=None,
+            _outer_was_tty=False,
+            output_seq=0,
+            _title_rewriter=pb.OscTitleRewriter("26test · Claude · #K132"),
+        )
+        z_timeouts: list[float] = []
+        z_calls = {"n": 0}
+        # 第 1 次 read 喂入 ESC 时记录 pending_osc_since=10.0；下次循环计算 rem_sel 时时钟已到 10.09（已超 0.08s）
+        z_times = iter([10.0, 10.0, 10.09, 10.09, 10.09, 10.09])
+        def _z_sel(_r, _w, _e, to):
+            z_timeouts.append(float(to))
+            z_calls["n"] += 1
+            if z_calls["n"] == 1:
+                return [9], [], []
+            fake_z._stop_flag = True
+            return [], [], []
+        with mock.patch.object(pb.select, "select", side_effect=_z_sel), \
+             mock.patch.object(pb.time, "monotonic", side_effect=lambda: next(z_times, 10.09)), \
+             mock.patch.object(pb.os, "read", return_value=b"\x1b"), \
+             mock.patch.object(pb, "_write_all_nonblocking", return_value=True):
+            pb.WrapPtySession._io_loop(fake_z)
+        self.assertIn(0.0, z_timeouts, f"已到期场景 select 必须请求 0.0s 而非 0.001s: {z_timeouts}")
+
+    def test_wrap_pty_session_rewrites_claude_continuous_titles_in_place_without_extra_writes(self) -> None:
+        """真实隔离 PTY + 真实 WrapPtySession：子进程高频连续改标题 + 跨 read 截断，外层收到的每次改标题均原地含 #K132，零额外静默等待。"""
+        import pty
+        import select
+        from core.pty_bus import WrapPtySession
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            outer_m, outer_s = pty.openpty()
+            managed = "26test · Claude · #K132"
+            sess = WrapPtySession(
+                wrap_pid=os.getpid(),
+                started_at_ms=int(time.time() * 1000),
+                agent="claude",
+                state_root=state_dir,
+                outer_stdin_fd=outer_s,
+                outer_stdout_fd=outer_s,
+                managed_title=managed,
+            )
+            child = None
+            captured = bytearray()
+            stop_read = threading.Event()
+
+            def _reader() -> None:
+                while not stop_read.is_set():
+                    try:
+                        r, _, _ = select.select([outer_m], [], [], 0.05)
+                        if not r:
+                            continue
+                        b = os.read(outer_m, 16384)
+                        if not b:
+                            break
+                        captured.extend(b)
+                    except OSError:
+                        break
+
+            rth = threading.Thread(target=_reader, daemon=True)
+            rth.start()
+            try:
+                slave_fd, _, _ = sess.open_for_child(None)
+                # 子进程每 10ms 连续发一次改标题（故意拆成两次 os.write 模拟跨 read 截断），共 12 次
+                spam_code = (
+                    "import os, time\n"
+                    "for i in range(12):\n"
+                    "    os.write(1, f'\\x1b]0;Claude busy {i}'.encode())\n"
+                    "    time.sleep(0.01)\n"
+                    "    os.write(1, f' step\\x07line-{i}\\n'.encode())\n"
+                    "    time.sleep(0.01)\n"
+                    "os.write(1, b'__DONE__\\n')\n"
+                )
+                child = subprocess.Popen(
+                    [sys.executable, "-B", "-c", spam_code],
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    start_new_session=True,
+                )
+                sess.attach_child(child.pid)
+                child.wait(timeout=8.0)
+                dl = time.monotonic() + 3.0
+                while time.monotonic() < dl and b"__DONE__" not in captured:
+                    time.sleep(0.05)
+                raw_out = bytes(captured)
+                self.assertIn(b"__DONE__", raw_out)
+                self.assertNotIn(b"Claude busy", raw_out)
+                self.assertGreaterEqual(raw_out.count(f"\x1b]0;{managed}\x07".encode("utf-8")), 12)
+                self.assertIn(b"line-11", raw_out)
+            finally:
+                sess.stop_and_restore()
+                if child is not None and child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=3.0)
+                stop_read.set()
+                rth.join(timeout=1.0)
+                os.close(outer_m)
+                os.close(outer_s)
+
+
+class TestK94GhostedTrayRedraw(unittest.TestCase):
+    """第 XXIII 节 / K132 K100-1620：K94 输入框下方残影叠行导致自动重画被误否决的根治与随机残影语料库回归。"""
+
+    K94_GHOSTED_SCREEN = (
+        "⢿ Working...        gux_build_lo\n"
+        "└ Tip: Use @ to mention files anck.sh。\n"
+        "\n"
+        "─────────────────────\n"
+        ">\n"
+        "──────────────── ctx 40% ──\n"
+        "  ● [16:04:33] REPO=\"...\" echo \"=== 1. Agu... running\n"
+        "────────04:07] REPO=\"...\" echo \"=== 0. WHO───────────\n"
+        "─────────────────────\n"
+        "? for shortcuts        auto · Gemini Neon · high · 2 task(s) · /tasks\n"
+    )
+
+    def test_k94_ghosted_bg_task_line_passes_redraw_empty_box_check(self) -> None:
+        from core import ai_gateway
+
+        # 原画面因叠行残影必判 UNKNOWN_STATE（不盲发），但空输入框核验必须放行无按键自动重画
+        self.assertEqual(ai_gateway.classify_prompt_screen(self.K94_GHOSTED_SCREEN, "agy"), "UNKNOWN_STATE")
+        self.assertTrue(
+            ai_gateway._is_agy_input_box_empty_for_redraw(self.K94_GHOSTED_SCREEN, allow_cancel_footer=False),
+            "K94 现场：空 > 输入框上下边框完整，下边框以下叠行残影不得否决自动重画",
+        )
+        self.assertTrue(
+            ai_gateway._is_agy_input_box_empty_for_redraw(self.K94_GHOSTED_SCREEN, allow_cancel_footer=True),
+        )
+
+    def test_randomized_ghosting_truncation_and_overlay_corpus(self) -> None:
+        """随机截断与叠行生成 40 份残影样本：空框样本全部允许重画且不盲判 IDLE；否决样本全部拦截。"""
+        import random
+        from core import ai_gateway
+
+        rng = random.Random(20270102)
+        fragments = [
+            '● [16:04:33] REPO="..." echo "=== 1. Agu... running',
+            '04:07] REPO="..." echo "=== 0. WHO',
+            "⢿ Working...   gux_build_lo",
+            "└ Tip: Use @ to mention files anck.sh。",
+            "? for shortcuts   auto · Gemini Neon · high",
+            "bash ./scripts/check.sh running",
+            "───────────────────────────────",
+        ]
+
+        def _make_ghost_line() -> str:
+            a = rng.choice(fragments)
+            b = rng.choice(fragments)
+            cut_a = rng.randint(2, max(2, len(a) - 1))
+            cut_b = rng.randint(1, max(1, len(b) - 1))
+            style = rng.randint(0, 3)
+            if style == 0:
+                return f"────────{a[cut_a:]}────────"
+            if style == 1:
+                return f"{a[:cut_a]}{b[cut_b:]}"
+            if style == 2:
+                return f"  {a[:cut_a]}───{b[:cut_b]}"
+            return f"{b[:cut_b]}"
+
+        # 1) 40 份「完整空输入框 + 上下方随机残影叠行/截断」样本 -> 全部允许重画（且带残影下栏绝不盲判 IDLE）
+        for idx in range(40):
+            above = [_make_ghost_line() for _ in range(rng.randint(1, 3))]
+            below = [_make_ghost_line() for _ in range(rng.randint(1, 4))]
+            # 确保随机碎片里不含真实审批/菜单/取消词
+            below = [ln.replace("?", "x") for ln in below]
+            top_b = "─" * rng.randint(16, 40)
+            bot_b = (
+                f"{'─' * rng.randint(8, 20)} ctx {rng.randint(5, 95)}% ──"
+                if idx % 2 == 0
+                else "─" * rng.randint(16, 40)
+            )
+            scr = "\n".join([*above, top_b, ">", bot_b, *below]) + "\n"
+            self.assertNotEqual(ai_gateway.classify_prompt_screen(scr, "agy"), "IDLE", f"sample #{idx} 不应未经重画直判 IDLE")
+            self.assertTrue(
+                ai_gateway._is_agy_input_box_empty_for_redraw(scr, allow_cancel_footer=False),
+                f"sample #{idx} 空框加下栏残影必须允许重画:\n{scr}",
+            )
+
+    def test_ghosted_vetoes_draft_multiline_approval_menu_survey_cancel_all_blocked(self) -> None:
+        """草稿、多行草稿、审批、菜单、满意度调查、活跃取消提示叠加残影时，全部必须严格拦截，绝不得放行重画。"""
+        from core import ai_gateway
+
+        ghost_below = (
+            "  ● [16:04:33] REPO=\"...\" echo \"=== 1. Agu... running\n"
+            "────────04:07] REPO=\"...\" echo \"=== 0. WHO───────────\n"
+            "─────────────────────\n"
+        )
+        veto_cases = {
+            "single_line_draft": (
+                "─────────────────────\n> 写了一半的草稿\n──────────────── ctx 40% ──\n" + ghost_below
+            ),
+            "multiline_draft": (
+                "─────────────────────\n>\n第二行未发送的草稿内容\n──────────────── ctx 40% ──\n" + ghost_below
+            ),
+            "multiline_draft_indented": (
+                "─────────────────────\n>\n  缩进草稿续行\n──────────────── ctx 40% ──\n" + ghost_below
+            ),
+            "approval_bottom_replacing_box": (
+                "Grant requested permission?\nDo you want to run bash?\n"
+                "> 1. Yes, grant permission\n  2. No, deny permission\n" + ghost_below
+            ),
+            "approval_in_tray_with_ghost": (
+                "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                "Grant requested permission?\nDo you want to run bash?\n" + ghost_below
+            ),
+            "menu_ghost_prefixed": (
+                "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                "────> 1. Yes, grant permission\n"
+                "────2. No, deny permission\n"
+                "↑/↓ navigate · tab amend\n"
+            ),
+            "survey_with_ghost": (
+                "How's the CLI experience so far? Help us improve: [1] Good [2] Fine [3] Bad [0] Skip\n"
+                "─────────────────────\n>\n──────────────── ctx 40% ──\n" + ghost_below
+            ),
+            "cancel_footer_ghost_prefixed": (
+                "⢿ Working...        gux_build_lo\n"
+                "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                "────────esc to cancel   auto · Gemini\n"
+            ),
+            "cancel_footer_rounded_box_prefix": (
+                "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                "╰────esc to cancel · ? for shortcuts\n"
+            ),
+            "cancel_footer_trailing_box_glyphs": (
+                "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                "╰────esc to cancel ──── ? for shortcuts\n"
+            ),
+            "cancel_footer_double_box_prefix": (
+                "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                "╚════esc to cancel · ? for shortcuts\n"
+            ),
+            "mode_prompt_unpaired_pipe": (
+                "─────────────────────\n> Auto mode: shift+tab to cycle |\n──────────────── ctx 40% ──\n" + ghost_below
+            ),
+            "mode_prompt_trailing_draft": (
+                "─────────────────────\n> Auto mode: shift+tab to cycle 我的草稿\n──────────────── ctx 40% ──\n" + ghost_below
+            ),
+            "mode_prompt_inline_draft_before_suffix": (
+                "─────────────────────\n> Auto mode: 我的草稿 (shift+tab to cycle)\n──────────────── ctx 40% ──\n" + ghost_below
+            ),
+            "draft_embedded_rule_and_bare_gt": (
+                "─────────────────────\n> 草稿\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_embedded_mode_line_and_bare_gt": (
+                "─────────────────────\n> Auto mode: 我的草稿 (shift+tab to cycle)\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_embedded_en_mode_line_and_bare_gt": (
+                "─────────────────────\n> Auto mode: my draft (shift+tab to cycle)\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_empty_first_line_embedded_rule_and_bare_gt": (
+                "─────────────────────\n>\n草稿续行\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_empty_first_line_quoted_gt_continuation": (
+                "─────────────────────\n>\n> 引用草稿\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_followed_by_fake_shortcuts_footer": (
+                "─────────────────────\n> 草稿\n? for shortcuts\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_empty_first_line_followed_by_fake_mode_footer": (
+                "─────────────────────\n>\n草稿续行\nAuto mode: 我的草稿 (shift+tab to cycle)\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_followed_by_double_fake_footers": (
+                "─────────────────────\n> 草稿\nAuto mode: 我的草稿 (shift+tab to cycle)\n? for shortcuts\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_empty_first_line_bare_gt_continuation": (
+                "─────────────────────\n>\n>\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_with_fake_ascii_ctx_line": (
+                "─────────────────────\n> 草稿\n---- ctx 40%\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_with_fake_ascii_ctx_adjacent_to_gt": (
+                "─────────────────────\n> 草稿\n---- ctx 40%\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_with_mixed_ascii_unicode_ctx_line": (
+                "─────────────────────\n> 草稿\n---- ctx 40% ────────\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_with_out_of_range_ctx_999": (
+                "─────────────────────\n> 草稿\n──────── ctx 999% ──\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_empty_first_line_unicode_rule_continuation": (
+                "─────────────────────\n>\n─────────────────────\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_empty_first_line_single_rule_continuation": (
+                "─────────────────────\n>\n─────────────────────\n>\n──────────────── ctx 40% ──\n? for shortcuts\n"
+            ),
+            "draft_embedded_rule_pushed_past_18_lines_by_ghost": (
+                "─────────────────────\n> 草稿\n" + ("续行\n" * 5)
+                + "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                + ("残影\n" * 14) + "? for shortcuts\n"
+            ),
+            "menu_mixed_box_prefix": (
+                "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                "────│ > 1. Yes, allow\n"
+            ),
+            "history_empty_plus_long_11_line_draft": (
+                "─────────────────────\n>\n─────────────────────\n"
+                "─────────────────────\n>\n"
+                + ("草稿续行\n" * 11)
+                + "──────────────── ctx 40% ──\n"
+            ),
+            "history_empty_plus_bottomless_draft": (
+                "─────────────────────\n>\n─────────────────────\n"
+                "─────────────────────\n>\n未闭合的草稿续行\n"
+            ),
+            "markdown_dashes_not_tui_border": (
+                "---\n>\n---\n普通输出\n"
+            ),
+            "draft_containing_horizontal_rule_before_ctx_border": (
+                "─────────────────────\n>\n─────────────────────\n未发送的草稿续行\n──────────────── ctx 40% ──\n"
+            ),
+            "unpaired_pipe_in_prompt": (
+                "─────────────────────\n> |\n──────────────── ctx 40% ──\n" + ghost_below
+            ),
+            "survey_far_above_12_lines_in_24_line_snapshot": (
+                "How's the CLI experience so far? Help us improve: [1] Good [2] Fine [3] Bad [0] Skip\n"
+                + ("历史行\n" * 6)
+                + "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                + ("残影行\n" * 12)
+            ),
+            "unbordered_prompt_in_history": (
+                "普通输出\n>\n普通输出后半段\n────────04:07] REPO=\"...\" ───────────\n"
+            ),
+            "k97_spinner_top_enclosing_draft_with_rule": (
+                "⣻ Process observation...\n"
+                "> 草稿\n"
+                "续行\n"
+                "─────────────────────\n"
+                ">\n"
+                "──────────────── ctx 52% ──\n"
+                "? for shortcuts\n"
+            ),
+            "k97_spinner_top_enclosing_draft_with_spinner": (
+                "⣻ Process observation...\n"
+                "> 草稿\n"
+                "续行\n"
+                "⣻ Working...\n"
+                ">\n"
+                "──────────────── ctx 52% ──\n"
+                "? for shortcuts\n"
+            ),
+            "k97_spinner_top_enclosing_draft_with_fake_mixed_ctx": (
+                "⣻ Process observation...\n"
+                "> 草稿\n"
+                "---- ctx 40% ────────\n"
+                "─────────────────────\n"
+                ">\n"
+                "──────────────── ctx 52% ──\n"
+                "? for shortcuts\n"
+            ),
+            "k97_spinner_top_enclosing_draft_with_ctx_999": (
+                "⣻ Process observation...\n"
+                "> 草稿\n"
+                "──────────────── ctx 999% ──\n"
+                "─────────────────────\n"
+                ">\n"
+                "──────────────── ctx 52% ──\n"
+                "? for shortcuts\n"
+            ),
+            "k97_spinner_top_empty_first_line_draft": (
+                "⣻ Process observation...\n"
+                ">\n"
+                "续行\n"
+                "─────────────────────\n"
+                ">\n"
+                "──────────────── ctx 52% ──\n"
+                "? for shortcuts\n"
+            ),
+        }
+        for name, scr in veto_cases.items():
+            self.assertFalse(
+                ai_gateway._is_agy_input_box_empty_for_redraw(scr, allow_cancel_footer=False),
+                f"否决样本 {name} 叠加残影时必须返回 False:\n{scr}",
+            )
+
+        # P1-3 额外断言：圆角/双线/尾随横线残影前缀绝不可被 classify_prompt_screen 误判 IDLE
+        for k_idle_no in (
+            "cancel_footer_rounded_box_prefix",
+            "cancel_footer_trailing_box_glyphs",
+            "cancel_footer_double_box_prefix",
+            "mode_prompt_unpaired_pipe",
+            "mode_prompt_trailing_draft",
+            "mode_prompt_inline_draft_before_suffix",
+            "draft_embedded_rule_and_bare_gt",
+            "draft_embedded_rule_pushed_past_18_lines_by_ghost",
+        ):
+            self.assertNotEqual(
+                ai_gateway.classify_prompt_screen(veto_cases[k_idle_no], "agy"),
+                "IDLE",
+                f"{k_idle_no} 绝不可判 IDLE",
+            )
+        # P1-2 三入口一致性：全部组合伪空框（含英文模式草稿、引用续行、伪页脚续行）在三入口均精确拦截
+        for k_combo in (
+            "draft_embedded_rule_and_bare_gt",
+            "draft_embedded_mode_line_and_bare_gt",
+            "draft_embedded_en_mode_line_and_bare_gt",
+            "draft_empty_first_line_embedded_rule_and_bare_gt",
+            "draft_empty_first_line_quoted_gt_continuation",
+            "draft_followed_by_fake_shortcuts_footer",
+            "draft_empty_first_line_followed_by_fake_mode_footer",
+            "draft_followed_by_double_fake_footers",
+            "draft_empty_first_line_bare_gt_continuation",
+            "draft_with_fake_ascii_ctx_line",
+            "draft_with_fake_ascii_ctx_adjacent_to_gt",
+            "draft_with_mixed_ascii_unicode_ctx_line",
+            "draft_with_out_of_range_ctx_999",
+            "draft_empty_first_line_unicode_rule_continuation",
+            "draft_empty_first_line_single_rule_continuation",
+            "k97_spinner_top_enclosing_draft_with_rule",
+            "k97_spinner_top_enclosing_draft_with_spinner",
+            "k97_spinner_top_enclosing_draft_with_fake_mixed_ctx",
+            "k97_spinner_top_enclosing_draft_with_ctx_999",
+            "k97_spinner_top_empty_first_line_draft",
+        ):
+            self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(veto_cases[k_combo], allow_cancel_footer=False), k_combo)
+            self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(veto_cases[k_combo], allow_cancel_footer=True), k_combo)
+            self.assertEqual(ai_gateway.classify_prompt_screen(veto_cases[k_combo], "agy"), "USER_TYPING", k_combo)
+            st_ext, _ = ai_gateway.extract_prompt_input_text(veto_cases[k_combo], "agy")
+            self.assertEqual(st_ext, "BLOCKED", k_combo)
+        # v11 P2 回归：K97 带活跃 `esc to cancel` 底栏的嵌套草稿，detect_screen_spinner_busy 必须返回 USER_TYPING 而非 BUSY
+        for k_spin_draft in (
+            "k97_spinner_top_enclosing_draft_with_rule",
+            "k97_spinner_top_enclosing_draft_with_spinner",
+            "k97_spinner_top_enclosing_draft_with_fake_mixed_ctx",
+            "k97_spinner_top_enclosing_draft_with_ctx_999",
+            "k97_spinner_top_empty_first_line_draft",
+        ):
+            scr_active = veto_cases[k_spin_draft].replace(
+                "? for shortcuts",
+                "  ● [12:32:31] worker_job_a ... running\n─────────────────────\nesc to cancel   auto · Gemini Neon\n? for shortcuts",
+            )
+            self.assertEqual(ai_gateway.detect_screen_spinner_busy(scr_active, "agy"), "USER_TYPING", k_spin_draft)
+            self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(scr_active, allow_cancel_footer=True), k_spin_draft)
+            st_ext_act, _ = ai_gateway.extract_prompt_input_text(scr_active, "agy")
+            self.assertEqual(st_ext_act, "BLOCKED", k_spin_draft)
+        st_ext_long, _ = ai_gateway.extract_prompt_input_text(veto_cases["draft_embedded_rule_pushed_past_18_lines_by_ghost"], "agy")
+        self.assertEqual(st_ext_long, "BLOCKED")
+        # P1-4 & P2-1 额外断言：detect_screen_spinner_busy 在框下、框上、以及转圈行上方遇到混合边框菜单均返回 '' 而非 BUSY
+        menu_spin = (
+            "⣻ Working...\n─────────────────────\n>\n──────────────── ctx 40% ──\n"
+            "  ────│ > 1. Yes\nesc to cancel\n"
+        )
+        menu_spin_above = (
+            "⣻ Working...\n  ────│ > 1. Yes\n─────────────────────\n>\n──────────────── ctx 40% ──\nesc to cancel\n"
+        )
+        menu_spin_top = (
+            "  ────│ > 1. Yes\n⣻ Working...\n─────────────────────\n>\n──────────────── ctx 40% ──\nesc to cancel\n"
+        )
+        self.assertEqual(ai_gateway.detect_screen_spinner_busy(menu_spin, "agy"), "")
+        self.assertEqual(ai_gateway.detect_screen_spinner_busy(menu_spin_above, "agy"), "")
+        self.assertEqual(ai_gateway.detect_screen_spinner_busy(menu_spin_top, "agy"), "")
+        # P1-2 额外断言：不成对竖线 `> |` 绝不可判 IDLE
+        self.assertNotEqual(
+            ai_gateway.classify_prompt_screen("─────────────────────\n> |\n──────────────── ctx 40% ──\n? for shortcuts\n", "agy"),
+            "IDLE",
+        )
+        # P2-2 额外断言：Markdown 说明正文与双空格正文 `esc to cancel  means stop` 绝不可触发 BUSY 误判，也绝不阻断空输入框重画
+        for prose_ln in ("- esc to cancel means stop", "esc to cancel  means stop"):
+            md_prose = (
+                "⣻ Working...\n"
+                "─────────────────────\n>\n──────────────── ctx 40% ──\n"
+                f"{prose_ln}\n"
+            )
+            self.assertEqual(ai_gateway.detect_screen_spinner_busy(md_prose, "agy"), "")
+            self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(md_prose, allow_cancel_footer=False))
+
+    def test_isolated_pty_ghosted_k94_screen_auto_redraws_and_delivers_zero_keys(self) -> None:
+        """真实隔离假外层 PTY + 真实 WrapPtySession + 真实 AiGateway 端到端：
+        子进程初始渲染 K94 残影画面 -> 收到零按键 TIOCSWINSZ redraw 触发 SIGWINCH 重画干净空闲画面 ->
+        AI 网关自动放行并无人按键送达门铃，子进程完整收到门铃正文！"""
+        import pty
+        import select
+        from unittest import mock
+        from core import ai_gateway, pty_bus
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            inbox_log = root / "child_received.txt"
+            sigwinch_log = root / "sigwinch_count.txt"
+            fake_agy = root / "fake_agy_k94.py"
+            fake_agy.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, select, signal, sys, time\n"
+                f"GHOST = {self.K94_GHOSTED_SCREEN!r}\n"
+                "CLEAN = ('\\x1b[2J\\x1b[H'\n"
+                "         '─────────────────────\\r\\n'\n"
+                "         '>\\r\\n'\n"
+                "         '──────────────── ctx 40% ──\\r\\n'\n"
+                "         '  ● [16:04:33] bg task running\\r\\n'\n"
+                "         '─────────────────────\\r\\n'\n"
+                "         '? for shortcuts   auto · Gemini Neon · high\\r\\n')\n"
+                "cnt = [0]\n"
+                "def _on_winch(*_a):\n"
+                "    cnt[0] += 1\n"
+                f"    open({str(sigwinch_log)!r}, 'w').write(str(cnt[0]))\n"
+                "    os.write(1, CLEAN.encode('utf-8'))\n"
+                "signal.signal(signal.SIGWINCH, _on_winch)\n"
+                "os.write(1, ('\\x1b[2J\\x1b[H' + GHOST.replace('\\n', '\\r\\n')).encode('utf-8'))\n"
+                "buf = bytearray()\n"
+                "dl = time.monotonic() + 12.0\n"
+                "while time.monotonic() < dl:\n"
+                "    r, _, _ = select.select([0], [], [], 0.05)\n"
+                "    if r:\n"
+                "        b = os.read(0, 4096)\n"
+                "        if not b: break\n"
+                "        buf.extend(b)\n"
+                "        if b'\\r' in buf or b'\\n' in buf:\n"
+                f"            open({str(inbox_log)!r}, 'wb').write(bytes(buf))\n"
+                "            break\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_agy, 0o755)
+
+            outer_m, outer_s = pty.openpty()
+            # 预设 24x80 外层窗口尺寸供 TIOCGWINSZ 读取
+            import fcntl as _fcntl, struct as _struct, termios as _termios
+
+            _fcntl.ioctl(outer_s, _termios.TIOCSWINSZ, _struct.pack("HHHH", 24, 80, 0, 0))
+            stop_drain = threading.Event()
+
+            def _drain() -> None:
+                while not stop_drain.is_set():
+                    try:
+                        r, _, _ = select.select([outer_m], [], [], 0.05)
+                        if r and not os.read(outer_m, 16384):
+                            break
+                    except OSError:
+                        break
+
+            dth = threading.Thread(target=_drain, daemon=True)
+            dth.start()
+
+            orig_root = engine.STATE_ROOT
+            restore_env = _isolate_state_env(state_dir)
+            sess = None
+            child = None
+            try:
+                engine.STATE_ROOT = state_dir
+                wpid = os.getpid()
+                st_ms = int(time.time() * 1000)
+                sess = pty_bus.WrapPtySession(
+                    wrap_pid=wpid,
+                    started_at_ms=st_ms,
+                    agent="agy",
+                    state_root=state_dir,
+                    outer_stdin_fd=outer_s,
+                    outer_stdout_fd=outer_s,
+                )
+                # 测试中调短静默门槛以便快速确定性完成
+                sess._redraw_min_screen_quiet_sec = 0.05
+                sess._redraw_min_human_idle_sec = 0.0
+                sess._redraw_hold_ms = 50
+                slave_fd, inner_tty, bus_sock = sess.open_for_child(None)
+                def _child_ctty() -> None:
+                    try:
+                        _fcntl.ioctl(0, _termios.TIOCSCTTY, 0)
+                    except OSError:
+                        pass
+
+                child = subprocess.Popen(
+                    [sys.executable, "-B", str(fake_agy)],
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    start_new_session=True,
+                    preexec_fn=_child_ctty,
+                )
+                sess.attach_child(child.pid)
+                # 等假 agy 输出完 K94 残影画面
+                dl_g = time.monotonic() + 5.0
+                while time.monotonic() < dl_g:
+                    if "0. WHO" in sess.screen.snapshot(24):
+                        break
+                    time.sleep(0.05)
+                self.assertIn("0. WHO", sess.screen.snapshot(24))
+                # 模拟画面静止 >15s、无人按键 >60s
+                sess.last_output_mono = time.monotonic() - 20.0
+                sess.last_human_input_mono = time.monotonic() - 120.0
+
+                svc = server.AgyKeepStateService(preferred_provider="native")
+                try:
+                    gw = svc.ai_gateway
+                    cid = "94949494-1620-4162-8162-1234567890ab"
+                    target_inst = {
+                        "agent": "agy",
+                        "wrap_pid": wpid,
+                        "child_pid": child.pid,
+                        "started_at_ms": st_ms,
+                        "cwd": str(root),
+                        "tty": "/dev/ttys002",
+                        "inner_tty": inner_tty,
+                        "pty_bus_socket": bus_sock,
+                        "app": "iGhostVT",
+                        "keep_id": "K94",
+                        "project_key": "demo:k94",
+                        "project_display": "26agux",
+                        "state": "running",
+                        "last_conversation_id": cid,
+                        "turn_finished": True,
+                        "turn_finished_age_sec": 190.0,
+                        "activity": "idle",
+                        "activity_detail": {
+                            "turn_finished": True,
+                            "turn_finished_age_sec": 190.0,
+                            "foreground_busy": False,
+                        },
+                    }
+                    bg_inflight = {
+                        "busy": True,
+                        "blocking_busy": True,
+                        "needs_resume": False,
+                        "generating": False,
+                        "pending_steps": [],
+                        "max_done_planner_idx": 50,
+                        "tasks": [{"id": "task-1", "kind": "background_task", "step_status": 2, "step_idx": 10, "summary": "bg build"}],
+                        "timers": [],
+                        "subagents": [],
+                        "daemons": [],
+                        "tool_children": [],
+                        "uncertain": False,
+                        "has_side_effect": False,
+                        "has_post_done_activity": False,
+                        "summary_text": "后台任务 1 个",
+                        "reasons": ["background_task"],
+                    }
+                    gw.inflight_reader = lambda _inst, _cid: dict(bg_inflight)
+                    gw.activity_reader = lambda _inst, _cid: {
+                        "activity": "idle",
+                        "turn_finished": True,
+                        "idle_seconds": 190.0,
+                        "signal": "agy_planner_done",
+                        "foreground": {"activity": "idle", "turn_finished": True, "idle_seconds": 190.0, "signal": "agy_planner_done"},
+                        "inflight": dict(bg_inflight),
+                    }
+                    gw.cid_reader = lambda _inst: cid
+                    gw.sid_details_loader = lambda: {}
+                    with mock.patch.object(pty_bus, "verify_tty_agent_foreground", return_value=(True, "ok")), \
+                         mock.patch.object(engine, "resolve_ighostvt_sid_details", return_value={"rows": [], "details": {}}):
+                        ev = gw._evaluate_local_target_for_delivery(target_inst, allow_redraw=True)
+                    self.assertTrue(ev["ready"], f"重画后应自动就绪，实际: {ev}")
+                    self.assertTrue(sigwinch_log.exists(), "必须通过零按键 TIOCSWINSZ 触发真实 SIGWINCH 重画")
+                    # 通过真实 WrapPtyBus 投递门铃并确认子进程完整收到
+                    with mock.patch.object(pty_bus, "verify_tty_agent_foreground", return_value=(True, "ok")):
+                        inj = pty_bus.call_wrap_pty_bus(
+                            bus_sock,
+                            state_dir,
+                            wpid,
+                            "inject_doorbell",
+                            {"doorbell": "K94_GHOST_HEALED_PING"},
+                            timeout=6.0,
+                        )
+                    self.assertTrue(inj and inj.get("ok"), f"门铃投递失败: {inj}")
+                    child.wait(timeout=5.0)
+                    self.assertTrue(inbox_log.exists(), "子进程应完整收到重画后自动送达的门铃")
+                    self.assertIn(b"K94_GHOST_HEALED_PING", inbox_log.read_bytes())
+                finally:
+                    svc.shutdown_background_tasks(join_timeout=1.0)
+            finally:
+                if sess is not None:
+                    sess.stop_and_restore()
+                if child is not None and child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=3.0)
+                stop_drain.set()
+                dth.join(timeout=1.0)
+                os.close(outer_m)
+                os.close(outer_s)
+                engine.STATE_ROOT = orig_root
+                restore_env()
+
+
+class TestHistoryProseNotMistakenForMenuOrApproval(unittest.TestCase):
+    """K132 K100-1715：历史正文中的普通编号列表、审批样文字或日志引用不得误拦自动重画/空闲判定，
+    同时真正位于底部的审批框、托盘区选择菜单、用户草稿与满意度调查仍 100% 严防。"""
+
+    def test_k94_desensitized_live_screen_with_history_numbered_list_allows_redraw(self) -> None:
+        from core import ai_gateway
+
+        # 脱敏的 K94 实时画面（17:09 实采结构：L6 含普通 Markdown 编号列表 `  2. locked_host_test.sh ...`）
+        k94_live_desensitized = "\n".join([
+            "  汇总结论：",
+            "  1. 工具侧回归已跑完，等待复核",
+            "  2. locked_host_test.sh 第 2 轮已通过，结果无异常",
+            "  3. 待 #K132 审阅差异与打包通知后再继续",
+            "  补充说明段落 A",
+            "  补充说明段落 B",
+            "⣻ Generating...",
+            "",
+            "  静候审阅工具差异及打包结束通知，随后立即按顺序重跑。",
+            "",
+            "────────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "───────────────────────────────────────────────────────────────────── ctx 88% ──",
+            "? for shortcuts                                      auto · Gemini Neon · high · ▇ 79%(2h)",
+        ])
+        k94_live_with_ghost = k94_live_desensitized.replace(
+            "? for shortcuts",
+            '────────04:07] REPO="..." echo "=== 0. WHO───────────\n? for shortcuts',
+        )
+        # 画面含残影/孤立转圈时 classify 仍安全返回 UNKNOWN_STATE（不盲判 IDLE），但允许零按键重画
+        self.assertEqual(ai_gateway.classify_prompt_screen(k94_live_desensitized, "agy"), "UNKNOWN_STATE")
+        self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(k94_live_desensitized, allow_cancel_footer=False))
+        self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(k94_live_with_ghost, allow_cancel_footer=False))
+
+    def test_history_approval_like_prose_and_adjacent_numbered_list_do_not_false_block(self) -> None:
+        from core import ai_gateway
+
+        # 1) 历史里出现审批样文字（远端与紧贴上边框两类）：不应误拦重画、空闲判定、输入提取或转圈忙碌判定
+        hist_approval_far_ghost = "\n".join([
+            "我们在排查一条历史问题：",
+            "终端曾输出 Grant requested permission? 和 Do you want to run bash? (y/n)",
+            "并且讨论了是否允许执行自动审批与 always allow 策略。",
+            "结论：已经定位完毕，当前没有等待审批。",
+            "────────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "───────────────────────────────────────────────────────────────────── ctx 88% ──",
+            '────────04:07] REPO="..." echo "=== 0. WHO───────────',
+            "? for shortcuts                                      auto · Gemini Neon · high",
+        ])
+        hist_approval_adjacent_clean = "\n".join([
+            "已确认 Grant requested permission? 与是否允许继续执行的原因，下一步请指示。",
+            "────────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "───────────────────────────────────────────────────────────────────── ctx 88% ──",
+            "? for shortcuts                                      auto · Gemini Neon · high",
+        ])
+        hist_approval_spinner_busy = "\n".join([
+            "刚才复盘了 Grant requested permission? 和 (y/n) 的日志。",
+            "⣻ Working on unit tests...",
+            "────────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "───────────────────────────────────────────────────────────────────── ctx 88% ──",
+            "esc to cancel                                        auto · Gemini Neon · high",
+            "? for shortcuts",
+        ])
+        hist_cancel_quote_ghost = "\n".join([
+            "排查记录：历史日志里出现过如下两行：",
+            "esc to cancel · auto",
+            "esc to interrupt",
+            "上述仅为历史引用，当前已结束。",
+            "────────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "───────────────────────────────────────────────────────────────────── ctx 88% ──",
+            '────────04:07] REPO="..." echo "=== 0. WHO───────────',
+            "? for shortcuts                                      auto · Gemini Neon · high",
+        ])
+
+        self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(hist_approval_far_ghost, allow_cancel_footer=False))
+        self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(hist_approval_adjacent_clean, allow_cancel_footer=False))
+        self.assertEqual(ai_gateway.classify_prompt_screen(hist_approval_adjacent_clean, "agy"), "IDLE")
+        self.assertEqual(ai_gateway.extract_prompt_input_text(hist_approval_adjacent_clean, "agy"), ("EMPTY", []))
+        self.assertEqual(ai_gateway.detect_screen_spinner_busy(hist_approval_spinner_busy, "agy"), "BUSY")
+        self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(hist_cancel_quote_ghost, allow_cancel_footer=False))
+
+        # 2) 编号列表正好贴近输入框（AGY 残影 / AGY 空闲 / AGY 转圈忙碌 / Pi 空闲四场景）
+        adj_list_agy_ghost = "\n".join([
+            "已完成两项检查：",
+            "1. 修改 ai_gateway.py 菜单扫描作用域",
+            "2. 补齐 K100-1715 回归测试样本",
+            "────────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "───────────────────────────────────────────────────────────────────── ctx 88% ──",
+            '────────04:07] REPO="..." echo "=== 0. WHO───────────',
+            "? for shortcuts                                      auto · Gemini Neon · high",
+        ])
+        adj_list_agy_clean = "\n".join([
+            "已完成两项检查：",
+            "1. 修改 ai_gateway.py 菜单扫描作用域",
+            "2. 补齐 K100-1715 回归测试样本",
+            "────────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "───────────────────────────────────────────────────────────────────── ctx 88% ──",
+            "? for shortcuts                                      auto · Gemini Neon · high",
+        ])
+        adj_list_agy_busy = "\n".join([
+            "1. 第一步已跑完",
+            "2. 第二步执行中",
+            "⣻ Running full test suite...",
+            "────────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "───────────────────────────────────────────────────────────────────── ctx 88% ──",
+            "esc to cancel                                        auto · Gemini Neon · high",
+            "? for shortcuts",
+        ])
+        adj_list_pi_clean = "\n".join([
+            "总结如下：",
+            "1. 代码逻辑已核验",
+            "2. 测试全部通过",
+            "─" * 80,
+            "",
+            "─" * 80,
+            "~",
+            "0.5%/1.0M (auto)                                        gemini-4-carbon • medium",
+        ])
+        self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(adj_list_agy_ghost, allow_cancel_footer=False))
+        self.assertEqual(ai_gateway.classify_prompt_screen(adj_list_agy_clean, "agy"), "IDLE")
+        self.assertEqual(ai_gateway.extract_prompt_input_text(adj_list_agy_clean, "agy"), ("EMPTY", []))
+        self.assertEqual(ai_gateway.detect_screen_spinner_busy(adj_list_agy_busy, "agy"), "BUSY")
+        self.assertEqual(ai_gateway.classify_prompt_screen(adj_list_pi_clean, "pi"), "IDLE")
+        self.assertEqual(ai_gateway.extract_prompt_input_text(adj_list_pi_clean, "pi"), ("EMPTY", []))
+
+    def test_real_bottom_approval_menus_and_drafts_remain_strictly_blocked(self) -> None:
+        from core import ai_gateway
+
+        # 真审批框在最下方（替换输入框）
+        real_approval_bottom = "\n".join([
+            "tool:run_command",
+            "Grant requested permission?",
+            "> 1. Yes, grant permission",
+            "  2. No, deny permission",
+            "↑/↓ navigate · tab amend · ctrl+r review",
+        ])
+        # 真审批框在最下方（位于输入框下方托盘区，叠加残影）
+        real_approval_tray_ghost = "\n".join([
+            "────────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "───────────────────────────────────────────────────────────────────── ctx 88% ──",
+            "Grant requested permission?",
+            "> 1. Yes, grant permission",
+            "  2. No, deny permission",
+            "↑/↓ navigate · tab amend · ctrl+r review",
+            '────────04:07] REPO="..." echo "=== 0. WHO───────────',
+        ])
+        # 托盘区无光标编号选择菜单
+        real_tray_numbered_menu = "\n".join([
+            "────────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "───────────────────────────────────────────────────────────────────── ctx 88% ──",
+            "1. Yes, continue",
+            "2. No, abort",
+            "? for shortcuts",
+        ])
+        # 输入框上方紧邻真实带光标双选项选择菜单
+        real_above_cursored_menu = "\n".join([
+            "Select an option:",
+            "> 1. Yes, allow",
+            "  2. No, deny",
+            "────────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "───────────────────────────────────────────────────────────────────── ctx 88% ──",
+            "? for shortcuts",
+        ])
+        # 裸无边框 (y/n) 确认提示
+        bare_yn_approval = "Do you want to run bash command? (y/n)\n>"
+
+        for scr in (real_approval_bottom, real_approval_tray_ghost, bare_yn_approval):
+            self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(scr, allow_cancel_footer=False), scr)
+            self.assertEqual(ai_gateway.classify_prompt_screen(scr, "agy"), "AWAITING_APPROVAL", scr)
+            self.assertEqual(ai_gateway.extract_prompt_input_text(scr, "agy")[0], "BLOCKED", scr)
+
+        self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(real_tray_numbered_menu, allow_cancel_footer=False))
+        self.assertNotEqual(ai_gateway.classify_prompt_screen(real_tray_numbered_menu, "agy"), "IDLE")
+        self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(real_above_cursored_menu, allow_cancel_footer=False))
+        # 历史正文带普通编号列表 + 框内有真实草稿 -> 仍 100% 拦截
+        draft_with_history_list = "\n".join([
+            "1. 历史条目一",
+            "2. 历史条目二",
+            "────────────────────────────────────────────────────────────────────────────────",
+            "> 还没发完的草稿",
+            "───────────────────────────────────────────────────────────────────── ctx 88% ──",
+            "? for shortcuts",
+        ])
+        self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(draft_with_history_list, allow_cancel_footer=False))
+        self.assertEqual(ai_gateway.classify_prompt_screen(draft_with_history_list, "agy"), "USER_TYPING")
+
+        # Codex 对抗审查 8 项边界回归（P1-1..P1-4 & P2-1..P2-4）：
+        bar = "─" * 40
+        bot = "─" * 28 + " ctx 88% ──"
+
+        # P1-1: 单字符伪边框 `-` / `│` 绝不得绕过真实审批保护
+        for fake_sep in ("-", "│", "---"):
+            fake_b_scr = f"Do you want to run bash command? (y/n)\n{fake_sep}\n>\n"
+            for ag_t in ("agy", "claude", "codex"):
+                self.assertEqual(ai_gateway.classify_prompt_screen(fake_b_scr, ag_t), "AWAITING_APPROVAL", (ag_t, fake_sep))
+                self.assertEqual(ai_gateway.extract_prompt_input_text(fake_b_scr, ag_t)[0], "BLOCKED", (ag_t, fake_sep))
+            self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(fake_b_scr, allow_cancel_footer=False))
+
+        # P1-2: 超过 4/6 行的 5 项 & 7 项带光标选择菜单仍全量拦截，而 7 项普通无光标 Markdown 列表仍放行
+        for n_opts in (5, 7):
+            long_menu = "\n".join(
+                ["> 1. Yes"] + [f"  {k}. Option {k}" for k in range(2, n_opts + 1)] + [bar, ">", bot, "? for shortcuts"]
+            )
+            self.assertEqual(ai_gateway.classify_prompt_screen(long_menu, "agy"), "UNKNOWN_STATE", n_opts)
+            self.assertEqual(ai_gateway.extract_prompt_input_text(long_menu, "agy")[0], "BLOCKED", n_opts)
+            self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(long_menu, allow_cancel_footer=False), n_opts)
+            long_plain = "\n".join(
+                [f"  {k}. 普通历史条目 {k}" for k in range(1, n_opts + 1)] + [bar, ">", bot, "? for shortcuts"]
+            )
+            self.assertEqual(ai_gateway.classify_prompt_screen(long_plain, "agy"), "IDLE", n_opts)
+            self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(long_plain, allow_cancel_footer=False), n_opts)
+
+        # P1-3: Claude / Codex / Pi 多行草稿一律判 USER_TYPING / BLOCKED，绝不误判 IDLE
+        framed_multiline_draft = "\n".join([bar, "> hello", ">", bar])
+        for ag_t in ("claude", "codex"):
+            self.assertEqual(ai_gateway.classify_prompt_screen(framed_multiline_draft, ag_t), "USER_TYPING", ag_t)
+            self.assertEqual(ai_gateway.extract_prompt_input_text(framed_multiline_draft, ag_t)[0], "BLOCKED", ag_t)
+        pi_multiline_draft = "\n".join([bar, ">", "草稿", bar, "~", "0.5%/1.0M (auto)"])
+        self.assertEqual(ai_gateway.classify_prompt_screen(pi_multiline_draft, "pi"), "USER_TYPING")
+
+        # P1-4 & P2-1: 纵向带边框方括号菜单严防，普通行内双参考文献 `参考 [1] Python [2] Swift` 豁免
+        vert_bracket_menu = "\n".join(["│ [1] Yes │", "│ [2] No  │", bar, ">", bot, "? for shortcuts"])
+        self.assertEqual(ai_gateway.classify_prompt_screen(vert_bracket_menu, "agy"), "UNKNOWN_STATE")
+        self.assertEqual(ai_gateway.extract_prompt_input_text(vert_bracket_menu, "agy")[0], "BLOCKED")
+        self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(vert_bracket_menu, allow_cancel_footer=False))
+
+        inline_citations = "\n".join(["参考 [1] Python [2] Swift", bar, ">", bot, "? for shortcuts"])
+        self.assertEqual(ai_gateway.classify_prompt_screen(inline_citations, "agy"), "IDLE")
+        self.assertEqual(ai_gateway.extract_prompt_input_text(inline_citations, "agy"), ("EMPTY", []))
+        self.assertTrue(ai_gateway._is_agy_input_box_empty_for_redraw(inline_citations, allow_cancel_footer=False))
+
+        # P2-2: 历史审批讨论 + 框下残影 + esc to cancel -> detect_screen_spinner_busy 不得误报 AWAITING_APPROVAL
+        hist_approval_ghost_cancel = "\n".join([
+            "讨论 Grant requested permission? 已结束",
+            "⣻ Working...",
+            bar,
+            ">",
+            bot,
+            "残影",
+            "esc to cancel",
+        ])
+        self.assertNotEqual(ai_gateway.detect_screen_spinner_busy(hist_approval_ghost_cancel, "agy"), "AWAITING_APPROVAL")
+
+        # P2-3: 审批选项 `Grant requested permission?\n────\n> 1. Yes` 在 classify 与 extract 保持一致拦截
+        approval_opt_split = "\n".join(["Grant requested permission?", bar, "> 1. Yes"])
+        self.assertEqual(ai_gateway.classify_prompt_screen(approval_opt_split, "agy"), "AWAITING_APPROVAL")
+        self.assertEqual(ai_gateway.extract_prompt_input_text(approval_opt_split, "agy")[0], "BLOCKED")
+
+        # P2-4: 旧空框下方出现新草稿 `> hello` -> 重画入口必须返回 False
+        old_box_new_draft_below = "\n".join([bar, ">", bot, "> hello", "? for shortcuts"])
+        self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(old_box_new_draft_below, allow_cancel_footer=False))
+
+        # Codex v2 额外 5 项边界回归（框内单字符草稿、Claude/Codex 超长多行草稿与空行、四入口统一 6 行菜单窗口、spinner 多行草稿、Pi 空提示符一致性）：
+        # 1) 真实边框内部单字符 `-` / `│` / `---` 草稿在四入口绝不可跳过判空
+        for single_ch in ("-", "│", "---"):
+            in_box_ch = "\n".join([bar, ">", single_ch, bot, "? for shortcuts"])
+            self.assertEqual(ai_gateway.classify_prompt_screen(in_box_ch, "agy"), "USER_TYPING", single_ch)
+            self.assertEqual(ai_gateway.extract_prompt_input_text(in_box_ch, "agy"), ("TEXT", [single_ch]), single_ch)
+            self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(in_box_ch, allow_cancel_footer=False), single_ch)
+            in_box_ch_spin = "\n".join(["⣻ Working...", bar, ">", single_ch, bot, "esc to cancel"])
+            self.assertEqual(ai_gateway.detect_screen_spinner_busy(in_box_ch_spin, "agy"), "USER_TYPING", single_ch)
+
+        # 2) Claude / Codex 超长多行草稿（12 续行）与 5 行空行草稿
+        long_framed_draft = "\n".join([bar, "> hello"] + ["续行"] * 12 + [">", bar])
+        blank_gap_draft = "\n".join([bar, "> hello", ">"] + [""] * 5 + [bar])
+        for ag_t in ("claude", "codex"):
+            for scr_d in (long_framed_draft, blank_gap_draft):
+                self.assertEqual(ai_gateway.classify_prompt_screen(scr_d, ag_t), "USER_TYPING", (ag_t, len(scr_d)))
+                self.assertEqual(ai_gateway.extract_prompt_input_text(scr_d, ag_t)[0], "BLOCKED", (ag_t, len(scr_d)))
+
+        # 3) 纵向方括号菜单隔 4 行说明文字在四入口统一拦截（max_non_empty=6）
+        spaced_vert_menu = "\n".join(["│ [1] Yes │", "│ [2] No  │", "说明甲", "说明乙", "说明丙", "说明丁", bar, ">", bot, "? for shortcuts"])
+        self.assertEqual(ai_gateway.classify_prompt_screen(spaced_vert_menu, "agy"), "UNKNOWN_STATE")
+        self.assertEqual(ai_gateway.extract_prompt_input_text(spaced_vert_menu, "agy")[0], "BLOCKED")
+        self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(spaced_vert_menu, allow_cancel_footer=False))
+
+        # 4) spinner 复用 Claude / Codex 多行草稿保护
+        spin_framed_draft = "\n".join(["⣻ Working...", bar, "> hello", ">", bar, "esc to cancel"])
+        for ag_t in ("claude", "codex"):
+            self.assertEqual(ai_gateway.detect_screen_spinner_busy(spin_framed_draft, ag_t), "USER_TYPING", ag_t)
+
+        # 5) Pi 框内单独空提示符 `>` 在 classify 与 extract 一致判空
+        pi_empty_gt = "\n".join([bar, ">", bar, "~", "0.5%/1.0M (auto)"])
+        self.assertEqual(ai_gateway.classify_prompt_screen(pi_empty_gt, "pi"), "IDLE")
+        self.assertEqual(ai_gateway.extract_prompt_input_text(pi_empty_gt, "pi"), ("EMPTY", []))
+
+        # Codex v3 额外 3 组组合回归（K97 托盘+纵向菜单、10 空行超出 12 行窗口+菜单、K97 托盘+单字符草稿提取、以及 spinner/Pi 菜单断言）：
+        k97_tray_line = "  ● Agent(self: Verifier) · Gemini Carbon Waiting for 1 background task · 17m38s"
+        tray_with_vert_menu = "\n".join(["│ [1] Yes │", "│ [2] No  │", bar, ">", bar, k97_tray_line, bar, "? for shortcuts"])
+        self.assertEqual(ai_gateway.classify_prompt_screen(tray_with_vert_menu, "agy"), "UNKNOWN_STATE")
+        self.assertEqual(ai_gateway.extract_prompt_input_text(tray_with_vert_menu, "agy")[0], "BLOCKED")
+        self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(tray_with_vert_menu, allow_cancel_footer=False))
+
+        ten_blank_menu = "\n".join(["│ [1] Yes │", "│ [2] No  │", bar, ">"] + [""] * 10 + [bar])
+        for ag_t in ("agy", "claude", "codex"):
+            self.assertEqual(ai_gateway.classify_prompt_screen(ten_blank_menu, ag_t), "UNKNOWN_STATE", ag_t)
+            self.assertEqual(ai_gateway.extract_prompt_input_text(ten_blank_menu, ag_t)[0], "BLOCKED", ag_t)
+        self.assertFalse(ai_gateway._is_agy_input_box_empty_for_redraw(ten_blank_menu, allow_cancel_footer=False))
+
+        for single_ch in ("-", "│", "---"):
+            tray_single_ch = "\n".join([bar, ">", single_ch, bar, k97_tray_line, bar, "? for shortcuts"])
+            self.assertEqual(ai_gateway.classify_prompt_screen(tray_single_ch, "agy"), "USER_TYPING", single_ch)
+            self.assertEqual(ai_gateway.extract_prompt_input_text(tray_single_ch, "agy"), ("TEXT", [single_ch]), single_ch)
+            self.assertEqual(
+                ai_gateway.detect_screen_spinner_busy("⣻ Working...\n" + tray_single_ch.replace("? for shortcuts", "esc to cancel"), "agy"),
+                "USER_TYPING",
+                single_ch,
+            )
+
+        spaced_vert_spin = "\n".join(["│ [1] Yes │", "│ [2] No  │", "说明甲", "说明乙", "说明丙", "⣻ Working...", bar, ">", bot, "esc to cancel"])
+        self.assertEqual(ai_gateway.detect_screen_spinner_busy(spaced_vert_spin, "agy"), "")
+        spaced_vert_pi = "\n".join(["│ [1] Yes │", "│ [2] No  │", "说明甲", "说明乙", "说明丙", "说明丁", bar, "", bar, "~", "0.5%/1.0M (auto)"])
+        self.assertEqual(ai_gateway.classify_prompt_screen(spaced_vert_pi, "pi"), "UNKNOWN_STATE")
+        self.assertEqual(ai_gateway.extract_prompt_input_text(spaced_vert_pi, "pi")[0], "BLOCKED")
 
 
 if __name__ == "__main__":

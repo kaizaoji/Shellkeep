@@ -49,6 +49,10 @@ QUEUE_UNKNOWN_IDLE_SEC = 45.0
 # 未知态只是短暂过渡才值得等，累计等待上限远小于正常忙碌
 QUEUE_UNKNOWN_MAX_SEC = 15.0
 QUEUE_RECENT_BUS_SEC = 30.0
+# 持久自动排队后台排班退避序列（秒）：空闲空队列时完全休眠 0 CPU，忙时按 2→3→5→8→10s 探测且 0 写盘
+QUEUE_BACKOFF_SCHEDULE: tuple[float, ...] = (2.0, 3.0, 5.0, 8.0, 10.0)
+# 排队期间对短暂异常（短暂前台切到 bash、切号中子进程刚退出、会话号暂未读到）的宽限时长（秒）；超限再判失败
+QUEUE_TRANSIENT_GRACE_SEC = 60.0
 # Gemini.app 回答长文常要一两分钟，提问方可一次等更久；其他终端单次仍最多等 20 秒
 GEMINI_WAIT_MAX_SEC = 180.0
 MAX_TEXT_BYTES = 4096
@@ -61,8 +65,53 @@ AUDIT_FILE_MAX_LINES = 500
 WRAP_START_TOLERANCE_MS = 5000
 # 会话日志 / 活动状态里表示「正在忙」的取值，命中一律拒发
 BUSY_ACTIVITIES = ("generating", "thinking", "running_tool", "paused")
+# 回合结束后至少静默这么久才认定「只剩后台任务」，避开新一轮刚开始的瞬间
+BACKGROUND_ONLY_IDLE_SEC = 3.0
 _SCREEN_RECONCILE_LOCK = threading.Lock()
 _SCREEN_RECONCILE_CACHE: dict[tuple[int, int, str], tuple[float, str]] = {}
+
+
+def is_background_only_activity(agent: str, detail: dict[str, Any] | None) -> bool:
+    """前台回合已明确结束、只剩先前转入后台的命令行任务在跑：切号会中断任务所以算忙，收消息不会，可以放行。
+    严格区分后台任务与前台工具（凡 kind!='background_task'、status!=2、idx>=max_done_planner_idx、存在挂起/未知状态步骤、
+    或在最后一次完成回答后已有新回合步骤，一律按忙处理）。放行后仍须通过画面稳定空闲、草稿、审批与用户按键检查。"""
+    if normalize_agent_id(agent or "") != "agy" or not isinstance(detail, dict):
+        return False
+    inflight, front = detail.get("inflight"), detail.get("foreground")
+    tasks = inflight.get("tasks") if isinstance(inflight, dict) else None
+    if not isinstance(inflight, dict) or not isinstance(front, dict) or not isinstance(tasks, list) or not tasks:
+        return False
+    if (
+        inflight.get("generating") is not False
+        or inflight.get("uncertain") is not False
+        or inflight.get("subagents")
+        or inflight.get("pending_steps")
+        or inflight.get("has_post_done_activity") is not False
+    ):
+        return False
+    max_done = inflight.get("max_done_planner_idx")
+    if not isinstance(max_done, int) or isinstance(max_done, bool) or max_done <= 0:
+        return False
+    for t in tasks:
+        if not isinstance(t, dict):
+            return False
+        if t.get("kind") != "background_task":
+            return False
+        st_v = t.get("step_status")
+        idx_v = t.get("step_idx")
+        if not isinstance(st_v, int) or isinstance(st_v, bool) or st_v != 2:
+            return False
+        if not isinstance(idx_v, int) or isinstance(idx_v, bool) or idx_v <= 0 or idx_v >= max_done:
+            return False
+    idle = front.get("idle_seconds")
+    return bool(
+        front.get("activity") == "idle"
+        and front.get("turn_finished") is True
+        and front.get("signal") == "agy_planner_done"
+        and isinstance(idle, (int, float))
+        and not isinstance(idle, bool)
+        and float(idle) >= BACKGROUND_ONLY_IDLE_SEC
+    )
 
 
 def is_instance_activity_sendable(inst: dict[str, Any]) -> bool:
@@ -73,7 +122,14 @@ def is_instance_activity_sendable(inst: dict[str, Any]) -> bool:
         return agux_act == "idle"
     if "activity" not in inst:
         return True
-    return str(inst.get("activity") or "unknown") == "idle" and inst.get("turn_finished") is not False
+    act_s = str(inst.get("activity") or "unknown")
+    if act_s in ("stalled_background", "suspected_stalled", "paused", "unknown"):
+        return False
+    if inst.get("suspected_stalled") is True:
+        return False
+    if inst.get("background_only") is True:
+        return True
+    return act_s == "idle" and inst.get("turn_finished") is not False
 
 
 def classify_target_activity_block(
@@ -101,6 +157,11 @@ def classify_target_activity_block(
             f"{hint or '请在目标终端按一次回车或执行 --resume 重启会话恢复。'}"
         )
         return "TARGET_STALLED", msg
+
+    if act_name == "suspected_stalled":
+        hint = str(detail.get("hint") or "").strip()
+        code = "BUSY" if legacy_busy_code else "TARGET_BUSY"
+        return code, hint or f"目标终端画面已静默约 {mins} 分钟且仍显示转圈（疑似停滞），未自动按键或打断，请到终端看一眼；消息可排队等待。"
 
     if idle_sec is not None and idle_sec >= STALLED_ACTIVITY_SEC:
         if tf is False or act_name in ("running_tool", "thinking", "generating"):
@@ -136,8 +197,8 @@ _BARE_LOCATOR_RE = re.compile(r"^(?:#?\d{1,8}|#?K\d{1,9}|(?:/dev/)?tty[A-Za-z0-9
 # 去色后与真实输入无法区分，所以只把已知占位文案列入白名单，其余一律视为有草稿或未知。
 DEFAULT_IDLE_PROMPTS: dict[str, tuple[str, ...]] = {
     "agy": (
-        r"^[│┃|]?\s*[>❯›]\s*[│┃|]?$",
-        r"^[│┃|]?\s*[>❯›]\s*(?:Auto|Plan|Default|Ask)\s+mode:.*\bshift\s*\+\s*tab\s+to\s+cycle\b.*[│┃|]?$",
+        r"^(?:[│┃|]\s*[>❯›]\s*[│┃|]|[>❯›]\s*)$",
+        r"^(?:[│┃|]\s*[>❯›]\s*(?:Auto\s+mode:\s*edits\s*&\s*safe\s+commands\s+auto-approved|Plan\s+mode:\s*read-only\s+planning|Default\s+mode:\s*ask\s+before\s+edits|Ask\s+mode:\s*ask\s+before\s+edits)\s*\(shift\s*\+\s*tab\s+to\s+cycle\)\s*[│┃|]|[>❯›]\s*(?:Auto\s+mode:\s*edits\s*&\s*safe\s+commands\s+auto-approved|Plan\s+mode:\s*read-only\s+planning|Default\s+mode:\s*ask\s+before\s+edits|Ask\s+mode:\s*ask\s+before\s+edits)\s*\(shift\s*\+\s*tab\s+to\s+cycle\)\s*)$",
     ),
     "claude": (
         r"^[│┃|]?\s*[>❯]\s*[│┃|]?$",
@@ -160,8 +221,19 @@ _PROMPT_LINE_RE = re.compile(r"^[│┃|]?\s*[>❯›]\s?(?P<rest>.*?)\s*[│┃
 _BORDER_CHARS = set("─━═-╭╮╰╯┌┐└┘│┃|▔▁ ")
 _CTX_BORDER_RE = re.compile(r"^[─━═-]{4,}\s*ctx\s+\d{1,3}%\s*[─━═-]*$", re.IGNORECASE)
 _CODEX_STATUS_HEAD_RE = re.compile(r"^(?:GPT-|o[134]-|codex-|claude-|gemini-)[^\n]{1,64}\s+·\s+[^\n]{1,48}\s+·\s+(?:~|/)", re.IGNORECASE)
-_PI_COST_FOOTER_RE = re.compile(r"\$\d+\.\d+.*\b\d+(?:\.\d+)?%/\d+(?:\.\d+)?[KMG]\b", re.IGNORECASE)
-_PI_CWD_FOOTER_RE = re.compile(r"^(?:~|/)[/\w.@+-][^\n]{0,200}$")
+# 仅匹配完整未截断的 Pi 底栏统计行（行首为可选 token/cache/cost 项，紧跟完整的 X%/YM 或 ?/YM 上下文占比）；
+# 极窄窗口把上下文占比截断成 ... 时宁可判 UNKNOWN_STATE，绝不把正文/忙碌/审批界面误放行
+_PI_COST_FOOTER_RE = re.compile(
+    r"^(?:(?:[↑↓]|R|W)\d[^\s]*\s+|CH\d+(?:\.\d+)?%\s+|\$\d+\.\d+(?:\s+\(sub\))?\s+)*"
+    r"(?:\d+(?:\.\d+)?%|\?)/(?:\d+(?:\.\d+)?[KMG]|0)(?:\s+\(auto\))?(?:\s+•\s+xp)?(?:\s+|$)",
+    re.IGNORECASE,
+)
+_PI_CWD_FOOTER_RE = re.compile(r"^(?:~(?=$|[\s/•…]|\.\.\.)|/(?=$|[^\s]))[^\n]{0,200}$")
+_PI_OVERFLOW_BORDER_RE = re.compile(r"^[─━═-]{2,}\s*[↑↓]\s*\d+\s+more\s*[─━═-]*$", re.IGNORECASE)
+_PI_BUSY_LINE_RE = re.compile(
+    r"(?:^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\S|^\s*(?:Working|Thinking|Compacting|Retrying)\.{3}|\besc\s+to\s+(?:interrupt|cancel)\b|\bctrl\+c\s+to\s+(?:cancel|interrupt)\b)",
+    re.IGNORECASE,
+)
 # 明确识别的底部状态栏 / 快捷键提示行：只有这些（以及空行、纯边框线）允许在向上找提示行时跳过
 _FOOTER_LINE_RES: tuple[re.Pattern[str], ...] = tuple(
     re.compile(p, re.IGNORECASE)
@@ -187,13 +259,612 @@ _FOOTER_LINE_RES: tuple[re.Pattern[str], ...] = tuple(
 _AGY_BG_TRAY_RES: tuple[re.Pattern[str], ...] = tuple(
     re.compile(p, re.IGNORECASE)
     for p in (
-        r"^[●○•]\s*\[\d{2}:\d{2}:\d{2}\]\s+",
-        r"^[●○•]\s*Agent\(",
-        r"^[●○•]?\s*\+\d+\s+more\b",
+        r"^[●○•◐◓◑◒⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*(?:\[\d{2}:\d{2}:\d{2}\]\s+|Agent\(|Task\b|Subagent\b)",
+        r"^[↓↑+…]\s*\d+\s+more\b",
     )
 )
-# 明确表示主对话正在主动运行/生成中的取消提示：命中绝不判 IDLE（防止把运行中的 AGY 误判空闲）
-_ACTIVE_BUSY_FOOTER_RE = re.compile(r"(?:^\s*esc\s+to\s+cancel\b|\besc\s+to\s+interrupt\b)", re.IGNORECASE)
+# 后台任务托盘块结构校验：条目行、翻页行、以及绝不能在托盘块中误放行的交互选择菜单标记
+_AGY_TRAY_ITEM_RE = re.compile(
+    r"^[●○•◐◓◑◒⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*(?:\[\d{2}:\d{2}:\d{2}\]\s+|Agent\(|Task\b|Subagent\b|.+\b(?:running|waiting|pending|background|subagent|done|completed|failed)\b)",
+    re.IGNORECASE,
+)
+_AGY_TRAY_MORE_RE = re.compile(r"^(?:[↓↑+…]|\.{3})\s*\d+\s+more\b", re.IGNORECASE)
+_AGY_TRAY_MENU_RE = re.compile(
+    r"(?:↑/↓\s*navigate|use\s+arrow\s+keys|tab\s+amend|ctrl\+r\s+review|enter\s+to\s+select|select\s+an?\s+\w+|esc\s+dismiss|^\s*(?:[>❯›]\s*)?\d+[.)]\s+\S|\[\d+\]\s+\S)",
+    re.IGNORECASE,
+)
+# 严格交互选择菜单正则（用于输入框上方邻近区，绝不把历史正文里的普通 Markdown 编号列表 `1. xxx` / `2. xxx` 或行内参考文献 `参考 [1] Python [2] Swift` 误判为菜单）
+_STRICT_MENU_HINT_RE = re.compile(
+    r"(?:↑/↓\s*navigate|use\s+arrow\s+keys|tab\s+amend|ctrl\+r\s+review|enter\s+to\s+select|select\s+an?\s+\w+|esc\s+dismiss)",
+    re.IGNORECASE,
+)
+# 行首即为成组方括号选项（如 `[1] Yes  [2] No` 或 `[1] Good [2] Fine`，排除 `参考 [1] Python [2] Swift` 类正文引用）
+_HORIZONTAL_BRACKET_MENU_RE = re.compile(r"^\[\d+\]\s+\S+.*\[\d+\]\s+\S+")
+# 单行纵向方括号选项（如 `│ [1] Yes │` 剥离制表符后为 `[1] Yes`）
+_VERTICAL_BRACKET_OPT_RE = re.compile(r"^\[(\d+)\]\s+(\S.*?)(?:\s*[│┃|].*)?$")
+_BOX_FRAMED_BRACKET_OPT_RE = re.compile(r"^[\s|\u2500-\u257f]*[|\u2500-\u257f][\s|\u2500-\u257f]*\[\d+\]\s+\S")
+_CURSORED_NUMBERED_OPT_RE = re.compile(r"^[>❯›]\s*\d+[.)]\s+\S")
+_PLAIN_NUMBERED_OPT_RE = re.compile(r"^\d+[.)]\s+\S")
+_BOX_PREFIXED_CURSOR_OPT_RE = re.compile(r"^[\s|\u2500-\u257f]*[|\u2500-\u257f][\s|\u2500-\u257f]*[>❯›]\s*\d+[.)]\s+\S")
+# 统一剥离行首全段 Unicode 制表符（U+2500–U+257F 含单双线/圆角/横竖混合）及 ASCII 竖线 `|`，绝不剥离 Markdown 列表符 `-` / `*`
+_BOX_GLYPH_PREFIX_RE = re.compile(r"^[\s|\u2500-\u257f]+")
+# 明确表示主对话正在主动运行/生成中的取消提示：命中绝不判 IDLE（在剥离制表符前缀后严格校验底栏形态，防误伤正文）
+_ACTIVE_BUSY_FOOTER_RE = re.compile(
+    r"(?:^esc\s+to\s+cancel(?=$|\s*(?:[·|•(\u2500-\u257f]|\?\s*for\s+shortcuts\b|auto\b|plan\b|agent\b|accept\b|gemini\b|claude\b|gpt-))|\besc\s+to\s+interrupt\b)",
+    re.IGNORECASE,
+)
+
+
+def _strip_box_glyph_prefix(line: str) -> str:
+    return _BOX_GLYPH_PREFIX_RE.sub("", str(line or "")).strip()
+
+
+def _matches_active_busy_footer(line: str) -> bool:
+    norm = _strip_box_glyph_prefix(line)
+    return bool(norm and _ACTIVE_BUSY_FOOTER_RE.search(norm))
+
+
+# 严格真实 Unicode TUI ctx 底边框：禁止混入 ASCII `-`，百分比严格限定 0–100%，左右均为真实制表横线
+_STRICT_UNICODE_CTX_BORDER_RE = re.compile(r"^[─━═]{8,}\s*ctx\s+(?:100|\d{1,2})%\s*[─━═]+$", re.IGNORECASE)
+
+
+def _is_agy_redraw_box_border(stripped: str) -> bool:
+    """专用于自动重画空输入框校验的真实 TUI 横边框判定：
+    要求纯 Unicode 制表横线（─━═ 字符数 >= 8，绝不接受 ASCII `-` 混用或非法百分比）。"""
+    if not stripped:
+        return False
+    h_cnt = sum(1 for ch in stripped if ch in "─━═")
+    if h_cnt < 8:
+        return False
+    if set(stripped) <= set("─━═╭╮╰╯┌┐└┘├┤┬┴┼ "):
+        return True
+    return bool(_STRICT_UNICODE_CTX_BORDER_RE.fullmatch(stripped))
+# AGY 按过一次 Esc 后的被动底栏提示（绝不再按 Esc，仅作底栏识别；搭配孤立转圈残影时仍由残影检查拦截触发重画）
+_AGY_REWIND_HINT_RE = re.compile(r"^press\s+esc\s+again\s+to\s+rewind$", re.IGNORECASE)
+# 主对话转圈/进度行（如 `⣻ Process observation...` / `⣷ Generating...` / `⢿ Running command...`）
+_ACTIVE_SPINNER_LINE_RE = re.compile(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷✳✶✽✢]\s+\S")
+# AGY 紧贴空输入框上方的孤立转圈残影（如按 Esc 后残留的单独一行 `⣻`）：命中不直判 IDLE，交给无按键重画清理
+_ORPHAN_SPINNER_ABOVE_PROMPT_RE = re.compile(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷](?:\s.*)?$")
+# 前台真正在生成中且静默超过 15 分钟（900s）无任何新记录和输出 -> 标为「疑似停滞」并仅发系统通知，绝不自动按 Esc（K132 K100-1645）
+SPINNER_STALLED_SEC = 900.0
+
+
+def _is_agy_prompt_top_boundary(stripped: str) -> bool:
+    """AGY 真实输入框上边界（统一供候选空框与外层草稿复查调用）：
+    1. 纯 Unicode 非 ctx 横边框（`─━═` 字符数 >= 8）；
+    2. 或真机 K97 场景中顶替上边框的转圈行（`_ORPHAN_SPINNER_ABOVE_PROMPT_RE`）。"""
+    if not stripped:
+        return False
+    if _is_agy_redraw_box_border(stripped) and not _STRICT_UNICODE_CTX_BORDER_RE.fullmatch(stripped):
+        return True
+    return bool(_ORPHAN_SPINNER_ABOVE_PROMPT_RE.match(_strip_box_glyph_prefix(stripped)))
+
+
+def _has_enclosing_draft_above_agy_prompt(
+    lines: list[str],
+    prompt_idx: int,
+    patterns: list[re.Pattern[str]],
+) -> bool:
+    """在完整快照 `lines` 中从 `prompt_idx - 1` 直接向上复查候选空 `>` 提示行：
+    AGY 同一屏幕帧中只存在一个由真实 Unicode `ctx XX%` 底边框封口的活跃输入框；
+    若在到达上一帧真实 Unicode `ctx XX%` 底边框之前，上方已出现未封口的带真实上边界（纯 Unicode 横边框或转圈行）的提示行
+    （无论中间夹杂伪 ASCII `---- ctx`、普通正文、横线还是空行），说明当前 `>` 处于外层草稿框内部，一律返回 True 统一拦截。"""
+    _ = patterns
+    if prompt_idx <= 0 or prompt_idx >= len(lines):
+        return False
+    for k_prev in range(prompt_idx - 1, -1, -1):
+        st_prev = lines[k_prev].strip()
+        if not st_prev:
+            continue
+        if _STRICT_UNICODE_CTX_BORDER_RE.fullmatch(st_prev):
+            return False
+        if _PROMPT_LINE_RE.match(st_prev) is not None:
+            for k_pt in range(k_prev - 1, -1, -1):
+                st_pt = lines[k_pt].strip()
+                if not st_pt:
+                    continue
+                if _is_agy_prompt_top_boundary(st_pt):
+                    return True
+                break
+    return False
+
+
+def _has_strict_interactive_menu_above(lines: list[str], top_idx: int, max_non_empty: int = 6) -> bool:
+    """检查输入框上边界 `top_idx` 正上方是否存在真实交互选择菜单（K132 K100-1715）：
+    1. 在邻近 `max_non_empty` 行非空行内：
+       - 命中明确导航提示（_STRICT_MENU_HINT_RE）或行首横向按键组（`[1] Yes  [2] No`，排除 `参考 [1] Python [2] Swift`）-> True；
+       - 命中带制表符前缀的光标选项（`────│ > 1. Yes`）或带边框纵向方括号选项组（`│ [1] Yes │` + `│ [2] No │`）-> True；
+       - 命中裸选择光标编号项（`> 1. Yes`）且相邻 ±2 非空行内存在其他编号选项（`2. No`）-> True；
+    2. 长选项组延续追踪（防 5–10+ 项选择菜单把顶部 `> 1. Yes` 或标题顶出 4/6 行窗口）：
+       - 若邻近窗口顶部落在连续编号项或纵向方括号选项组内，沿同一连续选项组继续向上追溯至组首（含组首上方 1 行标题），
+         仅当组内/组首确存在选择光标、制表符边框或导航提示时才判 True；普通任意长度 Markdown 编号列表始终返回 False。"""
+    if top_idx <= 0:
+        return False
+    above: list[tuple[str, str]] = []
+    scan_k = top_idx - 1
+    while scan_k >= 0 and len(above) < max_non_empty:
+        raw = lines[scan_k]
+        st = raw.strip()
+        scan_k -= 1
+        if not st or _is_border_line(st):
+            continue
+        above.append((raw, _strip_box_glyph_prefix(st)))
+    if not above:
+        return False
+
+    def _is_option_like(raw_l: str, in_l: str) -> bool:
+        return bool(
+            _PLAIN_NUMBERED_OPT_RE.match(in_l)
+            or _CURSORED_NUMBERED_OPT_RE.match(in_l)
+            or _BOX_PREFIXED_CURSOR_OPT_RE.match(raw_l)
+            or _VERTICAL_BRACKET_OPT_RE.match(in_l)
+        )
+
+    # 若窗口最上方仍处在连续编号/方括号选项组中，沿同一连续组向上延展最多 24 行 + 1 行组标题
+    if _is_option_like(above[-1][0], above[-1][1]):
+        ext_limit = 24
+        while scan_k >= 0 and ext_limit > 0:
+            raw = lines[scan_k]
+            st = raw.strip()
+            scan_k -= 1
+            if not st or _is_border_line(st):
+                continue
+            in_l = _strip_box_glyph_prefix(st)
+            if _is_option_like(raw, in_l):
+                above.append((raw, in_l))
+                ext_limit -= 1
+                continue
+            # 带上紧贴组首上方的 1 行提示/标题行后停止
+            above.append((raw, in_l))
+            break
+
+    framed_bracket_nums: set[int] = set()
+    for idx_a, (raw_ln, in_ln) in enumerate(above):
+        if _STRICT_MENU_HINT_RE.search(in_ln):
+            return True
+        if _HORIZONTAL_BRACKET_MENU_RE.match(in_ln):
+            return True
+        if _BOX_PREFIXED_CURSOR_OPT_RE.match(raw_ln):
+            return True
+        if _BOX_FRAMED_BRACKET_OPT_RE.match(raw_ln):
+            m_vb = _VERTICAL_BRACKET_OPT_RE.match(in_ln)
+            if m_vb:
+                framed_bracket_nums.add(int(m_vb.group(1)))
+                if len(framed_bracket_nums) >= 2:
+                    return True
+        if _CURSORED_NUMBERED_OPT_RE.match(in_ln):
+            for off in (-2, -1, 1, 2):
+                nb = idx_a + off
+                if 0 <= nb < len(above):
+                    nb_in = above[nb][1]
+                    if _PLAIN_NUMBERED_OPT_RE.match(nb_in) or _CURSORED_NUMBERED_OPT_RE.match(nb_in):
+                        return True
+    return False
+
+
+def _find_trusted_input_box_top(lines: list[str], p_idx: int) -> int:
+    """确认 `p_idx` 位于可信的真实 Unicode TUI 边框输入框内部（防单字符 `-`/`│` 伪边框绕过审批保护）：
+    1. `p_idx` 上方跳过空行后紧邻纯 Unicode 非 ctx 横边框（`─━═` >= 8 个）；
+    2. `p_idx` 下方跳过空行/框内折行后存在真实 Unicode 底边框（`─━═` >= 8 个或严格 Unicode `ctx 0–100%` 底边框）。
+    两者同时满足返回上边框行号，否则返回 -1。"""
+    top_b = -1
+    for k in range(p_idx - 1, -1, -1):
+        st = lines[k].strip()
+        if not st:
+            continue
+        if _is_agy_redraw_box_border(st) and not _STRICT_UNICODE_CTX_BORDER_RE.fullmatch(st):
+            top_b = k
+        break
+    if top_b < 0:
+        return -1
+    non_empty_seen = 0
+    for k_dn in range(p_idx + 1, len(lines)):
+        st_d = lines[k_dn].strip()
+        if not st_d:
+            continue
+        if _is_agy_redraw_box_border(st_d):
+            return top_b
+        non_empty_seen += 1
+        if non_empty_seen >= 8:
+            break
+    return -1
+
+
+def _has_enclosing_draft_in_framed_box(lines: list[str], prompt_idx: int) -> bool:
+    """适用于 Claude / Codex 等双横线边框输入框：当 `prompt_idx` 处于完整 Unicode 上下边框之间时，
+    若 `prompt_idx` 上方到最近一条真实 Unicode 上边框之间夹杂任意非空文本（如 `────\\n> hello\\n续行*12\\n>\\n────`，
+    或底边框前含多行空行），说明当前 `>` 是多行草稿续行而非空输入框，返回 True。"""
+    if prompt_idx <= 0 or prompt_idx >= len(lines):
+        return False
+    # 先向下跳过任意数量空行，确认首个非空行为真实 Unicode 底边框（证明处于边框输入框内）
+    has_bot = False
+    for k_dn in range(prompt_idx + 1, len(lines)):
+        st_d = lines[k_dn].strip()
+        if not st_d:
+            continue
+        if _is_agy_redraw_box_border(st_d):
+            has_bot = True
+        break
+    if not has_bot:
+        return False
+    saw_non_empty = False
+    saw_earlier_prompt = False
+    for k_up in range(prompt_idx - 1, -1, -1):
+        st_u = lines[k_up].strip()
+        if not st_u:
+            continue
+        if _is_agy_redraw_box_border(st_u):
+            return saw_non_empty
+        saw_non_empty = True
+        if _PROMPT_LINE_RE.match(st_u) is not None:
+            saw_earlier_prompt = True
+    # 若超长草稿把上边框顶出 24 行快照但上方仍见未闭合的前置提示行，同样拦截
+    return saw_earlier_prompt
+
+
+def _is_agy_input_box_empty_for_redraw(
+    screen: str,
+    idle_prompts: dict[str, tuple[str, ...]] | None = None,
+    *,
+    allow_cancel_footer: bool = False,
+) -> bool:
+    """严格核实 AGY 画面适合无按键自动重画（分区硬否决，K132 K100-1620 & K100-1715）：
+    1. 先在末 18 行定位最靠下的真实 TUI 输入框（纯 Unicode 非 ctx 上边框或 K97 转圈顶栏 + 严格 Unicode `ctx 0–100%` 底边框）；
+       若不存在完整空框、命中草稿或上方存在外层嵌套草稿，直接返回 False（自动拦截取代输入框的真实审批框/菜单）；
+    2. 分区安全硬否决：
+       - 全快照拦截极高特异性 AGY 满意度调查弹窗（full_screen=True）；
+       - 输入框及其下方托盘/底栏区（lines[full_box_top:]）：100% 严格拦截审批标记、全部托盘编号/选择菜单（_AGY_TRAY_MENU_RE）
+         与活跃 `esc to cancel` / `esc to interrupt`（除非 allow_cancel_footer=True）；
+       - 输入框上方邻近 6 行非空区：仅拦截严格交互菜单（带选择光标选项组/带制表符光标项/明确导航提示），
+         彻底豁免历史正文（含紧贴上边框）中的普通 Markdown 编号列表、审批讨论正文与历史日志引用。"""
+    table = dict(DEFAULT_IDLE_PROMPTS)
+    table.update(idle_prompts if idle_prompts is not None else _load_idle_prompt_overrides())
+    patterns = [re.compile(p) for p in table.get("agy", ())]
+    lines = [ln.rstrip() for ln in strip_ansi(screen).replace("\r", "").split("\n")]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return False
+
+    full_text = "\n".join(lines)
+    if _is_agy_feedback_survey_screen(full_text, full_screen=True):
+        return False
+
+    # 1) 在末 18 行内定位最靠下的带真实 TUI 上边界的输入提示行（绝不回退到上方历史空框）
+    window = lines[-18:]
+    n_win = len(window)
+    win_offset = len(lines) - n_win
+    for j in range(n_win - 1, -1, -1):
+        st_j = window[j].strip()
+        if not st_j:
+            continue
+        is_empty_prompt = any(p.match(st_j) for p in patterns)
+        m_p = _PROMPT_LINE_RE.match(st_j)
+        is_draft_prompt = bool(not is_empty_prompt and m_p is not None)
+        if not is_empty_prompt and not is_draft_prompt:
+            continue
+
+        # 向上寻找紧邻真实上边界（允许框内空行），与 _has_enclosing_draft_above_agy_prompt 共享 _is_agy_prompt_top_boundary：
+        # 1) 纯 Unicode 非 ctx 横边框 -> b_top >= 0；
+        # 2) 真机 K97 场景下转圈行顶替上边框 -> spinner_above = True（此时下方强制要求严格 Unicode `ctx XX%` 底边框）。
+        b_top = -1
+        spinner_above = False
+        for k_up in range(j - 1, -1, -1):
+            st_u = window[k_up].strip()
+            if not st_u:
+                continue
+            if _is_agy_prompt_top_boundary(st_u):
+                if _is_agy_redraw_box_border(st_u) and not _STRICT_UNICODE_CTX_BORDER_RE.fullmatch(st_u):
+                    b_top = k_up
+                else:
+                    spinner_above = True
+            break
+        if b_top < 0 and not spinner_above:
+            continue
+
+        # 寻找真实下边框：若 j 下方存在严格 Unicode `ctx XX%` 真实边框，以最靠下的 ctx 边框为框底（防草稿正文中横线提前封口）；
+        # 无上边框仅有转圈行顶替时，强制要求下方必须存在严格 Unicode `ctx XX%` 底边框，绝不接受普通横线
+        ctx_bot = -1
+        first_bot = -1
+        for k_dn in range(j + 1, n_win):
+            st_d = window[k_dn].strip()
+            if not st_d:
+                continue
+            if _is_agy_redraw_box_border(st_d):
+                if first_bot < 0:
+                    first_bot = k_dn
+                if _STRICT_UNICODE_CTX_BORDER_RE.fullmatch(st_d):
+                    ctx_bot = k_dn
+
+        if b_top < 0 and ctx_bot < 0:
+            continue
+
+        # 一旦命中带真实上边框（或转圈+真实 ctx 底边框）的最靠下提示行，绝不再向上回退寻找历史空框！
+        if is_draft_prompt:
+            return False
+
+        b_bot = ctx_bot if ctx_bot >= 0 else first_bot
+        if b_bot < 0:
+            return False
+
+        # 严格校验框内除空提示行 j 外零其他非空行（拦截一切多行草稿与草稿内横线）
+        box_start = (b_top + 1) if b_top >= 0 else j
+        for k_in in range(box_start, b_bot):
+            if k_in == j:
+                continue
+            if window[k_in].strip():
+                return False
+        # 在完整快照 lines 上复查候选空框上方是否存在被截断或跨多行的真实草稿（不受 18 行窗口或 5 行上限限制）
+        full_prompt_idx = win_offset + j
+        if _has_enclosing_draft_above_agy_prompt(lines, full_prompt_idx, patterns):
+            return False
+
+        # 2) 分区硬否决：输入框及其下方托盘/底栏区（零历史正文区域）严格拦截审批、菜单与活跃取消提示
+        full_box_top = win_offset + (b_top if b_top >= 0 else j)
+        full_box_bot = win_offset + b_bot
+        box_and_below = lines[full_box_top:]
+        below_lines = lines[full_box_bot + 1 :]
+        low_below = "\n".join(box_and_below).lower()
+        if any(marker in low_below for marker in _APPROVAL_MARKERS):
+            return False
+        for raw_ln in below_lines:
+            st_below = raw_ln.strip()
+            in_norm = _strip_box_glyph_prefix(raw_ln)
+            if not in_norm:
+                continue
+            if _AGY_TRAY_MENU_RE.search(in_norm):
+                return False
+            # 若旧空框下方出现了新的未提交草稿提示行（如 `> hello`），严禁回退重画旧空框
+            m_below_p = _PROMPT_LINE_RE.match(st_below)
+            if m_below_p and m_below_p.group("rest").strip() and not any(p.match(st_below) for p in patterns):
+                return False
+            if not allow_cancel_footer and _matches_active_busy_footer(raw_ln):
+                return False
+        # 框上邻近 6 行非空区仅拦截严格交互菜单（不误杀历史正文的普通 Markdown 1./2. 编号列表）
+        if _has_strict_interactive_menu_above(lines, full_box_top, max_non_empty=6):
+            return False
+        return True
+    return False
+
+
+def detect_screen_spinner_busy(
+    screen: str,
+    agent: str,
+    idle_prompts: dict[str, tuple[str, ...]] | None = None,
+) -> str:
+    """识别「有转圈行 + esc to cancel/interrupt + 空输入框」的主对话忙碌画面（兼容含后台任务托盘的 K97 结构）：
+    - 命中审批弹窗（位于输入框及其下方，或取代输入框时）-> 返回 'AWAITING_APPROVAL'（不被框上历史正文误导）；
+    - 命中输入框草稿 -> 返回 'USER_TYPING'（照旧拦截）；
+    - 命中满意度调查或交互选择菜单 -> 返回 ''（框上邻近区仅按严格交互菜单拦截，不误杀历史 1./2. 列表）；
+    - 确认为转圈行 + 取消提示 + 空输入框 -> 返回 'BUSY'（应判忙碌走排队而非直接 UNKNOWN_STATE 拒收）。"""
+    ag = normalize_agent_id(agent)
+    table = dict(DEFAULT_IDLE_PROMPTS)
+    table.update(idle_prompts if idle_prompts is not None else _load_idle_prompt_overrides())
+    patterns = [re.compile(p) for p in table.get(ag, ())]
+    lines = [ln.rstrip() for ln in strip_ansi(screen).replace("\r", "").split("\n")]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    window = lines[-18:]
+    if not window:
+        return ""
+    if ag == "agy" and _is_agy_feedback_survey_screen("\n".join(window)):
+        return ""
+
+    # 1) 底栏必须存在 esc to cancel / esc to interrupt（统一剥离制表符前缀）
+    cancel_idx = -1
+    for i in range(len(window) - 1, max(-1, len(window) - 5), -1):
+        if _matches_active_busy_footer(window[i]):
+            cancel_idx = i
+            break
+    if cancel_idx < 1:
+        return ""
+
+    # 2) 在底栏上方寻找输入提示行（允许跳过底部边框与后台任务托盘块，但遇托盘区审批/菜单立即拦截；
+    #    跨过真实 Unicode 底边框进入输入框内部后，绝不把框内 `-`/`│`/`---` 单字符草稿当边框跳过）
+    prompt_idx = -1
+    prompt_state = ""
+    crossed_real_bottom_border = False
+    for j in range(cancel_idx - 1, -1, -1):
+        raw_j = window[j]
+        st_j = raw_j.strip()
+        if not st_j:
+            continue
+        if _is_agy_redraw_box_border(st_j):
+            crossed_real_bottom_border = True
+            continue
+        if not crossed_real_bottom_border and _is_border_line(st_j):
+            continue
+        in_j = _strip_box_glyph_prefix(st_j)
+        if any(marker in in_j.lower() for marker in _APPROVAL_MARKERS):
+            return "AWAITING_APPROVAL"
+        if _AGY_TRAY_MENU_RE.search(in_j):
+            near_ctx = "\n".join(window[max(0, j - 3) : cancel_idx]).lower()
+            if any(marker in near_ctx for marker in _APPROVAL_MARKERS):
+                return "AWAITING_APPROVAL"
+            return ""
+        if any(p.match(st_j) for p in patterns):
+            prompt_idx = j
+            prompt_state = "EMPTY"
+            break
+        m_p = _PROMPT_LINE_RE.match(st_j)
+        if m_p and m_p.group("rest").strip():
+            prompt_idx = j
+            prompt_state = "USER_TYPING"
+            break
+        if _is_footer_line(st_j, agent=ag, allow_agy_bg_tray=True) or _AGY_TRAY_ITEM_RE.match(in_j) or _AGY_TRAY_MORE_RE.match(in_j):
+            continue
+        if raw_j[:1].isspace() and not _ACTIVE_SPINNER_LINE_RE.match(in_j) and not crossed_real_bottom_border:
+            # 托盘条目的缩进续行
+            continue
+        if crossed_real_bottom_border:
+            # 框内遇到非空草稿续行（含 `-` / `│` / `---`）：若上方紧邻提示符行则判为 USER_TYPING
+            for k_p in range(j - 1, max(-1, j - 8), -1):
+                st_p = window[k_p].strip()
+                if not st_p:
+                    continue
+                if _is_agy_redraw_box_border(st_p):
+                    break
+                if any(p.match(st_p) for p in patterns) or _PROMPT_LINE_RE.match(st_p):
+                    return "USER_TYPING"
+            if raw_j[:1].isspace() and not _ACTIVE_SPINNER_LINE_RE.match(in_j):
+                continue
+            break
+        break
+
+    if prompt_idx < 1:
+        # 若窗口底部存在可信 Unicode 边框输入框（例如框下有残影打断了 Step 2 回溯），
+        # 只在该可信输入框及下方检查审批标记，绝不越过上边框把历史审批讨论误判为 AWAITING_APPROVAL
+        trusted_top = -1
+        win_offset = len(lines) - len(window)
+        for k_box in range(cancel_idx - 1, -1, -1):
+            st_b = window[k_box].strip()
+            if st_b and (any(p.match(st_b) for p in patterns) or _PROMPT_LINE_RE.match(st_b)):
+                tb = _find_trusted_input_box_top(lines, win_offset + k_box)
+                if tb >= 0:
+                    trusted_top = tb
+                    break
+        approval_scope = lines[trusted_top:] if trusted_top >= 0 else window[-8:]
+        if any(marker in "\n".join(approval_scope).lower() for marker in _APPROVAL_MARKERS):
+            return "AWAITING_APPROVAL"
+        return ""
+    if prompt_state == "USER_TYPING":
+        if _CURSORED_NUMBERED_OPT_RE.match(window[prompt_idx].strip()):
+            near_ctx = "\n".join(window[max(0, prompt_idx - 3) : cancel_idx]).lower()
+            if any(marker in near_ctx for marker in _APPROVAL_MARKERS):
+                return "AWAITING_APPROVAL"
+        return "USER_TYPING"
+    full_prompt_idx = (len(lines) - len(window)) + prompt_idx
+    if ag == "agy":
+        if _has_enclosing_draft_above_agy_prompt(lines, full_prompt_idx, patterns):
+            return "USER_TYPING"
+    elif _has_enclosing_draft_in_framed_box(lines, full_prompt_idx):
+        return "USER_TYPING"
+    if any(marker in "\n".join(window[prompt_idx:]).lower() for marker in _APPROVAL_MARKERS):
+        return "AWAITING_APPROVAL"
+
+    # 3) 检查空输入框下方到第一条真实边框之间是否夹杂草稿续行（含框内 `-` / `│` / `---`）
+    has_real_bot = any(_is_agy_redraw_box_border(window[k_chk].strip()) for k_chk in range(prompt_idx + 1, cancel_idx))
+    for k_d in range(prompt_idx + 1, cancel_idx):
+        st_d = window[k_d].strip()
+        if not st_d:
+            continue
+        if _is_agy_redraw_box_border(st_d) if has_real_bot else _is_border_line(st_d):
+            break
+        in_d = _strip_box_glyph_prefix(st_d)
+        if _AGY_TRAY_MENU_RE.search(in_d):
+            return ""
+        if _is_footer_line(st_d, agent=ag, allow_agy_bg_tray=True) or _AGY_TRAY_ITEM_RE.match(in_d) or _AGY_TRAY_MORE_RE.match(in_d):
+            break
+        return "USER_TYPING"
+
+    # 4) 检查空输入框正上方（最多回溯 6 行非空行，跳过边框）是否存在活跃转圈行；
+    #    仅拦截严格交互菜单（传完整 lines 以便追踪超出 6 行的连续选择菜单，且不误杀历史正文普通 1./2. 列表）
+    if _has_strict_interactive_menu_above(lines, (len(lines) - len(window)) + prompt_idx, max_non_empty=6):
+        return ""
+    non_empty_seen = 0
+    saw_spinner = False
+    for k_s in range(prompt_idx - 1, -1, -1):
+        st_s = window[k_s].strip()
+        if not st_s or _is_border_line(st_s):
+            continue
+        in_s = _strip_box_glyph_prefix(st_s)
+        if _ACTIVE_SPINNER_LINE_RE.match(in_s):
+            saw_spinner = True
+        non_empty_seen += 1
+        if non_empty_seen >= 6:
+            break
+    return "BUSY" if saw_spinner else ""
+
+
+def _strip_agy_bg_tray_block(
+    lines: list[str],
+    patterns: list[re.Pattern[str]],
+) -> tuple[str | None, list[str] | None]:
+    """按结构识别 AGY 空闲输入框下方的后台任务/子代理托盘块（夹在输入框下边线与底部分隔线之间的整块）。
+    - 块内若含审批、菜单、满意度调查或活跃忙碌词，直接返回明确拦截结论（绝不放行）；
+    - 确认为纯后台任务/子代理托盘区（含 ↑/↓ N more 与条目折行）时，返回削去托盘区后的尾部行供主逻辑判 IDLE/USER_TYPING；
+    - 不符合该结构时返回 (None, None) 交给原有逻辑处理。"""
+    window = lines[-18:]
+    if len(window) < 4:
+        return None, None
+    idx = len(window) - 1
+    saw_idle_shortcuts = False
+    while idx >= 0:
+        s = window[idx].strip()
+        if not s:
+            idx -= 1
+            continue
+        inner = _strip_box_glyph_prefix(s)
+        if _matches_active_busy_footer(s):
+            return "UNKNOWN_STATE", None
+        if re.search(r"\?\s*for shortcuts\b", inner, re.IGNORECASE):
+            saw_idle_shortcuts = True
+            idx -= 1
+            continue
+        if _is_footer_line(s, agent="agy", allow_agy_bg_tray=False):
+            idx -= 1
+            continue
+        break
+    if not saw_idle_shortcuts or idx < 2 or not _is_border_line(window[idx].strip()):
+        return None, None
+
+    b_bot = idx
+    b_top = -1
+    for k in range(b_bot - 1, max(-1, b_bot - 12), -1):
+        if _is_border_line(window[k].strip()):
+            b_top = k
+            break
+    if b_top < 1 or (b_bot - b_top) < 2:
+        return None, None
+
+    # 确认 b_top 上方同输入框内（最多回溯 6 行非空内容，遇真实上边框即止）存在输入提示行（兼容多行/单字符草稿）
+    has_prompt_above = False
+    checked_p = 0
+    for p_idx in range(b_top - 1, -1, -1):
+        prompt_s = window[p_idx].strip()
+        if not prompt_s:
+            continue
+        if _is_agy_redraw_box_border(prompt_s):
+            break
+        if any(p.match(prompt_s) for p in patterns) or _PROMPT_LINE_RE.match(prompt_s):
+            has_prompt_above = True
+            break
+        checked_p += 1
+        if checked_p >= 6:
+            break
+    if not has_prompt_above:
+        return None, None
+
+    tray_raw = [ln for ln in window[b_top + 1 : b_bot] if ln.strip()]
+    if not tray_raw:
+        return None, None
+    tray_joined = "\n".join(tray_raw)
+    tray_low = tray_joined.lower()
+    if any(marker in tray_low for marker in _APPROVAL_MARKERS):
+        return "AWAITING_APPROVAL", None
+    if _is_agy_feedback_survey_screen(tray_joined):
+        return "UNKNOWN_STATE", None
+
+    saw_item = False
+    for raw_ln in tray_raw:
+        st_ln = raw_ln.strip()
+        in_ln = _strip_box_glyph_prefix(st_ln)
+        if _matches_active_busy_footer(st_ln) or _AGY_TRAY_MENU_RE.search(in_ln):
+            return "UNKNOWN_STATE", None
+        if _AGY_TRAY_ITEM_RE.match(in_ln):
+            saw_item = True
+            continue
+        if _AGY_TRAY_MORE_RE.match(in_ln):
+            continue
+        # 允许任务长命令折行后的缩进续行（仅在已出现任务条目之后，且不能像新的输入提示行）
+        if saw_item and raw_ln[:1].isspace() and not _PROMPT_LINE_RE.match(st_ln):
+            continue
+        return None, None
+
+    if not saw_item:
+        return None, None
+    # 保留输入框自身的底边框 b_top，仅裁去其下方的后台任务托盘区与底栏，保证下游可信输入框与框内草稿判定完整
+    return None, window[: b_top + 1]
 
 
 def _is_border_line(stripped: str) -> bool:
@@ -201,9 +872,11 @@ def _is_border_line(stripped: str) -> bool:
 
 
 def _is_footer_line(stripped: str, *, agent: str = "", allow_agy_bg_tray: bool = False) -> bool:
-    inner = stripped.strip("│┃| ").strip()
-    if _ACTIVE_BUSY_FOOTER_RE.search(inner):
+    if _matches_active_busy_footer(stripped):
         return False
+    inner = _strip_box_glyph_prefix(stripped)
+    if agent == "agy" and _AGY_REWIND_HINT_RE.match(inner):
+        return True
     if any(p.search(inner) for p in _FOOTER_LINE_RES):
         return True
     if allow_agy_bg_tray and agent == "agy":
@@ -214,8 +887,28 @@ def _is_footer_line(stripped: str, *, agent: str = "", allow_agy_bg_tray: bool =
 _APPROVAL_MARKERS = (
     "do you want to", "do you want me to", "would you like to run", "allow this", "allow once",
     "always allow", "(y/n)", "[y/n]", "y/n", "yes, and don't ask again",
-    "press enter to confirm", "permission required", "允许此", "允许执行", "是否允许", "是否继续执行", "确认执行",
+    "press enter to confirm", "permission required", "grant requested permission", "允许此", "允许执行", "是否允许", "是否继续执行", "确认执行",
 )
+
+
+def _is_agy_feedback_survey_screen(screen: str, *, full_screen: bool = False) -> bool:
+    """严格识别 agy 满意度调查弹窗（ProactiveFeedbackModel）：
+    `How's the CLI experience so far? Help us improve: [1] Good [2] Fine [3] Bad [0] Skip`。
+    full_screen=True 时扫描整个快照（供自动重画全窗硬否决使用）。"""
+    if not screen:
+        return False
+    lines = [ln.rstrip() for ln in strip_ansi(screen).replace("\r", "").split("\n")]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    tail = lines if full_screen else lines[-PROBE_TAIL_LINES:]
+    if not tail:
+        return False
+    norm = re.sub(r"\s+", " ", "\n".join(tail).lower())
+    if "how's the cli experience so far" in norm and ("help us improve" in norm or ("[0]" in norm and "skip" in norm)):
+        return True
+    if all(tok in norm for tok in ("[1] good", "[2] fine", "[3] bad", "[0] skip")):
+        return True
+    return False
 
 
 def parse_terminal_locator(raw: str) -> dict[str, str]:
@@ -234,9 +927,12 @@ def parse_terminal_locator(raw: str) -> dict[str, str]:
             k_c, v_c = k.strip().lower(), v.strip()
             if k_c in ("project", "agent", "keep", "keep_id", "tty", "endpoint_id", "agux"):
                 out["keep_id" if k_c == "keep" else k_c] = v_c
-    if s.startswith(("agux:", "shellkeep:wrap:")):
-        out["endpoint_id"] = s
-        return out
+    # 支持单行精确地址，以及 Agux 右键复制的两行格式（第 1 行为名称/标签，第 2 行为 agux:... 地址）
+    for raw_ln in s.splitlines():
+        ln = raw_ln.strip()
+        if ln.startswith(("agux:", "shellkeep:wrap:")):
+            out["endpoint_id"] = ln.split()[0]
+            return out
     m_keep = re.search(r"(?:^|[\s#])(K\d{1,9})(?:\b|$)", s, re.IGNORECASE)
     if m_keep:
         out.setdefault("keep_id", m_keep.group(1).upper())
@@ -338,11 +1034,20 @@ def classify_prompt_screen(screen: str, agent: str, idle_prompts: dict[str, tupl
     while lines and not lines[-1].strip():
         lines.pop()
     tail = lines[-PROBE_TAIL_LINES:]
+    tail_offset = len(lines) - len(tail)
     if not tail:
         return "UNKNOWN_STATE"
     low_tail = "\n".join(tail[-6:]).lower()
-    if any(marker in low_tail for marker in _APPROVAL_MARKERS):
+    has_tail_approval = any(marker in low_tail for marker in _APPROVAL_MARKERS)
+    if ag == "pi" and has_tail_approval:
         return "AWAITING_APPROVAL"
+    if ag == "agy":
+        tray_verdict, stripped_tail = _strip_agy_bg_tray_block(lines, patterns)
+        if tray_verdict is not None:
+            return tray_verdict
+        if stripped_tail is not None:
+            tail = stripped_tail
+            tail_offset = max(0, len(lines) - 18)
     # Codex 在 80 列窄窗口（如 macOS 默认 Terminal.app）下，底部 `GPT-... · cwd · 会话标题` 状态栏会折成 2 行并紧邻 `? for shortcuts`：
     # 精确削去该底部状态块后再检查其正上方的输入提示行，既兼容窄窗折行又绝不越过正文
     if ag == "codex" and len(tail) >= 3:
@@ -356,61 +1061,392 @@ def classify_prompt_screen(screen: str, agent: str, idle_prompts: dict[str, tupl
                 if _CODEX_STATUS_HEAD_RE.match(tail[k_h].strip()):
                     tail = tail[:k_h]
                     break
-    # Pi 原生 TUI 输入框为无 `>` 前缀的双横线框（底栏为 cwd 行 + `$0.000 ... %/1.0M` 状态栏）：
-    # 框内全空判定为 IDLE，框内有未提交文字判定为 USER_TYPING
+    # Pi 原生 TUI 输入框为无 `>` 前缀的双横线框（底栏为 cwd 行 + token/cost/ctx 状态栏，支持多宽度与无 $cost 新会话）：
+    # 严防误放行：上边线须为纯边框线（自然拦住嵌入式 Working...），其正上方无忙碌加载行，下边线与底栏间零夹杂行；
+    # 框内全空判定 IDLE，有草稿或边框出现 ↑/↓ N more 溢出判定 USER_TYPING
     if ag == "pi":
         idx_p = len(tail) - 1
-        saw_pi_cost = False
+        saw_pi_stats = False
+        saw_pi_cwd = False
         while idx_p >= 0:
             s_p = tail[idx_p].strip()
             if not s_p:
                 idx_p -= 1
                 continue
-            if _PI_COST_FOOTER_RE.search(s_p) or _is_footer_line(s_p):
+            if _matches_active_busy_footer(s_p) or _PI_BUSY_LINE_RE.search(s_p):
+                return "UNKNOWN_STATE"
+            if not saw_pi_stats and (_PI_COST_FOOTER_RE.search(s_p) or _is_footer_line(s_p)):
                 if _PI_COST_FOOTER_RE.search(s_p):
-                    saw_pi_cost = True
+                    saw_pi_stats = True
                 idx_p -= 1
                 continue
-            if saw_pi_cost and _PI_CWD_FOOTER_RE.match(s_p):
+            if saw_pi_stats and not saw_pi_cwd and _PI_CWD_FOOTER_RE.match(s_p):
+                saw_pi_cwd = True
                 idx_p -= 1
                 continue
             break
-        if saw_pi_cost and idx_p >= 2 and _is_border_line(tail[idx_p].strip()):
-            b_bot = idx_p
-            b_top = -1
-            for k_up in range(b_bot - 1, max(-1, b_bot - 6), -1):
-                if _is_border_line(tail[k_up].strip()):
-                    b_top = k_up
-                    break
-            if b_top >= 0 and (b_bot - b_top) >= 2:
-                box_inner = [ln.strip() for ln in tail[b_top + 1 : b_bot]]
-                if all(not x for x in box_inner):
-                    return "IDLE"
-                for x_b in box_inner:
-                    if x_b and any(pat.match(x_b) for pat in patterns):
-                        return "IDLE"
+        if saw_pi_stats and idx_p >= 0:
+            bot_s = tail[idx_p].strip()
+            if _PI_OVERFLOW_BORDER_RE.match(bot_s):
                 return "USER_TYPING"
+            if idx_p >= 2 and _is_border_line(bot_s) and len(bot_s) >= 10:
+                b_bot = idx_p
+                b_top = -1
+                overflow_top = False
+                for k_up in range(b_bot - 1, max(-1, b_bot - 7), -1):
+                    up_s = tail[k_up].strip()
+                    if _is_border_line(up_s) and len(up_s) >= 10 and abs(len(up_s) - len(bot_s)) <= 2:
+                        b_top = k_up
+                        break
+                    if _PI_OVERFLOW_BORDER_RE.match(up_s):
+                        b_top = k_up
+                        overflow_top = True
+                        break
+                if b_top >= 0 and (b_bot - b_top) >= 2:
+                    # 检查上边线正上方最多 6 行非空内容：与四入口统一菜单检查窗口（豁免普通 Markdown 1./2. 列表）
+                    if _has_strict_interactive_menu_above(lines, tail_offset + b_top, max_non_empty=6):
+                        return "UNKNOWN_STATE"
+                    above_checked = 0
+                    for k_ab in range(b_top - 1, -1, -1):
+                        ab_s = tail[k_ab].strip()
+                        if not ab_s:
+                            continue
+                        if _matches_active_busy_footer(ab_s) or _PI_BUSY_LINE_RE.search(ab_s):
+                            return "UNKNOWN_STATE"
+                        above_checked += 1
+                        if above_checked >= 4:
+                            break
+                    if overflow_top:
+                        return "USER_TYPING"
+                    box_inner = [ln.strip() for ln in tail[b_top + 1 : b_bot]]
+                    non_empty_inner = [x for x in box_inner if x]
+                    if not non_empty_inner:
+                        return "IDLE"
+                    if len(non_empty_inner) == 1 and any(pat.match(non_empty_inner[0]) for pat in patterns):
+                        return "IDLE"
+                    return "USER_TYPING"
     # 从下往上找输入提示行：只允许跳过空行、纯边框线和已明确识别的底部状态栏 / 快捷键提示；
+    # 一旦跨过真实 Unicode 底边框进入框内，绝不把框内 `-`/`│`/`---` 单字符草稿当作边框跳过；
     # 遇到任何其他文字（模型正在思考、草稿续行、普通输出、esc to cancel / esc to interrupt）立即停止，判为无法确认，绝不越过正文去命中上方历史里的 >
     saw_agy_idle_shortcuts = False
-    for line in reversed(tail):
+    crossed_real_bottom_border = False
+    for idx_t in range(len(tail) - 1, -1, -1):
+        line = tail[idx_t]
         stripped = line.strip()
-        if not stripped or _is_border_line(stripped):
+        if not stripped:
             continue
-        inner_chk = stripped.strip("│┃| ").strip()
-        if _ACTIVE_BUSY_FOOTER_RE.search(inner_chk):
-            return "UNKNOWN_STATE"
+        if _is_agy_redraw_box_border(stripped):
+            crossed_real_bottom_border = True
+            continue
+        if not crossed_real_bottom_border and _is_border_line(stripped):
+            continue
+        inner_chk = _strip_box_glyph_prefix(stripped)
+        if _matches_active_busy_footer(stripped):
+            return "AWAITING_APPROVAL" if has_tail_approval else "UNKNOWN_STATE"
         if any(p.match(stripped) for p in patterns):
+            full_idx = tail_offset + idx_t
+            top_b = _find_trusted_input_box_top(lines, full_idx)
+            if top_b >= 0:
+                if any(marker in "\n".join(lines[top_b:]).lower() for marker in _APPROVAL_MARKERS):
+                    return "AWAITING_APPROVAL"
+                if _has_strict_interactive_menu_above(lines, top_b, max_non_empty=6):
+                    return "UNKNOWN_STATE"
+            elif has_tail_approval:
+                return "AWAITING_APPROVAL"
+            if ag == "agy":
+                if _has_enclosing_draft_above_agy_prompt(lines, full_idx, patterns):
+                    return "USER_TYPING"
+                # 若紧贴空输入框正上方仍残留孤立转圈字符（如按 Esc 后残留单行 `⣻`），不直判 IDLE，交给无按键重画清理
+                checked_ab = 0
+                for k_ab in range(idx_t - 1, -1, -1):
+                    ab_s = tail[k_ab].strip()
+                    if not ab_s or _is_border_line(ab_s):
+                        continue
+                    if _ORPHAN_SPINNER_ABOVE_PROMPT_RE.match(ab_s):
+                        return "UNKNOWN_STATE"
+                    checked_ab += 1
+                    if checked_ab >= 2:
+                        break
+            elif _has_enclosing_draft_in_framed_box(lines, full_idx):
+                return "USER_TYPING"
             return "IDLE"
         m_prompt = _PROMPT_LINE_RE.match(stripped)
         if m_prompt and m_prompt.group("rest").strip():
+            top_b = _find_trusted_input_box_top(lines, tail_offset + idx_t)
+            if has_tail_approval and (top_b < 0 or _CURSORED_NUMBERED_OPT_RE.match(stripped)):
+                return "AWAITING_APPROVAL"
             return "USER_TYPING"
         if ag == "agy" and re.search(r"\?\s*for shortcuts\b", inner_chk, re.IGNORECASE):
             saw_agy_idle_shortcuts = True
         if _is_footer_line(stripped, agent=ag, allow_agy_bg_tray=saw_agy_idle_shortcuts):
             continue
-        return "UNKNOWN_STATE"
-    return "UNKNOWN_STATE"
+        if crossed_real_bottom_border:
+            # 框内遇到非空草稿续行（含单字符 `-` / `│` / `---`）：若上方同框内存在提示符行，明确返回 USER_TYPING
+            for k_p in range(idx_t - 1, max(-1, idx_t - 8), -1):
+                st_p = tail[k_p].strip()
+                if not st_p:
+                    continue
+                if _is_agy_redraw_box_border(st_p):
+                    break
+                if any(p.match(st_p) for p in patterns) or _PROMPT_LINE_RE.match(st_p):
+                    return "USER_TYPING"
+            return "AWAITING_APPROVAL" if has_tail_approval else "UNKNOWN_STATE"
+        return "AWAITING_APPROVAL" if has_tail_approval else "UNKNOWN_STATE"
+    return "AWAITING_APPROVAL" if has_tail_approval else "UNKNOWN_STATE"
+
+
+_LEGACY_ADAPTER_INIT_ERR_RE = re.compile(
+    r"(?:agent|claude|codex|agy|copilot|kimi|deepseek|pi)adapter\.__init__\(\)\s+got\s+an\s+unexpected\s+keyword\s+argument\b",
+    re.IGNORECASE,
+)
+_LEGACY_CORE_IMPORT_ERR_RE = re.compile(
+    r"cannot\s+import\s+name\s+['\"][^'\"]+['\"]\s+from\s+['\"]core(?:\.[^'\"]+)?['\"]",
+    re.IGNORECASE,
+)
+
+
+def _is_legacy_wrap_compat_error(err_text: Any) -> bool:
+    """仅严格识别老版本 *-wrap 进程与磁盘新版 core 模块不兼容的特征错误，绝不误伤普通运行期异常。"""
+    text = str(err_text or "")
+    if not text:
+        return False
+    return bool(_LEGACY_ADAPTER_INIT_ERR_RE.search(text) or _LEGACY_CORE_IMPORT_ERR_RE.search(text))
+
+
+_LEGACY_WRAP_MISMATCH_MSG = (
+    "目标终端的托管包装进程版本较旧，与当前新版本参数不兼容，暂时无法经由内层总线读取画面或投递；"
+    "请在空闲时执行一次「暂停 → 恢复」触发热重载，或重开一次该终端后重试。"
+)
+
+
+def extract_prompt_input_text(
+    screen: str,
+    agent: str,
+    idle_prompts: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[str, list[str]]:
+    """严格提取当前 CLI 输入框内的文本行（供后台服务核对是否为自身残留门铃，绝不越过正文或审批/忙碌画面）。
+    返回 `(state, lines)`：`state` 为 `'EMPTY'` | `'TEXT'` | `'BLOCKED'`。"""
+    ag = normalize_agent_id(agent)
+    table = dict(DEFAULT_IDLE_PROMPTS)
+    table.update(idle_prompts if idle_prompts is not None else _load_idle_prompt_overrides())
+    patterns = [re.compile(p) for p in table.get(ag, ())]
+    lines = [ln.rstrip() for ln in strip_ansi(screen).replace("\r", "").split("\n")]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    tail = lines[-PROBE_TAIL_LINES:]
+    tail_offset = len(lines) - len(tail)
+    if not tail:
+        return "BLOCKED", []
+    low_tail = "\n".join(tail[-6:]).lower()
+    has_tail_approval = any(marker in low_tail for marker in _APPROVAL_MARKERS)
+    if ag == "pi" and has_tail_approval:
+        return "BLOCKED", []
+    if ag == "agy":
+        if _is_agy_feedback_survey_screen(screen):
+            return "BLOCKED", []
+        tray_verdict, stripped_tail = _strip_agy_bg_tray_block(lines, patterns)
+        if tray_verdict is not None:
+            return "BLOCKED", []
+        if stripped_tail is not None:
+            tail = stripped_tail
+            tail_offset = max(0, len(lines) - 18)
+    if ag == "codex" and len(tail) >= 3:
+        shortcut_idx = -1
+        for k_s in range(len(tail) - 1, max(-1, len(tail) - 4), -1):
+            if re.search(r"\?\s*for shortcuts\b", tail[k_s], re.IGNORECASE):
+                shortcut_idx = k_s
+                break
+        if shortcut_idx >= 1:
+            for k_h in range(max(0, shortcut_idx - 2), shortcut_idx + 1):
+                if _CODEX_STATUS_HEAD_RE.match(tail[k_h].strip()):
+                    tail = tail[:k_h]
+                    break
+    if ag == "pi":
+        idx_p = len(tail) - 1
+        saw_pi_stats = False
+        saw_pi_cwd = False
+        while idx_p >= 0:
+            s_p = tail[idx_p].strip()
+            if not s_p:
+                idx_p -= 1
+                continue
+            if _matches_active_busy_footer(s_p) or _PI_BUSY_LINE_RE.search(s_p):
+                return "BLOCKED", []
+            if not saw_pi_stats and (_PI_COST_FOOTER_RE.search(s_p) or _is_footer_line(s_p)):
+                if _PI_COST_FOOTER_RE.search(s_p):
+                    saw_pi_stats = True
+                idx_p -= 1
+                continue
+            if saw_pi_stats and not saw_pi_cwd and _PI_CWD_FOOTER_RE.match(s_p):
+                saw_pi_cwd = True
+                idx_p -= 1
+                continue
+            break
+        if not saw_pi_stats or idx_p < 2:
+            return "BLOCKED", []
+        bot_s = tail[idx_p].strip()
+        if not (_is_border_line(bot_s) and len(bot_s) >= 10):
+            return "BLOCKED", []
+        b_top = -1
+        for k_up in range(idx_p - 1, max(-1, idx_p - 7), -1):
+            up_s = tail[k_up].strip()
+            if _is_border_line(up_s) and len(up_s) >= 10 and abs(len(up_s) - len(bot_s)) <= 2:
+                b_top = k_up
+                break
+        if b_top < 0 or (idx_p - b_top) < 2:
+            return "BLOCKED", []
+        if _has_strict_interactive_menu_above(lines, tail_offset + b_top, max_non_empty=6):
+            return "BLOCKED", []
+        above_checked = 0
+        for k_ab in range(b_top - 1, -1, -1):
+            ab_s = tail[k_ab].strip()
+            if not ab_s:
+                continue
+            if _matches_active_busy_footer(ab_s) or _PI_BUSY_LINE_RE.search(ab_s):
+                return "BLOCKED", []
+            above_checked += 1
+            if above_checked >= 4:
+                break
+        box_lines = [ln.strip() for ln in tail[b_top + 1 : idx_p] if ln.strip()]
+        if not box_lines or (len(box_lines) == 1 and any(pat.match(box_lines[0]) for pat in patterns)):
+            return "EMPTY", []
+        return "TEXT", box_lines
+
+    # AGY / Claude / Codex：自底向上跳过已识别底栏和底部边框，再在输入框区域内向上定位提示符行（最多 6 行折行）
+    # 一旦跨过真实 Unicode 底边框进入框内，绝不把框内 `-`/`│`/`---` 单字符草稿当作边框跳过
+    idx = len(tail) - 1
+    saw_agy_idle_shortcuts = False
+    crossed_real_bottom_border = False
+    while idx >= 0:
+        s = tail[idx].strip()
+        if not s:
+            idx -= 1
+            continue
+        if _is_agy_redraw_box_border(s):
+            crossed_real_bottom_border = True
+            idx -= 1
+            continue
+        if crossed_real_bottom_border:
+            break
+        inner_chk = _strip_box_glyph_prefix(s)
+        if _matches_active_busy_footer(s):
+            return "BLOCKED", []
+        if ag == "agy" and re.search(r"\?\s*for shortcuts\b", inner_chk, re.IGNORECASE):
+            saw_agy_idle_shortcuts = True
+        if _is_footer_line(s, agent=ag, allow_agy_bg_tray=saw_agy_idle_shortcuts) or _is_border_line(s):
+            idx -= 1
+            continue
+        break
+    if idx < 0:
+        return "BLOCKED", []
+
+    box_rev: list[str] = []
+    prompt_found = False
+    prompt_k = -1
+    for k in range(idx, max(-1, idx - 6), -1):
+        raw_ln = tail[k]
+        st_ln = raw_ln.strip()
+        if not st_ln:
+            break
+        if _is_agy_redraw_box_border(st_ln) if crossed_real_bottom_border else _is_border_line(st_ln):
+            break
+        inner_chk = _strip_box_glyph_prefix(st_ln)
+        if _matches_active_busy_footer(st_ln):
+            return "BLOCKED", []
+        if any(p.match(st_ln) for p in patterns) and not box_rev:
+            full_k = tail_offset + k
+            top_b = _find_trusted_input_box_top(lines, full_k)
+            if top_b >= 0:
+                if any(marker in "\n".join(lines[top_b:]).lower() for marker in _APPROVAL_MARKERS):
+                    return "BLOCKED", []
+                if _has_strict_interactive_menu_above(lines, top_b, max_non_empty=6):
+                    return "BLOCKED", []
+            elif has_tail_approval:
+                return "BLOCKED", []
+            if ag == "agy":
+                if _has_enclosing_draft_above_agy_prompt(lines, full_k, patterns):
+                    return "BLOCKED", []
+            elif _has_enclosing_draft_in_framed_box(lines, full_k):
+                return "BLOCKED", []
+            return "EMPTY", []
+        m_p = _PROMPT_LINE_RE.match(st_ln)
+        if m_p:
+            first_seg = m_p.group("rest").replace("\xa0", " ").strip()
+            box_rev.append(first_seg)
+            prompt_found = True
+            prompt_k = k
+            break
+        if _AGY_TRAY_MENU_RE.search(inner_chk):
+            return "BLOCKED", []
+        box_rev.append((st_ln if not inner_chk else inner_chk).replace("\xa0", " ").strip())
+    if not prompt_found:
+        return "BLOCKED", []
+    top_b = _find_trusted_input_box_top(lines, tail_offset + prompt_k)
+    if top_b >= 0:
+        if any(marker in "\n".join(lines[top_b:]).lower() for marker in _APPROVAL_MARKERS):
+            return "BLOCKED", []
+        if has_tail_approval and _CURSORED_NUMBERED_OPT_RE.match(tail[prompt_k].strip()):
+            return "BLOCKED", []
+        if _has_strict_interactive_menu_above(lines, top_b, max_non_empty=6):
+            return "BLOCKED", []
+    elif has_tail_approval:
+        return "BLOCKED", []
+    box_lines = [seg for seg in reversed(box_rev) if seg]
+    return ("EMPTY", []) if not box_lines else ("TEXT", box_lines)
+
+
+def _doorbell_exact_wrap_match(
+    expected: str,
+    box_lines: list[str],
+    *,
+    allow_trailing_period: bool = False,
+) -> bool:
+    """逐字符精确核对输入框内折行文本是否与已写入的门铃完全一致（仅允许终端按列宽折行，多/少/改 1 字即返回 False）。
+    当 `allow_trailing_period=True` 时，也识别旧版包装进程兜底写过一次句号后末尾多出单个 `。` 的情况。"""
+    exp_base = str(expected or "").replace("\xa0", " ").strip()
+    if not exp_base or not box_lines:
+        return False
+    candidates = [exp_base, f"{exp_base}。"] if allow_trailing_period else [exp_base]
+    for exp in candidates:
+        pos = 0
+        total = len(exp)
+        ok = True
+        for idx, raw_ln in enumerate(box_lines):
+            seg = str(raw_ln or "").replace("\xa0", " ").strip()
+            if not seg:
+                ok = False
+                break
+            if idx > 0 and pos < total and exp[pos] == " " and not seg.startswith(" "):
+                pos += 1
+            if not exp.startswith(seg, pos):
+                ok = False
+                break
+            pos += len(seg)
+        if ok and pos == total:
+            return True
+    return False
+
+
+def _is_post_write_enter_error(code: str, error: Any, raw_resp: dict[str, Any] | None = None) -> bool:
+    """判断本次失败是否发生在「门铃文字已写入目标输入框、但回车尚未提交」之后。"""
+    if isinstance(raw_resp, dict) and raw_resp.get("text_written") is True:
+        return True
+    err_s = str(error or "")
+    if not err_s:
+        return False
+    return any(
+        marker in err_s
+        for marker in (
+            "写门铃后",
+            "补发回车前",
+            "投递期间检测到用户敲键",
+            "发送提交回车失败",
+            "发送 iGhostVT 回车失败",
+            "发送 tmux 回车失败",
+            "发送 iTerm2 回车失败",
+            "发送 WezTerm 回车失败",
+        )
+    )
 
 
 def _short_agent(agent: str) -> str:
@@ -722,18 +1758,36 @@ class AiGateway:
         self._src_rate: dict[str, deque[tuple[float, str]]] = {}
         self._target_last: dict[str, float] = {}
         self._target_inflight: set[str] = set()
+        # 自动重画状态（按 wrap_pid:started_at_ms 索引）：记录 60s 冷却与 10 分钟 2 次失败熔断锁（「画面未刷新」标记）
+        self._redraw_state: dict[str, dict[str, Any]] = {}
+        # 15 分钟真挂住生成中通知去重键（自然恢复后自动清除，绝不自动按 Esc）
+        self._stalled_notified_keys: set[str] = set()
         self._audit: deque[dict[str, Any]] = deque(maxlen=200)
         self.last_flash: dict[str, Any] | None = None
         self.rev = 0
         # 离线只读降级（MCP 守护进程不在时）：零写入、全部 can_send=False
         self.offline = False
         self.bus = ai_bus.AiBusEngine(self)
+        # 持久自动排队后台排班状态（纯内存，不因重试写盘；未提交残留门铃直接落盘到 bus_mailbox.json 消息记录上）
+        self.queue_poll_schedule: tuple[float, ...] = QUEUE_BACKOFF_SCHEDULE
+        self.queue_transient_grace_sec: float = QUEUE_TRANSIENT_GRACE_SEC
+        self.unsubmitted_stuck_sec: float = 60.0
+        self.auto_start_queue_dispatcher: bool = True
+        self._queue_runtime: dict[str, dict[str, Any]] = {}
+        self._last_write_flags: dict[int, dict[str, Any]] = {}
+        self._local_deliver_ctx: dict[int, dict[str, Any]] = {}
+        self._enter_unknown_mem: set[str] = set()
+        self._queue_wake_gen: int = 0
+        self._queue_stop_event = threading.Event()
+        self._queue_thread: threading.Thread | None = None
+        self._queue_thread_lock = threading.Lock()
         # Gemini.app 桥；测试可直接赋值注入，未注入且使用假终端列表时不暴露 #G1，避免单测操作到真实应用
         self.gemini_app_bridge: Any = None
         # 以下钩子供测试替换；默认走真实实现
         self.clock: Callable[[], float] = time.time
         self.mono: Callable[[], float] = time.monotonic
         self.sleep: Callable[[float], None] = time.sleep
+        self.notify_fn: Callable[[str, str], None] = self._notify_desktop
         self.instances_loader: Callable[[], list[dict[str, Any]]] | None = None
         self.config_loader: Callable[[], dict[str, Any]] = lambda: ui_config.load_ui_config(readonly=True)
         self.proc_graph_loader: Callable[[], dict[int, tuple[int, str, int]]] = engine._snapshot_proc_graph
@@ -746,6 +1800,7 @@ class AiGateway:
         self.tool_children_fn: Callable[[int], bool] = lambda pid: engine.has_active_tool_children(pid)
         self.cid_reader: Callable[[dict[str, Any]], str] = self._live_cid
         self.activity_reader: Callable[[dict[str, Any], str], dict[str, Any]] = self._live_activity
+        self.inflight_reader: Callable[[dict[str, Any], str], dict[str, Any]] = self._live_inflight
         self.idle_prompts: dict[str, tuple[str, ...]] | None = None
 
     # ---------- 基础 ----------
@@ -757,6 +1812,565 @@ class AiGateway:
                 svc._bump_state_rev()
             except Exception:
                 pass
+
+    def _notify_desktop(self, title: str, message: str) -> None:
+        svc = self.service
+        if svc is not None and hasattr(svc, "_notify_desktop"):
+            try:
+                svc._notify_desktop(title, message)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _unsubmitted_target_key(target_inst: dict[str, Any]) -> str:
+        wpid = int(target_inst.get("wrap_pid") or 0)
+        if wpid > 1:
+            return f"wrap:{wpid}:{int(target_inst.get('started_at_ms') or 0)}"
+        return str(target_inst.get("endpoint_id") or target_inst.get("keep_id") or "")
+
+    def _register_unsubmitted_doorbell(
+        self,
+        *,
+        target_inst: dict[str, Any],
+        msg_id: str,
+        doorbell: str,
+        channel: str,
+        code: str,
+        error: str,
+        written_wall: float | None = None,
+        legacy_period_attempted: bool = False,
+        enter_result_unknown: bool = False,
+        baseline_cid: str | None = None,
+        baseline_child_pid: int | None = None,
+        baseline_child_start: int | None = None,
+        baseline_epoch: str | None = None,
+        accepted_pair: tuple[str, str, int, int, str] | None = None,
+        caller_snapshot: dict[str, Any] | None = None,
+        commit_ctx: dict[str, Any] | None = None,
+        wake: bool = True,
+    ) -> dict[str, Any]:
+        tkey = self._unsubmitted_target_key(target_inst)
+        now_w = float(written_wall) if isinstance(written_wall, (int, float)) and written_wall > 0 else float(self.clock())
+        # 严格优先采信写前实时基线，绝不回退到可能陈旧的 accepted_pair/last_conversation_id（Codex v5 P1-2）
+        live_exp_cid = str(baseline_cid) if baseline_cid is not None else str(self.cid_reader(target_inst) or "")
+        cpid_u = int(baseline_child_pid) if isinstance(baseline_child_pid, int) and baseline_child_pid > 0 else int(target_inst.get("child_pid") or 0)
+        cstart_u = (
+            int(baseline_child_start)
+            if isinstance(baseline_child_start, int) and baseline_child_start > 0
+            else (int(self.proc_start_reader(cpid_u) or 0) if cpid_u > 1 else 0)
+        )
+        epoch_u = (
+            str(baseline_epoch)
+            if baseline_epoch is not None
+            else str(target_inst.get("conversation_epoch") or self.bus.make_conversation_epoch(target_inst) or "")
+        )
+        meta: dict[str, Any] = {
+            "target_key": tkey,
+            "msg_id": str(msg_id or ""),
+            "doorbell": str(doorbell or "").replace("\r", " ").replace("\n", " ").strip(),
+            "channel": str(channel or ""),
+            "initial_code": str(code or ""),
+            "initial_error": str(error or ""),
+            "written_wall": round(now_w, 3),
+            "keep_id": str(target_inst.get("keep_id") or target_inst.get("short_id") or ""),
+            "agent": normalize_agent_id(target_inst.get("agent") or "agy"),
+            "project": str(target_inst.get("project") or target_inst.get("project_display") or ""),
+            "wrap_pid": int(target_inst.get("wrap_pid") or 0),
+            "started_at_ms": int(target_inst.get("started_at_ms") or 0),
+            "endpoint_id": str(target_inst.get("endpoint_id") or ""),
+            "expected_cid": live_exp_cid,
+            "expected_child_pid": cpid_u,
+            "expected_child_start": cstart_u,
+            "expected_epoch": epoch_u,
+            "accepted_pair": list(accepted_pair) if accepted_pair else [],
+            "caller_snapshot": dict(caller_snapshot) if isinstance(caller_snapshot, dict) else {},
+            "legacy_period_attempted": bool(legacy_period_attempted),
+            "enter_result_unknown": bool(enter_result_unknown),
+            "stuck_notified": False,
+            "stuck_reason": "",
+            "cleared": False,
+            "commit_ctx": {
+                k: v for k, v in (commit_ctx or {}).items()
+                if k in ("thread_id", "hop", "max_hops", "caller_pub", "target_pub", "reason", "cursor")
+            } if isinstance(commit_ctx, dict) else {},
+        }
+        if enter_result_unknown and msg_id:
+            with self._lock:
+                self._enter_unknown_mem.add(str(msg_id))
+        self.bus.set_unsubmitted_doorbell(str(msg_id or ""), meta)
+        self._bump()
+        if wake:
+            self._wake_queue_dispatcher()
+        return meta
+
+    def unsubmitted_doorbells_public(self) -> list[dict[str, Any]]:
+        now_w = float(self.clock())
+        recs = self.bus.list_unsubmitted_doorbell_records()
+        out: list[dict[str, Any]] = []
+        for rec in recs:
+            it = rec.get("unsubmitted_doorbell") or {}
+            w_ts = float(it.get("written_wall") or rec.get("created_at") or now_w)
+            elapsed = max(0, int(round(now_w - w_ts)))
+            out.append({
+                "msg_id": str(rec.get("msg_id") or it.get("msg_id") or ""),
+                "keep_id": str(it.get("keep_id") or (rec.get("target") or {}).get("short_id") or ""),
+                "agent": str(it.get("agent") or (rec.get("target") or {}).get("agent") or ""),
+                "project": str(it.get("project") or (rec.get("target") or {}).get("project") or ""),
+                "elapsed_sec": elapsed,
+                "stuck": bool(it.get("stuck_notified")),
+                "reason": str(it.get("stuck_reason") or it.get("initial_error") or ""),
+                "written_wall": w_ts,
+            })
+        return out
+
+    def _submit_enter_only_for_target(
+        self,
+        target_inst: dict[str, Any],
+        *,
+        min_human_idle_sec: float,
+        expected_output_seq: int | None = None,
+        msg_id: str = "",
+        legacy_period_already_attempted: bool = False,
+        allow_legacy_period: bool = True,
+    ) -> tuple[bool, str, str, str, bool]:
+        """仅经内层 PTY 总线提交残留门铃（不走宿主通道，彻底杜绝多标签串窗）：
+        1) 优先调用新 wrap 的 `submit_enter`（带 `min_human_idle_sec` 与 `expected_output_seq` 防 TOCTOU）；
+        2) 仅当明确收到 `UNKNOWN_OP`（尚未重启的老版 wrap）且允许走旧版兜底并成功落盘防重标记后，
+           一次性通过其已有 `inject_doorbell` 写入单个句号 `。` 由其自补回车；
+           若 `submit_enter` 超时返回 `None` 绝不降级重发，避免重复提交；
+           若防重标记落盘失败或句号写入后仍未提交成功，绝不重试，直接告警。
+        返回 `(ok, channel, code, error, used_legacy_period)`。"""
+        wpid = int(target_inst.get("wrap_pid") or 0)
+        sock_p = str(target_inst.get("pty_bus_socket") or "")
+        if wpid <= 1 or not sock_p:
+            return (
+                False,
+                str(target_inst.get("app") or "").strip().lower(),
+                "AUTO_SUBMIT_UNAVAILABLE",
+                "该终端未接入内层 PTY 总线，后台无法自动补发回车，请到目标终端检查后手动按回车或清空。",
+                False,
+            )
+        extra_se: dict[str, Any] = {"min_human_idle_sec": max(1.2, float(min_human_idle_sec))}
+        if isinstance(expected_output_seq, int):
+            extra_se["expected_output_seq"] = expected_output_seq
+        se = pty_bus.call_wrap_pty_bus(
+            sock_p,
+            engine.STATE_ROOT,
+            wpid,
+            "submit_enter",
+            extra_se,
+            timeout=3.0,
+        )
+        if se is not None and se.get("ok"):
+            return True, "wrap_pty_bus", "", "", False
+        if se is None:
+            # 响应超时无法确认回车是否已执行，绝不降级或再次发送以免双提交；同时做内存锁定 + 严格落盘（Codex v3 P1-3）
+            persist_note = ""
+            if msg_id:
+                with self._lock:
+                    self._enter_unknown_mem.add(msg_id)
+                if not self.bus.update_unsubmitted_doorbell(msg_id, enter_result_unknown=True, strict_persist=True):
+                    persist_note = "（注意：防重状态写盘失败，本进程内已锁定不再重试，请勿立即重启服务并先到目标终端确认。）"
+            return False, "wrap_pty_bus", "SEND_RESULT_UNKNOWN", f"补发回车响应超时，无法确认是否已提交，为防重复不再自动按键。{persist_note}", False
+        se_code = str(se.get("code") or "DELIVERY_FAILED")
+        if se_code != "UNKNOWN_OP":
+            return False, "wrap_pty_bus", se_code, str(se.get("error") or "补发回车失败"), False
+
+        # 老版包装进程不支持 submit_enter（明确返回 UNKNOWN_OP）：
+        # 严格单次复用已有内层 inject_doorbell 写一个句号“。”由旧包装自行补回车，且必须先成功落盘防重标记再写！
+        if not allow_legacy_period or not msg_id:
+            return (
+                False,
+                "wrap_pty_bus",
+                "UNKNOWN_OP",
+                "旧版包装进程不支持 submit_enter，转交后台残留恢复器持久化后再执行单次句号提交。",
+                False,
+            )
+        if legacy_period_already_attempted:
+            return (
+                False,
+                "wrap_pty_bus",
+                "LEGACY_PERIOD_EXHAUSTED",
+                "此前已尝试通过旧版包装进程补写句号提交仍未成功，按防重原则不再重试，请手动按回车或清空输入框。",
+                True,
+            )
+        # 写句号前先严格落盘标记；落盘失败绝不写句号，确保崩溃重启后仍满足“最多写一次”
+        if not self.bus.update_unsubmitted_doorbell(msg_id, legacy_period_attempted=True, strict_persist=True):
+            return (
+                False,
+                "wrap_pty_bus_period",
+                "LEGACY_PERIOD_FAILED",
+                "写入旧版句号前落盘防重标记失败，为防重复已停止自动提交，请手动按回车或清空输入框。",
+                True,
+            )
+        inj_p = pty_bus.call_wrap_pty_bus(
+            sock_p,
+            engine.STATE_ROOT,
+            wpid,
+            "inject_doorbell",
+            {"doorbell": "。"},
+            timeout=7.5,
+        )
+        if inj_p is not None and inj_p.get("ok"):
+            return True, "wrap_pty_bus_period", "", "", True
+        err_p = str((inj_p or {}).get("error") or "旧版包装进程补写句号提交失败")
+        return False, "wrap_pty_bus_period", "LEGACY_PERIOD_FAILED", f"旧版包装进程补写句号后仍未提交成功（{err_p}），不再重试。", True
+
+    def _try_recover_unsubmitted_doorbell(self, rec: dict[str, Any], live_inst: dict[str, Any] | None) -> dict[str, Any]:
+        """后台服务侧安全恢复单条持久化残留门铃：先持 _target_inflight 互斥锁再复读最新状态，
+        五重硬门禁全过才提交，提交/清空均与清除残留标记单次原子落盘，彻底消除崩溃窗口与双投。"""
+        msg_id = str(rec.get("msg_id") or "")
+        u_hint = rec.get("unsubmitted_doorbell") if isinstance(rec.get("unsubmitted_doorbell"), dict) else None
+        if not msg_id or not u_hint or u_hint.get("cleared"):
+            return {"outcome": "none"}
+
+        wpid_lock = int((live_inst or {}).get("wrap_pid") or u_hint.get("wrap_pid") or 0)
+        started_lock = int((live_inst or {}).get("started_at_ms") or u_hint.get("started_at_ms") or 0)
+        tgt_lock_key = f"bus:{wpid_lock}:{started_lock}" if wpid_lock > 1 else f"bus_unsub:{u_hint.get('endpoint_id') or msg_id}"
+        with self._lock:
+            if tgt_lock_key in self._target_inflight:
+                return {"outcome": "waiting_lock", "reason": "目标终端正在进行另一笔投递。"}
+            self._target_inflight.add(tgt_lock_key)
+
+        try:
+            latest_rec = self.bus.get_message(msg_id)
+            if latest_rec is None:
+                return {"outcome": "none"}
+            u_meta = latest_rec.get("unsubmitted_doorbell") if isinstance(latest_rec.get("unsubmitted_doorbell"), dict) else None
+            if not u_meta or u_meta.get("cleared"):
+                return {"outcome": "none"}
+
+            # 已读：用户或目标终端已消费，原子转 processing/delivered 并清残留，绝不让队列重投
+            if latest_rec.get("read_at"):
+                if str(latest_rec.get("status") or "") in ("queued", "delivering", "registered"):
+                    self.bus.update_delivery_state(
+                        msg_id,
+                        status="processing",
+                        channel=str(u_meta.get("channel") or "wrap_pty_bus"),
+                        clear_unsubmitted=True,
+                    )
+                else:
+                    self.bus.clear_unsubmitted_doorbell(msg_id)
+                with self._lock:
+                    self._queue_runtime.pop(msg_id, None)
+                self._bump()
+                return {"outcome": "already_read"}
+
+            if live_inst is None:
+                if not ai_bus.is_settled_record(latest_rec):
+                    self.bus.update_delivery_state(
+                        msg_id,
+                        status="failed",
+                        error_code="STALE_TARGET",
+                        error_detail="等待恢复残留门铃期间目标终端已退出。",
+                        clear_unsubmitted=True,
+                    )
+                else:
+                    self.bus.clear_unsubmitted_doorbell(msg_id)
+                with self._lock:
+                    self._queue_runtime.pop(msg_id, None)
+                self._bump()
+                return {"outcome": "target_gone"}
+
+            wpid = int(live_inst.get("wrap_pid") or 0)
+            started_ms = int(live_inst.get("started_at_ms") or 0)
+            if u_meta.get("started_at_ms") and started_ms and int(u_meta["started_at_ms"]) != started_ms:
+                if not ai_bus.is_settled_record(latest_rec):
+                    self.bus.update_delivery_state(
+                        msg_id,
+                        status="failed",
+                        error_code="STALE_ENDPOINT",
+                        error_detail="目标终端已被新实例替换，停止自动提交旧残留门铃。",
+                        clear_unsubmitted=True,
+                    )
+                else:
+                    self.bus.clear_unsubmitted_doorbell(msg_id)
+                with self._lock:
+                    self._queue_runtime.pop(msg_id, None)
+                self._bump()
+                return {"outcome": "target_gone"}
+
+            already_settled = ai_bus.is_settled_record(latest_rec)
+            # 队列已超时过期：结算为 QUEUE_EXPIRED，绝不自动提交过期消息
+            q_meta = latest_rec.get("queue") if isinstance(latest_rec.get("queue"), dict) else {}
+            exp_at = float(q_meta.get("expires_at") or 0.0)
+            if not already_settled and exp_at > 0.0 and float(self.clock()) >= exp_at:
+                self.bus.update_delivery_state(
+                    msg_id,
+                    status="failed",
+                    error_code="QUEUE_EXPIRED",
+                    error_detail="残留门铃在等待恢复期间已超时过期，已停止自动提交。",
+                )
+                with self._lock:
+                    self._queue_runtime.pop(msg_id, None)
+                already_settled = True
+
+            if self.bus.is_halted():
+                return {"outcome": "halted", "reason": "全部 AI 通信已暂停（急停），未自动提交残留门铃。"}
+
+            ag = normalize_agent_id(live_inst.get("agent") or "agy")
+            sock_p = str(live_inst.get("pty_bus_socket") or "")
+            if wpid <= 1 or not sock_p:
+                return {
+                    "outcome": "cannot_auto_submit",
+                    "code": "AUTO_SUBMIT_UNAVAILABLE",
+                    "reason": "该终端未接入内层 PTY 总线，后台无法自动补发回车，请到目标终端检查后手动按回车或清空。",
+                }
+
+            insp = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "inspect", timeout=1.5)
+            if insp is None or not insp.get("ok"):
+                return {"outcome": "inspect_failed", "reason": "暂时无法读取目标终端画面。"}
+
+            scr_pty = str(insp.get("screen") or "")
+            box_state, box_lines = extract_prompt_input_text(scr_pty, ag, self.idle_prompts)
+            if box_state == "EMPTY":
+                # 输入框已空（用户手动提交或清空）：单次原子结算 SEND_RESULT_UNKNOWN 并清残留，消除崩溃重投窗口
+                if not already_settled:
+                    self.bus.update_delivery_state(
+                        msg_id,
+                        status="failed",
+                        channel=str(u_meta.get("channel") or "wrap_pty_bus"),
+                        error_code="SEND_RESULT_UNKNOWN",
+                        error_detail="残留门铃已从目标输入框消失（可能已被手动提交或清空），为避免重复发送不再重投。",
+                        clear_unsubmitted=True,
+                    )
+                    with self._lock:
+                        self._queue_runtime.pop(msg_id, None)
+                else:
+                    self.bus.clear_unsubmitted_doorbell(msg_id)
+                self._bump()
+                return {"outcome": "already_cleared"}
+
+            # 已经结算的消息绝不再自动提交回车，仅在上面监控输入框清空后撤销界面告警
+            if already_settled:
+                return {"outcome": "settled_monitoring", "reason": str(u_meta.get("stuck_reason") or latest_rec.get("error_detail") or "")}
+
+            # 若此前 submit_enter 超时无法确认结果，严禁后续巡检再次补发回车（Codex P1-5 / v3 P1-3）
+            with self._lock:
+                mem_unknown = msg_id in self._enter_unknown_mem
+            if u_meta.get("enter_result_unknown") or mem_unknown:
+                return {
+                    "outcome": "cannot_auto_submit",
+                    "code": "SEND_RESULT_UNKNOWN",
+                    "reason": "此前补发回车响应超时无法确认是否已生效，按防重原则不再自动按键，请手动核对。",
+                }
+
+            access = self._access()
+            if access["mode"] not in ("same_project_send", "all_agent_bus"):
+                return {"outcome": "disabled", "reason": "AI 发送权限已关闭，未自动提交残留门铃。"}
+
+            # 复核同会话、同子进程、同会话纪元与项目/权限策略（绝不空基线放行，不回退旧缓存；Codex v4 P1-2）
+            exp_cpid = int(u_meta.get("expected_child_pid") or 0)
+            exp_cstart = int(u_meta.get("expected_child_start") or 0)
+            live_cpid = int(live_inst.get("child_pid") or 0)
+            if exp_cpid > 1 and (live_cpid != exp_cpid or not self.pid_alive(exp_cpid) or (exp_cstart > 0 and int(self.proc_start_reader(exp_cpid) or 0) != exp_cstart)):
+                self.bus.update_delivery_state(
+                    msg_id,
+                    status="failed",
+                    error_code="STALE_ENDPOINT",
+                    error_detail="目标 AI 子进程已更换或退出，停止自动提交残留门铃。",
+                    clear_unsubmitted=True,
+                )
+                with self._lock:
+                    self._queue_runtime.pop(msg_id, None)
+                return {"outcome": "target_gone"}
+            exp_epoch = str(u_meta.get("expected_epoch") or "")
+            live_epoch = str(live_inst.get("conversation_epoch") or self.bus.make_conversation_epoch(live_inst) or "")
+            if exp_epoch != live_epoch:
+                self.bus.update_delivery_state(
+                    msg_id,
+                    status="failed",
+                    error_code="STALE_ENDPOINT",
+                    error_detail="目标终端会话纪元已变化，停止自动提交残留门铃。",
+                    clear_unsubmitted=True,
+                )
+                with self._lock:
+                    self._queue_runtime.pop(msg_id, None)
+                return {"outcome": "target_gone"}
+            exp_cid = str(u_meta.get("expected_cid") or "")
+            live_cid = str(self.cid_reader(live_inst) or "")
+            if exp_cid:
+                if not live_cid:
+                    return {"outcome": "waiting_screen", "reason": "暂时无法读取目标当前会话编号，按安全原则暂不自动按回车。"}
+                if live_cid != exp_cid:
+                    self.bus.update_delivery_state(
+                        msg_id,
+                        status="failed",
+                        error_code="STALE_ENDPOINT",
+                        error_detail="目标终端已切换对话，停止自动提交残留门铃。",
+                        clear_unsubmitted=True,
+                    )
+                    with self._lock:
+                        self._queue_runtime.pop(msg_id, None)
+                    return {"outcome": "target_gone"}
+            else:
+                if live_cid:
+                    self.bus.update_delivery_state(
+                        msg_id,
+                        status="failed",
+                        error_code="STALE_ENDPOINT",
+                        error_detail="目标终端已开启新会话，停止自动提交旧残留门铃。",
+                        clear_unsubmitted=True,
+                    )
+                    with self._lock:
+                        self._queue_runtime.pop(msg_id, None)
+                    return {"outcome": "target_gone"}
+                if ag in ("agy", "claude", "codex"):
+                    return {"outcome": "waiting_screen", "reason": "缺少可校验的实时会话编号基线，按安全原则暂不自动按回车。"}
+            caller_snap = u_meta.get("caller_snapshot") if isinstance(u_meta.get("caller_snapshot"), dict) else {}
+            if caller_snap:
+                try:
+                    self._enforce_target_policy(caller_snap, live_inst, access, self._raw_instances())
+                except GatewayError as exc:
+                    self.bus.update_delivery_state(
+                        msg_id,
+                        status="failed",
+                        error_code=exc.code,
+                        error_detail=exc.message,
+                        clear_unsubmitted=True,
+                    )
+                    with self._lock:
+                        self._queue_runtime.pop(msg_id, None)
+                    return {"outcome": "disabled", "reason": exc.message}
+
+            if str(live_inst.get("state") or "") == "bare_shell" or insp.get("paused") or not insp.get("is_agent_foreground"):
+                return {"outcome": "waiting_fg", "reason": str(insp.get("fg_reason") or "目标前台不是 AI 会话。")}
+
+            elapsed = max(0.0, float(self.clock()) - float(u_meta.get("written_wall") or self.clock()))
+            human_idle_raw = insp.get("human_idle_sec")
+            if not isinstance(human_idle_raw, (int, float)):
+                return {"outcome": "blocked_human", "reason": "无法确认写入门铃后是否有人敲键，按安全原则不自动按回车。"}
+            min_required_idle = elapsed + 0.3
+            if float(human_idle_raw) < min_required_idle:
+                return {"outcome": "blocked_human", "reason": "写入门铃后检测到用户敲过键，拒绝自动按回车。"}
+
+            if box_state != "TEXT":
+                return {"outcome": "waiting_screen", "reason": "目标画面处于审批、忙碌或无法确认状态，暂不自动按回车。"}
+            allow_period = bool(u_meta.get("legacy_period_attempted"))
+            if not _doorbell_exact_wrap_match(str(u_meta.get("doorbell") or ""), box_lines, allow_trailing_period=allow_period):
+                return {"outcome": "blocked_modified", "reason": "目标输入框内容已与原门铃不一致（可能被手动修改），拒绝自动按回车。"}
+
+            exp_seq = insp.get("output_seq") if isinstance(insp.get("output_seq"), int) else None
+            ok_ent, ch_ent, code_ent, err_ent, _used_period = self._submit_enter_only_for_target(
+                live_inst,
+                min_human_idle_sec=min_required_idle,
+                expected_output_seq=exp_seq,
+                msg_id=msg_id,
+                legacy_period_already_attempted=allow_period,
+                allow_legacy_period=True,
+            )
+            if not ok_ent:
+                if code_ent in ("AUTO_SUBMIT_UNAVAILABLE", "LEGACY_PERIOD_FAILED", "LEGACY_PERIOD_EXHAUSTED", "SEND_RESULT_UNKNOWN"):
+                    return {"outcome": "cannot_auto_submit", "code": code_ent, "reason": err_ent}
+                return {"outcome": "submit_failed", "code": code_ent, "reason": err_ent}
+
+            # 仍在 _target_inflight 锁内，单次原子提交 delivered 并清除 unsubmitted_doorbell，消除重启重投窗口（Codex P1-3）
+            ctx = u_meta.get("commit_ctx") if isinstance(u_meta.get("commit_ctx"), dict) else {}
+            self._commit_delivered_message(
+                msg_id=msg_id,
+                thread_id=str(ctx.get("thread_id") or latest_rec.get("thread_id") or ""),
+                hop=int(ctx.get("hop") or latest_rec.get("hop") or 1),
+                max_hops=int(ctx.get("max_hops") or latest_rec.get("max_hops") or ai_bus.DEFAULT_MAX_HOPS),
+                caller_pub=dict(ctx.get("caller_pub") or latest_rec.get("sender") or {}),
+                target_inst=live_inst,
+                target_pub=dict(ctx.get("target_pub") or latest_rec.get("target") or {}),
+                clean_body=str(latest_rec.get("body") or ""),
+                reason=str(ctx.get("reason") or ""),
+                result={"channel": ch_ent, "cursor": ctx.get("cursor"), "reply_text": "", "reply_source": ""},
+                access=access,
+                clear_unsubmitted=True,
+            )
+            with self._lock:
+                self._queue_runtime.pop(msg_id, None)
+            self._bump()
+            self._log("ok", "已自动提交残留门铃", f"#{u_meta.get('keep_id') or wpid}｜#{msg_id}（{ch_ent} · 未重复写入正文）")
+            return {"outcome": "submitted", "channel": ch_ent, "meta": u_meta, "rec": latest_rec}
+        finally:
+            with self._lock:
+                self._target_inflight.discard(tgt_lock_key)
+
+    def _notify_unsubmitted_stuck(self, msg_id: str, reason: str) -> None:
+        rec = self.bus.get_message(msg_id)
+        if rec is None or not isinstance(rec.get("unsubmitted_doorbell"), dict):
+            return
+        u_meta = dict(rec["unsubmitted_doorbell"])
+        keep_lbl = str(u_meta.get("keep_id") or u_meta.get("wrap_pid") or "目标终端")
+        detail = (
+            f"门铃文字已写入 #{keep_lbl} 输入框但未能自动提交回车（{reason}），"
+            f"终端可能被残留文字阻塞；请到 #{keep_lbl} 核对后按回车或清空输入框。"
+        )
+        # 单次原子落盘：同步标记 stuck_notified=True 与结算 UNSUBMITTED_DOORBELL_STUCK，消除崩溃漏结算窗口（Codex v3 P2-1）
+        should_notify, settled_changed = self.bus.mark_unsubmitted_stuck(
+            msg_id,
+            reason=reason,
+            detail=detail,
+            channel=str(u_meta.get("channel") or "wrap_pty_bus"),
+        )
+        if settled_changed:
+            with self._lock:
+                self._queue_runtime.pop(msg_id, None)
+        if should_notify:
+            self._log("warn", f"#{keep_lbl} 门铃未提交卡住", f"#{msg_id}：{detail}")
+            try:
+                self.notify_fn("ShellKeep：终端门铃未提交", f"#{keep_lbl} 输入框有未提交门铃已卡住，请检查后按回车或清空。")
+            except Exception:
+                pass
+        if should_notify or settled_changed:
+            target_ep = str(u_meta.get("endpoint_id") or (rec.get("target") or {}).get("endpoint_id") or "")
+            if target_ep:
+                for q_rec in self.bus.list_queued_records():
+                    q_mid = str(q_rec.get("msg_id") or "")
+                    q_ep = str((q_rec.get("queue") or {}).get("target_endpoint_id") or (q_rec.get("target") or {}).get("endpoint_id") or "")
+                    if q_ep == target_ep and q_mid != msg_id:
+                        self.bus.update_delivery_state(
+                            q_mid,
+                            status="failed",
+                            error_code="UNSUBMITTED_DOORBELL_STUCK",
+                            error_detail=f"目标 #{keep_lbl} 输入框存在未提交的残留门铃（#{msg_id}）未能自动恢复，为避免静默等到过期已中止排队：{reason}",
+                        )
+                        with self._lock:
+                            self._queue_runtime.pop(q_mid, None)
+            self._bump()
+
+    def _handle_unsubmitted_doorbells_tick(self) -> float | None:
+        """巡检所有持久化残留门铃：满足安全门禁立即提交；句号兜底失败或超过 1 分钟未恢复立即告警并结算回执。"""
+        unsub_recs = self.bus.list_unsubmitted_doorbell_records()
+        if not unsub_recs:
+            return None
+        insts = self._raw_instances()
+        by_key = {self._unsubmitted_target_key(i): i for i in insts}
+        by_ep = {str(i.get("endpoint_id") or ""): i for i in insts if i.get("endpoint_id")}
+        now_w = float(self.clock())
+        stuck_limit = max(0.05, float(getattr(self, "unsubmitted_stuck_sec", 60.0)))
+        next_wake: float | None = None
+
+        for rec in unsub_recs:
+            msg_id = str(rec.get("msg_id") or "")
+            u_meta = rec.get("unsubmitted_doorbell") if isinstance(rec.get("unsubmitted_doorbell"), dict) else {}
+            tkey = str(u_meta.get("target_key") or "")
+            ep = str(u_meta.get("endpoint_id") or (rec.get("target") or {}).get("endpoint_id") or "")
+            live_inst = by_key.get(tkey) or (by_ep.get(ep) if ep else None)
+            res = self._try_recover_unsubmitted_doorbell(rec, live_inst)
+            outcome = str(res.get("outcome") or "")
+            if outcome in ("submitted", "none", "target_gone", "already_read", "already_cleared"):
+                continue
+            if outcome == "settled_monitoring":
+                next_wake = 10.0 if next_wake is None else min(next_wake, 10.0)
+                continue
+
+            elapsed = max(0.0, now_w - float(u_meta.get("written_wall") or now_w))
+            reason_s = str(res.get("reason") or u_meta.get("initial_error") or "残留门铃尚未提交")
+            # 旧版句号兜底失败、回车超时无法确认（不再重试）或超过 1 分钟未恢复 -> 立刻告警
+            immediate_alert = outcome == "cannot_auto_submit" and str(res.get("code") or "") in (
+                "LEGACY_PERIOD_FAILED", "LEGACY_PERIOD_EXHAUSTED", "SEND_RESULT_UNKNOWN",
+            )
+            if immediate_alert or elapsed >= stuck_limit:
+                self._notify_unsubmitted_stuck(msg_id, reason_s)
+                next_wake = 10.0 if next_wake is None else min(next_wake, 10.0)
+            else:
+                wait_s = min(2.0, max(0.2, stuck_limit - elapsed))
+                next_wake = wait_s if next_wake is None else min(next_wake, wait_s)
+        return next_wake
 
     def _config(self) -> dict[str, Any]:
         try:
@@ -818,9 +2432,33 @@ class AiGateway:
     def _live_activity(inst: dict[str, Any], cid: str) -> dict[str, Any]:
         ag = normalize_agent_id(inst.get("agent") or "agy")
         try:
-            return get_adapter(ag).detect_activity_detail(cid or None, child_pid=None, state=str(inst.get("state") or "running"))
+            return get_adapter(ag).detect_activity_detail(
+                cid or None,
+                child_pid=None,
+                state=str(inst.get("state") or "running"),
+                bypass_cache=True,
+            )
         except Exception:
             return {"activity": "unknown", "idle_seconds": None, "turn_finished": None, "signal": "error"}
+
+    @staticmethod
+    def _live_inflight(inst: dict[str, Any], cid: str) -> dict[str, Any]:
+        ag = normalize_agent_id(inst.get("agent") or "agy")
+        cpid = int(inst.get("child_pid") or 0)
+        if not cid:
+            return {"blocking_busy": True, "uncertain": True, "reasons": ["no_conversation"]}
+        try:
+            info = get_adapter(ag).inspect_inflight_work(
+                cid,
+                child_pid=cpid if cpid > 1 else None,
+                state=str(inst.get("state") or "running"),
+                bypass_cache=True,
+            )
+            if isinstance(info, dict):
+                return info
+        except Exception:
+            pass
+        return {"blocking_busy": True, "uncertain": True, "reasons": ["inflight_probe_error"]}
 
     def _agent_has_idle_prompts(self, agent: str) -> bool:
         table = dict(DEFAULT_IDLE_PROMPTS)
@@ -1228,6 +2866,44 @@ class AiGateway:
             out["live_project"] = caller.get("live_project_display") or ""
         return out
 
+    def is_screen_unrefreshed(self, inst: dict[str, Any]) -> bool:
+        """两次自动重画仍未恢复时在列表与状态里标为「画面未刷新」（自然恢复 IDLE 后自动清除）。"""
+        wpid = int(inst.get("wrap_pid") or 0)
+        if wpid <= 1:
+            return False
+        redraw_key = f"{wpid}:{inst.get('started_at_ms')}"
+        with self._lock:
+            st = self._redraw_state.get(redraw_key)
+            return bool(st and st.get("locked"))
+
+    def enrich_ui_flags(self, inst: dict[str, Any]) -> None:
+        """补充网关侧实时观测标签：两次重画未恢复的「画面未刷新」、以及真挂住 15 分钟的系统通知（绝不自动按 Esc）。"""
+        if self.is_screen_unrefreshed(inst):
+            inst["screen_unrefreshed"] = True
+            if not inst.get("activity_hint"):
+                inst["activity_hint"] = "画面未刷新（两次自动重画后仍未恢复），消息已保留排队等待，请看一眼目标终端。"
+        else:
+            inst.pop("screen_unrefreshed", None)
+        wpid = int(inst.get("wrap_pid") or 0)
+        skey = f"{wpid}:{inst.get('started_at_ms')}" if wpid > 1 else str(inst.get("endpoint_id") or "")
+        if inst.get("suspected_stalled") and skey:
+            should_alert = False
+            with self._lock:
+                if skey not in self._stalled_notified_keys:
+                    self._stalled_notified_keys.add(skey)
+                    should_alert = True
+            if should_alert:
+                keep_lbl = str(inst.get("keep_id") or inst.get("short_id") or wpid)
+                hint_s = str(inst.get("activity_hint") or "前台生成中已静默超过 15 分钟，请看一眼目标终端。")
+                self._log("warn", f"#{keep_lbl} 疑似停滞（15m+）", hint_s)
+                try:
+                    self.notify_fn(f"ShellKeep：#{keep_lbl} 疑似停滞", hint_s)
+                except Exception:
+                    pass
+        elif skey:
+            with self._lock:
+                self._stalled_notified_keys.discard(skey)
+
     def public_terminal(self, inst: dict[str, Any], caller: dict[str, Any] | None = None) -> dict[str, Any]:
         """给 AI 看的终端条目：只有定位信息与状态，不含屏幕、聊天、会话 ID。
         can_send 按「当前调用方 + 目标 + 当前权限模式」共同计算。"""
@@ -1272,8 +2948,10 @@ class AiGateway:
             scope_ok = bool(mode == "all_agent_bus" and proj_visible and not danger_blocked)
         else:
             scope_ok = True if mode == "all_agent_bus" else same
+        is_window_closed = bool(inst.get("window_closed") or str(inst.get("state") or "") == "window_closed")
         can_send = bool(
             inst.get("can_send")
+            and not is_window_closed
             and is_instance_activity_sendable(inst)
             and not self.offline
             and caller_ok
@@ -1295,8 +2973,9 @@ class AiGateway:
             "worktree_branch": clean_display_text(inst.get("worktree_branch") or ""),
             "terminal": inst.get("terminal_label") or "",
             "tty": inst.get("tty") or "",
-            "state": inst.get("state") or "",
-            "activity": inst.get("activity") or "unknown",
+            "state": "window_closed" if is_window_closed else (inst.get("state") or ""),
+            "window_closed": is_window_closed,
+            "activity": "window_closed" if is_window_closed else (inst.get("activity") or "unknown"),
             "idle_seconds": inst.get("idle_seconds"),
             "note": clean_display_text(inst.get("note") or "", 60),
             "can_send": can_send,
@@ -1306,6 +2985,13 @@ class AiGateway:
             out["danger_blocked_for_external"] = True
         if inst.get("activity_hint"):
             out["activity_hint"] = str(inst["activity_hint"])
+        if inst.get("suspected_stalled"):
+            out["suspected_stalled"] = True
+            if isinstance(inst.get("stalled_quiet_sec"), (int, float)):
+                out["stalled_quiet_sec"] = int(inst["stalled_quiet_sec"])
+        if inst.get("screen_unrefreshed") or self.is_screen_unrefreshed(inst):
+            out["screen_unrefreshed"] = True
+            out.setdefault("activity_hint", "画面未刷新（两次自动重画后仍未恢复），消息已保留排队等待，请看一眼目标终端。")
         if inst.get("agux_short_id"):
             out["agux_short_id"] = str(inst["agux_short_id"])
         if is_gemini:
@@ -1960,6 +3646,8 @@ class AiGateway:
                     f"已允许 {c_lbl} 向 {t_lbl} 通信，但暂扣消息自动投递未成功："
                     f"{auto_result.get('error') or auto_result.get('code')}。"
                 )
+            elif auto_result and auto_result.get("queued"):
+                msg = f"已允许 {c_lbl} 在本会话内向 {t_lbl} 发送消息，目标当前忙碌，被暂扣的消息已排队，空闲后会自动送出。"
             else:
                 msg = (
                     f"已允许 {c_lbl} 在本会话内向 {t_lbl} 发送消息"
@@ -2458,7 +4146,10 @@ class AiGateway:
             raise GatewayError("UNKNOWN_STATE", "无法确认目标终端里的 AI 进程仍在运行，拒绝发送。")
         cid = str(binding.get("conversation_id") or "")
         detail = dict(self.activity_reader(live, cid) or {})
-        turn_done_long_ago = bool(
+        background_only = is_background_only_activity(binding["agent"], detail)
+        if background_only:
+            detail = dict(detail["foreground"])
+        turn_done_long_ago = background_only or bool(
             detail.get("turn_finished") is True
             and isinstance(detail.get("idle_seconds"), (int, float))
             and float(detail["idle_seconds"]) >= 15.0
@@ -2732,15 +4423,18 @@ class AiGateway:
                         thread_id=prev_rec["thread_id"],
                     )
             if prev_rec is not None:
+                st_prev = str(prev_rec.get("status") or "")
                 return {
                     "ok": True,
                     "idempotent_replay": True,
-                    "delivered": prev_rec.get("status") in ("delivered", "processing", "replied"),
-                    "status": prev_rec.get("status"),
+                    "queued": st_prev == "queued",
+                    "delivered": st_prev in ("delivered", "processing", "replied"),
+                    "status": st_prev,
                     "msg_id": prev_rec["msg_id"],
                     "thread_id": prev_rec["thread_id"],
                     "hop": prev_rec["hop"],
                     "reply_text": prev_rec.get("reply_text") or "",
+                    **({"message": "消息已排队，会自动送达，不要重发。"} if st_prev == "queued" else {}),
                     **({"conv_id": prev_rec["conv_id"]} if prev_rec.get("conv_id") else {}),
                 }
 
@@ -3003,19 +4697,44 @@ class AiGateway:
                 "text": clean,
                 "doorbell": doorbell,
             }
-            target_inst, result = self._deliver_with_queue(
+            target_inst, result = self._deliver_or_enqueue(
                 msg_id=msg_id,
                 caller=caller,
+                caller_pub=caller_pub,
                 target_inst=target_inst,
                 target_pub=target_pub,
                 doorbell=doorbell,
                 agux_payload=agux_payload,
+                env_fields=env_fields,
+                reason=reason,
+                allow_auto_extract=not is_strict_ext and not is_gemini,
+                is_gemini=is_gemini,
                 queue_busy=queue_busy,
                 queue_wait_sec=queue_wait_sec,
                 cancel_event=cancel_event,
                 on_queued=on_queued,
                 accepted_pair=pair,
             )
+            if result.get("queued"):
+                return {
+                    "ok": True,
+                    "queued": True,
+                    "sent": False,
+                    "delivered": False,
+                    "replied": False,
+                    "status": "queued",
+                    "msg_id": msg_id,
+                    "thread_id": env_fields["thread_id"],
+                    "hop": env_fields["hop"],
+                    "max_hops": env_fields["max_hops"],
+                    "cross_project": is_cross_project,
+                    "target": {k: v for k, v in target_pub.items() if not k.startswith("_")},
+                    "queue_position": int(result.get("queue_position") or 1),
+                    "expires_at": float(result.get("expires_at") or 0.0),
+                    "code": str(result.get("code") or "TARGET_BUSY"),
+                    "message": "目标当前忙碌，消息已排队，会自动送达，不要重发。",
+                    "hint": f'消息已排队（队位 #{int(result.get("queue_position") or 1)}），会自动送达，不要重发；可调用 wait_for_reply(msg_id="{msg_id}", wait_sec=15) 查询投递与回复状态。',
+                }
             channel_used = result["channel"]
             if not result["ok"]:
                 if result["code"] in ("BUSY", "TARGET_BUSY"):
@@ -3030,49 +4749,18 @@ class AiGateway:
                 raise GatewayError(result["code"], result["error"], msg_id=msg_id)
             direct_reply = result["reply_text"]
             direct_source = result["reply_source"]
-
-            self.bus.note_delivery_committed(sender_ep)
-            self.bus.update_delivery_state(
-                msg_id,
-                status="replied" if direct_reply else "delivered",
-                channel=channel_used,
-                direct_reply_text=direct_reply,
-                direct_reply_source=direct_source,
-                cursor=result["cursor"],
-            )
-
-            audit_id = msg_id[-6:]
-            summary_s = re.sub(r"\s+", " ", clean.strip())[:60]
-            self._record_audit({
-                "audit_id": audit_id,
-                "msg_id": msg_id,
-                "thread_id": env_fields["thread_id"],
-                "hop": env_fields["hop"],
-                "channel": channel_used,
-                "at": self.clock(),
-                "from": f"{caller_pub['project']}/{caller_pub['agent']}#{caller_pub['short_id']}",
-                "to": f"{target_pub['project']}/{target_pub['agent']}#{target_pub['short_id']}",
-                "summary": summary_s,
-                "sha256": hashlib.sha256(clean.encode("utf-8")).hexdigest(),
-                "reason": clean_display_text(reason, 60),
-                "result": "sent",
-            })
-            with self._lock:
-                if access["flash_on_send"]:
-                    self.last_flash = {
-                        "wrap_pid": int(target_inst.get("wrap_pid") or 0),
-                        "keep_id": target_pub["keep_id"],
-                        "at": self.clock(),
-                        "audit_id": audit_id,
-                        "msg_id": msg_id,
-                    }
-            self._bump()
-            body_bytes = len(clean.encode("utf-8"))
-            self._log(
-                "ok",
-                "AI 总线已投递门铃",
-                f"{caller_pub['project']}/{caller_pub['agent']}#{caller_pub['short_id']} → "
-                f"{target_pub['project']}/{target_pub['agent']}#{target_pub['short_id']}｜#{msg_id}（{channel_used} · {body_bytes} 字节 · 第 {env_fields['hop']}/{env_fields['max_hops']} 跳）",
+            audit_id = self._commit_delivered_message(
+                msg_id=msg_id,
+                thread_id=env_fields["thread_id"],
+                hop=env_fields["hop"],
+                max_hops=env_fields["max_hops"],
+                caller_pub=caller_pub,
+                target_inst=target_inst,
+                target_pub=target_pub,
+                clean_body=clean,
+                reason=reason,
+                result=result,
+                access=access,
             )
 
             base_resp: dict[str, Any] = {
@@ -3227,14 +4915,49 @@ class AiGateway:
         cid = str(self.cid_reader(target_inst) or target_inst.get("last_conversation_id") or "")
         return ai_bus.snapshot_session_cursor(target_pub["agent"], cid, str(target_inst.get("cwd") or ""))
 
-    def _deliver_once(self, target_inst: dict[str, Any], doorbell: str, agux_payload: dict[str, Any]) -> dict[str, Any]:
+    def _deliver_once(
+        self,
+        target_inst: dict[str, Any],
+        doorbell: str,
+        agux_payload: dict[str, Any],
+        *,
+        caller: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """投递一次，返回统一结果；Agux 内部目标走联邦总线，其余写本机终端门铃。"""
-        base = {"ok": False, "channel": "", "code": "", "error": "", "reply_text": "", "reply_source": ""}
+        base = {"ok": False, "channel": "", "code": "", "error": "", "reply_text": "", "reply_source": "", "text_written": False}
         if gemini_app_bridge.is_gemini_node(target_inst):
             return {**base, "channel": "gemini_ax", **self._deliver_to_gemini_app(target_inst, agux_payload)}
         if str(target_inst.get("owner_bus") or "shellkeep") != "agux":
-            ok, channel, code, error = self._deliver_bus_doorbell_local(target_inst, doorbell)
-            return {**base, "ok": ok, "channel": channel, "code": code, "error": error}
+            tid_cur = threading.get_ident()
+            with self._lock:
+                self._last_write_flags.pop(tid_cur, None)
+                self._local_deliver_ctx[tid_cur] = {
+                    "caller": caller,
+                    "msg_id": str(agux_payload.get("msg_id") or ""),
+                }
+            try:
+                ok, channel, code, error = self._deliver_bus_doorbell_local(target_inst, doorbell)
+            finally:
+                with self._lock:
+                    self._local_deliver_ctx.pop(tid_cur, None)
+            with self._lock:
+                wmeta = self._last_write_flags.pop(tid_cur, None) or {}
+            text_written = (not ok) and (bool(wmeta.get("text_written")) or _is_post_write_enter_error(code, error))
+            return {
+                **base,
+                "ok": ok,
+                "channel": channel,
+                "code": code,
+                "error": error,
+                "text_written": text_written,
+                "written_wall": float(wmeta.get("written_wall") or 0.0),
+                "legacy_period_attempted": bool(wmeta.get("legacy_period_attempted")),
+                "enter_result_unknown": bool(wmeta.get("enter_result_unknown")),
+                "baseline_cid": wmeta.get("baseline_cid"),
+                "baseline_child_pid": wmeta.get("baseline_child_pid"),
+                "baseline_child_start": wmeta.get("baseline_child_start"),
+                "baseline_epoch": wmeta.get("baseline_epoch"),
+            }
         transport = target_inst.get("_agux_transport")
         if not isinstance(transport, dict):
             return {
@@ -3254,12 +4977,24 @@ class AiGateway:
             "reply_source": str(res.get("reply_source") or "agux_direct"),
         }
 
-    def _is_queueable_block(self, code: str, target_inst: dict[str, Any]) -> bool:
-        """这次受阻是否值得排队等：正常忙碌、用户正在输入，或刚结束一轮、提示符还没重绘的短暂未知态。
-        后台挂死、长时间静默、等待审批、裸 Shell 等不会自行恢复，必须立即告知调用方。"""
-        if code in ("TARGET_BUSY", "BUSY", "USER_TYPING"):
+    def _is_queueable_block(self, code: str, target_inst: dict[str, Any], error: str = "") -> bool:
+        """这次受阻是否值得排队等：
+        - 正常忙碌、用户输入中、等待权限审批（排到过期绝不自动按键）；
+        - 短暂切到 bash/子命令（NOT_AGENT_FOREGROUND，且不是永久裸 Shell）或切号中子进程刚退出（STALE_ENDPOINT）；
+        - 短暂未知态或可自动重画的残影窗口（满意度调查弹窗与自动重画连续失败熔断锁绝不入队）。"""
+        if code in ("TARGET_BUSY", "BUSY", "USER_TYPING", "AWAITING_APPROVAL"):
             return True
+        if code == "NOT_AGENT_FOREGROUND":
+            return str(target_inst.get("state") or "") != "bare_shell" and str(target_inst.get("agent") or "").lower() not in ("shell", "zsh", "bash", "fish", "none")
+        if code == "STALE_ENDPOINT":
+            # 切号暂停/恢复瞬间子进程刚退出，允许进入排队走 60s 宽限期
+            return str(target_inst.get("state") or "") in ("pausing", "paused", "resuming", "running")
         if code != "UNKNOWN_STATE":
+            return False
+        err_s = str(error or "")
+        # K132（K100-1620 补充要求 ③）：满意度调查弹窗与后台锁挂死不排队；
+        # 其余任何残影或状态不明（无草稿/审批/调查弹窗）一律进入排队等待恢复，绝不直接丢回给发送方！
+        if "满意度调查" in err_s:
             return False
         if str(target_inst.get("owner_bus") or "") == "agux":
             detail: dict[str, Any] = target_inst
@@ -3268,15 +5003,744 @@ class AiGateway:
             detail = dict(self.activity_reader(target_inst, cid) or {})
         if str(detail.get("activity") or "") == "stalled_background":
             return False
-        raw_idle = detail.get("idle_seconds")
-        idle = float(raw_idle) if isinstance(raw_idle, (int, float)) and not isinstance(raw_idle, bool) else None
-        if idle is not None and idle < QUEUE_UNKNOWN_IDLE_SEC:
-            return True
-        if idle is not None and idle >= STALLED_ACTIVITY_SEC:
-            return False
-        # 读不到静默时长时不能默认当作过渡态，必须有刚发生过的总线投递 / 回复佐证
-        recent = self.bus.seconds_since_endpoint_activity(str(target_inst.get("endpoint_id") or self.bus.make_shellkeep_endpoint_id(target_inst)))
-        return recent is not None and recent <= QUEUE_RECENT_BUS_SEC
+        return True
+
+    @staticmethod
+    def _caller_queue_snapshot(caller: dict[str, Any]) -> dict[str, Any]:
+        """持久排队保存的最小调用方身份快照：不含任何密钥、令牌或正文。"""
+        snap: dict[str, Any] = {
+            "known": bool(caller.get("known")),
+            "verified": bool(caller.get("verified")),
+            "wrap_chain_verified": bool(caller.get("wrap_chain_verified")),
+            "is_external": bool(caller.get("is_external")),
+            "project": str(caller.get("project") or ""),
+            "project_key": str(caller.get("project_key") or ""),
+            "project_display": str(caller.get("project_display") or caller.get("project") or ""),
+            "agent": str(caller.get("agent") or ""),
+            "keep_id": str(caller.get("keep_id") or ""),
+            "wrap_pid": int(caller.get("wrap_pid") or 0),
+            "started_at_ms": int(caller.get("started_at_ms") or 0),
+            "wrap_id": str(caller.get("wrap_id") or ""),
+            "endpoint_id": str(caller.get("endpoint_id") or ""),
+            "principal_kind": str(caller.get("principal_kind") or ""),
+            "client_key": str(caller.get("client_key") or ""),
+            "client_label": str(caller.get("client_label") or ""),
+            "label": str(caller.get("label") or ""),
+            "owner_bus": str(caller.get("owner_bus") or ""),
+            "_federated_bus": bool(caller.get("_federated_bus")),
+        }
+        if isinstance(caller.get("allowed_projects"), list):
+            snap["allowed_projects"] = [str(x) for x in caller["allowed_projects"]]
+        return snap
+
+    def _commit_delivered_message(
+        self,
+        *,
+        msg_id: str,
+        thread_id: str,
+        hop: int,
+        max_hops: int,
+        caller_pub: dict[str, Any],
+        target_inst: dict[str, Any],
+        target_pub: dict[str, Any],
+        clean_body: str,
+        reason: str,
+        result: dict[str, Any],
+        access: dict[str, Any],
+        clear_unsubmitted: bool = False,
+    ) -> str:
+        """统一提交已送达的门铃记录（直投与后台排队投递共用），确保审计、状态更新与终态回调口径一致。"""
+        sender_ep = str(caller_pub.get("endpoint_id") or "")
+        channel_used = str(result.get("channel") or "")
+        direct_reply = str(result.get("reply_text") or "")
+        direct_source = str(result.get("reply_source") or "")
+        self.bus.note_delivery_committed(sender_ep)
+        self.bus.update_delivery_state(
+            msg_id,
+            status="replied" if direct_reply else "delivered",
+            channel=channel_used,
+            direct_reply_text=direct_reply,
+            direct_reply_source=direct_source,
+            cursor=result.get("cursor"),
+            clear_unsubmitted=clear_unsubmitted,
+        )
+        audit_id = msg_id[-6:]
+        summary_s = re.sub(r"\s+", " ", clean_body.strip())[:60]
+        self._record_audit({
+            "audit_id": audit_id,
+            "msg_id": msg_id,
+            "thread_id": thread_id,
+            "hop": hop,
+            "channel": channel_used,
+            "at": self.clock(),
+            "from": f"{caller_pub.get('project')}/{caller_pub.get('agent')}#{caller_pub.get('short_id')}",
+            "to": f"{target_pub.get('project')}/{target_pub.get('agent')}#{target_pub.get('short_id')}",
+            "summary": summary_s,
+            "sha256": hashlib.sha256(clean_body.encode("utf-8")).hexdigest(),
+            "reason": clean_display_text(reason, 60),
+            "result": "sent",
+        })
+        with self._lock:
+            if access.get("flash_on_send"):
+                self.last_flash = {
+                    "wrap_pid": int(target_inst.get("wrap_pid") or 0),
+                    "keep_id": str(target_pub.get("keep_id") or ""),
+                    "at": self.clock(),
+                    "audit_id": audit_id,
+                    "msg_id": msg_id,
+                }
+        self._bump()
+        body_bytes = len(clean_body.encode("utf-8"))
+        self._log(
+            "ok",
+            "AI 总线已投递门铃",
+            f"{caller_pub.get('project')}/{caller_pub.get('agent')}#{caller_pub.get('short_id')} → "
+            f"{target_pub.get('project')}/{target_pub.get('agent')}#{target_pub.get('short_id')}｜#{msg_id}（{channel_used} · {body_bytes} 字节 · 第 {hop}/{max_hops} 跳）",
+        )
+        return audit_id
+
+    def queue_runtime_info(self, msg_id: str) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._queue_runtime.get(msg_id) or {})
+
+    def _deliver_or_enqueue(
+        self,
+        *,
+        msg_id: str,
+        caller: dict[str, Any],
+        caller_pub: dict[str, Any],
+        target_inst: dict[str, Any],
+        target_pub: dict[str, Any],
+        doorbell: str,
+        agux_payload: dict[str, Any],
+        env_fields: dict[str, Any],
+        reason: str,
+        allow_auto_extract: bool,
+        is_gemini: bool,
+        queue_busy: bool,
+        queue_wait_sec: float,
+        cancel_event: threading.Event | None,
+        on_queued: Callable[[dict[str, Any]], None] | None,
+        accepted_pair: tuple[str, str, int, int, str],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """即时首投；if_busy='queue' 遇可自愈阻塞时写入 bus_mailbox.json 持久排队（不复制敏感正文）并唤醒后台排班器。
+        对刚回完消息 0.4s 内的短暂 UNKNOWN_STATE 先做一次短重尝，减少无谓排队。"""
+        def _handle_text_written(cur_inst: dict[str, Any], cur_res: dict[str, Any], cur_cursor: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+            # 门铃文字已写入目标输入框但尚未提交回车：统一入口登记残留恢复器，首次与短重试共用，绝不漏登或重写正文（Codex v4 P1-1）
+            commit_ctx = {
+                "thread_id": env_fields["thread_id"],
+                "hop": env_fields["hop"],
+                "max_hops": env_fields["max_hops"],
+                "caller_pub": caller_pub,
+                "target_pub": target_pub,
+                "clean_body": str(agux_payload.get("text") or ""),
+                "reason": reason,
+                "cursor": cur_cursor,
+                "access": self._access(),
+            }
+            self._register_unsubmitted_doorbell(
+                target_inst=cur_inst,
+                msg_id=msg_id,
+                doorbell=doorbell,
+                channel=str(cur_res.get("channel") or "wrap_pty_bus"),
+                code=str(cur_res.get("code") or "NOT_AGENT_FOREGROUND"),
+                error=str(cur_res.get("error") or "门铃文字已写入但未提交回车"),
+                written_wall=float(cur_res.get("written_wall") or 0.0) or None,
+                legacy_period_attempted=bool(cur_res.get("legacy_period_attempted")),
+                enter_result_unknown=bool(cur_res.get("enter_result_unknown")),
+                baseline_cid=cur_res.get("baseline_cid"),
+                baseline_child_pid=cur_res.get("baseline_child_pid"),
+                baseline_child_start=cur_res.get("baseline_child_start"),
+                baseline_epoch=cur_res.get("baseline_epoch"),
+                accepted_pair=accepted_pair,
+                caller_snapshot=self._caller_queue_snapshot(caller),
+                commit_ctx=commit_ctx,
+                wake=not queue_busy,
+            )
+            if not queue_busy:
+                return cur_inst, cur_res
+            now_wall = self.clock()
+            ttl_sec = max(ai_bus.QUEUE_TTL_MIN_SEC, min(ai_bus.QUEUE_TTL_MAX_SEC, float(ai_bus.QUEUE_TTL_DEFAULT_SEC)))
+            expires_at = round(now_wall + ttl_sec, 3)
+            queue_meta = {
+                "enqueued_at": round(now_wall, 3),
+                "expires_at": expires_at,
+                "ttl_sec": ttl_sec,
+                "accepted_pair": list(accepted_pair),
+                "target_wrap_pid": int(cur_inst.get("wrap_pid") or 0),
+                "target_started_at_ms": int(cur_inst.get("started_at_ms") or 0),
+                "target_owner_bus": str(target_pub.get("owner_bus") or "shellkeep"),
+                "target_endpoint_id": str(target_pub.get("endpoint_id") or ""),
+                "target_conversation_epoch": str(cur_inst.get("conversation_epoch") or ""),
+                "caller_snapshot": self._caller_queue_snapshot(caller),
+                "doorbell": doorbell,
+                "reason": clean_display_text(reason, 60),
+                "allow_auto_extract": bool(allow_auto_extract),
+                "origin_principal": dict(agux_payload.get("origin_principal") or {}),
+                "thread_total_msgs": int(env_fields.get("thread_total_msgs") or env_fields["hop"]),
+                "unsubmitted_residual": True,
+            }
+            ok_enq, pos_or_code, err_enq = self.bus.enqueue_message(
+                msg_id,
+                queue_meta=queue_meta,
+                channel=str(cur_res.get("channel") or "wrap_pty_bus"),
+            )
+            if not ok_enq:
+                if str(pos_or_code or "") == "ALREADY_DELIVERED":
+                    return cur_inst, {**cur_res, "ok": True, "queued": False, "code": "", "error": ""}
+                raise GatewayError(str(pos_or_code or "QUEUE_FULL"), err_enq or "排队已满，消息未送出。", msg_id=msg_id)
+            self._wake_queue_dispatcher()
+            return cur_inst, {
+                **cur_res,
+                "ok": True,
+                "queued": True,
+                "queue_position": int(pos_or_code),
+                "expires_at": expires_at,
+                "code": "UNSUBMITTED_DOORBELL_PENDING",
+            }
+
+        cursor = self._pre_send_cursor(target_inst, target_pub, allow_extract=allow_auto_extract)
+        result = {**self._deliver_once(target_inst, doorbell, agux_payload, caller=caller), "cursor": cursor}
+        if result["ok"]:
+            return target_inst, result
+        if result.get("text_written"):
+            return _handle_text_written(target_inst, result, cursor)
+        if not queue_busy:
+            return target_inst, result
+        if not self._is_queueable_block(result["code"], target_inst, result.get("error") or ""):
+            return target_inst, result
+
+        # 刚结束一轮、提示符正在重绘（UNKNOWN_STATE）：短等 0.4s 立即复测一次，避免无谓入队
+        if result["code"] == "UNKNOWN_STATE":
+            if cancel_event is not None and cancel_event.wait(QUEUE_POLL_SEC):
+                return target_inst, {**result, "code": "QUEUE_CANCELLED", "error": "排队已取消，消息未送出。"}
+            if cancel_event is None:
+                self.sleep(QUEUE_POLL_SEC)
+            try:
+                target_inst = self._revalidate_queued(msg_id, caller, target_inst, accepted_pair)
+            except GatewayError as exc:
+                return target_inst, {**result, "code": exc.code, "error": exc.message}
+            cursor2 = self._pre_send_cursor(target_inst, target_pub, allow_extract=allow_auto_extract)
+            result = {**self._deliver_once(target_inst, doorbell, agux_payload, caller=caller), "cursor": cursor2}
+            if result["ok"]:
+                return target_inst, result
+            if result.get("text_written"):
+                return _handle_text_written(target_inst, result, cursor2)
+            if not self._is_queueable_block(result["code"], target_inst, result.get("error") or ""):
+                return target_inst, result
+
+        if cancel_event is not None and cancel_event.is_set():
+            return target_inst, {**result, "code": "QUEUE_CANCELLED", "error": "排队已取消，消息未送出。"}
+
+        # 进入持久自动排队（默认 TTL 1800s / 30 分钟，夹在 [60, 7200]s；不复制敏感正文，仅引用信箱 rec["body"]）
+        now_wall = self.clock()
+        ttl_sec = max(ai_bus.QUEUE_TTL_MIN_SEC, min(ai_bus.QUEUE_TTL_MAX_SEC, float(ai_bus.QUEUE_TTL_DEFAULT_SEC)))
+        expires_at = round(now_wall + ttl_sec, 3)
+        queue_meta: dict[str, Any] = {
+            "enqueued_at": round(now_wall, 3),
+            "expires_at": expires_at,
+            "ttl_sec": ttl_sec,
+            "accepted_pair": list(accepted_pair),
+            "target_wrap_pid": int(target_inst.get("wrap_pid") or 0),
+            "target_started_at_ms": int(target_inst.get("started_at_ms") or 0),
+            "target_owner_bus": str(target_pub.get("owner_bus") or "shellkeep"),
+            "target_endpoint_id": str(target_pub.get("endpoint_id") or ""),
+            "target_conversation_epoch": str(target_inst.get("conversation_epoch") or ""),
+            "caller_snapshot": self._caller_queue_snapshot(caller),
+            "doorbell": doorbell,
+            "reason": clean_display_text(reason, 60),
+            "allow_auto_extract": bool(allow_auto_extract),
+            "origin_principal": dict(agux_payload.get("origin_principal") or {}),
+            "thread_total_msgs": int(env_fields.get("thread_total_msgs") or env_fields["hop"]),
+        }
+        if is_gemini and isinstance(target_inst.get("_gemini_request"), dict):
+            queue_meta["gemini_request"] = dict(target_inst["_gemini_request"])
+
+        ok_enq, pos_or_code, err_enq = self.bus.enqueue_message(
+            msg_id,
+            queue_meta=queue_meta,
+            channel=str(result.get("channel") or ""),
+        )
+        if not ok_enq:
+            if str(pos_or_code or "") == "ALREADY_DELIVERED":
+                return target_inst, {**result, "ok": True, "queued": False, "code": "", "error": ""}
+            raise GatewayError(str(pos_or_code or "QUEUE_FULL"), err_enq or "排队已满，消息未送出。", msg_id=msg_id)
+        q_pos = int(pos_or_code)
+        first_delay = float(self.queue_poll_schedule[0]) if self.queue_poll_schedule else 2.0
+        with self._lock:
+            self._queue_runtime[msg_id] = {
+                "attempts": 0,
+                "next_try_mono": self.mono() + first_delay,
+                "last_block_code": str(result.get("code") or "TARGET_BUSY"),
+                "last_block_error": str(result.get("error") or ""),
+            }
+        if on_queued is not None:
+            try:
+                on_queued({
+                    "msg_id": msg_id,
+                    "code": result["code"],
+                    "error": result["error"],
+                    "queue_position": q_pos,
+                    "expires_at": expires_at,
+                    "queue_wait_sec": ttl_sec,
+                })
+            except Exception as exc:
+                self._log("warn", "AI 排队状态回调异常", str(exc)[:200])
+        self._wake_queue_dispatcher()
+        return target_inst, {
+            **result,
+            "ok": True,
+            "queued": True,
+            "queue_position": q_pos,
+            "expires_at": expires_at,
+        }
+
+    # ---------- 持久排队后台排班器（阶段 A 零写盘预检 + 阶段 B 二次身份核验与原子防重提交） ----------
+    def start_queue_dispatcher(self) -> None:
+        if self.offline:
+            return
+        with self._queue_thread_lock:
+            if self._queue_thread is not None and self._queue_thread.is_alive():
+                return
+            self._queue_stop_event.clear()
+            t = threading.Thread(target=self._queue_dispatcher_loop, name="sk-ai-queue-dispatcher", daemon=True)
+            self._queue_thread = t
+            t.start()
+
+    def stop_queue_dispatcher(self, join_timeout: float = 2.0) -> None:
+        self._queue_stop_event.set()
+        with self.bus._cond:
+            self.bus._cond.notify_all()
+        with self._queue_thread_lock:
+            t = self._queue_thread
+            self._queue_thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=max(0.1, join_timeout))
+
+    def _wake_queue_dispatcher(self) -> None:
+        if self.auto_start_queue_dispatcher and not self.offline:
+            self.start_queue_dispatcher()
+        with self.bus._cond:
+            self._queue_wake_gen += 1
+            self.bus._cond.notify_all()
+
+    def _queue_dispatcher_loop(self) -> None:
+        while not self._queue_stop_event.is_set():
+            with self.bus._cond:
+                gen_before = self._queue_wake_gen
+            try:
+                delay = self.process_queue_once(force=False)
+            except Exception as exc:
+                self._log("warn", "AI 自动排队排班器异常", str(exc)[:200])
+                delay = 2.0
+            if self._queue_stop_event.is_set():
+                break
+            with self.bus._cond:
+                if self._queue_stop_event.is_set():
+                    break
+                if self._queue_wake_gen != gen_before:
+                    continue
+                # 队列与残留表均为空时 delay is None -> 休眠等待唤醒，0 CPU、0 写盘且绝不丢唤醒
+                self.bus._cond.wait(timeout=delay)
+
+    def _revalidate_queued_record(
+        self,
+        rec: dict[str, Any],
+        *,
+        allow_transient: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """按最新配置与运行实例复核排队记录：权限、屏蔽名单、目标存活、同进程同会话（K132 a）。
+        allow_transient=True 时，切号期间短暂读不到 cid 返回可宽限异常（持续 60s 再判失败），绝不提前杀单。"""
+        q_meta = rec.get("queue") if isinstance(rec.get("queue"), dict) else {}
+        caller = dict(q_meta.get("caller_snapshot") or {})
+        raw_pair = list(q_meta.get("accepted_pair") or [])
+        if len(raw_pair) != 5:
+            raise GatewayError("STALE_ENDPOINT", "排队记录缺少目标会话指纹，未送出。")
+        accepted_pair = (str(raw_pair[0]), str(raw_pair[1]), int(raw_pair[2]), int(raw_pair[3]), str(raw_pair[4]))
+        access = self._access()
+        if access["mode"] not in ("same_project_send", "all_agent_bus"):
+            raise GatewayError("SEND_DISABLED", "排队期间发送权限已关闭，消息未送出。")
+        msg_id = str(rec.get("msg_id") or "")
+        latest_rec = self.bus.get_message(msg_id)
+        if latest_rec is None or ai_bus.is_settled_record(latest_rec):
+            raise GatewayError(
+                str((latest_rec or {}).get("error_code") or "MESSAGE_NOT_FOUND"),
+                str((latest_rec or {}).get("error_detail") or "排队中的消息已失效，未送出。"),
+            )
+        target_ep = str(q_meta.get("target_endpoint_id") or (rec.get("target") or {}).get("endpoint_id") or "")
+        wrap_pid = int(q_meta.get("target_wrap_pid") or 0)
+        started_at_ms = int(q_meta.get("target_started_at_ms") or 0)
+        owner_bus = str(q_meta.get("target_owner_bus") or (rec.get("target") or {}).get("owner_bus") or "shellkeep")
+        insts = self._raw_instances()
+        live: dict[str, Any] | None = None
+        if wrap_pid > 1 and owner_bus == "shellkeep":
+            live = next((i for i in insts if int(i.get("wrap_pid") or 0) == wrap_pid), None)
+            if live is None:
+                raise GatewayError("STALE_TARGET", "排队期间目标终端已关闭或重启，消息未送出，请重新选择目标。")
+            if started_at_ms and int(live.get("started_at_ms") or 0) != started_at_ms:
+                raise GatewayError("STALE_ENDPOINT", "排队期间目标终端已被另一个实例替换，消息未送出，请重新选择目标。")
+            self._check_queued_identity(caller, live, access, accepted_pair, allow_transient=allow_transient)
+        elif target_ep:
+            live = next((i for i in insts if str(i.get("endpoint_id") or "") == target_ep), None)
+            if live is None:
+                raise GatewayError("STALE_TARGET", "排队期间目标终端已离线，消息未送出，请重新选择目标。")
+            old_epoch = str(q_meta.get("target_conversation_epoch") or "")
+            new_epoch = str(live.get("conversation_epoch") or "")
+            if old_epoch and new_epoch and new_epoch != old_epoch:
+                raise GatewayError("STALE_ENDPOINT", "排队期间目标会话已切换，消息未送出，请重新选择目标。")
+        if live is None:
+            raise GatewayError("STALE_TARGET", "排队期间无法定位目标终端，消息未送出。")
+        fresh = dict(live)
+        if isinstance(q_meta.get("gemini_request"), dict):
+            fresh["_gemini_request"] = dict(q_meta["gemini_request"])
+        self._enforce_target_policy(caller, fresh, access, insts)
+        return fresh, caller, access
+
+    def _probe_queued_target_ready(self, target_inst: dict[str, Any]) -> tuple[str, str, str]:
+        """阶段 A 只读轻预检（复用 _evaluate_local_target_for_delivery 单一真源，含宿主核验与自动重画，0 写门铃、0 写盘）。
+        返回 ('ready'|'busy'|'transient'|'fail', code, error)。"""
+        if gemini_app_bridge.is_gemini_node(target_inst):
+            return "ready", "", ""
+        if str(target_inst.get("owner_bus") or "shellkeep") == "agux":
+            if str(target_inst.get("activity") or "") in BUSY_ACTIVITIES:
+                return "busy", "TARGET_BUSY", "目标终端仍在忙碌中。"
+            return "ready", "", ""
+        # 若测试覆写了 _deliver_bus_doorbell_local，交由阶段 B 调 _deliver_once 裁决
+        if getattr(self._deliver_bus_doorbell_local, "__func__", None) is not AiGateway._deliver_bus_doorbell_local:
+            return "ready", "", ""
+
+        ev = self._evaluate_local_target_for_delivery(target_inst, allow_redraw=True)
+        if ev.get("ready"):
+            return "ready", "", ""
+        code = str(ev.get("code") or "UNKNOWN_STATE")
+        err = str(ev.get("error") or "")
+        # 短暂可恢复异常（短暂前台执行 bash、切号中子进程刚退出）：走 60s 宽限期，不立即杀单
+        if code in ("NOT_AGENT_FOREGROUND", "STALE_ENDPOINT"):
+            if str(target_inst.get("state") or "") == "bare_shell":
+                return "fail", code, err
+            return "transient", code, err
+        # 等待审批：持续排到 TTL 过期，期间绝不自动按键
+        if code == "AWAITING_APPROVAL":
+            return "busy", code, err
+        if self._is_queueable_block(code, target_inst, err):
+            return "busy", code, err
+        return "fail", code, err
+
+    def _schedule_queue_backoff(self, msg_id: str, code: str, error: str, *, clear_transient: bool = True) -> float:
+        sched = self.queue_poll_schedule or QUEUE_BACKOFF_SCHEDULE
+        with self._lock:
+            rt = self._queue_runtime.get(msg_id)
+            if rt is None:
+                rt = {"attempts": 0}
+                self._queue_runtime[msg_id] = rt
+            idx = min(int(rt.get("attempts") or 0), len(sched) - 1)
+            delay = float(sched[idx])
+            rt["attempts"] = int(rt.get("attempts") or 0) + 1
+            rt["next_try_mono"] = self.mono() + delay
+            rt["last_block_code"] = str(code or "TARGET_BUSY")
+            rt["last_block_error"] = str(error or "")
+            if clear_transient:
+                rt.pop("transient_since_mono", None)
+        return delay
+
+    def _handle_queue_transient(self, msg_id: str, code: str, error: str) -> tuple[bool, float]:
+        """短暂状态宽限计时（纯内存 0 写盘）：未满 60s 返回 (False, delay) 继续等；超过 60s 返回 (True, 0.0) 结算失败。"""
+        now_m = float(self.mono())
+        grace = float(getattr(self, "queue_transient_grace_sec", QUEUE_TRANSIENT_GRACE_SEC))
+        with self._lock:
+            rt = self._queue_runtime.setdefault(msg_id, {"attempts": 0})
+            since = rt.get("transient_since_mono")
+            if not isinstance(since, (int, float)):
+                rt["transient_since_mono"] = now_m
+                since = now_m
+            elapsed = now_m - float(since)
+        if elapsed >= grace:
+            return True, 0.0
+        delay = self._schedule_queue_backoff(msg_id, code, error, clear_transient=False)
+        return False, min(delay, max(0.05, grace - elapsed))
+
+    def process_queue_once(self, *, force: bool = False) -> float | None:
+        """执行一轮持久排队扫描（严格按目标 FIFO、忙时 0 写盘、空闲后二次核验身份并原子防重提交）。
+        同时巡检后台残留未提交门铃并执行安全仅补回车或 1 分钟卡死告警；返回距下次唤醒的秒数。"""
+        unsub_wake = self._handle_unsubmitted_doorbells_tick()
+        queued_list = self.bus.list_queued_records()
+        if not queued_list:
+            with self._lock:
+                self._queue_runtime.clear()
+            return unsub_wake
+
+        now_wall = self.clock()
+        now_mono = self.mono()
+        halted = self.bus.is_halted()
+        next_wake: float | None = unsub_wake
+        seen_targets: set[str] = set()
+
+        def _consider_wake(sec: float) -> None:
+            nonlocal next_wake
+            s_val = max(0.02, float(sec))
+            if next_wake is None or s_val < next_wake:
+                next_wake = s_val
+
+        for rec in queued_list:
+            msg_id = str(rec.get("msg_id") or "")
+            q_meta = rec.get("queue") if isinstance(rec.get("queue"), dict) else {}
+            target_ep = str(q_meta.get("target_endpoint_id") or (rec.get("target") or {}).get("endpoint_id") or "")
+            expires_at = float(q_meta.get("expires_at") or 0.0)
+
+            # 1) 超时结算（即使急停、排在队尾或前方存在未提交残留，到期立即落盘 QUEUE_EXPIRED，保证发送方可查精确原因）
+            if expires_at > 0.0 and now_wall >= expires_at:
+                rt = self.queue_runtime_info(msg_id)
+                last_err = str(rt.get("last_block_error") or "").strip()
+                ttl_show = int(round(float(q_meta.get("ttl_sec") or ai_bus.QUEUE_TTL_DEFAULT_SEC)))
+                detail = f"排队等待已超时（超过 {ttl_show} 秒），目标仍未能接收，消息未送出。" + (f"（最近阻塞：{last_err}）" if last_err else "")
+                self.bus.update_delivery_state(msg_id, status="failed", error_code="QUEUE_EXPIRED", error_detail=detail)
+                with self._lock:
+                    self._queue_runtime.pop(msg_id, None)
+                continue
+
+            # 若该目标当前正由残留门铃恢复器接管，严禁对该目标再次重写门铃
+            active_unsub = next(
+                (
+                    u_rec
+                    for u_rec in self.bus.list_unsubmitted_doorbell_records()
+                    if str(u_rec.get("msg_id") or "") == msg_id
+                    or (target_ep and str((u_rec.get("unsubmitted_doorbell") or {}).get("endpoint_id") or "") == target_ep)
+                ),
+                None,
+            )
+            if active_unsub is not None:
+                au_meta = active_unsub.get("unsubmitted_doorbell") or {}
+                au_mid = str(active_unsub.get("msg_id") or "")
+                if au_meta.get("stuck_notified") and au_mid != msg_id:
+                    keep_lbl = str(au_meta.get("keep_id") or au_meta.get("wrap_pid") or "目标终端")
+                    stuck_r = str(au_meta.get("stuck_reason") or "残留门铃尚未提交")
+                    self.bus.update_delivery_state(
+                        msg_id,
+                        status="failed",
+                        error_code="UNSUBMITTED_DOORBELL_STUCK",
+                        error_detail=f"目标 #{keep_lbl} 输入框存在未提交的残留门铃（#{au_mid}）未能自动恢复，已中止排队：{stuck_r}",
+                    )
+                    with self._lock:
+                        self._queue_runtime.pop(msg_id, None)
+                    continue
+                seen_targets.add(target_ep)
+                _consider_wake(2.0)
+                continue
+
+            # 2) 急停态：暂停探测与投递、不丢单、0 写盘
+            if halted:
+                rem_exp = max(0.5, expires_at - now_wall) if expires_at > 0 else 5.0
+                _consider_wake(min(rem_exp, 5.0))
+                continue
+
+            # 3) 单目标严格 FIFO：同目标只推进队头第 1 条
+            if target_ep in seen_targets:
+                continue
+            seen_targets.add(target_ep)
+
+            if not force:
+                with self._lock:
+                    rt_cur = self._queue_runtime.get(msg_id)
+                    next_try = float(rt_cur.get("next_try_mono") or 0.0) if rt_cur else 0.0
+                if next_try > now_mono:
+                    _consider_wake(next_try - now_mono)
+                    continue
+
+            # 阶段 A：复核策略与身份 + 复用同一套宿主核验与自动重画（全程 0 写盘）
+            try:
+                fresh_inst, _caller_snap, _access = self._revalidate_queued_record(rec, allow_transient=True)
+            except GatewayError as exc:
+                if exc.extra.get("transient"):
+                    timed_out, wait_s = self._handle_queue_transient(msg_id, "STALE_ENDPOINT", exc.message)
+                    if not timed_out:
+                        _consider_wake(wait_s)
+                        continue
+                    self.bus.update_delivery_state(
+                        msg_id,
+                        status="failed",
+                        error_code="STALE_ENDPOINT",
+                        error_detail=f"超过 {int(round(self.queue_transient_grace_sec))} 秒仍无法确认目标原会话，消息未送出（{exc.message}）。",
+                    )
+                    with self._lock:
+                        self._queue_runtime.pop(msg_id, None)
+                    continue
+                self.bus.update_delivery_state(msg_id, status="failed", error_code=exc.code, error_detail=exc.message)
+                with self._lock:
+                    self._queue_runtime.pop(msg_id, None)
+                continue
+
+            verdict, b_code, b_err = self._probe_queued_target_ready(fresh_inst)
+            if verdict == "transient":
+                timed_out, wait_s = self._handle_queue_transient(msg_id, b_code, b_err)
+                if not timed_out:
+                    _consider_wake(wait_s)
+                    continue
+                self.bus.update_delivery_state(
+                    msg_id,
+                    status="failed",
+                    error_code=b_code,
+                    error_detail=f"持续超过 {int(round(self.queue_transient_grace_sec))} 秒仍处于异常状态，消息未送出：{b_err}",
+                )
+                with self._lock:
+                    self._queue_runtime.pop(msg_id, None)
+                continue
+            if verdict == "busy":
+                delay = self._schedule_queue_backoff(msg_id, b_code, b_err, clear_transient=True)
+                _consider_wake(delay)
+                continue
+            if verdict == "fail":
+                self.bus.update_delivery_state(msg_id, status="failed", error_code=b_code, error_detail=b_err)
+                with self._lock:
+                    self._queue_runtime.pop(msg_id, None)
+                continue
+
+            # 已恢复正常：清除短暂异常计时
+            with self._lock:
+                rt_ok = self._queue_runtime.get(msg_id)
+                if rt_ok is not None:
+                    rt_ok.pop("transient_since_mono", None)
+
+            # 阶段 B：确认空闲后、写门铃前再次复核目标同进程同会话与急停/权限（K132 a）
+            if self.bus.is_halted():
+                _consider_wake(2.0)
+                continue
+            try:
+                fresh_inst2, caller_snap2, access2 = self._revalidate_queued_record(rec, allow_transient=False)
+            except GatewayError as exc:
+                if exc.extra.get("transient"):
+                    timed_out, wait_s = self._handle_queue_transient(msg_id, "STALE_ENDPOINT", exc.message)
+                    if not timed_out:
+                        _consider_wake(wait_s)
+                        continue
+                    self.bus.update_delivery_state(msg_id, status="failed", error_code="STALE_ENDPOINT", error_detail=exc.message)
+                    with self._lock:
+                        self._queue_runtime.pop(msg_id, None)
+                    continue
+                self.bus.update_delivery_state(msg_id, status="failed", error_code=exc.code, error_detail=exc.message)
+                with self._lock:
+                    self._queue_runtime.pop(msg_id, None)
+                continue
+
+            claimed = self.bus.claim_queued_for_delivery(msg_id)
+            if claimed is None:
+                continue
+            try:
+                target_pub = self._target_party(fresh_inst2)
+                caller_pub = dict(claimed.get("sender") or {})
+                clean_body = str(claimed.get("body") or "")
+                doorbell = str(q_meta.get("doorbell") or "")
+                allow_extract = bool(q_meta.get("allow_auto_extract", True))
+                agux_payload = {
+                    "schema": ai_bus.BUS_SCHEMA,
+                    "msg_id": msg_id,
+                    "thread_id": str(claimed.get("thread_id") or ""),
+                    "hop": int(claimed.get("hop") or 1),
+                    "max_hops": int(claimed.get("max_hops") or ai_bus.DEFAULT_MAX_HOPS),
+                    "thread_total_msgs": int(q_meta.get("thread_total_msgs") or claimed.get("hop") or 1),
+                    "reply_to": str(claimed.get("reply_to") or ""),
+                    "active_chain": list(claimed.get("active_chain") or []),
+                    "expect_reply": bool(claimed.get("expect_reply")),
+                    "target_endpoint_id": target_ep,
+                    "conversation_epoch": str(fresh_inst2.get("conversation_epoch") or ""),
+                    "sender": caller_pub,
+                    "origin_principal": dict(q_meta.get("origin_principal") or {}),
+                    "text": clean_body,
+                    "doorbell": doorbell,
+                }
+                cursor = self._pre_send_cursor(fresh_inst2, target_pub, allow_extract=allow_extract)
+                result = {**self._deliver_once(fresh_inst2, doorbell, agux_payload, caller=caller_snap2), "cursor": cursor}
+                if result["ok"]:
+                    self._commit_delivered_message(
+                        msg_id=msg_id,
+                        thread_id=str(claimed.get("thread_id") or ""),
+                        hop=int(claimed.get("hop") or 1),
+                        max_hops=int(claimed.get("max_hops") or ai_bus.DEFAULT_MAX_HOPS),
+                        caller_pub=caller_pub,
+                        target_inst=fresh_inst2,
+                        target_pub=target_pub,
+                        clean_body=clean_body,
+                        reason=str(q_meta.get("reason") or ""),
+                        result=result,
+                        access=access2,
+                    )
+                    with self._lock:
+                        self._queue_runtime.pop(msg_id, None)
+                    _consider_wake(float(self.queue_poll_schedule[0]) if self.queue_poll_schedule else 2.0)
+                elif result.get("text_written"):
+                    raw_p = list(q_meta.get("accepted_pair") or [])
+                    acc_p = (str(raw_p[0]), str(raw_p[1]), int(raw_p[2]), int(raw_p[3]), str(raw_p[4])) if len(raw_p) == 5 else None
+                    self._register_unsubmitted_doorbell(
+                        target_inst=fresh_inst2,
+                        msg_id=msg_id,
+                        doorbell=doorbell,
+                        channel=str(result.get("channel") or "wrap_pty_bus"),
+                        code=str(result.get("code") or "NOT_AGENT_FOREGROUND"),
+                        error=str(result.get("error") or "门铃文字已写入但未提交回车"),
+                        written_wall=float(result.get("written_wall") or 0.0) or None,
+                        legacy_period_attempted=bool(result.get("legacy_period_attempted")),
+                        enter_result_unknown=bool(result.get("enter_result_unknown")),
+                        baseline_cid=result.get("baseline_cid"),
+                        baseline_child_pid=result.get("baseline_child_pid"),
+                        baseline_child_start=result.get("baseline_child_start"),
+                        baseline_epoch=result.get("baseline_epoch"),
+                        accepted_pair=acc_p,
+                        caller_snapshot=caller_snap2,
+                        commit_ctx={
+                            "thread_id": str(claimed.get("thread_id") or ""),
+                            "hop": int(claimed.get("hop") or 1),
+                            "max_hops": int(claimed.get("max_hops") or ai_bus.DEFAULT_MAX_HOPS),
+                            "caller_pub": caller_pub,
+                            "target_pub": target_pub,
+                            "reason": str(q_meta.get("reason") or ""),
+                            "cursor": cursor,
+                        },
+                    )
+                    self.bus.requeue_after_prewrite_block(msg_id)
+                    _consider_wake(1.5)
+                elif str(result.get("code") or "") in ("NOT_AGENT_FOREGROUND", "STALE_ENDPOINT") and str(fresh_inst2.get("state") or "") != "bare_shell":
+                    timed_out, wait_s = self._handle_queue_transient(msg_id, str(result.get("code") or ""), str(result.get("error") or ""))
+                    if timed_out:
+                        self.bus.update_delivery_state(
+                            msg_id,
+                            status="failed",
+                            channel=str(result.get("channel") or ""),
+                            error_code=str(result.get("code") or "STALE_ENDPOINT"),
+                            error_detail=str(result.get("error") or "目标持续异常，消息未送出。"),
+                        )
+                        with self._lock:
+                            self._queue_runtime.pop(msg_id, None)
+                    else:
+                        self.bus.requeue_after_prewrite_block(msg_id)
+                        _consider_wake(wait_s)
+                elif self._is_queueable_block(str(result.get("code") or ""), fresh_inst2, str(result.get("error") or "")):
+                    if expires_at > 0.0 and self.clock() >= expires_at:
+                        self.bus.update_delivery_state(
+                            msg_id,
+                            status="failed",
+                            channel=str(result.get("channel") or ""),
+                            error_code="QUEUE_EXPIRED",
+                            error_detail=f"排队等待已超时，消息未送出（{result.get('error') or ''}）。",
+                        )
+                        with self._lock:
+                            self._queue_runtime.pop(msg_id, None)
+                    else:
+                        self.bus.requeue_after_prewrite_block(msg_id)
+                        delay = self._schedule_queue_backoff(msg_id, str(result.get("code") or "TARGET_BUSY"), str(result.get("error") or ""))
+                        _consider_wake(delay)
+                else:
+                    self.bus.update_delivery_state(
+                        msg_id,
+                        status="failed",
+                        channel=str(result.get("channel") or ""),
+                        error_code=str(result.get("code") or "DELIVERY_FAILED"),
+                        error_detail=str(result.get("error") or "排队投递失败，消息未送出。"),
+                    )
+                    with self._lock:
+                        self._queue_runtime.pop(msg_id, None)
+            finally:
+                self.bus.release_dispatching(msg_id)
+
+        return next_wake
 
     def _check_queued_identity(
         self,
@@ -3284,16 +5748,26 @@ class AiGateway:
         live: dict[str, Any],
         access: dict[str, Any],
         accepted_pair: tuple[str, str, int, int, str],
+        *,
+        allow_transient: bool = False,
     ) -> None:
-        """排队期间目标是否仍是受理时那个会话；确认放行只对受理时的会话有效，不能带给继任者。"""
+        """排队期间目标是否仍是受理时那个会话：
+        - 明确换成了另一段非空对话（cid != old_cid）立刻拦截；
+        - 切号换了子进程但恢复为同一段对话（cid == old_cid），无需人工确认时直接放行；
+        - 切号恢复瞬间暂时读不到会话编号（cid == ''），标为短暂异常走 60s 宽限等待。"""
         sender_ep, target_ep, old_cpid, old_cstart, old_cid = accepted_pair
         cpid = int(live.get("child_pid") or 0)
         cstart = int(self.proc_start_reader(cpid) or 0) if cpid > 1 else 0
         cid = str(self.cid_reader(live) or live.get("last_conversation_id") or "")
         same_child = cpid == old_cpid and cstart == old_cstart
-        # 子进程没换时读不到会话 ID 属于瞬时读取失败；子进程换了又读不到，就无法证明还是原会话
-        if old_cid and cid != old_cid and (cid or not same_child):
+        if old_cid and cid and cid != old_cid:
             raise GatewayError("STALE_ENDPOINT", "排队期间目标终端已切换到另一段对话，消息未送出，请重新选择目标后再发。")
+        if old_cid and not cid and not same_child:
+            raise GatewayError(
+                "STALE_ENDPOINT",
+                "目标终端切号/重启恢复中，暂未读到原会话编号，继续等待确认。",
+                transient=True,
+            )
         if not self._need_confirm(access) or (caller.get("_federated_bus") and not self._is_external_caller(caller)):
             return
         with self._lock:
@@ -3340,87 +5814,43 @@ class AiGateway:
         self._enforce_target_policy(caller, fresh, access, [fresh])
         return fresh
 
-    def _deliver_with_queue(
+    def _evaluate_local_target_for_delivery(
         self,
-        *,
-        msg_id: str,
-        caller: dict[str, Any],
         target_inst: dict[str, Any],
-        target_pub: dict[str, Any],
-        doorbell: str,
-        agux_payload: dict[str, Any],
-        queue_busy: bool,
-        queue_wait_sec: float,
-        cancel_event: threading.Event | None,
-        on_queued: Callable[[dict[str, Any]], None] | None,
-        accepted_pair: tuple[str, str, int, int, str],
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """投递门铃；queue_busy 时在期限内反复重试直到目标可接收。返回（最新目标实例, 投递结果）。
-        accepted_pair 是受理时的通信对指纹，排队期间目标换了会话就不再投递。"""
-        poll = QUEUE_POLL_AGUX_SEC if target_pub["owner_bus"] == "agux" else QUEUE_POLL_SEC
-        deadline = time.monotonic() + queue_wait_sec
-        unknown_limit = min(queue_wait_sec, QUEUE_UNKNOWN_MAX_SEC)
-        unknown_waited = 0.0
-        unknown_since: float | None = None
-        allow_extract = not self._is_strict_external_caller(caller)
-        queued = False
-        while True:
-            cursor = self._pre_send_cursor(target_inst, target_pub, allow_extract=allow_extract)
-            result = {**self._deliver_once(target_inst, doorbell, agux_payload), "cursor": cursor}
-            if result["ok"] or not queue_busy or not self._is_queueable_block(result["code"], target_inst):
-                return target_inst, result
-            now = time.monotonic()
-            remaining = deadline - now
-            if unknown_since is not None:
-                unknown_waited += now - unknown_since
-            unknown_since = now if result["code"] == "UNKNOWN_STATE" else None
-            if unknown_since is not None:
-                unknown_left = unknown_limit - unknown_waited
-                if min(unknown_left, remaining) <= 0:
-                    result["error"] = f"目标状态持续无法确认（累计等待约 {int(round(unknown_waited))} 秒），消息未送出：{result['error']}"
-                    return target_inst, result
-                remaining = min(remaining, unknown_left)
-            if remaining <= 0:
-                result["error"] = f"已排队等待约 {int(round(queue_wait_sec))} 秒，目标仍无法接收（{result['error']}），消息未送出。"
-                result["code"] = "TARGET_BUSY_TIMEOUT"
-                return target_inst, result
-            if not queued:
-                queued = True
-                self.bus.update_delivery_state(msg_id, status="queued", channel=result["channel"])
-                if on_queued is not None:
-                    try:
-                        on_queued({"msg_id": msg_id, "code": result["code"], "error": result["error"], "queue_wait_sec": queue_wait_sec})
-                    except Exception as exc:
-                        self._log("warn", "AI 排队状态回调异常", str(exc)[:200])
-            pause = min(poll, remaining)
-            if cancel_event is None:
-                time.sleep(pause)
-            elif cancel_event.wait(pause):
-                return target_inst, {**result, "code": "QUEUE_CANCELLED", "error": "排队已取消，消息未送出。"}
-            try:
-                target_inst = self._revalidate_queued(msg_id, caller, target_inst, accepted_pair)
-            except GatewayError as exc:
-                return target_inst, {**result, "code": exc.code, "error": exc.message}
+        *,
+        allow_redraw: bool = True,
+    ) -> dict[str, Any]:
+        """本机外部终端可投递性单一真源检查（直投与持久排队共用，包含宿主核验、满意度调查前置拦截与残影自动重画）。
+        本方法绝不写入门铃字节，仅在确认就绪时返回投递上下文。"""
+        def _blocked(ch: str, code: str, err: str) -> dict[str, Any]:
+            return {"ready": False, "channel": ch, "code": code, "error": err}
 
-    def _deliver_bus_doorbell_local(self, target_inst: dict[str, Any], doorbell: str) -> tuple[bool, str, str, str]:
-        """向本机外部终端安全投递单行短门铃（优先走 `WrapPtyBus` 内层 PTY，次选多宿主原生驱动）。
-        返回 `(ok, channel, error_code, error_message)`。"""
+        if bool(target_inst.get("window_closed")) or str(target_inst.get("state") or "") == "window_closed":
+            return _blocked(
+                "",
+                "WINDOW_CLOSED",
+                "目标终端的原窗口已关闭（仅剩后台残留进程），无法通信；请先在控制台清理残留进程或从会话记忆重新恢复。",
+            )
         if str(target_inst.get("state") or "") != "running":
-            return False, "", "TARGET_BUSY", "目标终端当前处于暂停或恢复中，暂不接收消息。"
+            return _blocked("", "TARGET_BUSY", "目标终端当前处于暂停或恢复中，暂不接收消息。")
         wpid = int(target_inst.get("wrap_pid") or 0)
         cpid = int(target_inst.get("child_pid") or 0)
         ag = normalize_agent_id(target_inst.get("agent") or "agy")
         if cpid <= 1 or not self.pid_alive(cpid):
-            return False, "", "STALE_ENDPOINT", "目标终端内的 AI 子进程未运行或已退出。"
+            return _blocked("", "STALE_ENDPOINT", "目标终端内的 AI 子进程未运行或已退出。")
         cid = str(self.cid_reader(target_inst) or target_inst.get("last_conversation_id") or "")
         act_detail = dict(self.activity_reader(target_inst, cid) or {})
-        turn_done_long_ago = bool(
+        background_only = is_background_only_activity(ag, act_detail)
+        if background_only:
+            act_detail = dict(act_detail["foreground"])
+        turn_done_long_ago = background_only or bool(
             act_detail.get("turn_finished") is True
             and isinstance(act_detail.get("idle_seconds"), (int, float))
             and float(act_detail["idle_seconds"]) >= 15.0
         )
-        if not turn_done_long_ago and self.tool_children_fn(cpid):
-            return False, "", "TARGET_BUSY", "目标正在执行工具命令，请稍后再试。"
+        has_active_tool_child = (not turn_done_long_ago) and bool(self.tool_children_fn(cpid))
+        if has_active_tool_child and str(act_detail.get("activity") or "unknown") != "unknown":
+            return _blocked("", "TARGET_BUSY", "目标正在执行工具命令，本次未送出；可使用 if_busy='queue' 排队自动送达。")
         if self.activity_reader == self._live_activity and str(act_detail.get("activity") or "unknown") == "unknown":
             probe_inst = {
                 **target_inst,
@@ -3443,119 +5873,480 @@ class AiGateway:
             act_detail["signal"] = "no_conversation"
         act_block = classify_target_activity_block(act_detail, legacy_busy_code=False)
         if act_block is not None:
-            return False, "", act_block[0], act_block[1]
+            # K132 K100-1620：当会话日志显示长时间静默（TARGET_STALLED，非前台空闲的 stalled_background）时，
+            # 只读检查内层画面：若确为「转圈行 + esc to cancel + 空输入框」，按忙碌走排队并注明疑似停滞，绝不直接拒收、不按键；
+            # 若含草稿或审批弹窗仍照旧拦截。
+            if act_block[0] == "TARGET_STALLED" and str(act_detail.get("activity") or "") != "stalled_background":
+                sock_st = str(target_inst.get("pty_bus_socket") or "")
+                insp_st = pty_bus.call_wrap_pty_bus(sock_st, engine.STATE_ROOT, wpid, "inspect") if (wpid > 1 and sock_st) else None
+                if insp_st is not None and insp_st.get("ok") and not insp_st.get("paused") and insp_st.get("is_agent_foreground"):
+                    scr_st = str(insp_st.get("screen") or "")
+                    sp_st = detect_screen_spinner_busy(scr_st, ag, self.idle_prompts)
+                    if sp_st == "USER_TYPING":
+                        return _blocked("wrap_pty_bus", "USER_TYPING", "目标输入框内有未提交草稿，拒绝覆盖。")
+                    if sp_st == "AWAITING_APPROVAL":
+                        return _blocked("wrap_pty_bus", "AWAITING_APPROVAL", "目标正在等待用户权限确认，拒绝自动按键。")
+                    if sp_st == "BUSY":
+                        q_st = insp_st.get("screen_quiet_sec")
+                        log_id_st = act_detail.get("idle_seconds")
+                        both_silent_15m = (
+                            act_detail.get("turn_finished") is False
+                            and isinstance(q_st, (int, float)) and float(q_st) >= SPINNER_STALLED_SEC
+                            and isinstance(log_id_st, (int, float)) and float(log_id_st) >= SPINNER_STALLED_SEC
+                        )
+                        if both_silent_15m:
+                            mins_st = max(15, int(min(float(q_st), float(log_id_st)) // 60))
+                            return _blocked(
+                                "wrap_pty_bus",
+                                "TARGET_BUSY",
+                                f"目标前台显示生成中且画面与记录均已静默 {mins_st} 分钟（疑似停滞），未自动按 Esc 打断，请到终端看一眼；消息已保留排队等待。",
+                            )
+                        return _blocked(
+                            "wrap_pty_bus",
+                            "TARGET_BUSY",
+                            "目标画面显示正在生成/执行（有转圈行与 esc to cancel，输入框为空），本次未送出；可使用 if_busy='queue' 排队自动送达。",
+                        )
+            return _blocked("", act_block[0], act_block[1])
 
+        # 1) 优先尝试 WrapPtyBus（全终端零抢焦点、零 TCC、物理隔离外层 Shell）
+        sock_p = str(target_inst.get("pty_bus_socket") or "")
+        insp = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "inspect") if wpid > 1 else None
+        if insp is not None and not insp.get("ok"):
+            insp_err = str(insp.get("error") or "")
+            if _is_legacy_wrap_compat_error(insp_err):
+                return _blocked("wrap_pty_bus", "WRAP_VERSION_MISMATCH", _LEGACY_WRAP_MISMATCH_MSG)
+            if insp_err:
+                self._log("warn", "内层 PTY 探活返回异常", f"#{target_inst.get('keep_id') or wpid}：{insp_err[:200]}")
+        if insp is not None and insp.get("ok"):
+            if insp.get("paused"):
+                return _blocked("wrap_pty_bus", "TARGET_BUSY", "目标终端已进入切号暂停态。")
+            if not insp.get("is_agent_foreground"):
+                return _blocked("wrap_pty_bus", "NOT_AGENT_FOREGROUND", str(insp.get("fg_reason") or "目标前台不是 AI 会话。"))
+            if float(insp.get("human_idle_sec") or 0.0) < 1.2:
+                return _blocked("wrap_pty_bus", "USER_TYPING", "检测到用户正在目标终端敲击键盘，已安全避让。")
+            scr_pty = str(insp.get("screen") or "")
+            vt_ver = int(insp.get("vt_version") or 1)
+            # K132 复审硬规则：内层画面已正面识别为满意度调查时直接先拦下，绝不被宿主画面的 IDLE 覆盖
+            if ag == "agy" and _is_agy_feedback_survey_screen(scr_pty):
+                return _blocked("wrap_pty_bus", "UNKNOWN_STATE", "目标终端当前被满意度调查挡住，请按 0 跳过后再试。")
+
+            verdict_p = classify_prompt_screen(scr_pty, ag, self.idle_prompts)
+            s_host = ""
+            need_host_crosscheck = verdict_p == "UNKNOWN_STATE" or (vt_ver < 2 and verdict_p == "USER_TYPING")
+            if need_host_crosscheck:
+                s_host = _capture_verified_host_screen_for_pty(
+                    target_inst,
+                    scr_pty,
+                    sid_details_loader=self.sid_details_loader,
+                )
+                if s_host:
+                    if ag == "agy" and _is_agy_feedback_survey_screen(s_host):
+                        return _blocked("wrap_pty_bus", "UNKNOWN_STATE", "目标终端当前被满意度调查挡住，请按 0 跳过后再试。")
+                    verdict_host = classify_prompt_screen(s_host, ag, self.idle_prompts)
+                    if verdict_host in ("USER_TYPING", "AWAITING_APPROVAL"):
+                        verdict_p = verdict_host
+                    elif verdict_host == "IDLE" and verdict_p != "IDLE":
+                        # 内层与宿主判定不一致：重新采样确认；重采后仍不一致绝不以宿主 IDLE 覆盖盲发
+                        self.sleep(PROBE_INTERVAL_SEC)
+                        insp_re = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "inspect")
+                        if not insp_re or not insp_re.get("ok"):
+                            return _blocked("wrap_pty_bus", "UNKNOWN_STATE", "内层与宿主画面不一致且重采失败，暂不投递。")
+                        if insp_re.get("paused"):
+                            return _blocked("wrap_pty_bus", "TARGET_BUSY", "目标终端已进入切号暂停态。")
+                        if not insp_re.get("is_agent_foreground"):
+                            return _blocked("wrap_pty_bus", "NOT_AGENT_FOREGROUND", str(insp_re.get("fg_reason") or "目标前台不是 AI 会话。"))
+                        if float(insp_re.get("human_idle_sec") or 0.0) < 1.2:
+                            return _blocked("wrap_pty_bus", "USER_TYPING", "检测到用户正在目标终端敲击键盘，已安全避让。")
+                        scr_re = str(insp_re.get("screen") or "")
+                        if ag == "agy" and _is_agy_feedback_survey_screen(scr_re):
+                            return _blocked("wrap_pty_bus", "UNKNOWN_STATE", "目标终端当前被满意度调查挡住，请按 0 跳过后再试。")
+                        s_host_re = _capture_verified_host_screen_for_pty(
+                            target_inst,
+                            scr_re,
+                            sid_details_loader=self.sid_details_loader,
+                        )
+                        if s_host_re and ag == "agy" and _is_agy_feedback_survey_screen(s_host_re):
+                            return _blocked("wrap_pty_bus", "UNKNOWN_STATE", "目标终端当前被满意度调查挡住，请按 0 跳过后再试。")
+                        v_p2 = classify_prompt_screen(scr_re, ag, self.idle_prompts)
+                        v_h2 = classify_prompt_screen(s_host_re, ag, self.idle_prompts) if s_host_re else "UNKNOWN_STATE"
+                        insp = insp_re
+                        scr_pty = scr_re
+                        if v_p2 == "IDLE" and (not s_host_re or v_h2 == "IDLE"):
+                            verdict_p = "IDLE"
+                        elif v_h2 in ("USER_TYPING", "AWAITING_APPROVAL"):
+                            verdict_p = v_h2
+                        elif v_p2 in ("USER_TYPING", "AWAITING_APPROVAL"):
+                            verdict_p = v_p2
+                        else:
+                            # 两边重采后仍不一致：保持 UNKNOWN_STATE（不盲发；agy 残影后续可尝试自动重画让内层自愈）
+                            verdict_p = "UNKNOWN_STATE"
+            if verdict_p == "IDLE":
+                # 后台任务在跑时放行需画面两次稳定确认：若画面静默时间不足 1s 或老 wrap 无该字段，间隔 0.25s 二次 inspect 比对
+                if background_only:
+                    q_sec = insp.get("screen_quiet_sec")
+                    if not isinstance(q_sec, (int, float)) or float(q_sec) < 1.0:
+                        self.sleep(PROBE_INTERVAL_SEC)
+                        insp2 = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "inspect")
+                        if not insp2 or not insp2.get("ok"):
+                            return _blocked("wrap_pty_bus", "UNKNOWN_STATE", "二次核验目标画面失败，暂不投递。")
+                        if insp2.get("paused"):
+                            return _blocked("wrap_pty_bus", "TARGET_BUSY", "目标终端已进入切号暂停态。")
+                        if not insp2.get("is_agent_foreground"):
+                            return _blocked("wrap_pty_bus", "NOT_AGENT_FOREGROUND", str(insp2.get("fg_reason") or "目标前台不是 AI 会话。"))
+                        if float(insp2.get("human_idle_sec") or 0.0) < 1.2:
+                            return _blocked("wrap_pty_bus", "USER_TYPING", "检测到用户正在目标终端敲击键盘，已安全避让。")
+                        scr2 = str(insp2.get("screen") or "")
+                        if strip_ansi(scr2) != strip_ansi(scr_pty):
+                            return _blocked("wrap_pty_bus", "TARGET_BUSY", "目标终端画面仍在变化（可能刚开始新回合），本次未送出。")
+                        v2 = classify_prompt_screen(scr2, ag, self.idle_prompts)
+                        if v2 != "IDLE":
+                            p2_msgs = {
+                                "USER_TYPING": "目标输入框内有未提交草稿，拒绝覆盖。",
+                                "AWAITING_APPROVAL": "目标正在等待用户权限确认，拒绝自动按键。",
+                                "UNKNOWN_STATE": "无法正面确认目标处于空闲输入提示行，已安全拦截。",
+                            }
+                            return _blocked("wrap_pty_bus", v2, p2_msgs.get(v2, p2_msgs["UNKNOWN_STATE"]))
+                # 目标自然恢复 IDLE：解除可能存在的自动重画连续失败熔断锁
+                redraw_key = f"{wpid}:{target_inst.get('started_at_ms')}"
+                with self._lock:
+                    st_ok = self._redraw_state.get(redraw_key)
+                    if st_ok is not None:
+                        st_ok["fail_times"] = []
+                        st_ok["locked"] = False
+                        st_ok["unrefreshed_notified"] = False
+            elif verdict_p == "UNKNOWN_STATE":
+                # K132 K100-1645：
+                # 1) 草稿 / 审批弹窗 / 满意度调查照旧硬拦截（绝不自动重画、绝不按键）；
+                # 2) 画面带转圈与 esc to cancel、输入框为空时：
+                #    - 若 foreground 已结束 >=10s -> 属于 agy 少画最后一帧的旧画面残影，交由无按键自动重画自愈（绝不按 Esc）；
+                #    - 若 foreground 仍在生成或未满 10s -> 判 TARGET_BUSY 走排队（15 分钟无新记录和输出注明疑似停滞并通知，绝不按 Esc）。
+                spinner_v = detect_screen_spinner_busy(scr_pty, ag, self.idle_prompts)
+                if not spinner_v and s_host:
+                    spinner_v = detect_screen_spinner_busy(s_host, ag, self.idle_prompts)
+                if spinner_v == "USER_TYPING":
+                    return _blocked("wrap_pty_bus", "USER_TYPING", "目标输入框内有未提交草稿，拒绝覆盖。")
+                if spinner_v == "AWAITING_APPROVAL":
+                    return _blocked("wrap_pty_bus", "AWAITING_APPROVAL", "目标正在等待用户权限确认，拒绝自动按键。")
+                if ag == "agy" and (_is_agy_feedback_survey_screen(scr_pty) or (s_host and _is_agy_feedback_survey_screen(s_host))):
+                    return _blocked("wrap_pty_bus", "UNKNOWN_STATE", "目标终端当前被满意度调查挡住，请按 0 跳过后再试。")
+
+                fg_idle_s = act_detail.get("idle_seconds")
+                fg_done_10s = bool(
+                    ag == "agy"
+                    and act_detail.get("turn_finished") is True
+                    and str(act_detail.get("activity") or "") == "idle"
+                    and isinstance(fg_idle_s, (int, float))
+                    and float(fg_idle_s) >= 10.0
+                )
+                if spinner_v == "BUSY" and not (fg_done_10s and allow_redraw):
+                    q_spin = insp.get("screen_quiet_sec")
+                    both_silent_spin = (
+                        act_detail.get("turn_finished") is False
+                        and isinstance(q_spin, (int, float)) and float(q_spin) >= SPINNER_STALLED_SEC
+                        and isinstance(fg_idle_s, (int, float)) and float(fg_idle_s) >= SPINNER_STALLED_SEC
+                    )
+                    if both_silent_spin:
+                        mins_q = max(15, int(min(float(q_spin), float(fg_idle_s)) // 60))
+                        return _blocked(
+                            "wrap_pty_bus",
+                            "TARGET_BUSY",
+                            f"目标前台显示生成中且画面与记录均已静默 {mins_q} 分钟（疑似停滞），未自动按 Esc 打断，请到终端看一眼；消息已保留排队等待。",
+                        )
+                    return _blocked(
+                        "wrap_pty_bus",
+                        "TARGET_BUSY",
+                        "目标画面显示正在生成/执行（有转圈行与 esc to cancel，输入框为空），本次未送出；可使用 if_busy='queue' 排队自动送达。",
+                    )
+                if ag == "agy" and allow_redraw:
+                    rd_ok, rd_code, rd_err = self._try_auto_redraw_agy_ghost(
+                        target_inst=target_inst,
+                        sock_p=sock_p,
+                        wpid=wpid,
+                        cid=cid,
+                        act_detail=act_detail,
+                        insp=insp,
+                        scr_pty=scr_pty,
+                        vt_ver=vt_ver,
+                        background_only=background_only,
+                        allow_cancel_footer=fg_done_10s,
+                    )
+                    if rd_ok:
+                        verdict_p = "IDLE"
+                    else:
+                        return _blocked("wrap_pty_bus", rd_code, rd_err)
+            if verdict_p != "IDLE":
+                p_msgs = {
+                    "USER_TYPING": "目标输入框内有未提交草稿，拒绝覆盖。",
+                    "AWAITING_APPROVAL": "目标正在等待用户权限确认，拒绝自动按键。",
+                    "UNKNOWN_STATE": "无法正面确认目标处于空闲输入提示行（画面状态不明，可能处于菜单、弹窗或残影状态），本次未送出。",
+                }
+                return _blocked("wrap_pty_bus", verdict_p, p_msgs.get(verdict_p, p_msgs["UNKNOWN_STATE"]))
+            if has_active_tool_child:
+                return _blocked("wrap_pty_bus", "TARGET_BUSY", "目标仍有正在运行的子命令进程，本次未送出；可使用 if_busy='queue' 排队自动送达。")
+            return {"ready": True, "mode": "wrap_pty_bus", "channel": "wrap_pty_bus", "sock_p": sock_p, "wpid": wpid}
+
+        # 2) 回退多宿主原生终端驱动（iGhostVT / iTerm2 / Terminal.app / tmux / WezTerm，供未重启存量会话使用）
+        app_name = str(target_inst.get("app") or "")
+        app_low = app_name.strip().lower()
+        tty_norm = engine_tty(str(target_inst.get("tty") or ""))
+        if not tty_norm:
+            return _blocked(app_low, "SEND_UNSUPPORTED", "目标终端缺少有效 TTY，拒绝发送。")
+
+        ok_fg, fg_err = pty_bus.verify_tty_agent_foreground(tty_norm, expected_child_pid=cpid, expected_agent=ag)
+        if not ok_fg:
+            return _blocked(app_low, "NOT_AGENT_FOREGROUND", fg_err)
+
+        ighost_cli = None
+        ighost_sid = ""
+        tmux_pane = ""
+        if app_low == "ighostvt":
+            ighost_cli = engine.resolve_ighostvt_cli_bin()
+            sid_d = (self.sid_details_loader() or {}).get(tty_norm) or {}
+            ighost_sid = str(sid_d.get("sid") or "")
+            if not ighost_sid or sid_d.get("state") != "attached":
+                return _blocked("ighostvt", "UNKNOWN_STATE", "无法确认目标 iGhostVT 已挂载窗口编号。")
+            if not sid_d.get("exact"):
+                return _blocked("ighostvt", "AMBIGUOUS_SID", "同目录存在多个 iGhostVT 窗口，无法唯一确认会话编号；请重启该终端接入内层 PTY 总线。")
+        elif app_low == "tmux":
+            tmux_pane = str(target_inst.get("native_terminal_id") or "")
+
+        s0, cap_err0 = pty_bus.host_capture_screen(
+            app_name,
+            tty_norm,
+            ighostvt_cli=ighost_cli,
+            ighostvt_sid=ighost_sid,
+            tmux_pane=tmux_pane,
+        )
+        if s0 is None:
+            return _blocked(app_low, "SEND_UNSUPPORTED", cap_err0 or f"宿主 {app_name} 暂无法读取空闲状态")
+        self.sleep(0.25)
+        s1, cap_err1 = pty_bus.host_capture_screen(
+            app_name,
+            tty_norm,
+            ighostvt_cli=ighost_cli,
+            ighostvt_sid=ighost_sid,
+            tmux_pane=tmux_pane,
+        )
+        if s1 is None:
+            return _blocked(app_low, "UNKNOWN_STATE", cap_err1 or "二次读屏失败")
+        if strip_ansi(s0) != strip_ansi(s1):
+            return _blocked(app_low, "TARGET_BUSY", "目标终端画面正在滚动输出，本次未送出。")
+        verdict = classify_prompt_screen(s1, ag, self.idle_prompts)
+        if verdict != "IDLE":
+            if verdict == "UNKNOWN_STATE":
+                # 原生宿主降级路径同样识别转圈忙碌画面，判忙碌走排队而非直接拒收（Codex v6 P2-2）
+                sp_host = detect_screen_spinner_busy(s1, ag, self.idle_prompts)
+                if sp_host == "USER_TYPING":
+                    return _blocked(app_low, "USER_TYPING", "目标输入框里有未发出的草稿，拒绝注入以免冲掉用户输入。")
+                if sp_host == "AWAITING_APPROVAL":
+                    return _blocked(app_low, "AWAITING_APPROVAL", "目标正在等待人工权限审批，严禁自动注入回车。")
+                if sp_host == "BUSY":
+                    return _blocked(app_low, "TARGET_BUSY", "目标画面显示正在生成/执行（有转圈行与 esc to cancel，输入框为空），本次未送出；可使用 if_busy='queue' 排队自动送达。")
+                if ag == "agy" and _is_agy_feedback_survey_screen(s1):
+                    return _blocked(app_low, "UNKNOWN_STATE", "目标终端当前被满意度调查挡住，请按 0 跳过后再试。")
+            v_msgs = {
+                "USER_TYPING": "目标输入框里有未发出的草稿，拒绝注入以免冲掉用户输入。",
+                "AWAITING_APPROVAL": "目标正在等待人工权限审批，严禁自动注入回车。",
+                "UNKNOWN_STATE": "无法正面确认目标处于空闲输入提示行，已安全拦截。",
+            }
+            return _blocked(app_low, verdict, v_msgs.get(verdict, v_msgs["UNKNOWN_STATE"]))
+
+        if has_active_tool_child:
+            return _blocked(app_low, "TARGET_BUSY", "目标仍有正在运行的子命令进程，本次未送出；可使用 if_busy='queue' 排队自动送达。")
+
+        return {
+            "ready": True,
+            "mode": "host_native",
+            "channel": app_low,
+            "app_name": app_name,
+            "tty_norm": tty_norm,
+            "cpid": cpid,
+            "ag": ag,
+            "ighost_cli": ighost_cli,
+            "ighost_sid": ighost_sid,
+            "tmux_pane": tmux_pane,
+        }
+
+    def _deliver_bus_doorbell_local(
+        self,
+        target_inst: dict[str, Any],
+        doorbell: str,
+    ) -> tuple[bool, str, str, str]:
+        """向本机外部终端安全投递单行短门铃（复用 _evaluate_local_target_for_delivery 单一真源，优先走 WrapPtyBus）。
+        返回 `(ok, channel, error_code, error_message)`。"""
+        with self._lock:
+            dctx = dict(self._local_deliver_ctx.get(threading.get_ident()) or {})
+        caller = dctx.get("caller") if isinstance(dctx.get("caller"), dict) else None
+        msg_id = str(dctx.get("msg_id") or "")
+        wpid = int(target_inst.get("wrap_pid") or 0)
         tgt_lock_key = f"bus:{wpid}:{target_inst.get('started_at_ms')}"
         with self._lock:
             if tgt_lock_key in self._target_inflight:
-                return False, "", "TARGET_BUSY", "同一目标正在接收另一条消息，请稍后再试。"
+                return False, "", "TARGET_BUSY", "同一目标正在接收另一条消息，本次未送出；可使用 if_busy='queue' 排队自动送达。"
             self._target_inflight.add(tgt_lock_key)
 
         try:
-            # 1) 优先尝试 WrapPtyBus（全终端零抢焦点、零 TCC、物理隔离外层 Shell）
-            sock_p = str(target_inst.get("pty_bus_socket") or "")
-            insp = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "inspect") if wpid > 1 else None
-            if insp is not None and insp.get("ok"):
-                if insp.get("paused"):
-                    return False, "wrap_pty_bus", "TARGET_BUSY", "目标终端已进入切号暂停态。"
-                if not insp.get("is_agent_foreground"):
-                    return False, "wrap_pty_bus", "NOT_AGENT_FOREGROUND", str(insp.get("fg_reason") or "目标前台不是 AI 会话。")
-                if float(insp.get("human_idle_sec") or 0.0) < 1.2:
-                    return False, "wrap_pty_bus", "USER_TYPING", "检测到用户正在目标终端敲击键盘，已安全避让。"
-                scr_pty = str(insp.get("screen") or "")
-                vt_ver = int(insp.get("vt_version") or 1)
-                verdict_p = classify_prompt_screen(scr_pty, ag, self.idle_prompts)
-                need_host_crosscheck = verdict_p == "UNKNOWN_STATE" or (vt_ver < 2 and verdict_p == "USER_TYPING")
-                if need_host_crosscheck:
-                    # 存量老 wrap（vt_version<2）或全屏 TUI 光标覆写可能让内层 VT 缓冲残留旧字/错位：
-                    # 仅做只读宿主真 2D 屏幕交叉核验（投递仍严格走当前 wrap_pid 的私有内层 PTY，绝不串台）
-                    s_host = _capture_verified_host_screen_for_pty(
-                        target_inst,
-                        scr_pty,
-                        sid_details_loader=self.sid_details_loader,
-                    )
-                    if s_host:
-                        verdict_host = classify_prompt_screen(s_host, ag, self.idle_prompts)
-                        if verdict_host != "UNKNOWN_STATE":
-                            verdict_p = verdict_host
-                if verdict_p != "IDLE":
-                    p_msgs = {
-                        "USER_TYPING": "目标输入框内有未提交草稿，拒绝覆盖。",
-                        "AWAITING_APPROVAL": "目标正在等待用户权限确认，拒绝自动按键。",
-                        "UNKNOWN_STATE": "无法正面确认目标处于空闲输入提示行（可能处于菜单或对话框中），已安全拦截。",
-                    }
-                    return False, "wrap_pty_bus", verdict_p, p_msgs.get(verdict_p, p_msgs["UNKNOWN_STATE"])
+            ev = self._evaluate_local_target_for_delivery(target_inst, allow_redraw=True)
+            if not ev.get("ready"):
+                return False, str(ev.get("channel") or ""), str(ev.get("code") or "UNKNOWN_STATE"), str(ev.get("error") or "")
+
+            if ev["mode"] == "wrap_pty_bus":
                 if self.bus.is_halted():
                     return False, "wrap_pty_bus", "BUS_HALTED", "写门铃前触发急停。"
+                # 写前先记录真实墙钟时刻与实时会话/子进程/纪元基线，确保后续校验与残留登记完全复用写前快照（Codex v5 P1-2）
+                attempt_wall = float(self.clock())
+                attempt_mono = float(self.mono())
+                ag_local = normalize_agent_id(target_inst.get("agent") or "agy")
+                cid_before = str(self.cid_reader(target_inst) or "")
+                cpid_before = int(target_inst.get("child_pid") or 0)
+                cstart_before = int(self.proc_start_reader(cpid_before) or 0) if cpid_before > 1 else 0
+                epoch_before = str(target_inst.get("conversation_epoch") or self.bus.make_conversation_epoch(target_inst) or "")
                 inj = pty_bus.call_wrap_pty_bus(
-                    sock_p,
+                    str(ev["sock_p"]),
                     engine.STATE_ROOT,
-                    wpid,
+                    int(ev["wpid"]),
                     "inject_doorbell",
                     {"doorbell": doorbell},
-                    timeout=4.5,
+                    timeout=7.5,
                 )
                 if inj is not None and inj.get("ok"):
                     return True, "wrap_pty_bus", "", ""
                 err_c = str((inj or {}).get("code") or "DELIVERY_FAILED")
                 err_m = str((inj or {}).get("error") or "内层 PTY 总线写入失败")
+                if _is_legacy_wrap_compat_error(err_m):
+                    return False, "wrap_pty_bus", "WRAP_VERSION_MISMATCH", _LEGACY_WRAP_MISMATCH_MSG
+                tw = _is_post_write_enter_error(err_c, err_m, inj)
+                enter_unknown = False
+                # 兼容尚未重启的老版 wrap（未在 inject_doorbell 内做 3s 短等）：
+                # 就地短等仅尝试 submit_enter；若遇 UNKNOWN_OP 立即转交后台持久恢复器落盘防重标记后再单次写句号（Codex P1-1）
+                if tw and err_c == "NOT_AGENT_FOREGROUND" and not (isinstance(inj, dict) and inj.get("fg_waited")):
+                    wait_deadline = float(self.mono()) + 3.0
+                    while float(self.mono()) < wait_deadline:
+                        if self.bus.is_halted():
+                            err_c, err_m = "BUS_HALTED", "补发回车前检测到全局急停已开启，已停止提交。"
+                            break
+                        access_r = self._access()
+                        if access_r["mode"] not in ("same_project_send", "all_agent_bus"):
+                            err_c, err_m = "SEND_DISABLED", "补发回车前 AI 发送权限已关闭，已停止提交。"
+                            break
+                        if isinstance(caller, dict) and caller:
+                            try:
+                                self._enforce_target_policy(caller, target_inst, access_r, self._raw_instances())
+                            except GatewayError as exc_p:
+                                err_c, err_m = exc_p.code, exc_p.message
+                                break
+                        if cpid_before > 1 and (not self.pid_alive(cpid_before) or (cstart_before > 0 and int(self.proc_start_reader(cpid_before) or 0) != cstart_before)):
+                            err_c, err_m = "STALE_ENDPOINT", "补发回车前目标 AI 子进程已退出或更换，已停止提交。"
+                            break
+                        # 从实时实例列表重查当前目标实例：实例消失直接 STALE_ENDPOINT，绝不回退旧快照（Codex v7 P1-1）
+                        raw_live_list = self._raw_instances()
+                        live_ref_r = next(
+                            (
+                                it for it in raw_live_list
+                                if int(it.get("wrap_pid") or 0) == wpid
+                                and int(it.get("started_at_ms") or 0) == int(target_inst.get("started_at_ms") or 0)
+                            ),
+                            None,
+                        )
+                        if live_ref_r is None:
+                            err_c, err_m = "STALE_ENDPOINT", "补发回车前目标实例已退出或重启，已停止提交。"
+                            break
+                        live_epoch_r = str(live_ref_r.get("conversation_epoch") or self.bus.make_conversation_epoch(live_ref_r) or "")
+                        if live_epoch_r != epoch_before:
+                            err_c, err_m = "STALE_ENDPOINT", "补发回车前检测到目标会话纪元变化，已停止提交。"
+                            break
+                        live_cid_r = str(self.cid_reader(live_ref_r) or "")
+                        if cid_before:
+                            if not live_cid_r or live_cid_r != cid_before:
+                                err_c, err_m = "STALE_ENDPOINT", "补发回车前检测到目标会话变化或无法确认，已停止提交。"
+                                break
+                        elif live_cid_r or ag_local in ("agy", "claude", "codex"):
+                            err_c, err_m = "STALE_ENDPOINT", "补发回车前无法确认实时会话基线一致，已停止提交。"
+                            break
+                        self.sleep(0.15)
+                        insp_r = pty_bus.call_wrap_pty_bus(str(ev["sock_p"]), engine.STATE_ROOT, int(ev["wpid"]), "inspect", timeout=1.0)
+                        if not insp_r or not insp_r.get("ok"):
+                            continue
+                        if insp_r.get("paused") or not insp_r.get("is_agent_foreground"):
+                            cpid_chk = int(target_inst.get("child_pid") or 0)
+                            if cpid_chk > 1 and not self.pid_alive(cpid_chk):
+                                break
+                            continue
+                        elapsed_r = max(0.0, float(self.mono()) - attempt_mono)
+                        h_idle = insp_r.get("human_idle_sec")
+                        if not isinstance(h_idle, (int, float)) or float(h_idle) < elapsed_r + 0.3:
+                            err_c, err_m = "USER_TYPING", "投递期间检测到用户敲键，已停止自动提交回车。"
+                            break
+                        b_st, b_lns = extract_prompt_input_text(
+                            str(insp_r.get("screen") or ""),
+                            ag_local,
+                            self.idle_prompts,
+                        )
+                        if b_st == "EMPTY":
+                            err_c = "SEND_RESULT_UNKNOWN"
+                            err_m = "残留门铃已从输入框消失（可能已被手动提交或清空），为避免重复未补发回车。"
+                            break
+                        if b_st == "TEXT":
+                            if not _doorbell_exact_wrap_match(doorbell, b_lns):
+                                err_c = "USER_TYPING"
+                                err_m = "目标输入框内容已与原门铃不一致，已停止自动补发回车。"
+                                break
+                            # 真正提交回车前紧贴复核一次实时实例、纪元与会话（消除 sleep/inspect 窗口，Codex v7 P1-1）
+                            live_ref_pre = next(
+                                (
+                                    it for it in self._raw_instances()
+                                    if int(it.get("wrap_pid") or 0) == wpid
+                                    and int(it.get("started_at_ms") or 0) == int(target_inst.get("started_at_ms") or 0)
+                                ),
+                                None,
+                            )
+                            if live_ref_pre is None:
+                                err_c, err_m = "STALE_ENDPOINT", "补发回车前目标实例已退出或重启，已停止提交。"
+                                break
+                            if str(live_ref_pre.get("conversation_epoch") or self.bus.make_conversation_epoch(live_ref_pre) or "") != epoch_before:
+                                err_c, err_m = "STALE_ENDPOINT", "补发回车前检测到目标会话纪元变化，已停止提交。"
+                                break
+                            if cid_before and str(self.cid_reader(live_ref_pre) or "") != cid_before:
+                                err_c, err_m = "STALE_ENDPOINT", "补发回车前检测到目标会话变化，已停止提交。"
+                                break
+                            exp_seq = insp_r.get("output_seq") if isinstance(insp_r.get("output_seq"), int) else None
+                            ok_se, ch_se, code_se, err_se, _ = self._submit_enter_only_for_target(
+                                target_inst,
+                                min_human_idle_sec=elapsed_r + 0.3,
+                                expected_output_seq=exp_seq,
+                                msg_id=msg_id,
+                                allow_legacy_period=False,
+                            )
+                            if ok_se:
+                                return True, ch_se, "", ""
+                            if code_se == "SEND_RESULT_UNKNOWN":
+                                enter_unknown = True
+                                err_c = "SEND_RESULT_UNKNOWN"
+                                err_m = f"{err_m}（{err_se}）"
+                                break
+                            if code_se in ("UNKNOWN_OP", "AUTO_SUBMIT_UNAVAILABLE", "USER_TYPING", "BUS_HALTED"):
+                                err_m = f"{err_m}（{err_se}）"
+                                break
+                if tw:
+                    with self._lock:
+                        self._last_write_flags[threading.get_ident()] = {
+                            "text_written": True,
+                            "written_wall": attempt_wall,
+                            "legacy_period_attempted": False,
+                            "enter_result_unknown": enter_unknown,
+                            "baseline_cid": cid_before,
+                            "baseline_child_pid": cpid_before,
+                            "baseline_child_start": cstart_before,
+                            "baseline_epoch": epoch_before,
+                        }
+                self._log("warn", "内层 PTY 写入失败", f"#{target_inst.get('keep_id') or ev.get('wpid')}（{err_c}）：{err_m[:200]}")
                 return False, "wrap_pty_bus", err_c, err_m
 
-            # 2) 回退多宿主原生终端驱动（iGhostVT / iTerm2 / Terminal.app / tmux / WezTerm，供未重启存量会话使用）
-            app_name = str(target_inst.get("app") or "")
-            app_low = app_name.strip().lower()
-            tty_norm = engine_tty(str(target_inst.get("tty") or ""))
-            if not tty_norm:
-                return False, app_low, "SEND_UNSUPPORTED", "目标终端缺少有效 TTY，拒绝发送。"
-
-            ok_fg, fg_err = pty_bus.verify_tty_agent_foreground(tty_norm, expected_child_pid=cpid, expected_agent=ag)
-            if not ok_fg:
-                return False, app_low, "NOT_AGENT_FOREGROUND", fg_err
-
-            ighost_cli = None
-            ighost_sid = ""
-            tmux_pane = ""
-            if app_low == "ighostvt":
-                ighost_cli = engine.resolve_ighostvt_cli_bin()
-                sid_d = (self.sid_details_loader() or {}).get(tty_norm) or {}
-                ighost_sid = str(sid_d.get("sid") or "")
-                if not ighost_sid or sid_d.get("state") != "attached":
-                    return False, "ighostvt", "UNKNOWN_STATE", "无法确认目标 iGhostVT 已挂载窗口编号。"
-                if not sid_d.get("exact"):
-                    return False, "ighostvt", "AMBIGUOUS_SID", "同目录存在多个 iGhostVT 窗口，无法唯一确认会话编号；请重启该终端接入内层 PTY 总线。"
-            elif app_low == "tmux":
-                tmux_pane = str(target_inst.get("native_terminal_id") or "")
-
-            s0, cap_err0 = pty_bus.host_capture_screen(
-                app_name,
-                tty_norm,
-                ighostvt_cli=ighost_cli,
-                ighostvt_sid=ighost_sid,
-                tmux_pane=tmux_pane,
-            )
-            if s0 is None:
-                return False, app_low, "SEND_UNSUPPORTED", cap_err0 or f"宿主 {app_name} 暂无法读取空闲状态"
-            self.sleep(0.25)
-            s1, cap_err1 = pty_bus.host_capture_screen(
-                app_name,
-                tty_norm,
-                ighostvt_cli=ighost_cli,
-                ighostvt_sid=ighost_sid,
-                tmux_pane=tmux_pane,
-            )
-            if s1 is None:
-                return False, app_low, "UNKNOWN_STATE", cap_err1 or "二次读屏失败"
-            if strip_ansi(s0) != strip_ansi(s1):
-                return False, app_low, "TARGET_BUSY", "目标终端画面正在滚动输出，请稍后再试。"
-            verdict = classify_prompt_screen(s1, ag, self.idle_prompts)
-            if verdict != "IDLE":
-                v_msgs = {
-                    "USER_TYPING": "目标输入框里有未发出的草稿，拒绝注入以免冲掉用户输入。",
-                    "AWAITING_APPROVAL": "目标正在等待人工权限审批，严禁自动注入回车。",
-                    "UNKNOWN_STATE": "无法正面确认目标处于空闲输入提示行，已安全拦截。",
-                }
-                return False, app_low, verdict, v_msgs.get(verdict, v_msgs["UNKNOWN_STATE"])
-
+            app_name = str(ev["app_name"])
+            app_low = str(ev["channel"])
+            tty_norm = str(ev["tty_norm"])
+            cpid = int(ev["cpid"])
+            ag = str(ev["ag"])
             if self.bus.is_halted():
                 return False, app_low, "BUS_HALTED", "写门铃前触发急停。"
             if self._access()["mode"] not in ("same_project_send", "all_agent_bus"):
@@ -3577,9 +6368,9 @@ class AiGateway:
                 expected_child_pid=cpid,
                 expected_agent=ag,
                 pre_enter_check=_gate3_before_enter,
-                ighostvt_cli=ighost_cli,
-                ighostvt_sid=ighost_sid,
-                tmux_pane=tmux_pane,
+                ighostvt_cli=ev["ighost_cli"],
+                ighostvt_sid=str(ev["ighost_sid"]),
+                tmux_pane=str(ev["tmux_pane"]),
             )
             if not ok_h:
                 code_h = "BUS_HALTED" if "急停" in err_h else ("NOT_AGENT_FOREGROUND" if "前台" in err_h else "DELIVERY_FAILED")
@@ -3588,6 +6379,206 @@ class AiGateway:
         finally:
             with self._lock:
                 self._target_inflight.discard(tgt_lock_key)
+
+    def _try_auto_redraw_agy_ghost(
+        self,
+        *,
+        target_inst: dict[str, Any],
+        sock_p: str,
+        wpid: int,
+        cid: str,
+        act_detail: dict[str, Any],
+        insp: dict[str, Any],
+        scr_pty: str,
+        vt_ver: int,
+        background_only: bool = False,
+        allow_cancel_footer: bool = False,
+    ) -> tuple[bool, str, str]:
+        """窗口残影自动重画（严格 6 项 AND 硬门禁 + 60s 冷却 + 10 分钟 2 次失败熔断；全程仅走 TIOCSWINSZ，绝不按 Esc 或任何键）。
+        K132（K100-1620 补充要求 ①）：仅有后台任务（background_only=True）、画面静止 >=10s、esc to cancel 已消失、
+        输入框为空、用户近期无按键（>=15s）时同样允许无按键自动重画，打破有后台任务时永不重画的死结。
+        返回 `(can_deliver, err_code, err_msg)`；仅当重画后真实画面正面确认为 `IDLE` 时返回 `(True, "", "")`。"""
+        default_msg = "无法正面确认目标处于空闲输入提示行（可能处于菜单或对话框中），已安全拦截。"
+        # 门禁 1：目标类型、新版 wrap 能力与全局未急停
+        if self.bus.is_halted():
+            return False, "BUS_HALTED", "写门铃前触发急停。"
+        if insp.get("paused"):
+            return False, "TARGET_BUSY", "目标终端已进入切号暂停态。"
+        if vt_ver < 2 or not bool(insp.get("supports_redraw")):
+            if act_detail.get("turn_finished") is True and str(act_detail.get("activity") or "") == "idle":
+                return (
+                    False,
+                    "UNKNOWN_STATE",
+                    "目标终端本轮已结束但仍无法识别输入提示行（可能存在画面残影），且该窗口运行的是旧版托管进程，暂不支持自动重画"
+                    "（切号不会升级托管进程，需关闭并重新打开该终端才能启用自动重画）；"
+                    "本次可先轻拖一下窗口大小刷新画面。",
+                )
+            return False, "UNKNOWN_STATE", default_msg
+
+        # 门禁 5：前台确认为 agy（双重核验）
+        if insp.get("is_agent_foreground") is not True:
+            return False, "NOT_AGENT_FOREGROUND", str(insp.get("fg_reason") or "目标前台不是 AI 会话。")
+
+        # 门禁 2：会话记录本轮已结束且空闲 >= 10s
+        if act_detail.get("turn_finished") is not True or str(act_detail.get("activity") or "") != "idle":
+            return False, "UNKNOWN_STATE", default_msg
+        idle_sec = act_detail.get("idle_seconds")
+        if not isinstance(idle_sec, (int, float)):
+            return False, "UNKNOWN_STATE", default_msg
+        if float(idle_sec) < 10.0:
+            return False, "UNKNOWN_STATE", "无法正面确认目标处于空闲输入提示行（对话刚结束不足 10 秒，暂未自动重画，稍后可重试）。"
+
+        # 门禁 4：画面连续静止 >= 10s 且确实为 UNKNOWN_STATE（USER_TYPING / AWAITING_APPROVAL 绝不进入此函数）
+        quiet_sec = insp.get("screen_quiet_sec")
+        if not isinstance(quiet_sec, (int, float)):
+            return False, "UNKNOWN_STATE", default_msg
+        if float(quiet_sec) < 10.0:
+            return False, "UNKNOWN_STATE", "无法正面确认目标处于空闲输入提示行（画面刚刚有变动不足 10 秒，暂未自动重画，稍后可重试）。"
+        if classify_prompt_screen(scr_pty, "agy", self.idle_prompts) != "UNKNOWN_STATE":
+            return False, "UNKNOWN_STATE", default_msg
+
+        # 门禁 6：用户近期无按键（>= 15s）
+        human_idle = insp.get("human_idle_sec")
+        if not isinstance(human_idle, (int, float)) or float(human_idle) < 15.0:
+            return False, "UNKNOWN_STATE", default_msg
+
+        # 门禁 3（K132 K100-1645 & Codex v7 P2-1）：
+        # - 非后台任务场景：要求 blocking_busy=False、uncertain=False、generating=False、无 pending_steps；
+        # - 仅有后台任务（background_only=True，前台已结束 >=10s）场景：无论 blocking_busy 为 True/False，一律复核
+        #   is_background_only_activity（确保仅有 background_task、generating=False、无 pending_steps/subagents/timers、非 uncertain）
+        #   与空输入框校验（零草稿/审批/调查/菜单；当 foreground 已结束 >=10s 时允许旧帧残留 esc to cancel，仅走无按键 redraw）。
+        inflight = self.inflight_reader(target_inst, cid)
+        if not isinstance(inflight, dict) or inflight.get("uncertain") is not False:
+            return False, "UNKNOWN_STATE", default_msg
+        if background_only:
+            # 取消任何短路与异常结构放行：tasks 必须为列表；非空一律走 is_background_only_activity 完整复核，
+            # 为空仅当后台任务刚全部结束（blocking_busy is False）才放行，且全程复核全部 6 项安全字段（Codex v9）
+            tasks_raw = inflight.get("tasks")
+            if not isinstance(tasks_raw, list):
+                return False, "UNKNOWN_STATE", default_msg
+            tasks_ok = (
+                is_background_only_activity("agy", {"inflight": inflight, "foreground": act_detail})
+                if tasks_raw
+                else (inflight.get("blocking_busy") is False)
+            )
+            bg_safe = (
+                tasks_ok
+                and inflight.get("generating") is False
+                and not inflight.get("pending_steps")
+                and not inflight.get("timers")
+                and not inflight.get("subagents")
+                and inflight.get("has_post_done_activity") is False
+                and _is_agy_input_box_empty_for_redraw(scr_pty, self.idle_prompts, allow_cancel_footer=allow_cancel_footer)
+            )
+            if not bg_safe:
+                return False, "UNKNOWN_STATE", default_msg
+        elif inflight.get("blocking_busy") is not False:
+            return False, "UNKNOWN_STATE", default_msg
+
+        # 双侧硬限流：60s 冷却 + 10 分钟内连续 2 次失败熔断锁定
+        redraw_key = f"{wpid}:{target_inst.get('started_at_ms')}"
+        now_m = float(self.mono())
+        with self._lock:
+            st = self._redraw_state.setdefault(redraw_key, {"last_mono": 0.0, "fail_times": [], "locked": False})
+            st["fail_times"] = [ts for ts in st["fail_times"] if (now_m - ts) <= 600.0]
+            if st.get("locked"):
+                return (
+                    False,
+                    "UNKNOWN_STATE",
+                    "多次自动重画后仍无法正面确认目标处于空闲提示行，已暂停该终端自动重画，请人工检查窗口。",
+                )
+            if st["last_mono"] > 0.0 and (now_m - st["last_mono"]) < 60.0:
+                return (
+                    False,
+                    "UNKNOWN_STATE",
+                    "无法正面确认目标处于空闲输入提示行（自动重画冷却中，请稍后重试或人工检查窗口）。",
+                )
+            st["last_mono"] = now_m
+
+        rd = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "redraw", timeout=2.5)
+        if not rd or not rd.get("ok"):
+            rd_code = str((rd or {}).get("code") or "")
+            rd_err = str((rd or {}).get("error") or "")
+            if rd_code in ("USER_TYPING", "BUS_HALTED", "NOT_AGENT_FOREGROUND", "TARGET_BUSY"):
+                return False, rd_code, rd_err or default_msg
+            if rd_code == "SCREEN_ACTIVE":
+                return False, "UNKNOWN_STATE", "无法正面确认目标处于空闲输入提示行（画面刚刚有变动不足 10 秒，暂未自动重画，稍后可重试）。"
+            return False, "UNKNOWN_STATE", rd_err or default_msg
+
+        # 最多等待 600ms（每 100ms 轮询 inspect）让 agy 完成重画并稳定，再按最新真实画面重判
+        seq_before = rd.get("output_seq_before") if rd.get("output_seq_before") is not None else insp.get("output_seq")
+        insp_after: dict[str, Any] | None = None
+        for _ in range(6):
+            self.sleep(0.1)
+            cur = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "inspect")
+            if not cur or not cur.get("ok"):
+                break
+            insp_after = cur
+            if cur.get("paused"):
+                return False, "TARGET_BUSY", "目标终端已进入切号暂停态。"
+            if cur.get("is_agent_foreground") is not True:
+                return False, "NOT_AGENT_FOREGROUND", str(cur.get("fg_reason") or "重画后目标前台已变化。")
+            if float(cur.get("human_idle_sec") or 0.0) < 1.2:
+                self._log("info", "AI 终端自动重画", f"已自动重画 {self._party_label(target_inst)}，但重画后检测到用户正在敲击键盘，已安全避让。")
+                return False, "USER_TYPING", "重画后检测到用户正在敲击键盘，已安全避让。"
+            if self.bus.is_halted():
+                return False, "BUS_HALTED", "写门铃前触发急停。"
+            cur_seq = cur.get("output_seq")
+            saw_new = (cur_seq != seq_before) if (seq_before is not None and cur_seq is not None) else (str(cur.get("screen") or "") != scr_pty)
+            q_after = cur.get("screen_quiet_sec")
+            if saw_new and isinstance(q_after, (int, float)) and float(q_after) >= 0.15:
+                break
+
+        if not insp_after:
+            return False, "UNKNOWN_STATE", default_msg
+
+        scr_after = str(insp_after.get("screen") or "")
+        verdict_after = classify_prompt_screen(scr_after, "agy", self.idle_prompts)
+        if verdict_after == "IDLE":
+            with self._lock:
+                st2 = self._redraw_state.get(redraw_key)
+                if st2 is not None:
+                    st2["fail_times"] = []
+                    st2["locked"] = False
+                    st2["unrefreshed_notified"] = False
+            self._log("info", "AI 终端自动重画", f"已自动重画 {self._party_label(target_inst)} 并确认回到空闲提示行。")
+            return True, "", ""
+
+        if verdict_after == "USER_TYPING":
+            self._log("info", "AI 终端自动重画", f"已自动重画 {self._party_label(target_inst)}，但重画后露出输入框未提交草稿，已安全避让。")
+            return False, "USER_TYPING", "重画后检测到目标输入框内有未提交草稿，拒绝覆盖。"
+        if verdict_after == "AWAITING_APPROVAL":
+            return False, "AWAITING_APPROVAL", "重画后检测到目标正在等待用户权限确认，拒绝自动按键。"
+
+        # 重画后仍为 UNKNOWN_STATE：记录失败次数，10 分钟内达 2 次则熔断锁定（列表标「画面未刷新」+ 发系统通知，保留排队不丢消息，K132 K100-1645）
+        locked_now = False
+        should_notify_unrefreshed = False
+        now_fail = float(self.mono())
+        with self._lock:
+            st3 = self._redraw_state.setdefault(redraw_key, {"last_mono": now_fail, "fail_times": [], "locked": False})
+            st3["fail_times"] = [ts for ts in st3["fail_times"] if (now_fail - ts) <= 600.0]
+            st3["fail_times"].append(now_fail)
+            if len(st3["fail_times"]) >= 2:
+                if not st3.get("unrefreshed_notified"):
+                    st3["unrefreshed_notified"] = True
+                    should_notify_unrefreshed = True
+                st3["locked"] = True
+                locked_now = True
+        if locked_now:
+            keep_lbl = str(target_inst.get("keep_id") or target_inst.get("short_id") or wpid)
+            if should_notify_unrefreshed:
+                self._log("warn", f"#{keep_lbl} 画面未刷新", "连续 2 次自动重画后画面仍未刷新，已保留排队等待并暂停继续重画，请看一眼目标终端。")
+                try:
+                    self.notify_fn("ShellKeep：终端画面未刷新", f"#{keep_lbl} 两次自动重画后画面仍未刷新，消息已保留排队，请看一眼目标终端。")
+                except Exception:
+                    pass
+                self._bump()
+            return (
+                False,
+                "UNKNOWN_STATE",
+                "连续 2 次自动重画后仍无法正面确认目标处于空闲提示行（画面未刷新），已保留排队并暂停继续重画，请人工检查窗口。",
+            )
+        return False, "UNKNOWN_STATE", default_msg
 
     def handle_federated_bus_request(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
         """处理来自 Agux 侧（持 `agux-bus.cap` `v1b.*` 鉴权）的双向联邦请求 `/api/ai/bus/{list,send,reply,status}`。"""
@@ -4063,21 +7054,70 @@ def reconcile_activity_with_screen(
     allow_host_probe: bool = True,
     idle_prompts: dict[str, tuple[str, ...]] | None = None,
 ) -> None:
-    """结合非侵入式屏幕提示行状态，消解两类日志与 TUI 脱节边界：
+    """结合非侵入式屏幕提示行状态，消解三类日志与 TUI 脱节边界：
     1) AGY 后台 LS 挂起脱节：会话日志停在未闭合步骤（如 tool_calls / RUNNING）超过 STALLED_ACTIVITY_SEC，
        但前台 TUI 屏幕底部却是干净的空闲 `>` 输入框 -> 标记为 `stalled_background` 并提示人工回车或 `--resume` 释放锁；
     2) 存量静默终端热切换归一：当前为 `unknown` 且无后台未闭合运行锁（turn_finished is not False），
-       屏幕底部正面匹配干净空闲提示行 -> 主动从 `unknown` 归一为 `idle`。"""
+       屏幕底部正面匹配干净空闲提示行 -> 主动从 `unknown` 归一为 `idle`；
+    3) 活跃转圈画面识别与疑似停滞标记（K132 K100-1620）：有转圈行 + `esc to cancel` + 空输入框时明确标为忙碌（绝不标空闲或 unknown）；
+       若画面静默超过 10 分钟（SPINNER_STALLED_SEC）且仍显示转圈，标为 `suspected_stalled`（「疑似停滞」）提醒用户查看，绝不自动按键或打断。"""
     if str(inst.get("state") or "") != "running":
         return
+    ag = normalize_agent_id(inst.get("agent") or "agy")
+    wpid = int(inst.get("wrap_pid") or 0)
+    sock_p = str(inst.get("pty_bus_socket") or "")
+    inst.pop("suspected_stalled", None)
+    inst.pop("stalled_quiet_sec", None)
+
+    # 先通过 0.3ms 内存 Socket 检测「转圈 + esc to cancel + 空输入框」：不碰宿主、不按键
+    # K132 K100-1645：
+    # - 若 background_only=True（foreground 已确认结束），旧帧属于少画最后一帧的残影，投递时会自动无按键重画，不标为「生成中挂住」；
+    # - 若前台真正在生成中（非 background_only 且 turn_finished is not True）且画面与日志均静默 >=15 分钟（SPINNER_STALLED_SEC），
+    #   标为 suspected_stalled（「疑似停滞」）并由网关仅发系统通知，绝不自动按 Esc 打断。
+    if wpid > 1 and sock_p:
+        insp_sp = pty_bus.call_wrap_pty_bus(sock_p, engine.STATE_ROOT, wpid, "inspect", timeout=0.25)
+        if insp_sp is not None and insp_sp.get("ok") and not insp_sp.get("paused") and insp_sp.get("is_agent_foreground"):
+            scr_sp = str(insp_sp.get("screen") or "")
+            if detect_screen_spinner_busy(scr_sp, ag, idle_prompts) == "BUSY":
+                # 前台已明确结束（含无后台任务或仅有后台任务）：旧帧属于少画最后一帧的残影，投递时走无按键自动重画，不误标疑似停滞（Codex v8 P2-2）
+                if inst.get("background_only") is True or inst.get("turn_finished") is True:
+                    return
+                q_sp = insp_sp.get("screen_quiet_sec")
+                raw_idle_sp = inst.get("idle_seconds")
+                idle_sp = float(raw_idle_sp) if isinstance(raw_idle_sp, (int, float)) and not isinstance(raw_idle_sp, bool) else None
+                # 严格要求「前台确实仍在生成中（turn_finished is False）且日志记录与画面输出均静默 >= 15 分钟」才标疑似停滞
+                if (
+                    inst.get("turn_finished") is False
+                    and isinstance(q_sp, (int, float)) and float(q_sp) >= SPINNER_STALLED_SEC
+                    and idle_sp is not None and idle_sp >= SPINNER_STALLED_SEC
+                ):
+                    mins_sp = max(15, int(min(float(q_sp), idle_sp) // 60))
+                    inst["activity"] = "suspected_stalled"
+                    inst["suspected_stalled"] = True
+                    inst["stalled_quiet_sec"] = int(round(float(q_sp)))
+                    inst["turn_finished"] = False
+                    inst["activity_signal"] = "screen_spinner_stalled"
+                    inst["activity_hint"] = f"前台显示生成中且画面与记录均已静默 {mins_sp} 分钟（疑似停滞），未自动按 Esc 打断，请到终端看一眼。"
+                else:
+                    if str(inst.get("activity") or "unknown") in ("unknown", "idle"):
+                        inst["activity"] = "generating"
+                        inst["activity_signal"] = "screen_spinner_busy"
+                    inst["turn_finished"] = False
+                return
+
     act = str(inst.get("activity") or "unknown")
     if act != "unknown":
         return
-    ag = normalize_agent_id(inst.get("agent") or "agy")
     tf = inst.get("turn_finished")
     raw_idle = inst.get("idle_seconds")
     idle_sec = float(raw_idle) if isinstance(raw_idle, (int, float)) and not isinstance(raw_idle, bool) else None
-    is_agy_stalled_cand = bool(ag == "agy" and tf is False and idle_sec is not None and idle_sec >= STALLED_ACTIVITY_SEC)
+    is_agy_stalled_cand = bool(
+        ag == "agy"
+        and not inst.get("background_only")
+        and tf is False
+        and idle_sec is not None
+        and idle_sec >= STALLED_ACTIVITY_SEC
+    )
     is_silent_unknown_cand = bool(tf is not False)
     if not (is_agy_stalled_cand or is_silent_unknown_cand):
         return
@@ -4103,6 +7143,17 @@ def attach_activity(
     allow_host_probe: bool = True,
     idle_prompts: dict[str, tuple[str, ...]] | None = None,
 ) -> None:
+    if bool(inst.get("window_closed")) or str(inst.get("state") or "") == "window_closed":
+        inst["window_closed"] = True
+        inst["state"] = "window_closed"
+        inst["activity"] = "window_closed"
+        inst["idle_seconds"] = None
+        inst["turn_finished"] = None
+        inst["activity_signal"] = "outer_tty_revoked"
+        inst["background_only"] = False
+        inst.pop("inflight_work", None)
+        inst["activity_hint"] = "该终端原窗口已关闭（控制终端已释放），仅剩后台残留进程；不计入在线终端，亦不可直接通信。"
+        return
     ag = normalize_agent_id(inst.get("agent") or "agy")
     try:
         detail = get_adapter(ag).detect_activity_detail(
@@ -4117,6 +7168,7 @@ def attach_activity(
     inst["idle_seconds"] = detail.get("idle_seconds")
     inst["turn_finished"] = detail.get("turn_finished")
     inst["activity_signal"] = detail.get("signal") or ""
+    inst["background_only"] = is_background_only_activity(ag, detail)
     if isinstance(detail.get("inflight"), dict):
         inst["inflight_work"] = detail["inflight"]
     else:
@@ -4135,7 +7187,7 @@ def shellkeep_mcp_command() -> list[str]:
     if found:
         return [found, "mcp"]
     entry = Path(__file__).resolve().parent.parent / "agy_keep.py"
-    return [str(Path(os.environ.get("PYTHON") or "python3")), str(entry), "mcp"]
+    return [str(Path(os.environ.get("PYTHON") or "python3")), "-B", str(entry), "mcp"]
 
 
 _CODEX_AUTO_APPROVE_TOOLS: tuple[str, ...] = (

@@ -9924,17 +9924,24 @@
       }</span>`;
     }
 
+    function isWindowClosedInst(term) {
+      return Boolean(term && (term.window_closed || term.state === "window_closed"));
+    }
+
     function renderTerminalIsland() {
       const island = document.querySelector(".terminal-island");
-      const running = state.instances.filter(term => term.state === "running").length;
+      const openInsts = state.instances.filter(term => !isWindowClosedInst(term));
+      const closedCnt = state.instances.length - openInsts.length;
+      const running = openInsts.filter(term => term.state === "running").length;
       const recCnt = Number((state.sessionMemorySummary && state.sessionMemorySummary.recoverable_count) || 0);
-      if (!running && !state.instances.length && recCnt > 0) {
+      const closedSuffix = closedCnt > 0 ? (currentLang === "en" ? ` · ${closedCnt} closed` : ` · ${closedCnt} 窗口已关闭`) : "";
+      if (!running && !openInsts.length && recCnt > 0) {
         island.querySelector("span").textContent = currentLang === "en"
-          ? `0 running · ${recCnt} recoverable`
-          : `0 运行 · ${recCnt} 可恢复`;
+          ? `0 running · ${recCnt} recoverable${closedSuffix}`
+          : `0 运行 · ${recCnt} 可恢复${closedSuffix}`;
       } else {
         const label = currentLang === "en" ? "running" : "终端运行中";
-        island.querySelector("span").textContent = `${running}/${state.instances.length} ${label}`;
+        island.querySelector("span").textContent = `${running}/${openInsts.length} ${label}${closedSuffix}`;
       }
       island.classList.toggle("idle", !running);
     }
@@ -10359,12 +10366,13 @@
       }
       const isCrossAgentTermFilter = termFilterVal === "all" || termFilterVal.startsWith("app:");
       let scopeInstances = isCrossAgentTermFilter ? state.instances : curAgInstances;
-      const runningCount = scopeInstances.filter(i => i.state === "running").length;
-      const overrideCount = curAgInstances.filter(i => Boolean(i.is_override)).length;
+      const runningCount = scopeInstances.filter(i => !isWindowClosedInst(i) && i.state === "running").length;
+      const openCurAgInsts = curAgInstances.filter(i => !isWindowClosedInst(i));
+      const overrideCount = openCurAgInsts.filter(i => Boolean(i.is_override)).length;
 
       document.getElementById("summarySyncTip").textContent = overrideCount > 0
-        ? `同步 ${curAgInstances.length - overrideCount} 个 ${curAgShort} · ${overrideCount} 个独立覆写`
-        : `同步至 ${curAgInstances.length} 个 ${curAgShort} 受管终端`;
+        ? `同步 ${openCurAgInsts.length - overrideCount} 个 ${curAgShort} · ${overrideCount} 个独立覆写`
+        : `同步至 ${openCurAgInsts.length} 个 ${curAgShort} 受管终端`;
       const upgradeBtn = document.getElementById("upgradeAgyBtn");
       if (upgradeBtn) upgradeBtn.style.display = dashAg === "agy" ? "" : "none";
       const newTermBtn = document.getElementById("openNewTermBtn");
@@ -10523,6 +10531,7 @@
             parentName,
             totalCount: 0,
             liveCount: 0,
+            closedCount: 0,
             memCount: 0,
             pinned: pKeyValid && pinnedProjKeySet.has(String(item.project_key)),
             lastMemTs: 0,
@@ -10534,7 +10543,11 @@
         if (!m.projectKey && pKeyValid) m.projectKey = String(item.project_key);
         if (pKeyValid && pinnedProjKeySet.has(String(item.project_key))) m.pinned = true;
         if (isLiveItem) {
-          m.liveCount += 1;
+          if (!isWindowClosedInst(item)) {
+            m.liveCount += 1;
+          } else {
+            m.closedCount += 1;
+          }
           m.totalCount += 1;
         } else {
           m.memCount += 1;
@@ -10584,9 +10597,11 @@
           const projOpts = [
             { value: "", label: `全部项目 (${realProjects.length})`, triggerLabel: `全部项目 (${realProjects.length})` },
             ...realProjects.map(m => {
-              const cntDesc = m.liveCount > 0 && m.memCount > 0
-                ? `${m.liveCount}+${m.memCount}记忆`
-                : (m.liveCount > 0 ? `${m.liveCount}` : `${m.memCount}记忆`);
+              const cntParts = [];
+              if (m.liveCount > 0) cntParts.push(`${m.liveCount}`);
+              if (m.closedCount > 0) cntParts.push(`${m.closedCount}已关窗`);
+              if (m.memCount > 0) cntParts.push(`${m.memCount}记忆`);
+              const cntDesc = cntParts.length ? cntParts.join("+") : "0";
               return {
                 value: m.hash,
                 label: `${m.dispLabel} (${cntDesc})`,
@@ -10633,6 +10648,7 @@
       function matchesActivity(term) {
         if (activity === "memory") return false;
         if (activity === "all") return true;
+        if (term.window_closed || term.state === "window_closed") return false;
         if (activity === "paused") return term.state === "paused";
         if (term.state === "paused") return false;
         return activity === "busy" ? isBusyActivity(term.activity) : term.activity === "idle";
@@ -10680,16 +10696,18 @@
       const termSearchVal = (state.termSearch || "").trim().toLowerCase();
 
       if (filterPillsEl) {
-        const aguxCnt = state.instances.filter(i => (i.app || "").toLowerCase() === "agux").length
+        const openAllInsts = state.instances.filter(i => !isWindowClosedInst(i));
+        const openCurInsts = curAgInstances.filter(i => !isWindowClosedInst(i));
+        const aguxCnt = openAllInsts.filter(i => (i.app || "").toLowerCase() === "agux").length
           + state.unmanaged.filter(u => (u.app || "").toLowerCase() === "agux").length;
-        const pills = [{ key: "current", label: `${curAgShort} (${curAgInstances.length})` }];
+        const pills = [{ key: "current", label: `${curAgShort} (${openCurInsts.length})` }];
         const totalAnyMem = rawMemProjects.reduce((s, p) => s + ((p.items || []).length), 0);
         if (
           state.instances.length > curAgInstances.length
           || state.unmanaged.length > curAgUnmanaged.length
           || totalAnyMem > scopeMemoryItems.length
         ) {
-          pills.push({ key: "all", label: `全部 (${state.instances.length})` });
+          pills.push({ key: "all", label: `全部 (${openAllInsts.length})` });
         }
         if (aguxCnt > 0) pills.push({ key: "app:agux", label: `Agux (${aguxCnt})` });
         const pillsHtml = pills.map(p =>
@@ -10727,12 +10745,21 @@
           })
         : [];
 
+      const allOpenTotal = state.instances.filter(i => !isWindowClosedInst(i)).length;
+      const allClosedTotal = state.instances.length - allOpenTotal;
+      const curOpenTotal = curAgInstances.filter(i => !isWindowClosedInst(i)).length;
+      const curClosedTotal = curAgInstances.length - curOpenTotal;
+      const allClosedSuffix = allClosedTotal > 0 ? ` · ${allClosedTotal} 窗口已关闭` : "";
+      const curClosedSuffix = curClosedTotal > 0 ? ` · ${curClosedTotal} 窗口已关闭` : "";
       document.getElementById("terminalCountTitle").innerHTML = termFilterVal === "all"
-        ? `全部受管终端 (${runningCount}/${state.instances.length})`
-        : `<span class="cli-badge ${escapeHtml(dashAg)}" style="margin-right:5px; vertical-align:1px;">${escapeHtml(curAgShort)}</span>受管终端 (${runningCount}/${curAgInstances.length})`;
+        ? `全部受管终端 (${runningCount}/${allOpenTotal}${allClosedSuffix})`
+        : `<span class="cli-badge ${escapeHtml(dashAg)}" style="margin-right:5px; vertical-align:1px;">${escapeHtml(curAgShort)}</span>受管终端 (${runningCount}/${curOpenTotal}${curClosedSuffix})`;
       if (activity !== "all" || selProjHash || termFilterVal.startsWith("app:") || termFilterVal === "paused" || termSearchVal) {
-        const visRun = visibleInstances.filter(i => i.state === "running").length;
-        document.getElementById("terminalCountTitle").innerHTML = `<span class="cli-badge ${escapeHtml(dashAg)}" style="margin-right:5px; vertical-align:1px;">${escapeHtml(curAgShort)}</span>受管终端 (${visRun}/${visibleInstances.length} · 共 ${scopeInstances.length})`;
+        const visOpen = visibleInstances.filter(i => !isWindowClosedInst(i)).length;
+        const visClosed = visibleInstances.length - visOpen;
+        const visRun = visibleInstances.filter(i => !isWindowClosedInst(i) && i.state === "running").length;
+        const scopeOpen = scopeInstances.filter(i => !isWindowClosedInst(i)).length;
+        document.getElementById("terminalCountTitle").innerHTML = `<span class="cli-badge ${escapeHtml(dashAg)}" style="margin-right:5px; vertical-align:1px;">${escapeHtml(curAgShort)}</span>受管终端 (${visRun}/${visOpen}${visClosed > 0 ? ` · ${visClosed} 窗口已关闭` : ""} · 共 ${scopeOpen})`;
       }
 
       // 当前工具（或「全部」/「Agux」跨工具视图）的未纳管窗口直接展示在终端列表（带「未纳管」灰标签、隐私打码、一键定位与复制接管命令）
@@ -10752,9 +10779,11 @@
         : [];
 
       if (!visibleInstances.length && !visibleUnmanaged.length && !visibleMemories.length) {
+        updateRestartBtnLabel();
         if (!scopeInstances.length && !unmanagedScope.length && !scopeMemoryItems.length) {
-          const otherHint = state.instances.length > 0
-            ? `<div style="margin-top:6px; font-size:11px; color:var(--text-muted);">其他工具还有 ${state.instances.length} 个受管终端，可点上方「全部」查看。</div>`
+          const otherOpenCnt = state.instances.filter(i => !isWindowClosedInst(i)).length;
+          const otherHint = otherOpenCnt > 0
+            ? `<div style="margin-top:6px; font-size:11px; color:var(--text-muted);">其他工具还有 ${otherOpenCnt} 个在线受管终端，可点上方「全部」查看。</div>`
             : "";
           termList.innerHTML = `<div class="empty-state">当前没有检测到 ${escapeHtml(curAgShort)} 受管或运行中的终端。<br>点击上方「新建」或在项目目录运行 <code>${escapeHtml(curWrapCmd)}</code> 即可纳管。${otherHint}</div>`;
         } else {
@@ -10769,8 +10798,9 @@
       function renderOneManagedCard(inst, hideProjectLabel) {
         const pidStr = String(inst.wrap_pid);
         const cmd = inst.resume_command || "";
+        const isWindowClosed = Boolean(inst.window_closed || inst.state === "window_closed");
         const isPaused = inst.state === "paused";
-        const isGenerating = !isPaused && isBusyActivity(inst.activity);
+        const isGenerating = !isPaused && !isWindowClosed && isBusyActivity(inst.activity);
         const isDangerEff = inst.effective_risk === "danger" || cmd.includes("--dangerously-skip-permissions");
         const curPermVal = inst.override_preset_id || "follow-default";
         const isOverridden = Boolean(inst.is_override);
@@ -10793,7 +10823,7 @@
           `<span class="glass-select-label">${escapeHtml(permLabel)}</span>`
         );
 
-        const dotCls = isPaused ? "paused" : (isGenerating ? "generating" : "");
+        const dotCls = (isPaused || isWindowClosed) ? "paused" : (isGenerating ? "generating" : "");
         const statusBadgeHtml = renderActivityBadgeHtml(inst, isPaused);
         const keepIdHtml = formatKeepId(inst) ? `<span class="term-keep-id" title="ShellKeep 终端编号">${escapeHtml(formatKeepId(inst))}</span>` : "";
         const wtBranchHtml = (isTermPrivacyShown(pidStr) && inst.is_worktree && inst.worktree_branch) ? `<span class="term-wt-branch" title="git worktree 分支">⎇ ${escapeHtml(inst.worktree_branch)}</span>` : "";
@@ -10809,33 +10839,40 @@
         const projInlineHtml = hideProjectLabel
           ? ""
           : `<span class="term-project email-toggle" data-toggle-term-privacy="${escapeHtml(pidStr)}" title="${termShown ? escapeHtml((inst.cwd || inst.project || "") + "（点击重新打码）") : "已隐私打码（点击显示完整项目名与会话 ID）"}">${escapeHtml(shownProj)}</span>`;
+        const ttyShort = String(inst.tty || "-").replace(/^\/dev\//, "");
+        const envLinkHtml = isWindowClosed
+          ? `<span class="term-env-link local-only" style="cursor:default;opacity:.72;pointer-events:none;" title="原终端窗口已关闭，原 TTY 可能已被系统复用到其他窗口，已禁用定位以防误跳">原窗口已关闭 · ${escapeHtml(ttyShort)}</span>`
+          : `<button type="button" class="term-env-link local-only" data-focus-term="${escapeHtml(pidStr)}" title="点击立即跳转到该终端窗口（${escapeHtml(inst.tty || "-")}）">${escapeHtml(formatTerminalNativeLabel(inst))} · ${escapeHtml(ttyShort)}</button>`;
+        const closedBannerHtml = isWindowClosed
+          ? `<div style="margin-top:6px;padding:5px 9px;border-radius:8px;font-size:11px;line-height:1.45;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.28);color:var(--amber, #d97706);">原终端窗口已关闭，仅剩后台残留进程（未自动强杀以防丢失上下文）；窗口定位与 AI 投递已禁用，如需恢复请复制上方命令。</div>`
+          : "";
         return `
-          <div class="terminal-card ${isPaused ? "paused" : ""} ${isDangerEff ? "danger-override" : ""} ${flashCls}" data-card-wrap-pid="${escapeHtml(pidStr)}">
+          <div class="terminal-card ${(isPaused || isWindowClosed) ? "paused" : ""} ${isDangerEff ? "danger-override" : ""} ${flashCls}" data-card-wrap-pid="${escapeHtml(pidStr)}">
             <div class="term-head">
               <div class="term-meta">
-                <input type="checkbox" data-term-select="${escapeHtml(pidStr)}" ${termChecked} style="accent-color:var(--blue); cursor:pointer; flex:none;" title="勾选后可点击顶部「重启」单独重启此终端" aria-label="勾选终端 ${escapeHtml(shownProj)}" />
-                <span class="status-dot ${dotCls}" title="${isPaused ? "已暂停" : (isGenerating ? "正在忙碌" : "空闲运行中")}"></span>
+                <input type="checkbox" data-term-select="${escapeHtml(pidStr)}" ${isWindowClosed ? "disabled" : termChecked} style="accent-color:var(--blue); cursor:${isWindowClosed ? "not-allowed" : "pointer"}; flex:none;" title="${isWindowClosed ? "原终端窗口已关闭，无法批量重启" : "勾选后可点击顶部「重启」单独重启此终端"}" aria-label="勾选终端 ${escapeHtml(shownProj)}" />
+                <span class="status-dot ${dotCls}" title="${isWindowClosed ? "原窗口已关闭（后台残留进程）" : (isPaused ? "已暂停" : (isGenerating ? "正在忙碌" : "空闲运行中"))}"></span>
                 <span class="cli-badge ${escapeHtml(termAg)}">${escapeHtml(termAgLbl)}</span>
                 ${keepIdHtml}
                 ${projInlineHtml}
                 ${wtBranchHtml}
                 ${noteHtml}
-                <button type="button" class="term-env-link local-only" data-focus-term="${escapeHtml(pidStr)}" title="点击立即跳转到该终端窗口（${escapeHtml(inst.tty || "-")}）">${escapeHtml(formatTerminalNativeLabel(inst))} · ${escapeHtml(String(inst.tty || "-").replace(/^\/dev\//, ""))}</button>
+                ${envLinkHtml}
               </div>
               <div class="term-right-group">
                 ${activityWave(isGenerating, inst.activity === "thinking")}
                 ${statusBadgeHtml}
                 <div class="term-action-group" role="group" aria-label="终端操作">
-                  <button type="button" class="term-act-btn act-locate local-only" data-focus-term="${escapeHtml(pidStr)}" title="定位终端窗口" aria-label="定位此终端">
+                  <button type="button" class="term-act-btn act-locate local-only" data-focus-term="${escapeHtml(pidStr)}" ${isWindowClosed ? "disabled" : ""} title="${isWindowClosed ? "原终端窗口已关闭，无法定位" : "定位终端窗口"}" aria-label="${isWindowClosed ? "原终端窗口已关闭，无法定位" : "定位此终端"}">
                     ${icon("externalLink", "xs")}
                   </button>
                   <button type="button" class="term-act-btn act-copy-loc" data-copy-term-loc="${escapeHtml(pidStr)}" title="复制终端位置与编号（发给 AI 精准识别窗口）" aria-label="复制终端位置">
                     ${icon("mapPin", "xs")}
                   </button>
-                  <button type="button" class="term-act-btn act-restart" data-restart-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="无损重启此终端" aria-label="重启此终端">
+                  <button type="button" class="term-act-btn act-restart" data-restart-term="${escapeHtml(pidStr)}" ${(state.busy || isWindowClosed) ? "disabled" : ""} title="${isWindowClosed ? "原终端窗口已关闭，无法无损重启" : "无损重启此终端"}" aria-label="${isWindowClosed ? "原终端窗口已关闭，无法重启" : "重启此终端"}">
                     ${icon("refresh", "xs")}
                   </button>
-                  <button type="button" class="term-act-btn ${isPaused ? "act-resume" : "act-pause"}" data-toggle-term="${escapeHtml(pidStr)}" ${state.busy ? "disabled" : ""} title="${isPaused ? "恢复此终端" : "暂停此终端"}" aria-label="${isPaused ? "恢复此终端" : "暂停此终端"}">
+                  <button type="button" class="term-act-btn ${isPaused ? "act-resume" : "act-pause"}" data-toggle-term="${escapeHtml(pidStr)}" ${(state.busy || isWindowClosed) ? "disabled" : ""} title="${isWindowClosed ? "原终端窗口已关闭，无法暂停或恢复" : (isPaused ? "恢复此终端" : "暂停此终端")}" aria-label="${isWindowClosed ? "原终端窗口已关闭，无法暂停或恢复" : (isPaused ? "恢复此终端" : "暂停此终端")}">
                     ${isPaused ? icon("play", "xs") : icon("pause", "xs")}
                   </button>
                 </div>
@@ -10846,7 +10883,8 @@
               <code class="term-cmd-text">${formatCommandHtml(shownCmd)}</code>
               <button type="button" class="term-cmd-copy-btn" data-copy-cmd="${escapeHtml(copyCmd)}" title="复制完整恢复命令（含 cd 目录）">${icon("copy", "xs")}<span>复制</span></button>
             </div>
-            ${!isPaused && inst.activity === "stalled_background" ? `<div style="margin-top:6px;padding:5px 9px;border-radius:8px;font-size:11px;line-height:1.45;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.28);color:var(--amber, #d97706);">${escapeHtml(inst.activity_hint || "前台输入框虽空闲，但后台会话锁卡在未闭合步骤；请在该终端按一次回车或执行 --resume 释放锁。")}</div>` : ""}
+            ${closedBannerHtml}
+            ${!isPaused && !isWindowClosed && (inst.activity === "stalled_background" || inst.activity === "suspected_stalled" || inst.screen_unrefreshed) ? `<div style="margin-top:6px;padding:5px 9px;border-radius:8px;font-size:11px;line-height:1.45;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.28);color:var(--amber, #d97706);">${escapeHtml(inst.activity_hint || (inst.screen_unrefreshed ? "两次自动重画后画面仍未刷新，消息已保留排队等待，请看一眼目标终端。" : (inst.activity === "suspected_stalled" ? "前台显示生成中且静默超过 15 分钟（疑似停滞），未自动按 Esc 打断，请到终端看一眼。" : "前台输入框虽空闲，但后台会话锁卡在未闭合步骤；请在该终端按一次回车或执行 --resume 释放锁。")))}</div>` : ""}
           </div>
         `;
       }
@@ -10979,21 +11017,26 @@
             isCollapsed = true;
           }
 
-          const restartablePids = items.filter(i => i.state === "running").map(i => String(i.wrap_pid));
+          const openItems = items.filter(i => !isWindowClosedInst(i));
+          const closedItemsCnt = items.length - openItems.length;
+          const restartablePids = openItems.filter(i => i.state === "running").map(i => String(i.wrap_pid));
           window.__visiblePidsByProjHash[pHash] = restartablePids;
           const selCnt = restartablePids.filter(pid => selectedTermPids.has(pid)).length;
           const allChecked = restartablePids.length > 0 && selCnt === restartablePids.length;
           if (selCnt > 0 && selCnt < restartablePids.length) {
             indeterminateGroupHashes.push(pHash);
           }
-          const genCnt = items.filter(i => i.state === "running" && isBusyActivity(i.activity)).length;
+          const genCnt = openItems.filter(i => i.state === "running" && isBusyActivity(i.activity)).length;
           const badgeParts = [];
-          if (items.length > 0) {
-            const countBase = termSearchVal && items.length !== meta.liveCount
-              ? `${items.length}/${meta.liveCount} 活跃`
-              : `${items.length} 活跃`;
+          if (openItems.length > 0) {
+            const countBase = termSearchVal && openItems.length !== meta.liveCount
+              ? `${openItems.length}/${meta.liveCount} 活跃`
+              : `${openItems.length} 活跃`;
             const countTxt = genCnt > 0 ? `${countBase} · ${genCnt} 忙碌` : countBase;
             badgeParts.push(`<span class="term-proj-count ${genCnt > 0 ? "generating" : ""}">${escapeHtml(countTxt)}</span>`);
+          }
+          if (closedItemsCnt > 0) {
+            badgeParts.push(`<span class="term-proj-count">${closedItemsCnt} 窗口已关闭</span>`);
           }
           if (memItems.length > 0) {
             const latestMemTime = describeMemTime(memItems[0].ended_at || memItems[0].last_seen_at);
@@ -12840,7 +12883,7 @@
         showToast("当前有操作正在执行，请稍候…");
         return;
       }
-      const termCount = state.instances.length;
+      const termCount = state.instances.filter(i => !isWindowClosedInst(i)).length;
       const proc = startLiveProcessBar("升级官方 agy CLI", [
         "1. 检查终端与正在进行的任务",
         `2. 暂停全部 ${termCount} 个终端`,
@@ -12881,7 +12924,7 @@
     function updateRestartBtnLabel() {
       const lbl = document.getElementById("restartAllBtnLabel");
       if (!lbl) return;
-      const liveSet = new Set((state.instances || []).map(i => String(i.wrap_pid)));
+      const liveSet = new Set((state.instances || []).filter(i => !isWindowClosedInst(i)).map(i => String(i.wrap_pid)));
       Array.from(selectedTermPids).forEach(p => { if (!liveSet.has(p)) selectedTermPids.delete(p); });
       const n = selectedTermPids.size;
       lbl.textContent = n > 0 ? `重启 (${n})` : "重启";
@@ -15777,10 +15820,12 @@
       if (!allWild.length) {
         if (tabsEl) { tabsEl.innerHTML = ""; tabsEl.style.display = "none"; }
         updateWildBatchBar([]);
+        const openManagedCnt = state.instances.filter(i => !isWindowClosedInst(i)).length;
+        const closedManagedCnt = state.instances.length - openManagedCnt;
         host.innerHTML = `
           <div class="locked-policy-box">
             <span class="inline-icon-text">${icon("checkCircle", "sm")}<span>当前检测到 0 个未纳管 CLI 进程，可安全执行切号</span></span>
-            <span class="badge badge-safe">${state.instances.length} 受管</span>
+            <span class="badge badge-safe">${openManagedCnt} 在线受管${closedManagedCnt > 0 ? ` · ${closedManagedCnt} 窗口已关闭` : ""}</span>
           </div>
         `;
         return;
@@ -15881,6 +15926,7 @@
       const act = String((term && term.activity) || "");
       const st = String((term && term.state) || "");
       if (act === "stop_failed" || st === "stop_failed") return "暂停失败";
+      if (st === "window_closed" || act === "window_closed" || (term && term.window_closed)) return "窗口已关闭";
       if (st === "paused" || st === "pausing" || act === "paused" || act === "pausing") return "已暂停";
       if (act === "resuming" || st === "resuming") return "恢复中";
       if (act === "idle") {
@@ -15890,9 +15936,15 @@
       if (act === "generating") return "生成中";
       if (act === "thinking") return "思考中";
       if (act === "running_tool") return "执行工具";
+      if (term && term.screen_unrefreshed) return "画面未刷新";
       if (act === "stalled_background") {
         const mins = activityIdleBucket(term);
         return mins >= 1 ? `后台挂起 ${mins}m` : "后台挂起";
+      }
+      if (act === "suspected_stalled") {
+        const qSec = Number(term && term.stalled_quiet_sec);
+        const mins = Number.isFinite(qSec) && qSec >= 60 ? Math.floor(qSec / 60) : activityIdleBucket(term);
+        return mins >= 1 ? `疑似停滞 ${mins}m` : "疑似停滞";
       }
       if (act === "unknown") return "状态未知";
       return "";
@@ -15902,8 +15954,10 @@
       const act = String((term && term.activity) || "");
       const st = String((term && term.state) || "");
       if (act === "stop_failed" || st === "stop_failed") return "badge-danger";
+      if (st === "window_closed" || act === "window_closed" || (term && term.window_closed)) return "badge-amber";
       if (st === "paused" || st === "pausing" || act === "paused" || act === "pausing") return "badge-amber";
-      if (act === "stalled_background") return "badge-amber";
+      if (term && term.screen_unrefreshed) return "badge-amber";
+      if (act === "stalled_background" || act === "suspected_stalled") return "badge-amber";
       if (act === "generating") return "badge-act-busy";
       if (act === "thinking") return "badge-act-think";
       if (act === "running_tool") return "badge-act-tool";
@@ -15976,19 +16030,25 @@
     // 受管终端和野生进程共用：前置对应的终端窗口，定位不到时复制位置信息兜底
     function focusTerminalWindow(term) {
       const project = term.project || (term.cwd ? term.cwd.split("/").filter(Boolean).pop() : "") || "";
-      apiFetch("/api/terminal/focus", "POST", {
+      const payload = {
         app: term.app || "Terminal",
         tty: term.tty || "",
         cwd: term.cwd || "",
         project,
         terminal_id: term.terminal_id || term.native_terminal_id || "",
         outer_app: term.outer_app || ""
-      })
+      };
+      if (term.wrap_pid) payload.wrap_pid = Number(term.wrap_pid);
+      apiFetch("/api/terminal/focus", "POST", payload)
         .then(r => {
           showToast(r.message || `已定位到 ${formatTerminalAppLabel(term)} · ${term.tty || project}`);
           if (!r.focused && term.cwd) copyText(`cd ${term.cwd}`, `没能切到窗口，已复制 cd ${term.cwd}`);
         })
-        .catch(() => {
+        .catch(err => {
+          if (err && err.data && err.data.code === "WINDOW_CLOSED") {
+            showToast(err.data.error || "该终端原窗口已关闭，无法定位。");
+            return;
+          }
           if (term.cwd) copyText(`cd ${term.cwd}`, `没能切到窗口，已复制 cd ${term.cwd}`);
         });
     }
@@ -17803,7 +17863,9 @@
       btn.disabled = true;
       try {
         await fetchStatus(false, true, true);
-        showToast(`已刷新终端列表：${state.instances.length} 受管 · ${state.unmanaged.length} 野生`);
+        const openRefCnt = state.instances.filter(i => !isWindowClosedInst(i)).length;
+        const closedRefCnt = state.instances.length - openRefCnt;
+        showToast(`已刷新终端列表：${openRefCnt} 在线受管${closedRefCnt > 0 ? ` · ${closedRefCnt} 窗口已关闭` : ""} · ${state.unmanaged.length} 野生`);
       } finally {
         btn.disabled = false;
         if (svg) svg.classList.remove("ui-spin");

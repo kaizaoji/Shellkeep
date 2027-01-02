@@ -37,12 +37,36 @@ import time
 import tty
 from typing import Any, Callable
 import unicodedata
+import urllib.parse
 
 from . import _darwin_proc
-from .adapters import list_adapters
+from .adapters import AGENT_ORDER, get_adapter, list_adapters
+
+_OSC7_HOSTNAME = socket.gethostname()
+
+
+def _sanitize_osc_title_text(title: str) -> str:
+    """统一过滤 C0 (`0x00–0x1F`)、DEL (`0x7F`) 与全段 C1 控制字符 (`0x80–0x9F`，含 CSI U+009B 与 ST U+009C)。"""
+    return "".join(ch for ch in str(title or "") if ord(ch) >= 0x20 and ord(ch) != 0x7F and not (0x80 <= ord(ch) <= 0x9F)).strip()
+
+
+def _format_osc_title_and_cwd(title: str, cwd: str | None = None) -> str:
+    """组装标准 `OSC 7`（当前工作目录）+ `OSC 0`（标签主标题），并统一过滤 C0/DEL/C1 控制字符。"""
+    clean_title = _sanitize_osc_title_text(title)
+    seq = ""
+    raw_cwd = str(cwd or "").strip()
+    if raw_cwd and os.path.isabs(raw_cwd):
+        norm_cwd = os.path.normpath(raw_cwd)
+        encoded_path = urllib.parse.quote(norm_cwd, safe="/._~-")
+        seq += f"\033]7;file://{_OSC7_HOSTNAME}{encoded_path}\007"
+    seq += f"\033]0;{clean_title}\007"
+    return seq
 
 # 两阶段门铃提交间隔：需越过 Codex v0.180+ / Ratatui 的非括号粘贴爆发回车抑制窗口（~250ms），确保 \r 100% 触发提交而非换行
 _PRE_ENTER_SETTLE_SEC = 0.38
+# 写完门铃后若前台短暂被短命子命令（如 agy 瞬间拉起 sh）占用，在确认 AI 子进程存活前提下最多等待复查 3 秒再决定放弃回车
+_POST_WRITE_FG_WAIT_SEC = 3.0
+_POST_WRITE_FG_POLL_SEC = 0.15
 
 
 _AGUX_ENV_MARKERS = (
@@ -66,9 +90,11 @@ _FOREGROUND_BLOCKER_COMMS = frozenset({
     "lldb", "gdb", "pdb", "sqlite3", "psql", "mysql", "redis-cli",
 })
 
-# 终端自动上报的控制序列（焦点进出、光标位置应答、设备属性应答、SGR 鼠标移动），不算人类敲键
+# 终端自动上报的控制序列（焦点进出、光标位置应答、设备属性应答、SGR 鼠标移动、OSC 应答、
+# Kitty 键盘协议状态查询应答 CSI ? <flags> u、DECRPM 模式查询应答 CSI ? <mode>;<state>$y），不算人类敲键；
+# 注意真实 Kitty 按键序列无问号（如 CSI 97 u / CSI 13;5 u），绝不会被本正则放行
 _AUTO_TERM_INPUT_RE = re.compile(
-    rb"^(?:\x1b\[[IO]|\x1b\[\?[0-9;]*[cRn]|\x1b\[[0-9;]*R|\x1b\[<[0-9;]*[Mm]|\x1b\][0-9]+;[^\x07\x1b]*(?:\x07|\x1b\\))+$"
+    rb"^(?:\x1b\[[IO]|\x1b\[\?[0-9;]*[cRn]|\x1b\[\?[0-9]+u|\x1b\[\?[0-9]+;[0-4]\$y|\x1b\[[0-9;]*R|\x1b\[<[0-9;]*[Mm]|\x1b\][0-9]+;[^\x07\x1b]*(?:\x07|\x1b\\))+$"
 )
 
 _TTY_PATH_RE = re.compile(r"^(?:/dev/)?(tty[A-Za-z0-9]{1,16})$")
@@ -124,7 +150,7 @@ class VirtualTerminalScreen:
     3 字节字符集转义（ESC ( B 等）、DCS/APC/OSC 串、宽字符与零宽组合符，
     以及 Ink / BubbleTea / Ratatui / Claude / AGY 常用全部 CSI/ESC 光标与擦除指令。"""
 
-    VT_VERSION = 2
+    VT_VERSION = 3
     _STR_ESC_PREFIXES = ("P", "_", "^", "X")
     _THREE_BYTE_ESC_PREFIXES = ("(", ")", "*", "+", "-", ".", "/", "#", "%", " ")
     _STR_ESC_OSC_END_RE = re.compile(r"[\x07\x1b\x9c\x18\x1a]")
@@ -151,6 +177,7 @@ class VirtualTerminalScreen:
         self._row = 0
         self._col = 0
         self._pending_wrap = False
+        self._autowrap = True
         self._scroll_top = 0
         self._scroll_bottom = self.rows - 1
         self._lnm = False
@@ -161,6 +188,12 @@ class VirtualTerminalScreen:
         self._str_esc_mode = ""
         self._str_esc_saw_esc = False
         self._lock = threading.Lock()
+
+    def is_in_escape_sequence(self) -> bool:
+        """返回终端输出流当前是否正处于未结束的转义序列（ESC/CSI/OSC/DCS 等）或半截多字节 UTF-8 字符中间。"""
+        with self._lock:
+            has_partial_utf8 = bool(self._decoder.getstate()[0])
+            return bool(self._esc_buf or self._str_esc_mode or self._str_esc_saw_esc or has_partial_utf8)
 
     @staticmethod
     def _blank_row(cols: int) -> list[str]:
@@ -283,12 +316,14 @@ class VirtualTerminalScreen:
         self._row = 0
         self._col = 0
         self._pending_wrap = False
+        self._autowrap = True
         self._scroll_top = 0
         self._scroll_bottom = self.rows - 1
         self._lnm = False
         self._saved_main = (0, 0, False)
         self._saved_alt = (0, 0, False)
         self._last_ch = ""
+        self._esc_buf = ""
         self._str_esc_mode = ""
         self._str_esc_saw_esc = False
 
@@ -308,6 +343,21 @@ class VirtualTerminalScreen:
             # 零宽组合符 / 变体选择符 / ZWJ：不推进列位置，避免 Emoji（如 🤖 / ⏵⏵）导致整行错位
             return
         ch_w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if not self._autowrap:
+            # DECAWM 关闭（CSI ?7l）：绝不触发换行；末列仅剩 1 格放不下宽字符时保持原格与末列光标不变（与 tmux 一致）
+            self._pending_wrap = False
+            if ch_w == 2 and self._col == self.cols - 1:
+                return
+            line = self._grid[self._row]
+            self._clear_cell_overlap(line, self._col)
+            if ch_w == 2 and self._col + 1 < self.cols:
+                self._clear_cell_overlap(line, self._col + 1)
+            line[self._col] = ch
+            if ch_w == 2 and self._col + 1 < self.cols:
+                line[self._col + 1] = ""
+            self._last_ch = ch
+            self._col = (self.cols - 1) if (self._col + ch_w >= self.cols) else (self._col + ch_w)
+            return
         if self._pending_wrap:
             self._col = 0
             self._linefeed()
@@ -346,6 +396,19 @@ class VirtualTerminalScreen:
             n = len(text)
             while i < n:
                 if self._str_esc_mode:
+                    if self._str_esc_mode == "csi_overflow":
+                        # 超长未闭合 CSI：流式丢弃直至收到 CSI 终结字节 (@-~) 或 CAN/SUB/ESC
+                        j = i
+                        while j < n and not ("\x40" <= text[j] <= "\x7e") and text[j] not in ("\x18", "\x1a", "\x1b"):
+                            j += 1
+                        if j >= n:
+                            break
+                        self._str_esc_mode = ""
+                        if text[j] == "\x1b":
+                            i = j
+                        else:
+                            i = j + 1
+                        continue
                     # 流式丢弃任意长度/分片到达的 OSC / DCS / APC / PM / SOS 正文直到终止符（不缓存正文、不漏字）
                     if self._str_esc_saw_esc:
                         self._str_esc_saw_esc = False
@@ -394,8 +457,9 @@ class VirtualTerminalScreen:
                             if n - i < 128:
                                 self._esc_buf = text[i:]
                                 break
-                            i += 2
-                            continue
+                            # 超长未闭合 CSI：丢弃过长参数但保持未闭合转义态，直至终结字节到达
+                            self._str_esc_mode = "csi_overflow"
+                            break
                         params_s = text[i + 2 : j]
                         cmd = text[j]
                         self._apply_csi(params_s, cmd)
@@ -506,6 +570,8 @@ class VirtualTerminalScreen:
                             self._save_cursor()
                         else:
                             self._restore_cursor()
+                    elif mode == 7:
+                        self._autowrap = enable
             return
         if private:
             return
@@ -731,7 +797,20 @@ def verify_tty_agent_foreground(
     if not fg_rows:
         return False, "目标终端前台进程组不在当前用户可见范围内（可能正运行 sudo/login/root 程序），拒绝写入。"
 
-    adapters = list_adapters()
+    if expected_agent:
+        try:
+            adapters = [get_adapter(expected_agent)]
+        except Exception as exc:
+            return False, f"加载目标平台适配器失败（{expected_agent}）：{exc}"
+    else:
+        adapters = []
+        for ag_key in AGENT_ORDER:
+            try:
+                adapters.append(get_adapter(ag_key))
+            except Exception:
+                continue
+        if not adapters:
+            return False, "无法加载任何 AI 适配器，按 fail-closed 拒绝写入。"
     agent_Matched = False
     expected_in_fg = False
     blockers_found: list[str] = []
@@ -794,29 +873,255 @@ def _is_state_root_halted(state_root: Path) -> bool:
     return bool(doc["halted"])
 
 
-def _write_all_nonblocking(fd: int, data: bytes, timeout_sec: float = 1.5) -> bool:
+def _write_all_nonblocking_counted(
+    fd: int,
+    data: bytes,
+    timeout_sec: float = 1.5,
+    *,
+    deadline_mono: float | None = None,
+) -> tuple[bool, int]:
+    """在绝对截止时间内通过 select + 非阻塞切片写完字节流；超时或 select 迟返超过截止时间时立即中止不写。"""
     view = memoryview(data)
     sent = 0
     total = len(data)
-    deadline = time.monotonic() + timeout_sec
+    deadline = float(deadline_mono) if deadline_mono is not None else (time.monotonic() + max(0.0, float(timeout_sec)))
     while sent < total:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False, sent
         try:
-            n = os.write(fd, view[sent:])
+            _, wlist, _ = select.select([], [fd], [], min(0.05, left))
+        except (OSError, ValueError):
+            return False, sent
+        if not wlist:
+            continue
+        # select 返回后二次复核绝对截止时间，杜绝高负载延迟返回后超时迟写
+        if time.monotonic() >= deadline:
+            return False, sent
+        # 每次切片 <= 256B，先强制确认 fd 处于 O_NONBLOCK（失败立即 fail-closed 退出），写前再次复核绝对截止时间
+        chunk = view[sent : min(total, sent + 256)]
+        orig_flags: int | None = None
+        try:
+            fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+            if not (fl & os.O_NONBLOCK):
+                fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+                orig_flags = fl
+        except OSError:
+            return False, sent
+        try:
+            if time.monotonic() >= deadline:
+                return False, sent
+            n = os.write(fd, chunk)
             if n <= 0:
-                return False
+                return False, sent
             sent += n
         except BlockingIOError:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return False
-            _, wlist, _ = select.select([], [fd], [], min(0.05, left))
-            if not wlist:
-                continue
+            continue
         except InterruptedError:
             continue
         except OSError:
-            return False
-    return True
+            return False, sent
+        finally:
+            if orig_flags is not None:
+                try:
+                    fcntl.fcntl(fd, fcntl.F_SETFL, orig_flags)
+                except OSError:
+                    pass
+    return True, sent
+
+
+def _write_all_nonblocking(
+    fd: int,
+    data: bytes,
+    timeout_sec: float = 1.5,
+    *,
+    deadline_mono: float | None = None,
+) -> bool:
+    ok, _ = _write_all_nonblocking_counted(fd, data, timeout_sec=timeout_sec, deadline_mono=deadline_mono)
+    return ok
+
+
+class OscTitleRewriter:
+    """零额外写入的流式 OSC 0 / OSC 2 标题原地改写器。
+
+    直接串接在子进程 PTY 输出 → 外层终端 stdout 转发通路上：
+    - 仅改写 7-bit OSC 0 (`ESC ] 0 ; ... BEL|ST`) 与 OSC 2 (`ESC ] 2 ; ... BEL|ST`)；
+    - 完整保留原 OSC 编号 (0/2) 与原终止符 (BEL 或 ST)，将标题体原地替换为受管标题（含 `#K` 编号）；
+    - 其余所有序列（CSI、OSC 7/8/10/11/52/133、UTF-8 多字节字符）零修改原样透传；
+    - 完整支持任意跨 `os.read` 边界截断（含单字节拆分），独立跟踪每条序列编号与前缀/正文超时策略。
+    """
+
+    _S_NORMAL = 0
+    _S_ESC = 1
+    _S_OSC_OPEN = 2
+    _S_OSC_SEMI = 3
+    _S_OSC_BODY = 4
+    _S_OSC_BODY_ESC = 5
+
+    def __init__(self, managed_title: str = "", *, max_body_bytes: int = 2048) -> None:
+        self._max_body_bytes = max(64, int(max_body_bytes))
+        self._title_bytes: bytes = _sanitize_osc_title_text(managed_title).encode("utf-8", errors="ignore")
+        self._state: int = self._S_NORMAL
+        self._open_seq: bytes = b""
+        self._buf = bytearray()
+        self._seq_id: int = 0
+        self.rewrite_count: int = 0
+
+    def set_title(self, managed_title: str) -> None:
+        self._title_bytes = _sanitize_osc_title_text(managed_title).encode("utf-8", errors="ignore")
+
+    def has_pending(self) -> bool:
+        return bool(self._buf)
+
+    def pending_seq_id(self) -> int:
+        return self._seq_id if self._buf else 0
+
+    def pending_kind(self) -> str:
+        if not self._buf:
+            return ""
+        if self._state in (self._S_OSC_BODY, self._S_OSC_BODY_ESC):
+            return "osc_body"
+        return "prefix"
+
+    def flush(self) -> bytes:
+        if not self._buf:
+            self._state = self._S_NORMAL
+            self._open_seq = b""
+            return b""
+        out = bytes(self._buf)
+        self._buf.clear()
+        self._state = self._S_NORMAL
+        self._open_seq = b""
+        return out
+
+    def process(self, chunk: bytes) -> bytes:
+        if not chunk:
+            return b""
+        title_bytes = self._title_bytes
+        if not title_bytes:
+            if self._buf:
+                return self.flush() + chunk
+            return chunk
+        # 快速路径：常态且本块不含 ESC，零拷贝直接返回
+        if self._state == self._S_NORMAL and 0x1B not in chunk:
+            return chunk
+
+        out = bytearray()
+        n = len(chunk)
+        i = 0
+        while i < n:
+            st = self._state
+            if st == self._S_NORMAL:
+                esc_pos = chunk.find(b"\x1b", i)
+                if esc_pos < 0:
+                    out.extend(chunk[i:])
+                    break
+                if esc_pos > i:
+                    out.extend(chunk[i:esc_pos])
+                self._buf.append(0x1B)
+                self._state = self._S_ESC
+                self._seq_id += 1
+                i = esc_pos + 1
+                continue
+
+            b = chunk[i]
+            i += 1
+
+            if st == self._S_ESC:
+                if b == 0x5D:  # ']'
+                    self._buf.append(b)
+                    self._state = self._S_OSC_OPEN
+                elif b == 0x1B:
+                    out.extend(self._buf)
+                    self._buf[:] = b"\x1b"
+                    self._seq_id += 1
+                else:
+                    out.extend(self._buf)
+                    out.append(b)
+                    self._buf.clear()
+                    self._state = self._S_NORMAL
+                continue
+
+            if st == self._S_OSC_OPEN:
+                if b in (0x30, 0x32):  # '0' or '2'
+                    self._buf.append(b)
+                    self._state = self._S_OSC_SEMI
+                elif b == 0x1B:
+                    out.extend(self._buf)
+                    self._buf[:] = b"\x1b"
+                    self._state = self._S_ESC
+                    self._seq_id += 1
+                else:
+                    out.extend(self._buf)
+                    out.append(b)
+                    self._buf.clear()
+                    self._state = self._S_NORMAL
+                continue
+
+            if st == self._S_OSC_SEMI:
+                if b == 0x3B:  # ';'
+                    self._buf.append(b)
+                    self._open_seq = bytes(self._buf)  # b"\x1b]0;" or b"\x1b]2;"
+                    self._state = self._S_OSC_BODY
+                elif b == 0x1B:
+                    out.extend(self._buf)
+                    self._buf[:] = b"\x1b"
+                    self._state = self._S_ESC
+                    self._seq_id += 1
+                else:
+                    # 例如 OSC 20 / OSC 22 等多位数 OSC：立即原样放行
+                    out.extend(self._buf)
+                    out.append(b)
+                    self._buf.clear()
+                    self._state = self._S_NORMAL
+                continue
+
+            if st == self._S_OSC_BODY:
+                if b == 0x07:  # BEL 终止符
+                    out.extend(self._open_seq)
+                    out.extend(title_bytes)
+                    out.append(0x07)
+                    self._buf.clear()
+                    self._open_seq = b""
+                    self._state = self._S_NORMAL
+                    self.rewrite_count += 1
+                elif b == 0x1B:
+                    self._buf.append(b)
+                    self._state = self._S_OSC_BODY_ESC
+                elif b in (0x18, 0x1A):  # CAN / SUB 中止控制串
+                    out.extend(self._buf)
+                    out.append(b)
+                    self._buf.clear()
+                    self._open_seq = b""
+                    self._state = self._S_NORMAL
+                else:
+                    self._buf.append(b)
+                    if (len(self._buf) - len(self._open_seq)) > self._max_body_bytes:
+                        out.extend(self._buf)
+                        self._buf.clear()
+                        self._open_seq = b""
+                        self._state = self._S_NORMAL
+                continue
+
+            if st == self._S_OSC_BODY_ESC:
+                if b == 0x5C:  # '\\' -> ST (ESC \) 终止符
+                    out.extend(self._open_seq)
+                    out.extend(title_bytes)
+                    out.extend(b"\x1b\\")
+                    self._buf.clear()
+                    self._open_seq = b""
+                    self._state = self._S_NORMAL
+                    self.rewrite_count += 1
+                else:
+                    out.extend(self._buf[:-1])
+                    self._buf[:] = b"\x1b"
+                    self._open_seq = b""
+                    self._state = self._S_ESC
+                    self._seq_id += 1
+                    i -= 1
+                continue
+
+        return bytes(out)
 
 
 class WrapPtySession:
@@ -831,6 +1136,8 @@ class WrapPtySession:
         state_root: Path,
         outer_stdin_fd: int = 0,
         outer_stdout_fd: int = 1,
+        on_outer_tty_closed: Callable[[], None] | None = None,
+        managed_title: str = "",
     ) -> None:
         self.wrap_pid = int(wrap_pid)
         self.started_at_ms = int(started_at_ms)
@@ -838,6 +1145,10 @@ class WrapPtySession:
         self.state_root = state_root
         self.outer_stdin_fd = outer_stdin_fd
         self.outer_stdout_fd = outer_stdout_fd
+        self._on_outer_tty_closed = on_outer_tty_closed
+        self._outer_was_tty: bool = False
+        self._outer_tty_closed_fired: bool = False
+        self._title_rewriter = OscTitleRewriter(managed_title)
 
         self.master_fd: int = -1
         self.slave_fd: int = -1
@@ -848,6 +1159,19 @@ class WrapPtySession:
         self.screen = VirtualTerminalScreen()
         self._pending_winsize: tuple[int, int] | None = None
         self.last_human_input_mono: float = 0.0
+        self._opened_mono: float = time.monotonic()
+        self.last_output_mono: float = 0.0
+        self.output_seq: int = 0
+        self._redraw_in_progress: bool = False
+        self._last_redraw_mono: float = 0.0
+        self._redraw_hold_ms: int = 200
+        self._redraw_cooldown_sec: float = 60.0
+        self._redraw_min_human_idle_sec: float = 15.0
+        self._redraw_min_screen_quiet_sec: float = 10.0
+        self._post_write_fg_wait_sec: float = _POST_WRITE_FG_WAIT_SEC
+        self._post_write_fg_poll_sec: float = _POST_WRITE_FG_POLL_SEC
+        self._on_redraw_during_hold: Callable[[], None] | None = None
+        self._on_redraw_before_clear_flag: Callable[[], None] | None = None
         self.child_pid: int = 0
         self.child_pgid: int = 0
         self.paused: bool = False
@@ -858,11 +1182,19 @@ class WrapPtySession:
         self._stop_flag = False
         self._thread: threading.Thread | None = None
         self._inject_lock = threading.Lock()
+        self._title_lock = threading.Lock()
+        self._pending_title_req: dict[str, Any] | None = None
+        self._title_min_quiet_sec: float = 0.5
         self._saved_attrs: list[Any] | None = None
 
     def open_for_child(self, saved_tty_attrs: list[Any] | None) -> tuple[int, str, str]:
         """分配内层 `pty.openpty()`、切外层 raw 模式并启动独立 I/O 线程。返回 `(slave_fd, inner_tty, socket_path)`。"""
         self._saved_attrs = saved_tty_attrs
+        try:
+            self._outer_was_tty = bool(os.isatty(self.outer_stdin_fd))
+        except OSError:
+            self._outer_was_tty = False
+        self._outer_tty_closed_fired = False
         master_fd, slave_fd = pty.openpty()
         self.master_fd = master_fd
         self.slave_fd = slave_fd
@@ -924,6 +1256,7 @@ class WrapPtySession:
                 pass
 
         self._stop_flag = False
+        self._opened_mono = time.monotonic()
         self._thread = threading.Thread(target=self._io_loop, name=f"sk-pty-{self.wrap_pid}", daemon=True)
         self._thread.start()
         return slave_fd, self.inner_tty, self.socket_path
@@ -944,6 +1277,8 @@ class WrapPtySession:
 
     def sync_winsize(self, *, immediate: bool = False) -> None:
         if self.master_fd < 0:
+            return
+        if self._redraw_in_progress and not immediate:
             return
         try:
             packed = fcntl.ioctl(self.outer_stdin_fd, termios.TIOCGWINSZ, b"\x00" * 8)
@@ -972,87 +1307,237 @@ class WrapPtySession:
             except OSError:
                 pass
 
+    def _flush_pending_title(self, *, master_was_ready: bool) -> None:
+        """仅在 I/O 线程内串行写出 OSC 7 + OSC 0，共享单一绝对截止时间，严防超时迟写或破坏转义序列。"""
+        with self._title_lock:
+            req_item = self._pending_title_req
+            if req_item is None or req_item.get("state") != "queued":
+                return
+            self._pending_title_req = None
+            if time.monotonic() >= float(req_item["deadline"]):
+                req_item["state"] = "cancelled"
+                req_item["res"].update({"ok": False, "code": "TIMEOUT", "error": "标题写入请求已过期，已丢弃。"})
+                req_item["done"].set()
+                return
+            req_item["state"] = "running"
+
+        payload: bytes = req_item["payload"]
+        min_quiet: float = float(req_item["min_quiet"])
+        deadline_mono: float = float(req_item["deadline"])
+        done_evt: threading.Event = req_item["done"]
+        res_box: dict[str, Any] = req_item["res"]
+        try:
+            if self._stop_flag or self.paused or self.master_fd < 0:
+                res_box.update({"ok": False, "code": "TARGET_BUSY", "error": "目标终端已暂停或未在运行。"})
+                return
+            if master_was_ready:
+                res_box.update({"ok": False, "code": "SCREEN_ACTIVE", "error": "终端刚刚有输出，已避让防止破坏转义序列。"})
+                return
+            # 写前零阻塞探测 master_fd 是否有未读输出字节，严防插入半截转义序列或 UTF-8 字符
+            try:
+                r_chk, _, _ = select.select([self.master_fd], [], [], 0.0)
+            except (OSError, ValueError):
+                r_chk = [self.master_fd]
+            if r_chk:
+                res_box.update({"ok": False, "code": "SCREEN_ACTIVE", "error": "内层 PTY 有待读输出，已避让。"})
+                return
+            if self.screen.is_in_escape_sequence():
+                res_box.update({"ok": False, "code": "SCREEN_ACTIVE", "error": "终端输出流正处于未闭合转义序列或半字符中，已避让。"})
+                return
+            now_m = time.monotonic()
+            out_base = self.last_output_mono if self.last_output_mono > 0 else self._opened_mono
+            quiet_age = max(0.0, now_m - out_base)
+            if min_quiet > 0.0 and quiet_age < min_quiet:
+                res_box.update({"ok": False, "code": "SCREEN_ACTIVE", "screen_quiet_sec": round(quiet_age, 3), "error": "终端正在输出，已避让。"})
+                return
+            if time.monotonic() >= deadline_mono:
+                res_box.update({"ok": False, "code": "TIMEOUT", "error": "标题写入请求在写前已过期，已丢弃。"})
+                return
+            if _write_all_nonblocking(self.outer_stdout_fd, payload, deadline_mono=deadline_mono):
+                res_box.update({"ok": True, "channel": "wrap_pty_bus"})
+            else:
+                res_box.update({"ok": False, "code": "TIMEOUT", "error": "写入外层终端标题超时或失败。"})
+        finally:
+            with self._title_lock:
+                req_item["state"] = "done"
+            done_evt.set()
+
+    def _cancel_pending_title(self, code: str = "TARGET_BUSY", error: str = "目标终端已停止或暂停。") -> None:
+        with self._title_lock:
+            req_item = self._pending_title_req
+            self._pending_title_req = None
+            if req_item is not None and req_item.get("state") == "queued":
+                req_item["state"] = "cancelled"
+                req_item["res"].update({"ok": False, "code": code, "error": error})
+                req_item["done"].set()
+
+    def set_managed_title(self, title: str) -> None:
+        """更新转发流中 OSC 0/2 标题原地改写使用的受管标题。"""
+        self._title_rewriter.set_title(title)
+
+    def _confirm_outer_tty_closed(self) -> bool:
+        """仅凭当前进程外层 TTY FD 核验是否已关闭或被内核 `revoke(2)` 撤销。
+        绝不单凭 `??`（无控制终端/devname 失败）误判仍持有有效 PTY FD 的正常进程。"""
+        if not self._outer_was_tty:
+            return False
+        try:
+            if not os.isatty(self.outer_stdin_fd):
+                return True
+        except OSError:
+            return True
+        # 零字节写探测：macOS 外层 PTY 主端关闭（即使 SIGHUP 未送达）或 revoke(2) 均立即返回 EIO/ENXIO/EBADF，且不向画面输出任何字节
+        try:
+            os.write(self.outer_stdout_fd, b"")
+        except OSError as exc:
+            if exc.errno in (errno.EIO, errno.ENXIO, errno.EBADF):
+                return True
+        return False
+
+    def _notify_outer_tty_closed_if_confirmed(self) -> None:
+        if self._outer_tty_closed_fired or self._stop_flag:
+            return
+        if not self._confirm_outer_tty_closed():
+            return
+        self._outer_tty_closed_fired = True
+        cb = self._on_outer_tty_closed
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
     def _io_loop(self) -> None:
         stdin_open = True
         pending_in = bytearray()
-        while not self._stop_flag and self.master_fd >= 0:
-            self._apply_pending_winsize()
-            rlist: list[Any] = [self.master_fd]
-            wlist: list[Any] = []
-            if self._wake_r >= 0:
-                rlist.append(self._wake_r)
-            if stdin_open and not self.paused and len(pending_in) < 65536:
-                rlist.append(self.outer_stdin_fd)
-            if pending_in and self.master_fd >= 0:
-                wlist.append(self.master_fd)
-            if self._srv_sock is not None:
-                rlist.append(self._srv_sock)
-            try:
-                ready_r, ready_w, _ = select.select(rlist, wlist, [], 0.5)
-            except (OSError, ValueError):
-                if self._stop_flag or self.master_fd < 0:
-                    break
-                continue
-
-            if self._wake_r in ready_r:
-                try:
-                    os.read(self._wake_r, 256)
-                except OSError:
-                    pass
+        pending_osc_seq_id = 0
+        pending_osc_since = 0.0
+        try:
+            while not self._stop_flag and self.master_fd >= 0:
                 self._apply_pending_winsize()
-                if self._stop_flag:
-                    break
-
-            if self.master_fd in ready_r:
-                try:
-                    chunk = os.read(self.master_fd, 16384)
-                except BlockingIOError:
-                    chunk = b""
-                except OSError as exc:
-                    if exc.errno in (errno.EIO, errno.EBADF):
-                        break
-                    chunk = b""
-                if not chunk:
-                    if self.master_fd < 0:
-                        break
+                rlist: list[Any] = [self.master_fd]
+                wlist: list[Any] = []
+                if self._wake_r >= 0:
+                    rlist.append(self._wake_r)
+                if stdin_open and not self.paused and len(pending_in) < 65536:
+                    rlist.append(self.outer_stdin_fd)
+                if pending_in and self.master_fd >= 0:
+                    wlist.append(self.master_fd)
+                if self._srv_sock is not None:
+                    rlist.append(self._srv_sock)
+                p_kind = self._title_rewriter.pending_kind()
+                if p_kind and pending_osc_since > 0.0:
+                    p_limit_sel = 1.5 if p_kind == "osc_body" else 0.08
+                    rem_sel = max(0.0, p_limit_sel - (time.monotonic() - pending_osc_since))
+                    sel_timeout = min(0.05 if p_kind == "prefix" else 0.15, rem_sel)
                 else:
-                    self.screen.feed(chunk)
-                    _write_all_nonblocking(self.outer_stdout_fd, chunk, timeout_sec=1.5)
-
-            if stdin_open and self.outer_stdin_fd in ready_r:
+                    sel_timeout = 0.5
                 try:
-                    in_bytes = os.read(self.outer_stdin_fd, 4096)
-                except OSError:
-                    in_bytes = b""
-                if not in_bytes:
-                    stdin_open = False
-                else:
-                    if not _AUTO_TERM_INPUT_RE.match(in_bytes):
-                        self.last_human_input_mono = time.monotonic()
-                    pending_in.extend(in_bytes)
+                    ready_r, ready_w, _ = select.select(rlist, wlist, [], sel_timeout)
+                except (OSError, ValueError):
+                    if self._stop_flag or self.master_fd < 0:
+                        break
+                    self._notify_outer_tty_closed_if_confirmed()
+                    time.sleep(0.05)
+                    continue
 
-            if pending_in and (self.master_fd in ready_w or self.master_fd >= 0):
-                if self._inject_lock.acquire(blocking=False):
+                if self._wake_r in ready_r:
                     try:
-                        if self.master_fd >= 0 and pending_in:
-                            try:
-                                n_w = os.write(self.master_fd, pending_in)
-                                if n_w > 0:
-                                    del pending_in[:n_w]
-                            except (BlockingIOError, InterruptedError):
-                                pass
-                            except OSError:
-                                pending_in.clear()
-                    finally:
-                        self._inject_lock.release()
+                        os.read(self._wake_r, 256)
+                    except OSError:
+                        pass
+                    self._apply_pending_winsize()
+                    if self._stop_flag:
+                        break
 
-            if self._srv_sock is not None and self._srv_sock in ready_r:
-                try:
-                    conn, _ = self._srv_sock.accept()
-                except OSError:
-                    conn = None
-                if conn is not None:
-                    threading.Thread(target=self._handle_bus_client, args=(conn,), daemon=True).start()
+                # 无论本轮是否有新字节可读，只要已缓存未闭合序列达到对应期限即刻原样冲刷，防持续慢速输出无限拉长缓存窗口
+                if self._title_rewriter.has_pending() and pending_osc_since > 0.0:
+                    p_limit = 1.5 if self._title_rewriter.pending_kind() == "osc_body" else 0.08
+                    if (time.monotonic() - pending_osc_since) >= p_limit:
+                        flushed = self._title_rewriter.flush()
+                        pending_osc_seq_id = 0
+                        pending_osc_since = 0.0
+                        if flushed and not _write_all_nonblocking(self.outer_stdout_fd, flushed, timeout_sec=1.5):
+                            self._notify_outer_tty_closed_if_confirmed()
+
+                master_ready = self.master_fd in ready_r
+                if master_ready:
+                    try:
+                        chunk = os.read(self.master_fd, 16384)
+                    except BlockingIOError:
+                        chunk = b""
+                    except OSError as exc:
+                        if exc.errno in (errno.EIO, errno.EBADF):
+                            break
+                        chunk = b""
+                    if not chunk:
+                        if self.master_fd < 0:
+                            break
+                    else:
+                        self.last_output_mono = time.monotonic()
+                        self.output_seq += 1
+                        self.screen.feed(chunk)
+                        out_chunk = self._title_rewriter.process(chunk)
+                        cur_seq_id = self._title_rewriter.pending_seq_id()
+                        if cur_seq_id > 0:
+                            if cur_seq_id != pending_osc_seq_id or pending_osc_since <= 0.0:
+                                pending_osc_seq_id = cur_seq_id
+                                pending_osc_since = time.monotonic()
+                        else:
+                            pending_osc_seq_id = 0
+                            pending_osc_since = 0.0
+                        if out_chunk and not _write_all_nonblocking(self.outer_stdout_fd, out_chunk, timeout_sec=1.5):
+                            self._notify_outer_tty_closed_if_confirmed()
+
+                if self._pending_title_req is not None:
+                    self._flush_pending_title(master_was_ready=master_ready)
+
+                if stdin_open and self.outer_stdin_fd in ready_r:
+                    try:
+                        in_bytes = os.read(self.outer_stdin_fd, 4096)
+                    except OSError as exc:
+                        if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                            in_bytes = None
+                        else:
+                            in_bytes = b""
+                    if in_bytes is None:
+                        pass
+                    elif not in_bytes:
+                        stdin_open = False
+                        self._notify_outer_tty_closed_if_confirmed()
+                    else:
+                        if not _AUTO_TERM_INPUT_RE.match(in_bytes):
+                            self.last_human_input_mono = time.monotonic()
+                        pending_in.extend(in_bytes)
+                elif not ready_r and self._outer_was_tty and not self._outer_tty_closed_fired and (not stdin_open or len(pending_in) >= 65536):
+                    self._notify_outer_tty_closed_if_confirmed()
+
+                if pending_in and (self.master_fd in ready_w or self.master_fd >= 0):
+                    if self._inject_lock.acquire(blocking=False):
+                        try:
+                            if self.master_fd >= 0 and pending_in:
+                                try:
+                                    n_w = os.write(self.master_fd, pending_in)
+                                    if n_w > 0:
+                                        del pending_in[:n_w]
+                                except (BlockingIOError, InterruptedError):
+                                    pass
+                                except OSError:
+                                    pending_in.clear()
+                        finally:
+                            self._inject_lock.release()
+
+                if self._srv_sock is not None and self._srv_sock in ready_r:
+                    try:
+                        conn, _ = self._srv_sock.accept()
+                    except OSError:
+                        conn = None
+                    if conn is not None:
+                        threading.Thread(target=self._handle_bus_client, args=(conn,), daemon=True).start()
+        finally:
+            rem_osc = self._title_rewriter.flush()
+            if rem_osc:
+                _write_all_nonblocking(self.outer_stdout_fd, rem_osc, timeout_sec=0.2)
+            self._cancel_pending_title()
 
     def _check_foreground_inside(self) -> tuple[bool, int, str]:
         if self.master_fd < 0 or self.child_pid <= 1 or self.paused:
@@ -1098,10 +1583,14 @@ class WrapPtySession:
             op = str(req.get("op") or "inspect")
             if op == "inspect":
                 ok_fg, fg_pgid, fg_reason = self._check_foreground_inside()
-                human_age = (time.monotonic() - self.last_human_input_mono) if self.last_human_input_mono > 0 else 999999.0
+                now_m = time.monotonic()
+                human_age = (now_m - self.last_human_input_mono) if self.last_human_input_mono > 0 else 999999.0
+                out_base = self.last_output_mono if self.last_output_mono > 0 else self._opened_mono
+                quiet_age = max(0.0, now_m - out_base)
                 resp = {
                     "ok": True,
                     "vt_version": VirtualTerminalScreen.VT_VERSION,
+                    "supports_redraw": True,
                     "rows": self.screen.rows,
                     "cols": self.screen.cols,
                     "wrap_pid": self.wrap_pid,
@@ -1113,16 +1602,124 @@ class WrapPtySession:
                     "fg_reason": fg_reason,
                     "paused": self.paused,
                     "human_idle_sec": round(human_age, 3),
+                    "screen_quiet_sec": round(quiet_age, 3),
+                    "output_seq": self.output_seq,
                     "screen": self.screen.snapshot(24),
                 }
                 conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
                 return
+
+            if op == "redraw":
+                with self._inject_lock:
+                    if _is_state_root_halted(self.state_root):
+                        conn.sendall((json.dumps({"ok": False, "code": "BUS_HALTED", "error": "重画前检测到全局急停已开启，已取消。"}) + "\n").encode("utf-8"))
+                        return
+                    if self._stop_flag or self.paused or self.master_fd < 0:
+                        conn.sendall((json.dumps({"ok": False, "code": "TARGET_BUSY", "error": "目标终端已暂停或未在运行，无法重画。"}) + "\n").encode("utf-8"))
+                        return
+                    ok_fg, _, fg_reason = self._check_foreground_inside()
+                    if not ok_fg:
+                        conn.sendall((json.dumps({"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": fg_reason}) + "\n").encode("utf-8"))
+                        return
+                    now_r = time.monotonic()
+                    if self._last_redraw_mono > 0 and (now_r - self._last_redraw_mono) < self._redraw_cooldown_sec:
+                        conn.sendall((json.dumps({"ok": False, "code": "REDRAW_COOLDOWN", "error": "该终端刚刚触发过自动重画，仍在 60 秒冷却期内。"}) + "\n").encode("utf-8"))
+                        return
+                    human_before = self.last_human_input_mono
+                    human_age = (now_r - human_before) if human_before > 0 else 999999.0
+                    if human_age < self._redraw_min_human_idle_sec:
+                        conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "error": "用户近期有按键输入，跳过自动重画。"}) + "\n").encode("utf-8"))
+                        return
+                    out_base = self.last_output_mono if self.last_output_mono > 0 else self._opened_mono
+                    quiet_age = max(0.0, now_r - out_base)
+                    if quiet_age < self._redraw_min_screen_quiet_sec:
+                        conn.sendall((json.dumps({"ok": False, "code": "SCREEN_ACTIVE", "error": "画面刚刚有变动不足 10 秒，暂不自动重画。"}) + "\n").encode("utf-8"))
+                        return
+                    try:
+                        orig_packed = fcntl.ioctl(self.master_fd, termios.TIOCGWINSZ, b"\x00" * 8)
+                    except OSError as exc:
+                        conn.sendall((json.dumps({"ok": False, "code": "DELIVERY_FAILED", "error": f"读取内层窗口尺寸失败：{exc}"}) + "\n").encode("utf-8"))
+                        return
+                    ws_rows, ws_cols, ws_xp, ws_yp = struct.unpack("HHHH", orig_packed)
+                    if ws_rows < 4 or ws_cols < 10:
+                        conn.sendall((json.dumps({"ok": False, "code": "INVALID_WINSIZE", "error": f"终端尺寸异常（{ws_rows}x{ws_cols}），拒绝自动重画。"}) + "\n").encode("utf-8"))
+                        return
+                    tmp_cols = (ws_cols - 1) if ws_cols > 20 else (ws_cols + 1)
+                    tmp_packed = struct.pack("HHHH", ws_rows, tmp_cols, ws_xp, ws_yp)
+                    hold_ms = max(20, int(self._redraw_hold_ms))
+                    self._last_redraw_mono = now_r
+                    seq_before = self.output_seq
+                    aborted = ""
+                    # 仅抖动内层 PTY 尺寸并保持 200ms：绝不写入按键、绝不改外层窗口、绝不调用 self.screen.resize()
+                    self._redraw_in_progress = True
+                    try:
+                        fcntl.ioctl(self.master_fd, termios.TIOCSWINSZ, tmp_packed)
+                        hook_dh = self._on_redraw_during_hold
+                        if hook_dh is not None:
+                            hook_dh()
+                        deadline_hold = time.monotonic() + (hold_ms / 1000.0)
+                        while True:
+                            if self._stop_flag or self.paused or self.master_fd < 0:
+                                aborted = "stopped"
+                                break
+                            if self.last_human_input_mono != human_before:
+                                aborted = "user_typing"
+                                break
+                            if _is_state_root_halted(self.state_root):
+                                aborted = "bus_halted"
+                                break
+                            rem = deadline_hold - time.monotonic()
+                            if rem <= 0:
+                                break
+                            time.sleep(min(0.02, rem))
+                    finally:
+                        try:
+                            try:
+                                restore_packed = fcntl.ioctl(self.outer_stdin_fd, termios.TIOCGWINSZ, b"\x00" * 8)
+                            except OSError:
+                                restore_packed = orig_packed
+                            if self.master_fd >= 0:
+                                try:
+                                    fcntl.ioctl(self.master_fd, termios.TIOCSWINSZ, restore_packed)
+                                except OSError:
+                                    pass
+                            hook_bc = self._on_redraw_before_clear_flag
+                            if hook_bc is not None:
+                                hook_bc()
+                        finally:
+                            # 先清标志再无条件补调一次 sync_winsize()：
+                            # 即使外层 SIGWINCH 恰好落在读 outer_stdin_fd 与清标志之间被跳过，
+                            # 也会在此处重新读取外层尺寸并通过 _pending_winsize 交由 I/O 线程安全同步
+                            self._redraw_in_progress = False
+                            self.sync_winsize()
+                    if aborted == "user_typing":
+                        conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "error": "自动重画期间检测到用户敲键，已立即还原尺寸并中止。"}) + "\n").encode("utf-8"))
+                        return
+                    if aborted == "bus_halted":
+                        conn.sendall((json.dumps({"ok": False, "code": "BUS_HALTED", "error": "自动重画期间触发全局急停，已立即还原尺寸并中止。"}) + "\n").encode("utf-8"))
+                        return
+                    if aborted:
+                        conn.sendall((json.dumps({"ok": False, "code": "TARGET_BUSY", "error": "目标终端在重画期间暂停或退出，已还原尺寸。"}) + "\n").encode("utf-8"))
+                        return
+                    resp_rd = {
+                        "ok": True,
+                        "redrawn": True,
+                        "rows": ws_rows,
+                        "cols": ws_cols,
+                        "tmp_cols": tmp_cols,
+                        "hold_ms": hold_ms,
+                        "output_seq_before": seq_before,
+                        "output_seq_after": self.output_seq,
+                    }
+                    conn.sendall((json.dumps(resp_rd, ensure_ascii=False) + "\n").encode("utf-8"))
+                    return
 
             if op == "inject_doorbell":
                 doorbell = str(req.get("doorbell") or "").replace("\r", " ").replace("\n", " ").strip()
                 if not doorbell:
                     conn.sendall((json.dumps({"ok": False, "code": "EMPTY_TEXT", "error": "门铃为空"}) + "\n").encode("utf-8"))
                     return
+                text_written = False
                 with self._inject_lock:
                     if _is_state_root_halted(self.state_root):
                         conn.sendall((json.dumps({"ok": False, "code": "BUS_HALTED", "error": "写门铃前检测到全局急停已开启，已停止写入。"}) + "\n").encode("utf-8"))
@@ -1135,31 +1732,153 @@ class WrapPtySession:
                     if human_before > 0 and (time.monotonic() - human_before) < 1.2:
                         conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "error": "检测到用户刚刚正在敲击键盘，已安全避让。"}) + "\n").encode("utf-8"))
                         return
-                    if not _write_all_nonblocking(self.master_fd, doorbell.encode("utf-8"), timeout_sec=1.2):
-                        conn.sendall((json.dumps({"ok": False, "code": "DELIVERY_FAILED", "error": "写入内层 PTY 失败"}) + "\n").encode("utf-8"))
+                    ok_wr, written_n = _write_all_nonblocking_counted(self.master_fd, doorbell.encode("utf-8"), timeout_sec=1.2)
+                    if written_n > 0:
+                        text_written = True
+                    if not ok_wr:
+                        conn.sendall((json.dumps({"ok": False, "code": "DELIVERY_FAILED", "text_written": text_written, "error": "写入内层 PTY 失败"}) + "\n").encode("utf-8"))
                         return
-                    # 两阶段提交：等待 380ms 越过 Codex/Ratatui 粘贴爆发回车抑制窗口并让各 TUI 稳定消费输入缓冲，再次复核急停与前台后独立发送回车
+                    # 两阶段提交：等待 380ms 越过 Codex/Ratatui 粘贴爆发回车抑制窗口并让各 TUI 稳定消费输入缓冲；
+                    # 若前台仅短暂出现短命子命令（AI 子进程仍存活），在 ~3 秒内反复复查，恢复 AI 前台即补发一次回车；
+                    # 遇急停、用户敲键、终端暂停或 AI 已退出（裸 Shell）立即中止绝不补发回车。
                     time.sleep(_PRE_ENTER_SETTLE_SEC)
+                    fg_wait_deadline = time.monotonic() + max(0.0, float(self._post_write_fg_wait_sec))
+                    fg_poll = max(0.02, float(self._post_write_fg_poll_sec))
+                    fg_waited = False
+                    while True:
+                        if _is_state_root_halted(self.state_root):
+                            conn.sendall((json.dumps({"ok": False, "code": "BUS_HALTED", "text_written": True, "fg_waited": fg_waited, "error": "补发回车前检测到全局急停已开启，已停止提交。"}) + "\n").encode("utf-8"))
+                            return
+                        if self.last_human_input_mono != human_before:
+                            conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "text_written": True, "fg_waited": fg_waited, "error": "投递期间检测到用户敲键，已停止自动提交回车。"}) + "\n").encode("utf-8"))
+                            return
+                        if self._stop_flag or self.paused or self.master_fd < 0:
+                            conn.sendall((json.dumps({"ok": False, "code": "TARGET_BUSY", "text_written": True, "fg_waited": fg_waited, "error": "补发回车前目标终端已暂停或退出，已停止提交。"}) + "\n").encode("utf-8"))
+                            return
+                        ok_fg2, _, fg_reason2 = self._check_foreground_inside()
+                        if ok_fg2:
+                            break
+                        child_alive = False
+                        if self.child_pid > 1:
+                            try:
+                                os.kill(self.child_pid, 0)
+                                child_alive = True
+                            except OSError:
+                                child_alive = False
+                        rem_fg = fg_wait_deadline - time.monotonic()
+                        if not child_alive or rem_fg <= 0:
+                            conn.sendall((json.dumps({"ok": False, "code": "NOT_AGENT_FOREGROUND", "text_written": True, "fg_waited": True, "error": f"写门铃后前台发生变化（{fg_reason2}），已停止补发回车。"}) + "\n").encode("utf-8"))
+                            return
+                        fg_waited = True
+                        time.sleep(min(fg_poll, rem_fg))
+                    if _is_state_root_halted(self.state_root):
+                        conn.sendall((json.dumps({"ok": False, "code": "BUS_HALTED", "text_written": True, "fg_waited": fg_waited, "error": "补发回车前检测到全局急停已开启，已停止提交。"}) + "\n").encode("utf-8"))
+                        return
+                    if self.last_human_input_mono != human_before:
+                        conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "text_written": True, "fg_waited": fg_waited, "error": "投递期间检测到用户敲键，已停止自动提交回车。"}) + "\n").encode("utf-8"))
+                        return
+                    if not _write_all_nonblocking(self.master_fd, b"\r", timeout_sec=0.8):
+                        conn.sendall((json.dumps({"ok": False, "code": "DELIVERY_FAILED", "text_written": True, "fg_waited": fg_waited, "error": "发送提交回车失败"}) + "\n").encode("utf-8"))
+                        return
+                conn.sendall((json.dumps({"ok": True, "submitted": True, "fg_waited": fg_waited, "channel": "wrap_pty_bus"}) + "\n").encode("utf-8"))
+                return
+
+            if op == "submit_enter":
+                min_idle = max(1.2, float(req.get("min_human_idle_sec") or 1.2))
+                exp_seq = req.get("expected_output_seq")
+                with self._inject_lock:
                     if _is_state_root_halted(self.state_root):
                         conn.sendall((json.dumps({"ok": False, "code": "BUS_HALTED", "error": "补发回车前检测到全局急停已开启，已停止提交。"}) + "\n").encode("utf-8"))
                         return
-                    ok_fg2, _, fg_reason2 = self._check_foreground_inside()
-                    if not ok_fg2:
-                        conn.sendall((json.dumps({"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": f"写门铃后前台发生变化（{fg_reason2}），已停止补发回车。"}) + "\n").encode("utf-8"))
+                    if self._stop_flag or self.paused or self.master_fd < 0:
+                        conn.sendall((json.dumps({"ok": False, "code": "TARGET_BUSY", "error": "目标终端已暂停或未在运行，无法补发回车。"}) + "\n").encode("utf-8"))
                         return
-                    if self.last_human_input_mono != human_before:
-                        conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "error": "投递期间检测到用户敲键，已停止自动提交回车。"}) + "\n").encode("utf-8"))
+                    ok_fg, _, fg_reason = self._check_foreground_inside()
+                    if not ok_fg:
+                        conn.sendall((json.dumps({"ok": False, "code": "NOT_AGENT_FOREGROUND", "error": fg_reason}) + "\n").encode("utf-8"))
+                        return
+                    human_age = (time.monotonic() - self.last_human_input_mono) if self.last_human_input_mono > 0 else 999999.0
+                    if human_age < min_idle:
+                        conn.sendall((json.dumps({"ok": False, "code": "USER_TYPING", "error": "写入门铃后检测到用户敲过键，拒绝自动补发回车。"}) + "\n").encode("utf-8"))
+                        return
+                    if isinstance(exp_seq, int) and self.output_seq != exp_seq:
+                        conn.sendall((json.dumps({"ok": False, "code": "TARGET_BUSY", "error": "补发回车前目标画面发生变化，已停止提交。"}) + "\n").encode("utf-8"))
                         return
                     if not _write_all_nonblocking(self.master_fd, b"\r", timeout_sec=0.8):
                         conn.sendall((json.dumps({"ok": False, "code": "DELIVERY_FAILED", "error": "发送提交回车失败"}) + "\n").encode("utf-8"))
                         return
-                conn.sendall((json.dumps({"ok": True, "submitted": True, "channel": "wrap_pty_bus"}) + "\n").encode("utf-8"))
+                conn.sendall((json.dumps({"ok": True, "submitted": True, "enter_only": True, "channel": "wrap_pty_bus"}) + "\n").encode("utf-8"))
+                return
+
+            if op == "set_title":
+                if self._stop_flag or self.paused or self.master_fd < 0:
+                    conn.sendall((json.dumps({"ok": False, "code": "TARGET_BUSY", "error": "目标终端已暂停或未在运行。"}) + "\n").encode("utf-8"))
+                    return
+                title_s = str(req.get("title") or "").strip()
+                if not title_s:
+                    conn.sendall((json.dumps({"ok": False, "code": "EMPTY_TITLE", "error": "标题为空"}) + "\n").encode("utf-8"))
+                    return
+                # 无论当前终端是否正在输出，先刷新内联改写目标标题：下一次子进程改标题即自动生效
+                self._title_rewriter.set_title(title_s)
+                cwd_s = str(req.get("cwd") or "").strip()
+                force_title = bool(req.get("force"))
+                min_quiet = 0.0 if force_title else max(0.0, float(self._title_min_quiet_sec))
+                now_m = time.monotonic()
+                out_base = self.last_output_mono if self.last_output_mono > 0 else self._opened_mono
+                quiet_age = max(0.0, now_m - out_base)
+                if min_quiet > 0.0 and quiet_age < min_quiet:
+                    conn.sendall((json.dumps({"ok": False, "code": "SCREEN_ACTIVE", "screen_quiet_sec": round(quiet_age, 3), "error": "终端正在输出，稍后重试标题同步。"}) + "\n").encode("utf-8"))
+                    return
+                if self.screen.is_in_escape_sequence():
+                    conn.sendall((json.dumps({"ok": False, "code": "SCREEN_ACTIVE", "error": "终端输出流正处于未闭合转义序列中，已避让。"}) + "\n").encode("utf-8"))
+                    return
+                payload = _format_osc_title_and_cwd(title_s, cwd=cwd_s).encode("utf-8", errors="ignore")
+                done_evt = threading.Event()
+                res_box: dict[str, Any] = {"ok": False, "code": "TIMEOUT", "error": "等待 I/O 线程写入标题超时。"}
+                deadline_mono = time.monotonic() + 0.35
+                req_item: dict[str, Any] = {
+                    "payload": payload,
+                    "min_quiet": min_quiet,
+                    "deadline": deadline_mono,
+                    "state": "queued",
+                    "done": done_evt,
+                    "res": res_box,
+                }
+                prev_req = None
+                with self._title_lock:
+                    if self._stop_flag or self.paused or self.master_fd < 0:
+                        conn.sendall((json.dumps({"ok": False, "code": "TARGET_BUSY", "error": "目标终端已暂停或未在运行。"}) + "\n").encode("utf-8"))
+                        return
+                    prev_req = self._pending_title_req
+                    self._pending_title_req = req_item
+                if prev_req is not None and prev_req.get("state") == "queued":
+                    prev_req["state"] = "cancelled"
+                    prev_req["res"].update({"ok": False, "code": "SUPERSEDED", "error": "被更新的标题请求替代。"})
+                    prev_req["done"].set()
+                self._wake()
+                if not done_evt.wait(timeout=0.35):
+                    # 仍在排队则立即撤回防迟写；若已被 I/O 线程取出执行则阻塞等待其共享绝对截止时间收尾，保证应答与实际写出严格一致
+                    wait_running = False
+                    with self._title_lock:
+                        if req_item["state"] == "queued":
+                            if self._pending_title_req is req_item:
+                                self._pending_title_req = None
+                            req_item["state"] = "cancelled"
+                        elif req_item["state"] == "running":
+                            wait_running = True
+                    if wait_running:
+                        # 非阻塞写出严格受 deadline_mono 约束，此处等待共享绝对截止时间收尾（外加微小调度余量）
+                        done_evt.wait(timeout=max(0.05, (deadline_mono - time.monotonic()) + 0.15))
+                conn.sendall((json.dumps(res_box, ensure_ascii=False) + "\n").encode("utf-8"))
                 return
 
             conn.sendall((json.dumps({"ok": False, "code": "UNKNOWN_OP", "error": f"未知操作 {op}"}) + "\n").encode("utf-8"))
         except Exception as exc:
             try:
-                conn.sendall((json.dumps({"ok": False, "code": "DELIVERY_FAILED", "error": str(exc)}) + "\n").encode("utf-8"))
+                err_payload: dict[str, Any] = {"ok": False, "code": "DELIVERY_FAILED", "error": str(exc)}
+                if locals().get("text_written"):
+                    err_payload["text_written"] = True
+                conn.sendall((json.dumps(err_payload) + "\n").encode("utf-8"))
             except Exception:
                 pass
         finally:
@@ -1550,22 +2269,38 @@ def host_deliver_doorbell(
         return False, "", fg_err
 
     def _recheck_before_enter() -> tuple[bool, str]:
-        ok_f2, err_f2 = verify_tty_agent_foreground(norm_tty, expected_child_pid=expected_child_pid, expected_agent=expected_agent)
-        if not ok_f2:
-            return False, err_f2
-        if pre_enter_check is not None:
-            return pre_enter_check()
-        return True, ""
+        deadline = time.monotonic() + _POST_WRITE_FG_WAIT_SEC
+        while True:
+            if pre_enter_check is not None:
+                ok_p, err_p = pre_enter_check()
+                if not ok_p:
+                    return False, err_p
+            ok_f2, err_f2 = verify_tty_agent_foreground(norm_tty, expected_child_pid=expected_child_pid, expected_agent=expected_agent)
+            if ok_f2:
+                return True, ""
+            child_alive = False
+            if expected_child_pid > 1:
+                try:
+                    os.kill(int(expected_child_pid), 0)
+                    child_alive = True
+                except OSError:
+                    child_alive = False
+            rem = deadline - time.monotonic()
+            if not child_alive or rem <= 0:
+                return False, f"写门铃后前台发生变化（{err_f2}），已停止补发回车。"
+            time.sleep(min(_POST_WRITE_FG_POLL_SEC, rem))
 
     app_low = str(app or "").strip().lower()
 
     if app_low == "ighostvt":
         if not ighostvt_cli or not re.fullmatch(r"\d{1,8}", ighostvt_sid or ""):
             return False, "ighostvt", "缺少精确的 iGhostVT 会话编号"
+        wrote = False
         try:
             p1 = subprocess.run([ighostvt_cli, "send", ighostvt_sid, "text", clean_doorbell], capture_output=True, text=True, timeout=3.5, check=False)
             if p1.returncode != 0:
                 return False, "ighostvt", (p1.stderr or "写入 iGhostVT 门铃失败").strip()
+            wrote = True
             time.sleep(_PRE_ENTER_SETTLE_SEC)
             ok_e, err_e = _recheck_before_enter()
             if not ok_e:
@@ -1573,16 +2308,18 @@ def host_deliver_doorbell(
             p2 = subprocess.run([ighostvt_cli, "send", ighostvt_sid, "key", "Enter"], capture_output=True, text=True, timeout=3.0, check=False)
             return (p2.returncode == 0, "ighostvt", "" if p2.returncode == 0 else "发送 iGhostVT 回车失败")
         except (OSError, subprocess.SubprocessError) as exc:
-            return False, "ighostvt", str(exc)
+            return False, "ighostvt", (f"写门铃后发送 iGhostVT 回车异常：{exc}" if wrote else str(exc))
 
     if app_low == "tmux":
         tmux_bin = shutil.which("tmux")
         if not tmux_bin or not re.fullmatch(r"%\d{1,8}", tmux_pane or ""):
             return False, "tmux", "缺少有效的 tmux 窗格编号"
+        wrote = False
         try:
             p1 = subprocess.run([tmux_bin, "send-keys", "-t", tmux_pane, "-l", "--", clean_doorbell], capture_output=True, text=True, timeout=3.0, check=False)
             if p1.returncode != 0:
                 return False, "tmux", "写入 tmux 门铃失败"
+            wrote = True
             time.sleep(_PRE_ENTER_SETTLE_SEC)
             ok_e, err_e = _recheck_before_enter()
             if not ok_e:
@@ -1590,7 +2327,7 @@ def host_deliver_doorbell(
             p2 = subprocess.run([tmux_bin, "send-keys", "-t", tmux_pane, "Enter"], capture_output=True, text=True, timeout=3.0, check=False)
             return (p2.returncode == 0, "tmux", "" if p2.returncode == 0 else "发送 tmux 回车失败")
         except (OSError, subprocess.SubprocessError) as exc:
-            return False, "tmux", str(exc)
+            return False, "tmux", (f"写门铃后发送 tmux 回车异常：{exc}" if wrote else str(exc))
 
     if app_low in ("iterm2", "iterm"):
         ok1, _, err1 = _run_osascript_stdin(_ITERM2_WRITE_SCRIPT, [norm_tty, "text_no_nl", clean_doorbell])
@@ -1613,10 +2350,12 @@ def host_deliver_doorbell(
         pane_id = _resolve_wezterm_pane(wez_bin, norm_tty) if wez_bin else ""
         if not wez_bin or not pane_id:
             return False, "wezterm", "未找到唯一匹配的 WezTerm 窗格"
+        wrote = False
         try:
             p1 = subprocess.run([wez_bin, "cli", "send-text", "--pane-id", pane_id, "--no-paste"], input=clean_doorbell, capture_output=True, text=True, timeout=3.0, check=False)
             if p1.returncode != 0:
                 return False, "wezterm", "写入 WezTerm 门铃失败"
+            wrote = True
             time.sleep(_PRE_ENTER_SETTLE_SEC)
             ok_e, err_e = _recheck_before_enter()
             if not ok_e:
@@ -1624,7 +2363,7 @@ def host_deliver_doorbell(
             p2 = subprocess.run([wez_bin, "cli", "send-text", "--pane-id", pane_id, "--no-paste"], input="\r", capture_output=True, text=True, timeout=3.0, check=False)
             return (p2.returncode == 0, "wezterm", "" if p2.returncode == 0 else "发送 WezTerm 回车失败")
         except (OSError, subprocess.SubprocessError) as exc:
-            return False, "wezterm", str(exc)
+            return False, "wezterm", (f"写门铃后发送 WezTerm 回车异常：{exc}" if wrote else str(exc))
 
     return False, app_low or "unknown", f"终端宿主 {app} 暂不支持无内层 PTY 原生注入"
 
